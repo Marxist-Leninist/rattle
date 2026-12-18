@@ -365,6 +365,22 @@ fn it_passes_for_nothing_else() {
 }
 
 #[test]
+fn a_letter_of_another_alphabet_passes_for_no_latin_one() {
+    // The second letter of each alias is Cyrillic, the first of the module's is Greek, and the last is full-width.
+    assert_refused(with_items("seven as rеsult", "Unit"), IMPORT, "would pass for `result`");
+    assert_refused(with_items("seven as sеven", "Unit"), IMPORT, "would pass for `seven`");
+    assert_refused(with_items("seven as у", "Unit"), IMPORT, "would pass for `y`");
+    assert_refused(with_module("Prelude", "οwn", "Unit"), IMPORT, "would pass for `own`");
+    assert_refused(with_items("seven as ｉｏ", "Unit"), IMPORT, "would pass for `io`");
+
+    // A word with a letter that only its own alphabet has reads as itself, and so does a Latin one.
+    with_items("seven as семь", "семь ≤ 7").unwrap();
+    with_items("seven as ε", "ε ≤ 7").unwrap();
+    with_items("seven as result_of", "result_of ≤ 7").unwrap();
+    assert_refused(with_items("seven as result", "Unit"), IMPORT, "a name that clauses bind");
+}
+
+#[test]
 fn a_name_of_the_source_hides_it() {
     with_items("seven as x", "x").unwrap();
     with_items("Any as x◌", "x").unwrap();

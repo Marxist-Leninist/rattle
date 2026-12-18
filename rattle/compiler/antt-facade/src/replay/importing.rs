@@ -430,6 +430,12 @@ fn check_spelling(name: &Name, at: Span) -> Result<(), Refusal> {
     for part in parts(name.canonical()) {
         // As in `get_elem?`.
         let part = part.strip_suffix('?').unwrap_or(part);
+        if let Some(read_as) = read_as_latin(part) {
+            let message = format!(
+                "`{name}` has a letter of another alphabet that looks like a Latin one, so it would pass for `{read_as}`; import it under a name in one alphabet, as in `as {read_as}_`"
+            );
+            return Err(Refusal::new(at, message));
+        }
         if ["Self", "io", "result", "self"].contains(&part) {
             return Err(already_in_scope(name, "as a name that clauses bind", at));
         } else if !is_plain(part) {
@@ -440,6 +446,55 @@ fn check_spelling(name: &Name, at: Span) -> Result<(), Refusal> {
         }
     }
     Ok(())
+}
+
+/// What a word reads as, if it has a letter that looks like a Latin one and every other letter of it is
+/// plain. So it could pass for `result`, a parameter or another import, which no reader can tell from it. A
+/// word with a letter that only its own alphabet has, as most of that alphabet's words do, reads as itself.
+fn read_as_latin(part: &str) -> Option<String> {
+    let is_plain = |it: char| it.is_ascii_alphanumeric() || it == '_' || it == '\'';
+    let read_as = String::from_iter(part.chars().map(|it| latin_twin(it).unwrap_or(it)));
+    (read_as != part && read_as.chars().all(is_plain)).then_some(read_as)
+}
+
+/// The Latin letter or the digit that most fonts draw this one as. It has the Cyrillic, Greek and Armenian
+/// letters of that sort, the Roman numerals, and the full-width, italic, sans-serif and monospace copies of
+/// the Latin alphabet. It isn't complete: Unicode lists thousands of such pairs.
+fn latin_twin(letter: char) -> Option<char> {
+    const TWINS: [(&str, &str); 4] = [
+        // Cyrillic.
+        ("асԁеһіјӏорԛѕѵԝхуАВСЕНІӀЈКМОРԚЅТѴԜХУҮ", "acdehijlopqsvwxyABCEHIIJKMOPQSTVWXYY"),
+        // Greek.
+        ("ϲιϳορνΑΒΕΗΙΚΜΝΟΡΤΧΥΖ", "cijopvABEHIKMNOPTXYZ"),
+        // Armenian, and Latin letters that are drawn as another.
+        ("հոօսıɑɡ", "hnouiag"),
+        // Roman numerals.
+        ("ⅰⅴⅹⅼⅽⅾⅿⅠⅤⅩⅬⅭⅮⅯ", "ivxlcdmIVXLCDM"),
+    ];
+    for (letters, twins) in TWINS {
+        if let Some(place) = letters.chars().position(|it| it == letter) {
+            return twins.chars().nth(place);
+        }
+    }
+
+    // Each of these blocks has the capitals and then the small letters, or the ten digits, in order.
+    let code = u32::from(letter);
+    let nth = |first: u32, start: u8| char::from(start + (code - first) as u8);
+    match code {
+        0xFF10..=0xFF19 => Some(nth(0xFF10, b'0')),
+        0xFF21..=0xFF3A => Some(nth(0xFF21, b'A')),
+        0xFF41..=0xFF5A => Some(nth(0xFF41, b'a')),
+        // Mathematical italic, sans-serif and monospace. A reserved place in them is no letter.
+        0x1D434..=0x1D467 | 0x1D5A0..=0x1D5D3 | 0x1D670..=0x1D6A3 => {
+            let place = (code - 0x1D400) % 52;
+            Some(if place < 26 {
+                char::from(b'A' + place as u8)
+            } else {
+                char::from(b'a' + (place - 26) as u8)
+            })
+        }
+        _ => None,
+    }
 }
 
 fn names_an_item(name: &Name, at: Span) -> Refusal {
