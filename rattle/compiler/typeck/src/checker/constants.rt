@@ -395,7 +395,32 @@ impl Checker<'_> {
                 return true;
             }
         }
+        self.has_generic_variable()
+    }
+
+    /// An `async` block's future may keep a variable that nothing assigns or reads, so no expression
+    /// shows its type.
+    fn has_generic_variable(&self) -> bool {
+        let (mut searched, blocks) = (Seen::new(), self.async_spans());
+        for &(_, ty, span) in self.cx.all_patterns() {
+            if is_in_any(span, &blocks) && self.has_parameter(&[ty], &mut searched) {
+                return true;
+            }
+        }
         false
+    }
+
+    fn async_spans(&self) -> Vec<Span> {
+        let mut spans = Vec::new();
+        for index in 0..self.cx.len() {
+            let expr = self.cx.nth(index);
+            if matches!(self.cx.head(self.cx.ty(expr)), Head::AsyncBlock(_))
+                && matches!(self.cx.kind(expr), ExprKind::Closure(_))
+            {
+                spans.push(self.cx.span(expr));
+            }
+        }
+        spans
     }
 
     fn closure_spans(&self) -> Vec<Span> {
