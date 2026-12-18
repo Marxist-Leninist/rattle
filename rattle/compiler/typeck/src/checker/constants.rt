@@ -368,6 +368,32 @@ impl Checker<'_> {
         self.has_generic_closure == Some(true)
     }
 
+    /// The first call in this part that may compute something from a closure's generic size. What checks a
+    /// `const` block sees that closure without the function's parameters, as if those had no size.
+    pub(super) fn first_generic_call(&mut self, within: Span) -> Option<Span>
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        for index in 0..self.cx.len() {
+            let expr = self.cx.nth(index);
+            if is_in(self.cx.span(expr), within)
+                && needs_call(&self.cx, self.cx.kind(expr))
+                && self.is_generic_by_closure(expr)
+            {
+                return Some(self.cx.span(expr));
+            }
+        }
+        None
+    }
+
+    pub(super) fn is_repeated(&self, value: Expr) -> bool {
+        for index in 0..self.cx.len() {
+            if matches!(self.cx.kind(self.cx.nth(index)), ExprKind::Repeat(it, _) if it == value) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn involves_closure(&self, expr: Expr) -> bool
         requires { HasExpr self.now.cx expr }
     {
@@ -522,6 +548,12 @@ fn sees_memory(intrinsic: &types::Item) -> bool {
             intrinsic.name(),
             "align_of" | "field_offset" | "forget" | "select" | "size_of" | "transmute"
         )
+}
+
+fn needs_call(cx: &Context, kind: ExprKind) -> bool
+    requires { HasKind cx.now kind }
+{
+    matches!(kind, ExprKind::Call(callee, _) if !is_constructor(cx, callee))
 }
 
 fn needs_run_time(cx: &Context, kind: ExprKind) -> bool
