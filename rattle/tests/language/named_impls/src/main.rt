@@ -203,6 +203,84 @@ fn picked<'a, T: Pick<'a>>(point: &'a Point) -> &'a u8 {
     T::pick(point)
 }
 
+mod lifetimes {
+    use super::check;
+    use core::marker::PhantomData;
+
+    trait Tag {
+        fn tag() -> u8;
+    }
+
+    impl<'a> Tag for &'a u8 {
+        fn tag() -> u8 {
+            1
+        }
+    }
+
+    impl<'a> Tag for &'a u8 as Borrowed {
+        fn tag() -> u8 {
+            2
+        }
+    }
+
+    impl Tag for u16 {
+        fn tag() -> u8 {
+            3
+        }
+    }
+
+    impl<'a> Tag for u16 as Unused {
+        fn tag() -> u8 {
+            4
+        }
+    }
+
+    #[derive(Drop)]
+    #[keyed_by(Tag)]
+    struct Tagged<T: Tag>(PhantomData<T>);
+
+    impl<T: Tag> Tagged<T> {
+        fn get(&self) -> u8 {
+            T::tag()
+        }
+    }
+
+    trait Reads {
+        type Got;
+        fn read(&self, it: Self::Got) -> Self::Got;
+    }
+
+    /// The type that the named impl is for has its lifetime too.
+    impl<'a> Reads for Tagged<Borrowed<'a>> {
+        type Got = &'a u8;
+
+        fn read(&self, it: &'a u8) -> &'a u8 {
+            it
+        }
+    }
+
+    /// The associated type is the same whatever the lifetime.
+    impl<'a> Reads for Tagged<Unused<'a>> {
+        type Got = Option<Tagged<Unused<'a>>>;
+
+        fn read(&self, it: Self::Got) -> Self::Got {
+            it
+        }
+    }
+
+    pub fn run() {
+        let number = 5;
+        let tagged: Tagged<Borrowed> = Tagged(PhantomData);
+        check(*tagged.read(&number) == 5 && tagged.get() == 2);
+
+        let tagged: Tagged<Unused> = Tagged(PhantomData);
+        let Some(inner) = tagged.read(Some(Tagged(PhantomData))) else {
+            return check(false);
+        };
+        check(inner.get() == 4);
+    }
+}
+
 mod arguments {
     use super::check;
     use core::marker::PhantomData;
@@ -287,6 +365,7 @@ fn main() -> u8 {
     check(inferred().0 == Some(LOW) && imported::run().0 == Some(LOW));
     by_glob::run();
     arguments::run();
+    lifetimes::run();
     layouts();
     check(steps(0..4u8) == 4 && steps::<Halved>(0..4) == 2);
     check(first_of(LOW) == Some(LOW.x));

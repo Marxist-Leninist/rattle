@@ -11,7 +11,7 @@ use crate::built_in::Rule;
 use crate::impls::{Impls, implemented};
 use base::{SmallVec, checked};
 use types::{Head, Item, ItemKind, Lifetime, Parameter, Table, Ty};
-use walk::Preorder;
+use walk::{Preorder, Seen};
 
 /// One of an impl's parameters, by its index.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -107,15 +107,34 @@ fn mark_lifetimes(table: &Table, ty: Ty, known: &mut Known)
     }
 }
 
-/// A projection decides nothing about what it is taken from.
+/// A projection decides nothing about what it is taken from. Types are the same whatever the lifetimes
+/// of an impl in them, so that decides none.
 fn mark_parameters(table: &Table, ty: Ty, known: &mut Known)
     requires { Has table.now ty }
 {
     let mut walk = Preorder::new(ty);
     while let Some(part) = walk.next() {
-        if !matches!(table.head_at(part), Head::Part(_)) {
-            mark_head(table, part, known);
-            walk.enter(table.children_at(part));
+        match table.head_at(part) {
+            Head::Part(_) => {}
+            Head::Impl(_) | Head::BuiltIn(_) => mark_types(table, part, known),
+            _ => {
+                mark_head(table, part, known);
+                walk.enter(table.children_at(part));
+            }
+        }
+    }
+}
+
+/// Marks no lifetimes.
+fn mark_types(table: &Table, ty: Ty, known: &mut Known)
+    requires { Has table.now ty }
+{
+    let mut walk = Preorder::new(ty);
+    while let Some(part) = walk.next() {
+        match table.head_at(part) {
+            Head::Part(_) => {}
+            Head::Parameter(index) => mark(Generic::Other(index), known),
+            _ => walk.enter(table.children_at(part)),
         }
     }
 }
@@ -160,7 +179,40 @@ fn has_known_arguments(table: &Table, bound: Ty, known: &Known) -> bool
     has_known_lifetimes(table, bound, known)
 }
 
+/// A lifetime of an impl inside a type changes nothing, but an associated type may be taken from that impl.
 fn is_known(table: &Table, ty: Ty, known: &Known) -> bool
+    requires { Has table.now ty }
+{
+    let (mut walk, mut seen) = (Preorder::new(ty), Seen::new());
+    while let Some(part) = walk.next() {
+        let is_part_known = match table.head_at(part) {
+            Head::Impl(_) | Head::BuiltIn(_) => has_known_types(table, part, known),
+            Head::Part(_) | Head::Apply(_) => is_all_known(table, part, known),
+            Head::Parameter(index) => known.as_slice().contains(&Generic::Other(index)),
+            _ => {
+                if seen.is_new(part) {
+                    walk.enter(table.children_at(part));
+                }
+                has_known_lifetimes(table, part, known)
+            }
+        };
+        if !is_part_known {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_known_types(table: &Table, ty: Ty, known: &Known) -> bool
+    requires { Has table.now ty }
+{
+    !table.any_part(ty, |part| match table.head_at(part) {
+        Head::Parameter(index) => !known.as_slice().contains(&Generic::Other(index)),
+        _ => false,
+    })
+}
+
+fn is_all_known(table: &Table, ty: Ty, known: &Known) -> bool
     requires { Has table.now ty }
 {
     !table.any_part(ty, |part| match table.head_at(part) {

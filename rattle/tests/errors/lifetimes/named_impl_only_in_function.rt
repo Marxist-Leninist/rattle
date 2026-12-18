@@ -1,0 +1,53 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Each use of a function's name picks the lifetimes that only its result has. Those of a named impl in
+//! its parameters are no different.
+
+use std::marker::PhantomData;
+
+trait Gives {}
+
+impl Gives for u8 {}
+
+impl<'a> Gives for u8 as Short {}
+
+#[derive(Drop)]
+#[keyed_by(Gives)]
+struct Keyed<T: Gives>(PhantomData<T>);
+
+fn made<'a>(_: Keyed<Short<'a>>) -> Option<&'a u8> {
+    None
+}
+
+trait Call {
+    type Got: Drop;
+}
+
+impl<R: Drop, F: FnOnce(Keyed<Short<'static>>) -> R> Call for F {
+    type Got = R;
+}
+
+#[derive(Drop)]
+struct Held<F: Call>(F::Got);
+
+fn put<'a, F: Drop + Call<Got = Option<&'a u8>>>(_: F, it: &'a u8) -> Held<F> {
+    Held(Some(it))
+}
+
+fn take<F: Call<Got = Option<&'static u8>>>(held: Held<F>) -> Option<&'static u8> {
+    let Held(it) = held;
+    it
+}
+
+fn forever<'a>(it: &'a u8) -> Option<&'static u8> {
+    take(put(made, it))
+}
+
+// This one is accepted.
+
+fn as_long<'a>(it: &'a u8) -> Option<&'a u8> {
+    let held: Held<fn(Keyed<Short<'static>>) -> Option<&'a u8>> = put(made, it);
+    let Held(it) = held;
+    it
+}
