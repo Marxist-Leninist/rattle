@@ -539,6 +539,16 @@ fn finds_a_binder_out_of_place() {
     assert!(is_misplaced("f (λ _ x y. x) λ _ y x. x"));
     assert!(is_misplaced("λ «x». x"));
     assert!(is_misplaced("f\n× g λ (x : ℕ). x"));
+
+    assert!(is_misplaced("λ c q x y. t"));
+    assert!(is_misplaced("λ c. λ q x y. t"));
+    assert!(is_misplaced("λ c. (λ q x y. t)"));
+
+    assert!(!antt_facade::binds_elsewhere("λ c x y r. t", "y", 2));
+    assert!(!antt_facade::binds_elsewhere("λ c x. λ y r. t", "y", 2));
+    assert!(!antt_facade::binds_elsewhere("λ c x. (λ y r. t)", "y", 2));
+    assert!(!antt_facade::binds_elsewhere("λ c. f (λ y r. t)", "y", 0));
+    assert!(antt_facade::binds_elsewhere("λ c. f (λ y r. t)", "y", 1));
 }
 
 fn strings(names: antt_facade::Names) -> Vec<String> {

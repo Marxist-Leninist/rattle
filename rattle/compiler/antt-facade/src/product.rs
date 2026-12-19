@@ -105,15 +105,33 @@ fn lambda_binders(file: &str, stack: StackBudget) -> Option<Vec<(usize, String)>
     let tree = parse(file, &tokens, stack).ok()?;
     let spelling = |token: &TokIx| tokens.text(file, *token);
 
+    let exprs = tree.exprs();
+    let mut offsets = vec![0; exprs.len()];
     let mut found = Vec::new();
-    for expr in tree.exprs() {
-        if let Expr::Lam { binders, .. } = expr {
-            let names = binders.iter().flat_map(|binder| match binder {
-                LamBinder::Name(name) => vec![spelling(name)],
-                LamBinder::Typed(typed) => typed.names.iter().map(spelling).collect(),
-                _ => vec!["_"],
-            });
-            found.extend(names.map(String::from).enumerate());
+    // `exprs` stores children before parents, so walking in reverse visits each λ before its body.
+    for (index, expr) in exprs.iter().enumerate().rev() {
+        let offset = offsets[index];
+        match expr {
+            Expr::Lam { binders, body, .. } => {
+                let names = binders.iter().flat_map(|binder| match binder {
+                    LamBinder::Name(name) => vec![spelling(name)],
+                    LamBinder::Typed(typed) => typed.names.iter().map(spelling).collect(),
+                    _ => vec!["_"],
+                });
+                let start = found.len();
+                found.extend(
+                    names
+                        .enumerate()
+                        .map(|(at, name)| (offset + at, String::from(name))),
+                );
+                offsets[body.0 as usize] = offset + (found.len() - start);
+            }
+            Expr::Seq(items) => {
+                if let [Item::Paren { inner, .. } | Item::Tail(inner)] = items.as_slice() {
+                    offsets[inner.0 as usize] = offset;
+                }
+            }
+            _ => {}
         }
     }
     Some(found)
