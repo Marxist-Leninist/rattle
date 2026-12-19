@@ -58,7 +58,8 @@ impl<'a> Reader<'a> {
         let mut shift = 0;
         loop {
             let b = self.take(1)?[0];
-            if shift >= 64 {
+            // (the tenth byte holds bit 63 alone: more is a number past u64::MAX, which the shift would cut short)
+            if shift >= 64 || (shift == 63 && b > 1) {
                 return Err(format!("an integer too long at byte {}", self.pos));
             }
             v |= u64::from(b & 0x7f) << shift;
@@ -94,5 +95,36 @@ pub fn fit<T>(list: &mut Vec<T>) {
         let mut fitted = Vec::with_capacity(list.len());
         fitted.append(list);
         *list = fitted;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Reader, put_uint};
+
+    fn read(bytes: &[u8]) -> Result<u64, String> {
+        Reader { bytes, pos: 0 }.uint()
+    }
+
+    /// Every number comes back from its bytes, u64::MAX's ten among them.
+    #[test]
+    fn a_number_comes_back_from_its_bytes() {
+        for n in [0, 127, 128, 1 << 56, (1 << 63) - 1, 1 << 63, u64::MAX] {
+            let mut out = Vec::new();
+            put_uint(&mut out, n);
+            assert_eq!(read(&out), Ok(n), "{n}");
+        }
+    }
+
+    /// Ten bytes whose last holds more than bit 63 are a number past u64::MAX: they are refused, not read as what is left of it.
+    #[test]
+    fn a_number_past_u64_max_is_refused() {
+        let past = |tenth: u8| [&[0x80; 9][..], &[tenth]].concat();
+        assert_eq!(read(&past(0x01)), Ok(1 << 63));
+        // (2^64 would read as 0, and 2^70 - 1 as u64::MAX)
+        assert!(read(&past(0x02)).is_err());
+        assert!(read(&[&[0xff; 9][..], &[0x7f]].concat()).is_err());
+        assert!(read(&past(0x81)).is_err());
+        assert!(read(&[0x80; 11]).is_err());
     }
 }

@@ -49,6 +49,10 @@ impl Bytes for u64 {
         let (mut n, mut shift) = (0u64, 0u32);
         loop {
             let byte = u8::take(r)?;
+            // (the tenth byte holds bit 63 alone: more is a number past u64::MAX, which the shift would cut short)
+            if shift == 63 && byte > 1 {
+                return None;
+            }
             n |= u64::from(byte & 0x7f).checked_shl(shift)?;
             if byte < 0x80 {
                 return Some(n);
