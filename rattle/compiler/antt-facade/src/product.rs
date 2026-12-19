@@ -79,9 +79,10 @@ impl Product {
     }
 }
 
-/// Whether some λ in a term has this name at any other position among its binders. It skips tuple,
-/// record and implicit binders. It reads the text as a snippet at column 0, and finds no binders if
-/// that doesn't parse.
+/// Whether some λ in a term has this name at any other position among its binders. A λ that is the
+/// whole body of another goes on from its positions, since `λ a. λ b. t` is `λ a b. t`. It skips
+/// tuple, record and implicit binders. It reads the text as a snippet at column 0, and finds no
+/// binders if that doesn't parse.
 pub fn binds_elsewhere(text: &str, name: &str, position: usize) -> bool {
     // This only saves parsing. A pattern counts as `_`.
     if name != "_" && !may_spell(text, name) {
