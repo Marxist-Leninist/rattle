@@ -1,0 +1,71 @@
+// Candidate for the baseline backend, using upstream's actual Assembler API.
+// Byte loops intentionally use no extension instructions. ABI mirrors Runtime::{Copy,Fill,Compare}.
+use assembler::Instruction::*;
+use assembler::Register::*;
+use assembler::Source::{Imm,Reg};
+use assembler::{Address,AluOp,Assembler,Condition,Label,Register,RelativeOp,Width};
+use object::Code;
+fn at(base:Register,offset:i32)->Address { Address {base,offset} }
+fn jump(asm:&mut Assembler,to:Label) { asm.jump(RelativeOp::Jump,to); }
+fn jif(asm:&mut Assembler,cond:Condition,to:Label) { asm.jump(RelativeOp::JumpIf(cond),to); }
+fn test_zero(asm:&mut Assembler,to:Label) {
+    asm.emit(Alu(AluOp::Cmp,Rdx,Imm(0)));
+    jif(asm,Condition::Equal,to);
+}
+fn update(asm:&mut Assembler,r:Register,delta:i32) { asm.emit(Lea(r,at(r,delta))); }
+fn byte_copy(asm:&mut Assembler) {
+    asm.emit(Load(Rax,Width::Bits8,at(Rsi,0)));
+    asm.emit(Store(Width::Bits8,at(Rdi,0),Rax));
+}
+pub fn copy_v2()->Code {
+    let mut asm=Assembler::new();
+    let done=asm.new_label(); let to_done=done.label();
+    let backward=asm.new_label(); let to_backward=backward.label();
+    let forward_loop=asm.new_label(); let to_forward_loop=forward_loop.label();
+    let backward_loop=asm.new_label(); let to_backward_loop=backward_loop.label();
+    test_zero(&mut asm,to_done);
+    asm.emit(Mov(Rax,Reg(Rdi)));
+    asm.emit(Alu(AluOp::Sub,Rax,Reg(Rsi)));
+    jif(&mut asm,Condition::Equal,to_done);
+    asm.emit(Alu(AluOp::Cmp,Rax,Reg(Rdx)));
+    jif(&mut asm,Condition::Below,to_backward);
+    asm.bind(forward_loop);
+    byte_copy(&mut asm);
+    update(&mut asm,Rsi,1);update(&mut asm,Rdi,1);update(&mut asm,Rdx,-1);
+    test_zero(&mut asm,to_done);
+    jump(&mut asm,to_forward_loop);
+    asm.bind(backward);
+    asm.emit(Alu(AluOp::Add,Rsi,Reg(Rdx)));asm.emit(Alu(AluOp::Add,Rdi,Reg(Rdx)));
+    asm.bind(backward_loop);
+    update(&mut asm,Rsi,-1);update(&mut asm,Rdi,-1);
+    byte_copy(&mut asm);
+    update(&mut asm,Rdx,-1);test_zero(&mut asm,to_done);
+    jump(&mut asm,to_backward_loop);
+    asm.bind(done);asm.emit(Ret);asm.finish_short()
+}
+pub fn fill_v2()->Code {
+    let mut asm=Assembler::new();
+    let loop_label=asm.new_label();let again=loop_label.label();
+    let done=asm.new_label();let to_done=done.label();
+    asm.bind(loop_label);test_zero(&mut asm,to_done);
+    asm.emit(Store(Width::Bits8,at(Rdi,0),Rsi));
+    update(&mut asm,Rdi,1);update(&mut asm,Rdx,-1);jump(&mut asm,again);
+    asm.bind(done);asm.emit(Ret);asm.finish_short()
+}
+pub fn compare_v2()->Code {
+    let mut asm=Assembler::new();
+    let loop_label=asm.new_label();let again=loop_label.label();
+    let equal=asm.new_label();let to_equal=equal.label();
+    let less=asm.new_label();let to_less=less.label();
+    let greater=asm.new_label();let to_greater=greater.label();
+    asm.bind(loop_label);test_zero(&mut asm,to_equal);
+    asm.emit(Load(Rax,Width::Bits8,at(Rdi,0)));
+    asm.emit(Load(Rcx,Width::Bits8,at(Rsi,0)));
+    asm.emit(Alu(AluOp::Cmp,Rax,Reg(Rcx)));
+    jif(&mut asm,Condition::Below,to_less);jif(&mut asm,Condition::NotEqual,to_greater);
+    update(&mut asm,Rdi,1);update(&mut asm,Rsi,1);update(&mut asm,Rdx,-1);jump(&mut asm,again);
+    asm.bind(equal);asm.emit(Mov(Rax,Imm(0)));asm.emit(Ret);
+    asm.bind(less);asm.emit(Mov(Rax,Imm(-1)));asm.emit(Ret);
+    asm.bind(greater);asm.emit(Mov(Rax,Imm(1)));asm.emit(Ret);
+    asm.finish_short()
+}
