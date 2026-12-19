@@ -21,7 +21,9 @@ use mir::Declaration;
 use quote::{cite, quote_wide};
 use statements::{Library, list, logic, name_of, part_name};
 use std::collections::{BTreeMap, BTreeSet};
-use types::{Head, Initializer, IntTy, Item, ItemKind, Owner, Parameter, ProofView, Scalar};
+use types::{
+    Head, Initializer, IntTy, Item, ItemKind, LangItem, Owner, Parameter, ProofView, Scalar, Table, Ty,
+};
 
 const HIDDEN: &str =
     "a type or a variant has this name in `types` too, and a macro may have declared it; rename one of them";
@@ -159,6 +161,7 @@ pub fn ends_a_name(character: char) -> bool {
 fn define(headers: &Headers, named: &BTreeSet<String>, types: &mut Module) {
     let (mut taken, mut constants) = (names_in(types), BTreeMap::new());
     add_namesakes(headers, &mut taken);
+    let unclear = unclear_impls(headers);
 
     let (variants, mut seen) = (variants_in(headers), BTreeSet::new());
     for (id, location) in &headers.locations {
@@ -169,7 +172,9 @@ fn define(headers: &Headers, named: &BTreeSet<String>, types: &mut Module) {
         // If two have one name, neither gets it, whichever of them would be stated.
         let name = constant_name(item, &variants);
         let is_value = item.constant().is_some() || matches!(item.kind(), ItemKind::Static(_));
-        if is_value && !seen.insert(name.clone()) {
+        if is_value
+            && (!seen.insert(name.clone()) || is_in_any(item.path().as_str(), &unclear))
+        {
             taken.insert(name.clone());
         }
 
@@ -300,6 +305,108 @@ fn add_namesakes(headers: &Headers, names: &mut BTreeSet<String>) {
             }
         }
     }
+}
+
+/// What the paths of their items start with, for the impls whose names leave out a sign. An impl's name has
+/// only the words of its header, so one for `&S` would pass for that of `S`.
+#[never_panics]
+fn unclear_impls(headers: &Headers) -> Vec<String> {
+    let mut unclear = Vec::new();
+    'impls: for item in headers.definitions.items().added() {
+        if let ItemKind::Impl(it) = item.kind()
+            && (it.implements().is_some_and(|bound| has_a_sign(item, bound, headers))
+                || has_a_sign(item, it.self_ty(), headers))
+        {
+            unclear.push(format!("{}::", item.path().as_str()));
+        }
+    }
+    unclear
+}
+
+/// Whether the source writes a sign or a bracket in this type, or a name that starts with `_`. An impl's
+/// associated types aren't in its header.
+#[never_panics]
+fn has_a_sign(item: &Item, ty: Ty, headers: &Headers) -> bool {
+    let table = item.own_table();
+    if !table.has(ty) {
+        return false;
+    }
+    for &part in table.children_at(ty) {
+        if table.has(part) && !matches!(table.head_at(part), Head::Binding(_)) {
+            let is_found = table.any_part(
+                part,
+                |it|
+                    is_a_sign(table.head_at(it), headers) || has_a_negative(table, it, headers),
+            );
+            if is_found {
+                return true;
+            }
+        }
+    }
+    is_a_sign(table.head_at(ty), headers) || has_a_negative(table, ty, headers)
+}
+
+/// Whether a type's own arguments have a negative number, as in `W<-1>`.
+#[never_panics]
+fn has_a_negative(table: &Table, ty: Ty, headers: &Headers) -> bool {
+    if !table.has(ty) {
+        return false;
+    }
+    let Head::Named(id) = table.head_at(ty) else {
+        return false;
+    };
+    let Some(named) = headers.definitions.items().find(id) else {
+        return false;
+    };
+    for (index, &argument) in table.children_at(ty).iter().enumerate() {
+        if table.has(argument)
+            && let Head::Number(bits) = table.head_at(argument)
+            && let Scalar::Int(int) = named.generics().const_type(index)
+            && int.is_signed()
+            && int.mask().checked_sub(bits as u128).is_some_and(|it| it < bits as u128)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[never_panics]
+fn is_a_sign(head: Head, headers: &Headers) -> bool {
+    match head {
+        Head::Reference(_)
+        | Head::Pointer { .. }
+        | Head::Function { .. }
+        | Head::Array
+        | Head::Tuple
+        | Head::Never => true,
+        Head::Named(id) => match headers.definitions.items().find(id) {
+            Some(it) =>
+                it.name().starts_with("_")
+                    || matches!(
+                        it.lang(),
+                        Some(
+                            LangItem::RefSlice
+                                | LangItem::MutSlice
+                                | LangItem::RefDyn
+                                | LangItem::MutDyn
+                                | LangItem::RefStr
+                        )
+                    ),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+#[never_panics]
+fn is_in_any(path: &str, prefixes: &[String]) -> bool {
+    for prefix in prefixes {
+        if path.starts_with(prefix.as_str()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// An impl whose path another one has too, but for a count.
@@ -521,13 +628,21 @@ fn method_as_member(message: &str) -> Option<&str> {
 
 #[never_panics]
 fn advice_in_types(missing: &str, headers: &Headers) -> Option<String> {
+    let unclear = unclear_impls(headers);
     for (id, location) in &headers.locations {
         if let Some(item) = headers.definitions.items().find(*id)
             && (item.constant().is_some() || matches!(item.kind(), ItemKind::Static(_)))
             && !matches!(item.constant(), Some((Owner::Trait(..), _)))
             && name_of(item.path()).as_str() == missing
-            && value_of(item, *location, headers).is_none()
         {
+            if is_in_any(item.path().as_str(), &unclear) {
+                return Some(format!(
+                    "`types` lacks `{missing}`, since that name leaves out a sign of its impl's header, such as `&`, `[` or a word's first `_`; give a constant of the module this value, and name that one"
+                ));
+            }
+            if value_of(item, *location, headers).is_some() {
+                continue;
+            }
             return Some(format!(
                 "`types` lacks `{missing}`, since it has only constants and statics that are one known integer, `bool` or `char`, or an array of up to {MAX_PROVED_ELEMENTS} of those; only a proof can name another value, as `{missing}-value`"
             ));

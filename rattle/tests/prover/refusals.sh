@@ -108,6 +108,27 @@ not_given 'ℕ 1 + 1' 'fn f() requires { it ≡ 2 } {}' 'in parentheses'
 not_given 'types.E (types.V 1 2)' 'enum E { V { a: u8, b: u8 } } fn f() requires { it ≡ it } {}' 'named fields in order'
 not_given '(types.S → ℕ) (λ s. s.t.0)' 'struct S { t: ((u8, u8),) } fn f(s: S) -> S requires { it s ≡ 1 } { s }' 'tuple of one'
 
+# A clause can't cite a constant by a name that leaves out a sign of its impl's header.
+# Takes the type of the impl, the name that a clause cites, and the error's words, if there is to be one.
+cites() {
+  echo "struct S; struct W<const N: i8>; trait T { const K: u8; } impl T for $1 { const K: u8 = 7; } const SEVEN: u8 = 7;
+    fn f() requires { types.$2 ≡ 7 } {} fn main() {}" > "$work/main.rt"
+  if [ -z "${3:-}" ]; then
+    step theorem
+  elif ! fails step theorem || ! grep -qF "$3" "$work/errors"; then
+    echo "expected an error for $1 with: $3"
+    cat "$work/errors"
+    exit 1
+  fi
+}
+for type in '&S' '[S; 2]' 'W<-1>'; do
+  name=$(echo "$type" | grep -oE '[A-Za-z0-9]+' | paste -sd-)
+  cites "$type" "impl-T-for-$name-K" "leaves out a sign of its impl's header"
+  cites "$type" SEVEN
+done
+cites S impl-T-for-S-K
+cites 'W<1>' impl-T-for-W-1-K
+
 # A raw name hides an import of its bare form.
 printf 'from Prim.Native.Nat use ℕ\nabbrev pub move : ℕ\nmove = 7\n' > "$work/Specs.antt"
 for header in 'f(r#move: u8)' 'f<const r#move: u8>()'; do
@@ -389,9 +410,10 @@ hiding='macro_rules! trace { () => { { enum Hidden { VERSION } } }; }'
 told "$hiding const VERSION: u8 = 2; fn f() -> u8 ensures { types.VERSION ≡ 2 → result ≡ 1 } { trace!(); 0 }" "both a variant and a constant"
 told_early "$hiding static VERSION: u8 = 2; struct S { n: u8, ghost one: { types.VERSION ≡ 2 → n ≡ 1 } } fn f() { trace!(); }" "both a variant and a constant"
 
-# Two impls share each of these names, so it could mean either's constant.
+# Two impls' headers differ only in a sign, so a name without it could mean either's constant. It is
+# refused, whichever of the two has the constant.
 unnamed() {
-  told_early "$2 fn main() -> u8 ensures { result ≡ types.$1 } { 2 }" "has no .$1. that can be named"
+  told_early "$2 fn main() -> u8 ensures { result ≡ types.$1 } { 2 }" "leaves out a sign of its impl's header"
 }
 unnamed impl-T-for-S-K 'trait T { const K: u8 = 1; } struct S; impl T for &S { const K: u8 = 2; } impl T for S {}'
 unnamed impl-W-1-K 'struct W<const N: i8>; impl W<-1> { const K: u8 = 2; } impl W<1> { const K: u8 = 1; }'
