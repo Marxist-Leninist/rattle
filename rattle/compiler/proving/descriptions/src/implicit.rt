@@ -77,6 +77,89 @@ fn subjects_of_impl<'a>(it: ImplRef<'a>) -> Vec<Mention<'a>> {
     found
 }
 
+/// The same in the order in which the header writes them, outer ones first, and then apart those that its bounds or
+/// an impl's associated types mention. It has none of a trait's or of a method of one, which takes only its trait's.
+pub fn subjects_as_written<'a>(item: ItemRef<'a>) -> (Vec<Mention<'a>>, Vec<Mention<'a>>) {
+    let (mut header, mut apart) = (Vec::new(), Vec::new());
+    let function = match item.kind() {
+        _ if let Some(it) = async_function_of(item) => it,
+        KindRef::Impl(it) => {
+            add_impl_as_written(it, &mut header, &mut apart);
+            return (header, apart);
+        }
+        KindRef::Function(it) => it,
+        _ => return (header, apart),
+    };
+
+    match function.owner() {
+        OwnerRef::Module | OwnerRef::Final(_) => {}
+        OwnerRef::Trait(..) => return (header, apart),
+        OwnerRef::Impl(owner) => {
+            add_impl_as_written(owner, &mut header, &mut apart);
+            if owner.implements().is_some() {
+                return (header, apart);
+            }
+        }
+    }
+
+    for (index, ty) in function.ty().children().enumerate() {
+        if index > 0 {
+            search_as_written(ty, true, &mut header);
+        }
+    }
+    if let Some(result) = function.ty().children().next() {
+        search_as_written(result, false, &mut header);
+    }
+    if let Some(future) = function.future() {
+        search_as_written(future.polls.bound.ty, false, &mut header);
+    }
+    search_bounds(function.item(), &mut apart);
+    (header, apart)
+}
+
+/// A trait's arguments are written before `Self`, which is its first.
+fn add_impl_as_written<'a>(
+    it: ImplRef<'a>,
+    header: &mut Vec<Mention<'a>>,
+    apart: &mut Vec<Mention<'a>>,
+) {
+    match it.implements() {
+        Some(bound) => {
+            for (index, ty) in bound.children().enumerate() {
+                if matches!(ty.head(), Head::Binding(_)) {
+                    search_as_written(ty, false, apart);
+                } else if index > 0 {
+                    search_as_written(ty, true, header);
+                }
+            }
+            if let Some(itself) = bound.children().next() {
+                search_as_written(itself, true, header);
+            }
+        }
+        None => search_as_written(it.self_ty(), true, header),
+    }
+    search_bounds(it.item(), apart);
+}
+
+fn search_as_written<'a>(root: TypeRef<'a>, wants_code: bool, found: &mut Vec<Mention<'a>>) {
+    let mut waiting = vec![root];
+    'types: while let Some(ty) = waiting.pop() {
+        add_subjects(ty, wants_code, found);
+
+        // A function type has its result first, which is written last.
+        let is_code = matches!(ty.head(), Head::Function { .. });
+        if is_code {
+            waiting.extend(ty.children().next());
+        }
+        let mut children: Vec<TypeRef<'a>> = ty.children().collect();
+        'children: while let Some(child) = children.pop() {
+            if !is_code || !children.is_empty() {
+                waiting.push(child);
+            }
+        }
+    }
+}
+
 fn search_bounds<'a>(item: ItemRef<'a>, found: &mut Vec<Mention<'a>>) {
     for parameter in item.parameters() {
         if let ParameterRef::Witness(bound) = parameter {
