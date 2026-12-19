@@ -15,8 +15,9 @@
 
 use crate::build::*;
 use crate::generics::declare_impl;
-use interpreter::{Options, Program};
-use mir::{Constant, Declaration, List, PackedDeclaration, Term, TermIndex, Ty};
+use interpreter::{Options, Outcome, Program};
+use limits::Limit;
+use mir::{Constant, Constants, Declaration, List, PackedDeclaration, Rvalue, Static, Term, TermIndex, Ty};
 
 /// Its `Of<T>` is the last of these terms, and `T` comes after the impl's own parameters.
 fn declare_family(program: &mut Program, name: &str, own: &[TermIndex], terms: &[Term<'_>]) {
@@ -104,4 +105,43 @@ fn a_word_comes_from_an_impl_or_an_argument() {
 #[test]
 fn a_type_of_exponentially_many_parts_is_not_followed_to_its_end() {
     holder("Marked", "Doubled", 40);
+}
+
+/// Reading a real static element in compute, not eager whole-program initialization.
+fn lazy_byte_array(bytes: &[u8], index: u64, options: &Options) -> Result<PackedDeclaration, Outcome> {
+    let mut f = Code::new("main", U8);
+    let array = f.ty(Term::FixedArray(U8, bytes.len() as u64));
+    let pointer = f.bind(Ty::NonNull, Rvalue::StaticPointer(id("BYTE_ARRAY")));
+    let element = f.element(pointer, array, index);
+    let result = f.load(element, U8);
+    f.returns(result);
+    let mut program = link(vec![f]);
+    let terms = [Term::FixedArray(U8, bytes.len() as u64)];
+    declare(&mut program, "BYTE_ARRAY", Declaration::Static(Static {
+        id: id("BYTE_ARRAY"),
+        terms: List::new(&terms),
+        ty: Ty::Term(0),
+        initial: Constant::Aggregate(Ty::Term(0), 0, Constants::from_bytes(bytes)),
+        writable: false,
+    }));
+    program.compute(id("main"), id("VALUE"), false, options).value
+}
+
+#[test]
+fn packed_bytes_fill_a_lazy_static_without_changing_its_values_or_limit() {
+    let bytes = [0, 1, 128, 255, 17];
+    for (i, expected) in bytes.iter().enumerate() {
+        let value = lazy_byte_array(&bytes, i as u64, &Options::new())
+            .ok().expect("the lazy byte is available");
+        let Declaration::Static(result) = value.get() else {
+            panic!("a computed value is a static")
+        };
+        assert!(matches!(result.initial, Constant::Scalar(ty, bits)
+            if ty == U8 && bits == *expected as u128));
+    }
+
+    let mut limited = Options::new();
+    limited.limits.max_interpreted_elements = 128;
+    assert!(lazy_byte_array(&[7; 129], 1, &limited).err()
+        == Some(Outcome::Reached(Limit::InterpretedElements)));
 }
