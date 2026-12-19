@@ -1,0 +1,50 @@
+#![dialect(Rust)]
+
+use std::ptr;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ChildStatus {
+    Exited(u8),
+    Signaled(u8),
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProcessError {
+    InvalidInput,
+    Host(i32),
+    InvalidStatus,
+}
+unsafe extern "C" {
+    safe fn sg_run_wait_linux(argv: *const *const u8) -> i32;
+}
+
+/// Run a caller-selected, trusted absolute executable directly, with literal
+/// UTF-8 arguments. Wait for that child. It inherits only the stdio descriptors,
+/// the current directory, and the process's normal OS identity; no environment
+/// variables are passed. This is not a sandbox.
+pub fn run_wait(program: &str, args: &[&str]) -> Result<ChildStatus, ProcessError> {
+    if !program.starts_with('/') || program.len() > 4095 || args.len() > 31 {
+        return Err(ProcessError::InvalidInput);
+    }
+    let mut owned: Vec<Vec<u8>> = Vec::new();
+    for s in std::iter::once(program).chain(args.iter().copied()) {
+        let bytes = s.as_bytes();
+        if bytes.len() > 4095 || bytes.contains(&0) {
+            return Err(ProcessError::InvalidInput);
+        }
+        let mut cstr = bytes.to_vec();
+        cstr.push(0);
+        owned.push(cstr);
+    }
+    let mut argv = [ptr::null::<u8>(); 33];
+    for (i, arg) in owned.iter().enumerate() {
+        argv[i] = arg.as_ptr();
+    }
+    let code = sg_run_wait_linux(argv.as_ptr());
+    drop(owned);
+    match code {
+        0..=255 => Ok(ChildStatus::Exited(code as u8)),
+        257..=383 => Ok(ChildStatus::Signaled((code - 256) as u8)),
+        -4095..=-1 => Err(ProcessError::Host(-code)),
+        _ => Err(ProcessError::InvalidStatus),
+    }
+}

@@ -1,0 +1,21 @@
+#![dialect(Rust)]
+mod process;
+use process::{run_wait, ChildStatus, ProcessError};
+unsafe extern "C" {
+    safe fn sg_test_fd_is_open() -> i32;
+}
+
+fn main() {
+    let exe = std::env::args().nth(1).expect("pass absolute path to the test fixture");
+    assert_eq!(sg_test_fd_is_open(), 1);
+    assert_eq!(run_wait(&exe, &["inspect", "", "*; \" two words", "é", "$HOME"]), Ok(ChildStatus::Exited(23)));
+    assert_eq!(run_wait(&exe, &["signal"]), Ok(ChildStatus::Signaled(15)));
+    assert_eq!(run_wait(&(exe.clone()+".missing"), &[]), Err(ProcessError::Host(2)));
+    assert_eq!(run_wait(&exe, &["explicit-exit"]), Ok(ChildStatus::Exited(127)));
+    assert_eq!(run_wait(&(exe.clone()+".nonexec"), &[]), Err(ProcessError::Host(13)));
+    assert_eq!(run_wait("sh", &[]), Err(ProcessError::InvalidInput));
+    assert_eq!(run_wait(&exe, &["abc\0def"]), Err(ProcessError::InvalidInput));
+    assert_eq!(run_wait(&exe, &["extra"; 32]), Err(ProcessError::InvalidInput));
+    assert_eq!(run_wait(&exe, &[&"a".repeat(4096)]), Err(ProcessError::InvalidInput));
+    println!("PASS: literal argv, stripped environment, closed inherited fd, exit and signal, missing and nonexecutable path, rejected inputs");
+}
