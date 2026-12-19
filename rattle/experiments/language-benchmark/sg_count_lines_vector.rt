@@ -1,0 +1,40 @@
+#![dialect(Rust)]
+use std::os::linux;
+use core::simd::{u8x16,cmp::SimdPartialEq};
+const WORDS:usize=2048;
+fn main()->u8 {
+    let mut words=[u8x16::splat(0);WORDS];
+    let mut total=0u64;
+    loop {
+        // words is aligned, live and owned here. Any byte pattern represents a u64.
+        let buf=unsafe {core::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8,WORDS*16)};
+        let n=linux::read(0,buf);
+        if n==0 {break;}
+        if n == -4 {continue;}
+        if n<0 || n as usize>WORDS*16 {return 1;}
+        let take=n as usize;
+        let full=take/16;
+        let needle=u8x16::splat(10);
+        let mut i=0;
+        while i<full {
+            total=total.wrapping_add(words[i].simd_eq(needle).to_bitmask().count_ones() as u64);
+            i+=1;
+        }
+        let mut at=16*full;
+        let tail=unsafe {core::slice::from_raw_parts(words.as_ptr() as *const u8,WORDS*16)};
+        while at<take {
+            if tail[at]==10 {total=total.wrapping_add(1);}
+            at+=1;
+        }
+    }
+    let mut line=[0u8;21];
+    let mut p=20usize; line[p]=10;
+    loop { p-=1; line[p]=48+(total%10) as u8; total/=10; if total==0{break;} }
+    while p<line.len(){
+        let n=linux::write(1,&line[p..]);
+        if n == -4 {continue;}
+        if n<=0 || n as usize>line.len()-p {return 1;}
+        p+=n as usize;
+    }
+    0
+}

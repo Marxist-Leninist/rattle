@@ -1,0 +1,38 @@
+#![dialect(Rust)]
+use std::os::linux;
+const WORDS:usize=4096;
+fn hits(x:u64)->u64 {
+    let y=x^0x0a0a0a0a0a0a0a0a;
+    let lo=0x7f7f7f7f7f7f7f7f;
+    (!(((y&lo)+lo)|y|lo)).count_ones() as u64
+}
+fn main()->u8 {
+    let mut words=[0u64;WORDS];
+    let mut total=0u64;
+    loop {
+        // words is aligned, live and owned here. Any byte pattern represents a u64.
+        let buf=unsafe {core::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8,WORDS*8)};
+        let n=linux::read(0,buf);
+        if n==0 {break;}
+        if n == -4 {continue;}
+        if n<0 || n as usize>WORDS*8 {return 1;}
+        let take=n as usize;
+        let full=take/8;
+        for i in 0..full { total=total.wrapping_add(hits(words[i])); }
+        let tail=take%8;
+        if tail>0 {
+            let x=words[full]&((1u64<<(tail*8))-1);
+            total=total.wrapping_add(hits(x));
+        }
+    }
+    let mut line=[0u8;21];
+    let mut p=20usize; line[p]=10;
+    loop { p-=1; line[p]=48+(total%10) as u8; total/=10; if total==0{break;} }
+    while p<line.len(){
+        let n=linux::write(1,&line[p..]);
+        if n == -4 {continue;}
+        if n<=0 || n as usize>line.len()-p {return 1;}
+        p+=n as usize;
+    }
+    0
+}

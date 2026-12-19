@@ -1,0 +1,46 @@
+#![dialect(Rust)]
+use std::{io::{self, Read, Write}, process::ExitCode};
+// Every lane adds at most 0x7f + 0x7f, so this cannot carry between bytes.
+// The resulting high bit is set iff the original lane (after XOR) was zero.
+fn full_word(x:u64)->u64 {
+    let y=x ^ 0x0a0a0a0a0a0a0a0a;
+    let lo=0x7f7f7f7f7f7f7f7f;
+    let hits= !(((y & lo)+lo)|y|lo);
+    (hits >> 7).wrapping_mul(0x0101010101010101) >> 56
+}
+fn tally(b:&[u8])->u64 {
+    let mut n=0u64;
+    let mut i=0usize;
+    while i+8<=b.len() {
+        n+=full_word(u64::from_le_bytes([b[i],b[i+1],b[i+2],b[i+3],b[i+4],b[i+5],b[i+6],b[i+7]]));
+        i+=8;
+    }
+    while i<b.len() {if b[i]==10 {n+=1;} i+=1;}
+    n
+}
+fn main()->ExitCode {
+    let h=io::stdin();
+    let mut input=h.lock();
+    let mut buf=[0u8;32768];
+    let mut total=0u64;
+    loop {
+        match input.read(&mut buf) {
+            Ok(0)=>break,
+            Ok(n)=>{total=total.wrapping_add(tally(&buf[..n]));},
+            Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+            Err(_)=>return ExitCode::FAILURE,
+        }
+    }
+    let mut out=io::stdout().lock();
+    let mut line=[0u8;21];
+    line[20]=10;
+    let mut i=20usize;
+    loop {
+        i-=1;
+        line[i]=48+(total%10) as u8;
+        total/=10;
+        if total==0 {break;}
+    }
+    if out.write_all(&line[i..]).is_err() || out.flush().is_err() {return ExitCode::FAILURE;}
+    ExitCode::SUCCESS
+}
