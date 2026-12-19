@@ -1,0 +1,45 @@
+name: Matched language benchmark
+on:
+  push:
+    branches: [language-benchmark]
+    paths: ['.github/workflows/language-benchmark.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 13
+    steps:
+      - name: Checkout fixed commit
+        run: |
+          git init
+          git fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+      - name: Build benchmark programs
+        working-directory: benchmarks/language-speed
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gdc
+          mkdir -p "$RUNNER_TEMP/rattle-seed"
+          cd "$RUNNER_TEMP/rattle-seed"
+          curl -fsSL --retry 3 'https://github.com/Decryptu/rattle-prebuilt/releases/download/build-3237c1496/rattle-bootstrapped.tar.zst' -o seed.tar.zst
+          echo '90d6f508b55c08c34d7ed2f948891975eb593b5cfc6d047a7a9200d4191fb03c  seed.tar.zst' | sha256sum -c
+          tar -x --zstd -f seed.tar.zst --strip-components=3 rattle/rattle/build/rattle
+          echo 'f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  rattle' | sha256sum -c
+          cd "$GITHUB_WORKSPACE/benchmarks/language-speed"
+          bash build.sh
+          cc -O2 measure.c -o /tmp/rattle-language-speed/bin/measure
+          gdc -O3 -march=native nl.d -o /tmp/rattle-language-speed/bin/d
+          bash rattle_build.sh "$RUNNER_TEMP/rattle-seed/rattle" "$GITHUB_WORKSPACE/rattle/library"
+      - name: Verify exact results and measure
+        working-directory: benchmarks/language-speed
+        run: |
+          python3 run.py 7 > benchmark.json
+          python3 -c 'import json; d=json.load(open("benchmark.json")); assert "D-loop" in d["results"]; print(json.dumps(d,indent=2))'
+          { lscpu; cc --version; gdc --version; rustc --version; python3 --version; } > environment.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: matched-language-newline-results
+          path: benchmarks/language-speed/*.json
+          retention-days: 1
