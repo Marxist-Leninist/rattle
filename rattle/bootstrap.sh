@@ -42,7 +42,6 @@ cd "$(dirname "$0")"
 source bootstrap/steps.sh
 
 rm -rf build/stage{1..5}
-[ "$given" ] || rm -f build/rattle
 mkdir -p build/stage{1..5}
 
 # antt trusts its cache, and two builds that share one overwrite each other's modules.
