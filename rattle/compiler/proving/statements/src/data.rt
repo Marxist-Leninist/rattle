@@ -140,7 +140,7 @@ pub(crate) fn state_type<'a>(
 
     if let Some(description) = described_by
         && let KindRef::Impl(it) = &description.item.kind()
-        && !has_same_parameters(*it, item)
+        && !(has_same_parameters(*it, item) && adds_no_bound(description, written))
     {
         return Err(Error::DifferentParameters);
     }
@@ -298,6 +298,89 @@ fn has_same_parameters(description: ImplRef<'_>, ty: ItemRef<'_>) -> bool {
         }
     }
     true
+}
+
+/// An impl is for every instance of its type, so a bound that only the impl writes would be passed over. These
+/// compare the text, since a type has no witness of a bound that its layout doesn't need.
+fn adds_no_bound(description: &Written<'_>, ty: &Written<'_>) -> bool {
+    let (Some(description), Some(ty)) = (description.syntax, ty.syntax) else {
+        return true;
+    };
+    let declared = written_bounds(ty);
+    for bound in &written_bounds(description) {
+        if !declared.contains(bound) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Each `T: Trait` of a header, without spaces or the trait's module.
+fn written_bounds(item: syntax::Item<'_>) -> Vec<String> {
+    let mut found = Vec::new();
+    let (generics, predicates) = match item.kind() {
+        syntax::ItemKind::Struct(it) => (it.generics(), it.predicates()),
+        syntax::ItemKind::Enum(it) => (it.generics(), it.predicates()),
+        syntax::ItemKind::Impl(it) => (it.generics(), it.predicates()),
+        _ => return found,
+    };
+
+    for index in 0..generics.len() {
+        let generic = generics.element(index);
+        if let syntax::GenericKind::Type { bounds, .. } = generic.kind() {
+            add_bounds(generic.name().as_str(), bounds, &mut found);
+        }
+    }
+    for index in 0..predicates.len() {
+        if let syntax::Predicate::Bounded {
+            subject: syntax::GenericArgument::Type(subject),
+            bounds,
+            ..
+        } = predicates.element(index)
+        {
+            add_bounds(&without_spaces(subject.written()), bounds, &mut found);
+        }
+    }
+    found
+}
+
+fn add_bounds(
+    subject: &str,
+    bounds: syntax::List<'_, syntax::Bound<'_>>,
+    found: &mut Vec<String>,
+) {
+    for index in 0..bounds.len() {
+        if let syntax::Bound::Trait {
+            is_optional: false,
+            path,
+            ..
+        } = bounds.element(index)
+        {
+            let path = without_spaces(path.written());
+            found.push(format!("{subject}: {}", without_module(&path)));
+        }
+    }
+}
+
+fn without_spaces(written: syntax::Input<'_>) -> String {
+    let mut kept = String::new();
+    for text in written.texts() {
+        for character in text.chars() {
+            if !character.is_whitespace() {
+                kept.push(character);
+            }
+        }
+    }
+    kept
+}
+
+/// The trait's own name with its arguments, whose modules stay.
+fn without_module(path: &str) -> &str {
+    let end = path.find(|it: char| it == '<' || it == '(').unwrap_or(path.len());
+    match path.get(..end).and_then(|it| it.rfind("::")) {
+        Some(at) => path.get(at.saturating_add(2)..).unwrap_or(path),
+        None => path,
+    }
 }
 
 /// Whether a type defines its own ownership. The rest are the logic's scalars.

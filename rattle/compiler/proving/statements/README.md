@@ -405,7 +405,7 @@ ghost Packed = { λ bits kind meaning. meaning bits };
 
 The impl repeats the type's bounds, and no two of its bounds' traits may share a name. That type can't be part of a recursion, take levels or state `facts`, and a generic type can't hold it at its own parameters. For those, make the `Value` a function of the members, as in `tests/programs/keyed/wrapper`.
 
-An `impl Model` or `impl Owns` applies to every instance of its type. A bound that the type lacks says nothing, and isn't refused.
+An `impl Model` or `impl Owns` applies to every instance of its type, so a bound that the type lacks is refused.
 
 Any other ghost field sees a type parameter's values as their underlying models, which may differ where the values don't. So if it mentions them, as `length items` does, its crate needs `X-is_parametric {𝓁} : X-is_parametric-goal {𝓁}` in `Invariants.antt`, which says that this makes no difference. `../proof-terms/tests/examples/invariants/generic` has examples. Unless the type has a model, each crate that uses it proves that again, as `CRATE-X-is_parametric`.
 
