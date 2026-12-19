@@ -1,0 +1,77 @@
+name: Rattle native i5 build
+on:
+  push:
+    branches: [experimental-legacy-memory]
+    paths: ['.github/workflows/native-i5.yml', 'rattle/compiler/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-i5-build
+  cancel-in-progress: false
+jobs:
+  bootstrap:
+    if: github.repository == 'Marxist-Leninist/rattle'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - name: Fetch pinned sources
+        shell: bash
+        run: |
+          git init .
+          git fetch --no-tags --depth=1 https://github.com/Marxist-Leninist/rattle.git "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          df -h "$GITHUB_WORKSPACE"
+          test "$(df -PB1 "$GITHUB_WORKSPACE" | awk 'NR==2{print $4}')" -ge 10737418240
+          grep -qm1 '\bavx2\b' /proc/cpuinfo
+      - name: Install pinned toolchain and check bootstrap compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly-2026-08-15 --profile minimal --component clippy,rustfmt --target x86_64-unknown-linux-musl
+          mkdir -p "$RUNNER_TEMP/rattle-bootstrap"
+          cd "$RUNNER_TEMP/rattle-bootstrap"
+          curl --fail --location --retry 3 --max-time 900 -o bootstrap.tar.zst https://github.com/Decryptu/rattle-prebuilt/releases/download/build-3237c1496/rattle-bootstrapped.tar.zst
+          echo '90d6f508b55c08c34d7ed2f948891975eb593b5cfc6d047a7a9200d4191fb03c  bootstrap.tar.zst' | sha256sum -c
+          tar --zstd -xf bootstrap.tar.zst --strip-components=3 rattle/rattle/build/rattle
+          echo 'f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  rattle' | sha256sum -c
+          rm bootstrap.tar.zst
+      - name: Rebuild all compiler stages
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rattle-receipts"
+          cd rattle
+          /usr/bin/time -v -o "$RUNNER_TEMP/rattle-receipts/bootstrap.time" bash bootstrap.sh "$RUNNER_TEMP/rattle-bootstrap/rattle"
+          sha256sum build/rattle | tee "$RUNNER_TEMP/rattle-receipts/build.sha256"
+          stat -c 'compiler bytes=%s allocated_blocks=%b' build/rattle | tee "$RUNNER_TEMP/rattle-receipts/build-size.txt"
+          du -sb build | tee "$RUNNER_TEMP/rattle-receipts/build-tree-bytes.txt"
+          cp build/rattle "$RUNNER_TEMP/rattle-receipts/compiler"
+      - name: Verify explicit portable helper lane and default behavior
+        shell: bash
+        run: |
+          set -euo pipefail
+          c="$RUNNER_TEMP/rattle-receipts/compiler"
+          t="$RUNNER_TEMP/rattle-receipts"
+          printf '#![dialect(Rust)]\nfn main() -> u8 { 0 }\n' > "$RUNNER_TEMP/pilot.rt"
+          lib="$GITHUB_WORKSPACE/rattle/library"
+          inputs=("core=$lib/core/src/lib.rt" "pilot=$RUNNER_TEMP/pilot.rt,core")
+          "$c" build --unproved --baseline --experimental-legacy-memory --crate-name pilot --library-crates core --output "$t/pilot-legacy" "${inputs[@]}"
+          "$c" build --unproved --baseline --crate-name pilot --library-crates core --output "$t/pilot-stock" "${inputs[@]}"
+          "$t/pilot-legacy"
+          "$t/pilot-stock"
+          sha256sum "$t"/pilot-* | tee "$t/pilot.sha256"
+          stat -c '%n bytes=%s allocated_blocks=%b' "$t"/pilot-* | tee "$t/pilot-size.txt"
+          if "$c" build --unproved -O3 --experimental-legacy-memory --crate-name pilot --library-crates core --output "$RUNNER_TEMP/should-not-exist" "${inputs[@]}"; then exit 2; fi
+      - name: Preserve build receipts and native sample
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-i5-build-receipts
+          path: "${{ runner.temp }}/rattle-receipts"
+          if-no-files-found: warn
+          retention-days: 1
+
