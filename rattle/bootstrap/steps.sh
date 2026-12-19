@@ -166,19 +166,69 @@ source_step() {
   step "$@" "${options[@]}" "$(root "$3")"
 }
 
+# A pool includes every compiler process, including interface generation. Bash keeps a completed
+# child's status available to wait, even if wait -n has already returned it.
+bootstrap_reap() {
+  local job status=0 active=()
+  for job in "${bootstrap_pids[@]}"; do
+    if kill -0 "$job" 2> /dev/null; then
+      active+=("$job")
+    else
+      wait "$job" || status=$?
+    fi
+  done
+  bootstrap_pids=("${active[@]}")
+  return "$status"
+}
+
+bootstrap_start() {
+  local status
+  bootstrap_reap || return
+  while ((${#bootstrap_pids[@]} >= bootstrap_limit)); do
+    if wait -n; then :; else
+      status=$?
+      # All children can finish between reaping and waiting. Reap again to distinguish that
+      # race from a child that actually failed with status 127.
+      [ "$status" = 127 ] || return "$status"
+    fi
+    bootstrap_reap || return
+  done
+  "$@" &
+  bootstrap_pids+=("$!")
+}
+
+bootstrap_wait() {
+  local job status=0
+  for job in "${bootstrap_pids[@]}"; do wait "$job" || status=$?; done
+  bootstrap_pids=()
+  return "$status"
+}
+
+bootstrap_job_limit() {
+  local limit=${JOBS:-$(nproc)}
+  [[ $limit =~ ^[1-9][0-9]*$ && ${#limit} -le 10 ]] && ((limit <= 2147483647)) ||
+    { echo "error: JOBS must be an integer between 1 and 2147483647" >&2; return 2; }
+  echo "$limit"
+}
+
 # compile COMPILER FOLDER CRATE [STEP]. Each crate waits only for the interfaces of those before it.
-compile() {
-  local crate job jobs=()
+compile() (
+  local crate interface_job codegen_job bootstrap_limit bootstrap_pids=()
+  bootstrap_limit=$(bootstrap_job_limit)
+  # Finish our children even when one fails; no work escapes into the next stage.
+  trap bootstrap_wait EXIT
   for crate in $(crates "$3"); do
     echo "  $(name "$crate")"
-    source_step "$1" "$2" "$crate" "${4:-object}" &
-    jobs+=($!)
-    source_step "$1" "$2" "$crate" interface &
-    source_step "$1" "$2" "$crate" codegen-interface
-    wait $!
+    bootstrap_start source_step "$1" "$2" "$crate" "${4:-object}"
+    bootstrap_start source_step "$1" "$2" "$crate" interface
+    interface_job=$!
+    bootstrap_start source_step "$1" "$2" "$crate" codegen-interface
+    codegen_job=$!
+    wait "$interface_job"
+    wait "$codegen_job"
   done
-  for job in "${jobs[@]}"; do wait "$job"; done
-}
+  bootstrap_wait
+)
 
 # compile_with_prover COMPILER FOLDER. It also writes the two files that the image needs.
 compile_with_prover() {
@@ -188,17 +238,17 @@ compile_with_prover() {
 }
 
 # optimize COMPILER FOLDER [-O3]. It compiles the whole compiler, by default as a dev build.
-optimize() {
-  local crate job jobs=()
+optimize() (
+  local crate bootstrap_limit bootstrap_pids=()
+  bootstrap_limit=$(bootstrap_job_limit)
+  trap bootstrap_wait EXIT
   compile "$1" "$2" compiler/cli/rattle bodies
 
   for crate in $(crates compiler/cli/rattle); do
-    [ ${#jobs[@]} -lt "$(nproc)" ] || { wait "${jobs[0]}"; jobs=("${jobs[@]:1}"); }
-    optimize_crate "$1" "$2" "$crate" "${@:3}" &
-    jobs+=($!)
+    bootstrap_start optimize_crate "$1" "$2" "$crate" "${@:3}"
   done
-  for job in "${jobs[@]}"; do wait "$job"; done
-}
+  bootstrap_wait
+)
 
 # optimize_crate COMPILER FOLDER CRATE [-O3]. A crate may inline any function below it.
 optimize_crate() {
