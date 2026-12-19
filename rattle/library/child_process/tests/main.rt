@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+use child_process::{Command, ExitStatus};
+
+fn main() {
+    let mut args = std::env::args();
+    let _ = args.next();
+    let fixture = args.next().unwrap();
+    let path = fixture.as_str();
+    assert!(Command::new("/bin/true").status().unwrap().success());
+    assert!(Command::new("/bin/false").status().unwrap() == ExitStatus::Exited(1));
+    assert!(Command::new(path).arg("last").status().unwrap() == ExitStatus::Exited(255));
+    assert!(Command::new(path).arg("signal").status().unwrap() == ExitStatus::Signaled(15));
+    println!("PASS normal, nonzero, 255 and signalled exits");
+    assert!(Command::new(path).arg("literal").arg("two words").arg("").arg("$HOME * ; echo")
+            .arg("abc=123").status().unwrap().success());
+    assert!(Command::new(path).arg("isolation").status().unwrap().success());
+    println!("PASS literal argv, empty arguments, environment, fds and signals");
+    assert!(Command::new("true").spawn().err() == Some(22));
+    assert!(Command::new("").spawn().err() == Some(22));
+    assert!(Command::new("/bin/true").arg("x\0y").spawn().err() == Some(22));
+    assert!(Command::new("/bin/true\0other").spawn().err() == Some(22));
+    assert!(Command::new("/proc/self/this-file-does-not-exist").spawn().err() == Some(2));
+    println!("PASS invalid and missing executable, embedded NULs");
+    let mut child = Command::new(path).arg("wait").spawn().unwrap();
+    assert!(child.id() > 0);
+    assert!(child.try_wait().unwrap().is_none());
+    child.terminate().unwrap();
+    let status = child.wait().unwrap();
+    assert!(status == ExitStatus::Signaled(15));
+    assert!(child.wait().unwrap() == status);
+    assert!(child.try_wait().unwrap() == Some(status));
+    child.kill().unwrap();
+    println!("PASS polling, terminate, cached status and stop after exit");
+    let mut other = Command::new(path).arg("wait").spawn().unwrap();
+    other.kill().unwrap();
+    assert!(other.wait().unwrap() == ExitStatus::Signaled(9));
+    let mut i = 0;
+    while i < 64 {
+        assert!(Command::new("/bin/true").status().unwrap().success());
+        i += 1;
+    }
+    println!("PASS kill and 64 repeated spawns");
+}
