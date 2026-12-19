@@ -104,6 +104,7 @@ pub(crate) fn link_calling(
         limits,
         config,
         reserve,
+        false,
     ));
 
     let linked = link::link(&objects, pool);
@@ -145,7 +146,7 @@ pub(crate) fn link_with_libc(
 {
     let reserve = hosted_reserve(foreign_stack)?;
     let (entry, calls) = (hosted::entry(), Calls::all());
-    let standalone = unproved_runtime(entry, Starter::Libc, &calls, fills, limits, config, reserve);
+    let standalone = unproved_runtime(entry, Starter::Libc, &calls, fills, limits, config, reserve, false);
     let mut runtime = match main {
         Some(main) => hosted::runtime(&standalone, main, reserve as i32),
         None => hosted::library_runtime(&standalone, config, reserve as i32),
@@ -175,6 +176,7 @@ pub struct Program {
     main: Declaration,
     limits: CompilationConfig,
     config: RuntimeConfig,
+    legacy_memory: bool,
     /// What `runtime` makes before `main`.
     fills: Fills,
     /// The batches that `fills` came of.
@@ -190,11 +192,18 @@ impl Program {
             main: declare_main(main_crate),
             limits,
             config,
+            legacy_memory: false,
             fills: Fills::new(),
             holders: Holders::new(),
             runtime: Vec::new(),
             relinker: Relinker::new(),
         }
+    }
+
+    /// Experimental byte-code lane. Does not change the selected guest ISA.
+    pub fn with_legacy_memory(mut self, enabled: bool) -> Self {
+        self.legacy_memory = enabled;
+        self
     }
 
     #[never_panics]
@@ -217,6 +226,7 @@ impl Program {
             self.limits,
             self.config,
             reserve,
+            self.legacy_memory,
         ));
         self.fills = fills;
         Ok(())
@@ -305,6 +315,7 @@ fn unproved_runtime(
     limits: CompilationConfig,
     config: RuntimeConfig,
     reserve: u32,
+    legacy_memory: bool,
 ) -> Vec<Object>
     requires fits { reserve < 2 ^ 31 }
     requires few { AreFew fills.now.ids fills.now.holes }
@@ -312,7 +323,7 @@ fn unproved_runtime(
     vec![
         runtime::unproved_object(main, starter, calls, fills, config, reserve),
         tables::object(limits),
-        byte_routines(),
+        if legacy_memory { legacy_byte_routines() } else { byte_routines() },
     ]
 }
 
@@ -367,6 +378,32 @@ pub(crate) fn byte_routines() -> Object
         &declare_routine(Runtime::Compare, "rattle_compare"),
         Symbol::Runtime(Runtime::Compare),
         Contents::Code(x64_backend::compare_routine()),
+    ));
+    definitions.push(definition(
+        &declare_routine(Runtime::Remainder, "rattle_remainder"),
+        Symbol::Runtime(Runtime::Remainder),
+        Contents::Code(x64_backend::remainder_routine()),
+    ));
+    Object::new(definitions, Vec::new())
+}
+
+// No verdict uses this experimental lane. Remainder and all guest objects are unchanged.
+fn legacy_byte_routines() -> Object {
+    let mut definitions = Vec::new();
+    definitions.push(definition(
+        &declare_routine(Runtime::Copy, "rattle_copy"),
+        Symbol::Runtime(Runtime::Copy),
+        Contents::Code(x64_backend::copy_v2()),
+    ));
+    definitions.push(definition(
+        &declare_routine(Runtime::Fill, "rattle_fill"),
+        Symbol::Runtime(Runtime::Fill),
+        Contents::Code(x64_backend::fill_v2()),
+    ));
+    definitions.push(definition(
+        &declare_routine(Runtime::Compare, "rattle_compare"),
+        Symbol::Runtime(Runtime::Compare),
+        Contents::Code(x64_backend::compare_v2()),
     ));
     definitions.push(definition(
         &declare_routine(Runtime::Remainder, "rattle_remainder"),

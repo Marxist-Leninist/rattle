@@ -34,6 +34,7 @@ steps:
   test-list ROOT          write each test's id and name, and how it has to end
 
 options:
+  --experimental-legacy-memory  scalar byte helpers in unproved baseline builds; not a v2 target
   --unproved                allow an executable with no verdict; build and link require this
   --incremental             make build run again for each line of its standard input, redoing only
                             what has changed; it prints `ok` or `failed` after each build
@@ -225,6 +226,7 @@ pub struct Arguments<'a> {
     stack_size: u64,
     table_space: u64,
     pub uses_avx512: bool,
+    pub legacy_memory: bool,
     pub foreign_stack: u64,
     search_depth: u32,
     effort: EffortConfig,
@@ -281,6 +283,7 @@ impl<'a> Arguments<'a> {
             stack_size: limits::DEFAULT_STACK_BYTES,
             table_space: limits::DEFAULT_TABLE_SPACE_BYTES,
             uses_avx512: false,
+            legacy_memory: false,
             foreign_stack: limits::DEFAULT_FOREIGN_STACK_BYTES,
             search_depth: limits::DEFAULT_SEARCH_DEPTH,
             effort: EffortConfig::default(),
@@ -300,6 +303,8 @@ impl<'a> Arguments<'a> {
                 return Err(String::from(USAGE));
             } else if word.as_str() == "--unproved" {
                 allows_unproved = true;
+            } else if word.as_str() == "--experimental-legacy-memory" {
+                arguments.legacy_memory = true;
             } else if word.as_str() == "--incremental" {
                 arguments.is_incremental = true;
             } else if word.as_str() == "--watch" {
@@ -350,6 +355,12 @@ impl<'a> Arguments<'a> {
         }
         arguments.check_image()?;
         arguments.check_processor()?;
+        if arguments.legacy_memory && (!matches!(arguments.step, Step::Build)
+            || !matches!(arguments.level(), Level::Baseline) || arguments.is_incremental
+            || arguments.image.is_some())
+        {
+            return Err(String::from("error: experimental legacy memory requires a standalone unproved baseline build"));
+        }
         arguments.check_mir()?;
         if arguments.is_trial && !matches!(arguments.step, Step::Theorem) {
             return Err(String::from("error: only the `theorem` step takes `--trial`"));
