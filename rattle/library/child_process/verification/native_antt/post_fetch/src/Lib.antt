@@ -1,0 +1,100 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Continue the actual child-adapter execution through the upstream post-fetch
+-- wrapper, including RF/shadow preparation and single-step trap handling.
+-- Fetch, machine commit, the whole adapter, and native verdict remain outside
+-- this lemma. Each environmental premise is explicit and must be discharged.
+use WaitExecution.{extended, extend_register, movsxd_execution, dialect_at_start,
+  decode_rdi_at_start, decode_rsi_at_start, decode_rax_at_start}
+use WaitAdapter.Decode.{rdi_bytes, rsi_bytes, rax_bytes}
+use X86.Decode.Encodable.{decodeBytes}
+use X86.Base.Address.{Size32Up-wrap}
+use X86.Config.Choice.{Choice}
+use X86.Cycle.{runFetched, Instr-runWithTraps, Instr-runWithTrapsAs, singleStep}
+use X86.Init.{Bool, false, some, refl, [], ◌≡◌}
+use X86.Insn.Instr as Instruction
+use X86.Insn.StepTrap.{Instr-stepTrap, Instr-trapChoice}
+use X86.Machine.Prog
+use X86.Machine.Prog.Prog.{ret}
+use X86.Sem.Breakpoint.{ActiveBreakpoints, activeBreakpoints, watchingAccesses}
+use X86.Sem.Sem.{Env, Sem, pure, regs, modifyRegs, when, ◌>>=◌}
+use X86.State.Mode.{Mode, Regs-mode, Regs-awaitsEndbranch, Regs-addressWidth}
+use X86.State.Regs.{Gpr, Regs, InterruptShadow}
+use X86.Syntax.Instr.{Instr}
+
+abbrev pub empty_breakpoints : ActiveBreakpoints
+empty_breakpoints = record { stores = []; loads = []; ports = [] }
+
+abbrev pub prepared : Regs → Regs
+prepared r = record r {
+  rip = Size32Up-wrap (Regs-addressWidth r) r.rip;
+  interruptShadow = InterruptShadow.none;
+  systemFlags.rf = false;
+}
+
+pub watching_empty : (e : Env) (r : Regs) (doubt : Choice) (m : Sem Unit)
+    → activeBreakpoints e r ≡ ret (empty_breakpoints, r)
+    → watchingAccesses doubt m e r ≡ m e r
+unfolding watchingAccesses ◌>>=◌ Prog.bind
+watching_empty e r doubt m quiet = rw quiet refl
+
+pub no_single_step : (i : Instr) (start : Regs) (e : Env) (r : Regs)
+    → start.systemFlags.tf ≡ false
+    → r.systemFlags.tf ≡ false
+    → singleStep i start e r ≡ ret (tt, r)
+unfolding singleStep Instr-stepTrap regs when pure ◌>>=◌ Prog.bind
+no_single_step i start e r before now = rw (before, now) refl
+
+pub movsxd_fetched : (e : Env) (r : Regs) (dst src : Gpr)
+    → Regs-awaitsEndbranch e.start ≡ false
+    → e.start.systemFlags.tf ≡ false
+    → r.systemFlags.tf ≡ false
+    → activeBreakpoints e (prepared r) ≡ ret (empty_breakpoints, prepared r)
+    → runFetched e.start (some (extend_register dst src)) e r
+      ≡ ret (tt, extended (prepared r) dst src)
+unfolding runFetched Instr-runWithTraps Instr-runWithTrapsAs
+    modifyRegs ◌>>=◌ Prog.bind
+movsxd_fetched e r dst src admitted before now quiet =
+  rw (watching_empty e (prepared r) (Instr-trapChoice (extend_register dst src))
+        (Instruction.run (extend_register dst src)) quiet,
+      movsxd_execution e (prepared r) dst src admitted,
+      no_single_step (extend_register dst src) e.start e
+        (extended (prepared r) dst src) before now) refl
+
+-- Exact production adapter bytes, with the real starting-state decoder dialect.
+pub rdi_bytes_fetched : (e : Env) (r : Regs) (segments : Bool)
+    → Regs-mode e.start ≡ Mode.long64
+    → Regs-awaitsEndbranch e.start ≡ false
+    → e.start.systemFlags.tf ≡ false
+    → r.systemFlags.tf ≡ false
+    → activeBreakpoints e (prepared r) ≡ ret (empty_breakpoints, prepared r)
+    → runFetched e.start (decodeBytes (dialect_at_start e segments) rdi_bytes) e r
+      ≡ ret (tt, extended (prepared r) Gpr.rdi Gpr.rdi)
+rdi_bytes_fetched e r segments mode admitted before now quiet =
+  rw (decode_rdi_at_start e segments mode)
+    (movsxd_fetched e r Gpr.rdi Gpr.rdi admitted before now quiet)
+
+-- Exact production adapter bytes, with the real starting-state decoder dialect.
+pub rsi_bytes_fetched : (e : Env) (r : Regs) (segments : Bool)
+    → Regs-mode e.start ≡ Mode.long64
+    → Regs-awaitsEndbranch e.start ≡ false
+    → e.start.systemFlags.tf ≡ false
+    → r.systemFlags.tf ≡ false
+    → activeBreakpoints e (prepared r) ≡ ret (empty_breakpoints, prepared r)
+    → runFetched e.start (decodeBytes (dialect_at_start e segments) rsi_bytes) e r
+      ≡ ret (tt, extended (prepared r) Gpr.rsi Gpr.rsi)
+rsi_bytes_fetched e r segments mode admitted before now quiet =
+  rw (decode_rsi_at_start e segments mode)
+    (movsxd_fetched e r Gpr.rsi Gpr.rsi admitted before now quiet)
+
+-- Exact production adapter bytes, with the real starting-state decoder dialect.
+pub rax_bytes_fetched : (e : Env) (r : Regs) (segments : Bool)
+    → Regs-mode e.start ≡ Mode.long64
+    → Regs-awaitsEndbranch e.start ≡ false
+    → e.start.systemFlags.tf ≡ false
+    → r.systemFlags.tf ≡ false
+    → activeBreakpoints e (prepared r) ≡ ret (empty_breakpoints, prepared r)
+    → runFetched e.start (decodeBytes (dialect_at_start e segments) rax_bytes) e r
+      ≡ ret (tt, extended (prepared r) Gpr.rax Gpr.rax)
+rax_bytes_fetched e r segments mode admitted before now quiet =
+  rw (decode_rax_at_start e segments mode)
+    (movsxd_fetched e r Gpr.rax Gpr.rax admitted before now quiet)
