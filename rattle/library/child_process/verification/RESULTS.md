@@ -47,6 +47,32 @@ checker as expected, without a resource stop. The [separate core candidate](http
 adds the exact proof to the canonical core root. That complete root has not
 yet been replayed, and no whole-core result is inferred from the selection.
 
+## Actual core pointer alignment methods
+
+Both actual `align_offset` methods, on `*const T` and `*mut T`, passed the
+[selected theorem and typing check](core_alignment/README.md) with the stronger
+panic condition `panics_only_if { ¬ specs.unsigned.IsPowerOfTwo align }`.
+The executable body, signature and requirements are unchanged. This excludes
+a panic for power-of-two alignment in the checked source model. It does not
+specify the returned offset or establish termination.
+
+The theorem took 69.697 seconds and 3,362,652,160 bytes of peak child RSS;
+typing took 2.841 seconds. The 8 GiB address-space cap, 4 GiB sampled RSS
+threshold and 1 GiB host/disk floors remained active. The selected check keeps
+required callees and mandatory laws, with no new axiom or weakened precondition.
+A fresh false unconditional no-panic contract was rejected normally at both
+actual methods' expected abort-permission goals. The 11 preparation-reuse
+regressions are a separate engineering suite, not additional core proof results.
+
+The [one-line contract candidate](https://github.com/Marxist-Leninist/rattle/commit/98d5678c7102772f50455a6fce5116865a45cbd4)
+composes the source change with the isolated GCD and hidden-address branch.
+The accepted alignment execution used its recorded earlier GCD-plus-alignment
+snapshot. The later complete merged core root has not been replayed. This
+result does not establish the surrounding `aligned_run`, `align_to` or
+`align_to_mut` callers, complete core, compiler correctness or a native verdict.
+The [summary](core_alignment/summary.json) binds the exact accepted source,
+theorem, typing, negative-control and runner receipts.
+
 ## Complete accounting loop
 
 The [ordered interval loop](accounting/FOLD.md) now has an accepted full helper
