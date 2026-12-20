@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the total interval, sampling and resource policies given receipt-bound core contracts.
+"""Check the complete interval consumer fold and policies given receipt-bound core contracts.
 
 This is a source/MIR theorem and typing check, not a native, libc, or Linux
 termination theorem. All input bindings are before/after observations.
@@ -38,6 +38,23 @@ def module(path, name):
     return value
 
 
+SUPERVISOR_SHA256 = "618af47909f01a300b38ba0964a87ba011f54fab106e719a91b927852e6737ed"
+
+
+def worker(command, metrics, supervisor_path):
+    if digest(supervisor_path) != SUPERVISOR_SHA256:
+        raise RuntimeError("Reviewed supervision helper changed")
+    supervisor = module(Path(supervisor_path), "interval_worker_supervisor")
+    supervisor.RSS_THRESHOLD = 2 * 1024**3
+    supervisor.HOST_MEMORY_FLOOR = 1024**3
+    supervisor.DISK_FREE_FLOOR = 1024**3
+    supervisor.SUPERVISED_ADDRESS_SPACE_MAX = 8 * 1024**3
+    supervisor.POLL_SECONDS = 0.05
+    resource.setrlimit(resource.RLIMIT_FSIZE, (256 * 1024**2, 256 * 1024**2))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    return supervisor.worker(command, metrics, "rlimit-as-supervised")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("compiler", "source-root", "checked-logic", "core-artifacts",
@@ -65,6 +82,11 @@ def main():
     prior, prior_hash = receipt_helper.load_prepared_receipt(a.preparation_receipt)
     helper.require_same("input helper import", input_hash, digest(a.input_helper))
     helper.require_same("receipt helper import", receipt_helper_hash, digest(a.receipt_helper))
+    if receipt_helper_hash != SUPERVISOR_SHA256:
+        raise RuntimeError("The reviewed resource helper is required as --receipt-helper")
+    initial_resources = receipt_helper.system_observation(work)
+    if initial_resources["host_mem_available_bytes"] < 4 * 1024**3:
+        raise RuntimeError("Less than 4 GiB MemAvailable before proof start")
     core = a.source_root / "rattle/library/core"
 
     def core_sources():
@@ -76,8 +98,9 @@ def main():
     def fixed():
         paths = [Path(__file__).resolve(), a.compiler, a.input_helper,
                  a.receipt_helper, a.preparation_receipt,
-                 *sorted((here / "src").glob("*.rt")),
-                 *sorted((here / "proofs").glob("*.antt"))]
+                 *sorted((here / "src").rglob("*.rt")),
+                 *sorted((here / "specs").rglob("*.antt")),
+                 *sorted((here / "proofs").rglob("*.antt"))]
         lock = a.source_root / "rattle/logic/linux/table/model.lock"
         return {
             "files": {str(path): digest(path) for path in paths},
@@ -105,14 +128,20 @@ def main():
     generated = {}
     protected = {}
     receipt = {
-        "status": "running", "scope": "ledger_arithmetic_and_decisions_given_core_contracts",
+        "status": "running", "scope": "complete_ordered_interval_fold_and_decisions_given_core_contracts",
         "core_theorem_checked": False, "foreign_contract_axioms_added": [],
         "linked_executable_verdict": False, "kernel_termination_proved": False,
         "input_binding_scope": "before/after observations, not immutable snapshots",
         "preparation_receipt_sha256": prior_hash,
         "input_fingerprints": initial, "logic_hashes_sha256": logic_hash,
         "logic_source_fingerprints": logic_sources,
-        "resource_limits": {"compiler_threads": 1, "address_space_bytes": 3 * 1024**3,
+        "resource_limits": {"compiler_threads": 1, "address_space_bytes": 8 * 1024**3,
+                            "sampled_compiler_rss_threshold_bytes": 2 * 1024**3,
+                            "host_memory_floor_bytes": 1024**3,
+                            "disk_available_floor_bytes": 1024**3,
+                            "initial_host_memory_gate_bytes": 4 * 1024**3,
+                            "poll_interval_seconds": 0.05,
+                            "rss_limit_scope": "sampled software supervision, not a hard RSS or cgroup cap",
                             "output_file_bytes": 256 * 1024**2,
                             "step_timeout_seconds": a.step_timeout,
                             "parent_death_signal": "SIGKILL (direct compiler only)"},
@@ -137,29 +166,32 @@ def main():
         command = [str(a.compiler), *map(str, words)]
         receipt_helper.strict(command)
         log = work / (name + ".log")
-        parent_pid = os.getpid()
-
-        def limits():
-            resource.setrlimit(resource.RLIMIT_AS, (3 * 1024**3, 3 * 1024**3))
-            resource.setrlimit(resource.RLIMIT_FSIZE, (256 * 1024**2, 256 * 1024**2))
-            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-            resource.setrlimit(resource.RLIMIT_CPU, (a.step_timeout, a.step_timeout + 1))
-            receipt_helper.parent_death_sigkill(parent_pid)
-
+        observation = receipt_helper.system_observation(work)
+        if observation["host_mem_available_bytes"] < 4 * 1024**3:
+            raise RuntimeError("Less than 4 GiB MemAvailable before compiler start")
+        command_path = work / (name + ".command.json")
+        metrics_path = work / (name + ".metrics.json")
+        command_path.write_text(json.dumps(command, indent=2) + "\n")
+        command_hash = digest(command_path)
         start = time.monotonic()
         timed_out = False
         with log.open("w") as stream:
-            proc = subprocess.Popen(command, cwd=work, stdout=stream, stderr=subprocess.STDOUT,
-                                    preexec_fn=limits, start_new_session=True)
-            while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
-                if time.monotonic() - start > a.step_timeout:
-                    timed_out = True
-                    break
-                time.sleep(0.05)
-            code = receipt_helper.stop_owned_group(proc)
+            proc = receipt_helper.launch_worker(
+                [sys.executable, "-B", str(Path(__file__).resolve()), "--worker",
+                 str(command_path), str(metrics_path), str(a.receipt_helper)], stream,
+                "rlimit-as-supervised")
+            try:
+                code = proc.wait(timeout=a.step_timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                receipt_helper.terminate_supervised_worker(proc, Path(str(metrics_path) + ".live.json"))
+                code = proc.returncode
+        helper.require_same("compiler command", command_hash, digest(command_path))
+        metrics = json.loads(metrics_path.read_text()) if metrics_path.exists() else {"missing": True}
+        supervised = metrics.get("supervision", {}).get("status") == "completed"
         check()
         text = log.read_text()
-        accepted = not timed_out and (code == 0 if rejected_goal is None else (
+        accepted = not timed_out and supervised and (code == 0 if rejected_goal is None else (
             code == 1 and rejected_goal in text
             and "has goals that its tactic doesn't prove" in text))
         row = {"name": name, "command": command, "returncode": code,
@@ -167,7 +199,7 @@ def main():
                "expected_rejection": rejected_goal is not None,
                "seconds": round(time.monotonic() - start, 3),
                "log": str(log), "log_sha256": digest(log),
-               "cumulative_child_peak_rss_kib": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss}
+               "metrics": metrics, "preflight": observation}
         receipt["steps"].append(row)
         save()
         print(json.dumps({k: row[k] for k in ("name", "returncode", "accepted", "seconds")}), flush=True)
@@ -182,7 +214,11 @@ def main():
                   "--codegen-interface", a.core_artifacts / "core.rtc",
                   "--contracts", a.core_artifacts / "core.contracts", *logic,
                   "--checked-logic", a.checked_logic]
-        proofs = ["--antt", "Lib.antt=" + str(here / "proofs/Lib.antt")]
+        proofs = []
+        for path in sorted((here / "proofs").rglob("*.antt")):
+            proofs += ["--antt", path.relative_to(here / "proofs").as_posix() + "=" + str(path)]
+        for path in sorted((here / "specs").rglob("*.antt")):
+            proofs += ["--spec", path.relative_to(here / "specs").as_posix() + "=" + str(path)]
         theorem, typing = work / "ledger.theorem", work / "ledger.typing"
         run("ledger_theorem", ["theorem", *common, "--output", theorem, *proofs, here / "src/lib.rt"])
         if not theorem.is_file() or not theorem.stat().st_size:
@@ -196,6 +232,10 @@ def main():
             ("double_count", "hi - last", "hi - lo", "extend"),
             ("different_bytes", "if !equal { return false; }", "if !equal { return true; }", "admit"),
             ("margin", "charge <= room - used", "charge <= room", "fits"),
+            ("discard_accumulator", "total += extend(&mut high, lo, hi);",
+             "total = extend(&mut high, lo, hi);", "union_ordered"),
+            ("ignore_descending", "if lo < previous || hi < lo { return None; }",
+             "if hi < lo { return None; }", "union_ordered"),
         ):
             broken = work / name
             broken.mkdir()
@@ -220,4 +260,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 5 and sys.argv[1] == "--worker":
+        raise SystemExit(worker(sys.argv[2], sys.argv[3], sys.argv[4]))
     main()

@@ -1,0 +1,48 @@
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, leb, ltb, max, true, ℕ,
+    ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌∷◌
+from Prim.Native.Nat use zero, suc
+
+abbrev pub Span : Type 0
+Span = ℕ × ℕ
+
+-- Independent acceptance predicate, including degenerate half-open intervals.
+abbrev pub ordered : ℕ → List Span → Bool
+ordered _ [] = true
+ordered previous ((lo, hi) ∷ rest) =
+    leb previous lo && leb lo hi && ordered lo rest
+
+abbrev pub bound : ℕ → List Span → Bool
+bound _ [] = true
+bound cap ((_, hi) ∷ rest) = leb hi cap && bound cap rest
+
+abbrev pub highest : List Span → ℕ
+highest [] = 0
+highest ((_, hi) ∷ rest) = max hi (highest rest)
+
+abbrev pub covers : List Span → ℕ → Bool
+covers [] _ = false
+covers ((lo, hi) ∷ rest) p = (leb lo p && ltb p hi) || covers rest p
+
+-- Cardinality is a point-membership count, independent of the sweep algorithm.
+abbrev pub count : ℕ → (ℕ → Bool) → ℕ
+count zero _ = 0
+count (suc n) pred = count n pred + cond (pred n) 1 0
+
+abbrev pub cardinality : List Span → ℕ
+cardinality rows = count (highest rows) (covers rows)
+
+abbrev pub specified : List Span → Option ℕ
+specified rows = cond (ordered 0 rows) (Some (cardinality rows)) None
+
+-- Auxiliary state functions used only to connect the loop to the independent spec.
+abbrev pub remaining : ℕ → List Span → ℕ
+remaining _ [] = 0
+remaining high ((lo, hi) ∷ rest) = hi - max high lo + remaining (max high hi) rest
+
+abbrev pub checked_fold : ℕ → ℕ → ℕ → List Span → Option ℕ
+checked_fold _ _ total [] = Some total
+checked_fold previous high total ((lo, hi) ∷ rest) =
+    cond (ltb lo previous || ltb hi lo) None
+      (checked_fold lo (max high hi) (total + (hi - max high lo)) rest)
