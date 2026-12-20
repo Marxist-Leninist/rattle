@@ -35,5 +35,5 @@ compile std "$lib/std/src/lib.rt" core access alloc global heap os
 compile child_process "$here/src/lib.rt" core std
 compile app "$main" core std child_process
 "$r" imports "${common[@]}" --crate-name app --output "$build/imports.o" "${objects[@]}"
-"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread "$build/imports.o" "$here/linux.c" -o "$build/image"
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread -include "$here/abi.h" "$build/imports.o" "$here/linux.c" -o "$build/image"
 "$r" link --unproved "${common[@]}" --crate-name app --output "$build/app" --image "$build/image" "${objects[@]}"

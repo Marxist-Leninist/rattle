@@ -3,6 +3,7 @@
 #![dialect(Rust)]
 
 mod lifecycle;
+use lifecycle::WaitEvent;
 
 unsafe extern "C" {
     fn rt_child_spawn(data: &[u8], pidfd: &mut i32) -> i32;
@@ -56,7 +57,12 @@ impl Command {
         let mut fd = -1;
         // All strings are terminated and the borrowed buffer lives through spawn.
         let pid = unsafe { rt_child_spawn(&self.data, &mut fd) };
-        if pid < 0 { return Err(-pid); }
+        let error = lifecycle::spawn_errno(pid);
+        if error != 0 {
+            // A conforming failed spawn leaves fd at -1.
+            if fd >= 0 { unsafe { rt_child_release(fd); } }
+            return Err(error);
+        }
         Ok(Child { pid, fd, status: None, lost: false })
     }
 
@@ -89,16 +95,20 @@ impl Child {
         if gate == 2 { return Err(10); }
         if gate == 1 { return Ok(self.status); }
         let value = unsafe { rt_child_wait(self.pid, poll) };
-        if value < 0 {
-            let error = -value;
-            if error == 10 { self.lose_ownership(); }
-            return Err(error);
-        }
-        if value == 0 { return Ok(None); }
-        self.status = Some(if value <= 256 {
-            ExitStatus::Exited((value - 1) as u8)
-        } else {
-            ExitStatus::Signaled((value - 256) as u8)
+        self.status = Some(match lifecycle::decode_wait(value) {
+            WaitEvent::Invalid => {
+                // A malformed completion may already have reaped the child.
+                // Never use this PID again.
+                self.lose_ownership();
+                return Err(5);
+            }
+            WaitEvent::Failed(error) => {
+                if error == 10 { self.lose_ownership(); }
+                return Err(error);
+            }
+            WaitEvent::Running => return Ok(None),
+            WaitEvent::Exited(code) => ExitStatus::Exited(code),
+            WaitEvent::Signaled(signal) => ExitStatus::Signaled(signal),
         });
         let fd = lifecycle::take_fd(&mut self.fd);
         unsafe { rt_child_release(fd); }
@@ -118,7 +128,8 @@ impl Child {
 
     fn signal(&mut self, force: i32) -> Result<(), i32> {
         if self.try_wait()?.is_some() { return Ok(()); }
-        let err = unsafe { rt_child_stop(self.pid, &mut self.fd, force) };
+        let raw = unsafe { rt_child_stop(self.pid, &mut self.fd, force) };
+        let err = lifecycle::stop_errno(raw);
         if err == 10 { self.lose_ownership(); }
         if err == 0 { Ok(()) } else { Err(err) }
     }

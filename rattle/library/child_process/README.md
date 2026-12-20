@@ -28,17 +28,45 @@ bash build.sh "$out" /absolute/path/to/main.rt
 "$out/app"
 ```
 
-The script builds the direct dependencies and links a native executable through the compiler's object, imports and link steps. The native executable build uses `--unproved`. The component checks and their assumptions are described below; they do not grant a Rattle proof verdict for the linked executable. Runtime tests cover status codes, signals, literal argument handling, inherited resources, launch failures, repeat waits and cancellation. Focused regressions inject transient pidfd failures and interruptions, reject unsupported reaping policies, and compare actual descriptor counts across repeated spawn/wait/release pairs. A separate Rattle executable uses a mock host to check that ECHILD permanently disables further waits and signals and releases the handle once, including on drop.
+The script builds a native application with `--unproved`. The build checks
+the C declarations against [abi.h](abi.h). The tests cover literal arguments,
+mutable descriptor outputs, descriptor zero, terminal status caching, repeated
+launches, malformed host returns, interrupted calls and lost ownership.
 
-## Formal checks
+### Check the final monitor before use
 
-The [C proof suite](proofs/) checks source-extracted argument construction, spawn setup and cleanup, and process control under explicit Linux/libc contracts. Inductive WP checks cover the argument scans and arbitrary finite retry histories. Separate bounded CBMC checks include the production C and real Linux headers. The suite documents its allocation, storage, ownership and retry bounds; its overlapping goal counts are not a percentage of total program correctness. The [integrated spawn audit](verification/c_spawn/) reuses that model, checks source-token correspondence and pinned dependencies, disables proof caches, and requires a cleanup mutation to fail its intended release property.
+Run the following in a private directory with the Rattle and library paths
+set as above. This build also needs Python 3.10+, Z3 and a kernel with pidfd
+support. The output path must be new.
 
-The [direct-source lifecycle checks](verification/c_lifecycle/) additionally extract unchanged production function bodies, insert only ACSL annotations, and check that removing those annotations recovers the original bytes. They use the host's actual wait macros, probe the target ABI, check every selected function's obligations and reject deliberate semantic faults. Their receipt records the source, contract and generated-proof hashes.
+```sh
+bash build_checked.sh "$out/release"
+"$out/release/monitor" 5 /usr/bin/printf '%s\n' 'hello from a child'
+```
 
-The [Rattle lifecycle helper checks](verification/rattle_lifecycle/) prove total contracts for the exact production helpers used by `Child`: lost/cached/live observation selection, descriptor extraction and clearing, and marking ownership lost. The fresh run checks the helper theorem and typing given core's contracts and rejects three deliberately broken bodies. It does not check core's complete theorem or the whole `Child` wrapper.
+The checked build runs the live tests and kernel protocol checks. It then
+validates the four compiled foreign adapters and six compiled lifecycle
+helpers in the candidate monitor. It publishes the file named `monitor`
+only on success. A changed helper source invalidates its recorded Rattle
+proof. [Verification instructions](verification/) explain the separate
+proof runs and the assumptions each one makes. There is no whole-program
+Rattle verdict for this native build.
 
-These results assume the stated Linux/libc contracts, valid separate storage, exclusive child ownership and stable signal policy. They do not prove the kernel, libc implementations, the foreign ABI, compiler correctness, actual signal delivery or termination under permanent interruption. The complete wrapper/C/OS composition remains outside the checked theorems. See each proof directory for reproducible commands, exact scope and receipts.
+### Reproduce the proofs
+
+The [Rattle proofs](verification/rattle_lifecycle/) check six production
+helpers against total contracts. They cover observation and ownership,
+descriptor handover and decoding the host results. The [binary checks](verification/abi/)
+test those contracts and the four foreign calls on the linked x86-64 monitor.
+
+The [C checks](verification/) cover argument construction, spawn and process
+control under explicit contracts. The [integrated spawn audit](verification/c_spawn/)
+checks source tokens and dependency hashes. The [direct-source lifecycle checks](verification/c_lifecycle/)
+recover the original function bodies after stripping proof annotations.
+The [Linux source checks](verification/kernel/source/) cover selected pidfd paths
+under modelled kernel dependencies. These checks assume valid caller storage,
+exclusive child ownership and a stable signal policy. They give no general
+guarantee for the compiler, the whole kernel or eventual signal delivery.
 
 ## Behaviour and limits
 
@@ -48,6 +76,10 @@ These results assume the stated Linux/libc contracts, valid separate storage, ex
 * Child::try_wait returns None while running. Both wait operations cache the terminal status. Child::terminate requests SIGTERM and Child::kill requests SIGKILL. Both affect only the direct child and use a pidfd. Calling either on an already collected child succeeds.
 * Successful spawning retains a Child even if acquiring its pidfd fails. Waiting remains available. Cancellation retries pidfd acquisition after an earlier failure; it can still return an OS error when resources, the kernel or the sandbox prevent that facility. Interrupted pidfd calls retry automatically.
 * Spawning requires the default SIGCHLD disposition without SA_NOCLDWAIT; otherwise it returns ENOTSUP before creating a child. Keep that policy unchanged while children are owned. The caller must be the sole reaper for each child: do not use concurrent external waiters. Once wait or cancellation reports ECHILD, the handle permanently loses authority, closes its pidfd once and will not attempt another wait or signal using the old PID.
+* A malformed spawn result, wait status or stop error produces EIO. An invalid
+  wait status also retires the handle because the host may have reaped the
+  child. Do not close or replace the child descriptor through another thread,
+  signal handler or shared descriptor table.
 * Call wait after signalling. Drop closes the pidfd and attempts a single nonblocking reap. A child dropped while still running can leave a zombie.
 * There is no output capture, pipeline management or interactive terminal control. The test fixture checks inherited file descriptors and signal handling in an actual child.
 

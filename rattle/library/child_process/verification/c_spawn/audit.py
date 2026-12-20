@@ -14,10 +14,10 @@ import time
 
 PINNED = {
     "linux.c": "69a39446eda3df4e14fc53059b2001bb05588e173c7996dc43a1a0a4c2e4cd37",
-    "proofs/argv/check.py": "7c4616685823ff9a411517826c34d0ed996b4aac387b1f31fa9205d739c5459a",
-    "proofs/control/check.py": "c02d893a28435a1db5a19b30339f206a3e5a039521d4ae538c49d33d1e1446b7",
-    "proofs/spawn/check.py": "5d57830825311b7935479309aa7af15813474d01f015dc5ac622c51ebb0eb54b",
-    "proofs/spawn/contracts.h": "ba540e4f3cde85f28e83f4ce9a46d88eed59ceaf8b09fd7c7bf97ad323269909",
+    "verification/argv/check.py": "7c4616685823ff9a411517826c34d0ed996b4aac387b1f31fa9205d739c5459a",
+    "verification/control/check.py": "c02d893a28435a1db5a19b30339f206a3e5a039521d4ae538c49d33d1e1446b7",
+    "verification/spawn/check.py": "5d57830825311b7935479309aa7af15813474d01f015dc5ac622c51ebb0eb54b",
+    "verification/spawn/contracts.h": "ba540e4f3cde85f28e83f4ce9a46d88eed59ceaf8b09fd7c7bf97ad323269909",
 }
 COMMENTS = re.compile(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', re.S)
 TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[A-Za-z_][A-Za-z_0-9]*|0[xX][0-9a-fA-F]+[uUlL]*|[0-9]+[uUlL]*|>>=|<<=|\.\.\.|->|\+\+|--|&&|\|\||==|!=|<=|>=|<<|>>|\+=|-=|\*=|/=|%=|&=|\|=|\^=|[^\s]')
@@ -125,7 +125,7 @@ def main():
     try:
         check_dependencies()
         receipt["host_abi_check_sha256"] = host_abi_check(args.cc)
-        published = runpy.run_path(str(root / "proofs/spawn/check.py"))
+        published = runpy.run_path(str(root / "verification/spawn/check.py"))
         generated = published["generate"]()
         signature, actual_body = body((root / "linux.c").read_text())
         model_signature, model_body = body(generated)

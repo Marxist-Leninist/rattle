@@ -228,6 +228,10 @@ def main():
     mutations = [
         ("broken_gate", "if lost { 2 }", "if lost { 0 }", "lifecycle-observation_gate"),
         ("broken_clear", "*fd = -1;", "*fd = value;", "lifecycle-take_fd"),
+        ("broken_wait", "if raw <= 320", "if raw <= 319", "lifecycle-decode_wait"),
+        ("broken_exit", "(raw - 1) as u8", "0u8", "lifecycle-decode_wait"),
+        ("broken_pid", "if raw == 0 { return 5; }", "if raw == 0 { return 0; }", "lifecycle-spawn_errno"),
+        ("broken_stop", "if raw > 4095", "if raw > 4096", "lifecycle-stop_errno"),
         ("broken_lost", "*lost = true;", "*lost = false;", "lifecycle-lose_ownership"),
     ]
     for name, old, new, goal in mutations:

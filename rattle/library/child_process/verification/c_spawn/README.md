@@ -1,6 +1,6 @@
 # Audit of the integrated spawn proof
 
-This runner reuses `proofs/spawn/check.py`, its POSIX contracts, and the existing
+This runner reuses `verification/spawn/check.py`, its POSIX contracts, and the existing
 argv/control proof files. It introduces no second spawn model and does not edit
 production C. All five dependencies are pinned by SHA-256; a changed dependency
 requires review before its pin is updated.
@@ -74,3 +74,8 @@ python3 verification/c_spawn/audit.py \
 
 The runner writes `receipt.json`, the generated C, proof reports and logs under
 that output directory. It does not change `HOME` or modify the proof toolchain.
+
+The [archived receipt](receipt.json) predates the move of the C checks from
+`proofs/` to `verification/`. Its runner hash identifies the earlier runner.
+The five input hashes and the generated production proof are unchanged.
+The new path keeps the external scripts separate from Rattle's AnTT inputs.
