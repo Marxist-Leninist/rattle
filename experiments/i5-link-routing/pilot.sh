@@ -27,7 +27,13 @@ b="!matches!(arguments.step, Step::Build | Step::Link)"
 if b not in s:
     old="arguments.legacy_memory && ("+a
     assert s.count(old)==1
-    p.write_text(s.replace(old,"arguments.legacy_memory && ("+b))
+    s=s.replace(old,"arguments.legacy_memory && ("+b)
+flag="&& !matches!(self.step, Step::Build | Step::Object | Step::Verdict)"
+extra=flag+'\n            && !(matches!(self.step, Step::Link) && matches!(self.level, Some(Level::Baseline)) && self.fuel.is_none())'
+if extra not in s:
+    assert s.count(flag)==1
+    s=s.replace(flag,extra)
+p.write_text(s)
 p=Path("library/core/src/lib.rt")
 s=p.read_text()
 if "pub use intrinsics::compare_bytes;" not in s:
