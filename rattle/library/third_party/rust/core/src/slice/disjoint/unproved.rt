@@ -43,15 +43,30 @@ struct Run {
     count: usize,
 }
 
+// The slice's existing ownership proves the product bound; callers add no requirement.
+#[inline]
+#[total]
+fn element_size<'a, T>(elements: &'a [T]) -> usize
+    ensures { (2 * result < 2 ^ usize_bits) × (length elements.now * result < 2 ^ usize_bits / 2) }
+    ensures* { specs.fact (result ≡ specs.size_of T-name) }
+{
+    crate::intrinsics::size_of::<T>()
+}
+
 #[inline]
 fn aligned_run<T, U>(elements: &[T]) -> Option<Run> {
     let start = elements.as_ptr().align_offset(align_of::<U>());
-    if size_of::<T>() == 0 || size_of::<U>() == 0 || start > elements.len() {
+    let old_size = element_size::<T>(elements);
+    if old_size == 0 {
+        return None;
+    }
+    let new_size = size_of::<U>();
+    if new_size == 0 || start > elements.len() {
         return None;
     }
 
-    let common = greatest_divisor(size_of::<U>(), size_of::<T>());
-    let (old_per_block, new_per_block) = (size_of::<U>() / common, size_of::<T>() / common);
+    let common = greatest_divisor(new_size, old_size);
+    let (old_per_block, new_per_block) = (new_size / common, old_size / common);
     let blocks = (elements.len() - start) / old_per_block;
     Some(Run {
         start,
