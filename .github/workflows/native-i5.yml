@@ -1,4 +1,4 @@
-name: Rattle proof phase diagnostic
+name: Rattle matched cache-release diagnostic
 on:
   workflow_dispatch:
     inputs:
@@ -17,12 +17,11 @@ jobs:
   matched:
     if: github.repository == 'Marxist-Leninist/rattle'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 60
     env:
-      CARGO_BUILD_JOBS: '2'
-      PACKAGE: rattle/experiments/proof-phase-markers
+      PACKAGE: rattle/experiments/proof-release-kept
     steps:
-      - name: Fetch experiment and exact common source parent
+      - name: Fetch experiment and two exact source worktrees
         shell: bash
         run: |
           set -euo pipefail
@@ -32,57 +31,59 @@ jobs:
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git fetch --no-tags --depth=1 origin 4dc633f9d4988f1ef8232f0f9603259134395325
-          git worktree add --detach "$RUNNER_TEMP/proof-phase-source" 4dc633f9d4988f1ef8232f0f9603259134395325
+          git worktree add --detach "$RUNNER_TEMP/proof-kept-baseline" 4dc633f9d4988f1ef8232f0f9603259134395325
+          git worktree add --detach "$RUNNER_TEMP/proof-kept-candidate" 4dc633f9d4988f1ef8232f0f9603259134395325
           test "$(df -PB1 "$RUNNER_TEMP" | awk 'NR==2{print $4}')" -ge 10737418240
           grep -qm1 '\bavx2\b' /proc/cpuinfo
-      - name: Install pinned Rust and verify retained compiler seed
+      - name: Verify retained bootstrap seed
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          rustup toolchain install nightly-2026-08-15 --profile minimal --component clippy,rustfmt --target x86_64-unknown-linux-musl
-          mkdir -p "$RUNNER_TEMP/proof-phase-seed"
-          gh release download verification-tools-20261220 --repo Marxist-Leninist/rattle --pattern rattle-seed-31a995f7.zip --output "$RUNNER_TEMP/proof-phase-seed/archive.zip"
-          echo '23d89132ef4601cbfe31db0086d51b6b64612c69ed01323c9bb4fdc14481ade6  '"$RUNNER_TEMP/proof-phase-seed/archive.zip" | sha256sum -c
-          python3 - <<'PY'
-          import os,zipfile,hashlib
+          mkdir -p "$RUNNER_TEMP/proof-kept-seed"
+          gh release download verification-tools-20261220 --repo Marxist-Leninist/rattle --pattern rattle-seed-31a995f7.zip --output "$RUNNER_TEMP/proof-kept-seed/archive.zip"
+          echo '23d89132ef4601cbfe31db0086d51b6b64612c69ed01323c9bb4fdc14481ade6  '"$RUNNER_TEMP/proof-kept-seed/archive.zip" | sha256sum -c
+          python3 -B - <<'PY'
+          import os,zipfile,hashlib,sys
           from pathlib import Path
-          p=Path(os.environ['RUNNER_TEMP'])/'proof-phase-seed'
+          if sys.flags.optimize: raise RuntimeError('Optimized Python is not permitted')
+          p=Path(os.environ['RUNNER_TEMP'])/'proof-kept-seed'
           with zipfile.ZipFile(p/'archive.zip') as z:
+              if len(z.namelist()) != len(set(z.namelist())): raise RuntimeError('Duplicate archive names')
               b=z.read('compiler')
-          assert len(b)==111878736
-          assert hashlib.sha256(b).hexdigest()=='31a995f7e315c61d8dee2a4fbb08c4a20ef73233ee831d7730bd2f46b606587a'
-          (p/'compiler').write_bytes(b)
+          if len(b)!=111878736: raise RuntimeError('Wrong seed size')
+          if hashlib.sha256(b).hexdigest()!='31a995f7e315c61d8dee2a4fbb08c4a20ef73233ee831d7730bd2f46b606587a': raise RuntimeError('Wrong seed hash')
+          with (p/'compiler').open('xb') as f: f.write(b)
           (p/'compiler').chmod(0o755)
           PY
-      - name: Download the exact retained native image archive
+      - name: Download exact retained generator and native image
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/proof-phase-previous"
-          gh release download verification-tools-20261220 --repo Marxist-Leninist/rattle --pattern Rattle-Compiler-Memory-AB-50578831304.zip --output "$RUNNER_TEMP/proof-phase-previous/archive.zip"
-          test "$(stat -c %s "$RUNNER_TEMP/proof-phase-previous/archive.zip")" = 125562872
-          echo '1ab5eda263621df7ef032b698673b042bec7b9aabe335b82038ffd076162d1d3  '"$RUNNER_TEMP/proof-phase-previous/archive.zip" | sha256sum -c
-      - name: Build one phase diagnostic with verified image reuse
+          mkdir -p "$RUNNER_TEMP/proof-kept-producer"
+          gh release download verification-tools-20261220 --repo Marxist-Leninist/rattle --pattern Rattle-Compiler-Phase-Diagnostic-50584282704.zip --output "$RUNNER_TEMP/proof-kept-producer/archive.zip"
+          test "$(stat -c %s "$RUNNER_TEMP/proof-kept-producer/archive.zip")" = 105025406
+          echo 'b3e972b2edc67761c42503ce47a2196f8a15491657e2d3985d60812447857597  '"$RUNNER_TEMP/proof-kept-producer/archive.zip" | sha256sum -c
+      - name: Build matched compilers with exact tool reuse
         shell: bash
         run: |
           set -euo pipefail
-          bash "$PACKAGE/build-diagnostic.sh" "$RUNNER_TEMP/proof-phase-source" "$RUNNER_TEMP/proof-phase-seed/compiler" "$RUNNER_TEMP/proof-phase-previous/archive.zip" "$RUNNER_TEMP/proof-phase-artifacts"
-      - name: Check phase controls and complete-core workload
+          bash "$PACKAGE/build-matched.sh" "$RUNNER_TEMP/proof-kept-baseline" "$RUNNER_TEMP/proof-kept-candidate" "$RUNNER_TEMP/proof-kept-seed/compiler" "$RUNNER_TEMP/proof-kept-producer/archive.zip" "$RUNNER_TEMP/proof-kept-artifacts"
+      - name: Check both controls and complete-core workloads
         shell: bash
         env:
           FULL_CORE_SECONDS: ${{ inputs.full_core_seconds }}
         run: |
           set -euo pipefail
-          python3 -B "$PACKAGE/measure_workloads.py" --source "$RUNNER_TEMP/proof-phase-source" --artifacts "$RUNNER_TEMP/proof-phase-artifacts" --work "$RUNNER_TEMP/proof-phase-workloads" --full-core-seconds "$FULL_CORE_SECONDS"
-      - name: Preserve diagnostic compiler, markers and receipts
+          python3 -B "$PACKAGE/measure_workloads.py" --source-baseline "$RUNNER_TEMP/proof-kept-baseline" --source-candidate "$RUNNER_TEMP/proof-kept-candidate" --artifacts "$RUNNER_TEMP/proof-kept-artifacts" --work "$RUNNER_TEMP/proof-kept-workloads" --full-core-seconds "$FULL_CORE_SECONDS"
+      - name: Preserve matched compilers, accepted objects and measurements
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: proof-phase-diagnostic-${{ github.run_id }}
-          path: ${{ runner.temp }}/proof-phase-artifacts
+          name: proof-release-kept-${{ github.run_id }}
+          path: ${{ runner.temp }}/proof-kept-artifacts
           if-no-files-found: warn
           retention-days: 7
