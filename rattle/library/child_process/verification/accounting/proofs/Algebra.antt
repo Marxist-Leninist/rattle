@@ -1,0 +1,85 @@
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use
+    Bool, List, None, Some, [], cond, false, leb, ltb, max, min, refl, true, ℕ,
+    ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌∷◌, ◌≡◌
+from Prim.Native.Nat use zero, suc
+from Rattle.child_ledger.specs use
+    Span, bound, cardinality, checked_fold, count, covers, highest, ordered, remaining, specified
+
+-- The generic count-congruence and disjoint-count inductions follow the earlier
+-- interval_union Algebra.antt, commit82419885. The ordered sweep connection is new.
+pub count-empty : (n : ℕ) → count n (λ p. false) ≡ 0
+count-empty zero = refl
+count-empty (suc n) = omega (count-empty n)
+
+pub count-congr : (n : ℕ) (left right : ℕ → Bool) →
+    ((p : ℕ) → left p ≡ right p) → count n left ≡ count n right
+count-congr zero left right same = refl
+count-congr (suc n) left right same = grind (count-congr n left right same, same n)
+
+pub count-disjoint : (n : ℕ) (left right : ℕ → Bool) →
+    ((p : ℕ) → left p ≡ true → right p ≡ false) →
+    count n (λ p. left p || right p) ≡ count n left + count n right
+count-disjoint zero left right disjoint = refl
+count-disjoint (suc n) left right disjoint =
+    grind (count-disjoint n left right disjoint, disjoint n)
+
+pub count-range : (n lo hi : ℕ) →
+    count n (λ p. leb lo p && ltb p hi) ≡ min n hi - min n lo
+count-range zero lo hi = omega
+count-range (suc n) lo hi = grind (count-range n lo hi)
+
+pub ordered-lower : (previous p : ℕ) (rows : List Span) →
+    ordered previous rows ≡ true → covers rows p ≡ true → previous ≤ p
+ordered-lower previous p [] good hit = absurd (grind only hit)
+ordered-lower previous p ((lo, hi) ∷ rest) good hit =
+    grind (ordered-lower lo p rest)
+
+pub bound-weaken : (a b : ℕ) (rows : List Span) →
+    a ≤ b → bound a rows ≡ true → bound b rows ≡ true
+bound-weaken a b [] lower known = refl
+bound-weaken a b ((lo, hi) ∷ rest) lower known = grind (bound-weaken a b rest)
+
+pub highest-bound : (rows : List Span) → bound (highest rows) rows ≡ true
+highest-bound [] = refl
+highest-bound ((lo, hi) ∷ rest) = grind (highest-bound rest, bound-weaken (highest rest) (max hi (highest rest)) rest)
+
+pub split-membership : (high lo hi : ℕ) (rest : List Span) (p : ℕ) →
+    lo ≤ hi → ordered lo rest ≡ true →
+    (leb high p && covers ((lo, hi) ∷ rest) p) ≡
+      ((leb (max high lo) p && ltb p hi) || (leb (max high hi) p && covers rest p))
+split-membership high lo hi rest p valid sorted = grind (ordered-lower lo p rest)
+
+pub remaining-count : (cap previous high : ℕ) (rows : List Span) →
+    ordered previous rows ≡ true → bound cap rows ≡ true →
+    remaining high rows ≡ count cap (λ p. leb high p && covers rows p)
+remaining-count cap previous high [] sorted bounded =
+    grind (count-empty cap,
+      count-congr cap (λ p. leb high p && covers [] p) (λ p. false) (λ p. grind))
+remaining-count cap previous high ((lo, hi) ∷ rest) sorted bounded =
+    let left : ℕ → Bool = λ p. leb (max high lo) p && ltb p hi in
+    let right : ℕ → Bool = λ p. leb (max high hi) p && covers rest p in
+    let disjoint : (p : ℕ) → left p ≡ true → right p ≡ false = λ p hit. grind in
+    let membership : (p : ℕ) → (leb high p && covers ((lo, hi) ∷ rest) p) ≡ (left p || right p) =
+          λ p. split-membership high lo hi rest p (grind only sorted) (grind only sorted) in
+    grind (count-congr cap (λ p. leb high p && covers ((lo, hi) ∷ rest) p)
+        (λ p. left p || right p) membership,
+      count-disjoint cap left right disjoint, count-range cap (max high lo) hi,
+      remaining-count cap lo (max high hi) rest)
+
+pub remaining-cardinality : (rows : List Span) → ordered 0 rows ≡ true →
+    remaining 0 rows ≡ cardinality rows
+remaining-cardinality rows sorted =
+    grind (remaining-count (highest rows) 0 0 rows sorted (highest-bound rows),
+      count-congr (highest rows) (λ p. leb 0 p && covers rows p) (covers rows) (λ p. grind))
+
+pub checked-fold-split : (previous high total : ℕ) (rows : List Span) →
+    checked_fold previous high total rows ≡
+      cond (ordered previous rows) (Some (total + remaining high rows)) None
+checked-fold-split previous high total [] = grind
+checked-fold-split previous high total ((lo, hi) ∷ rest) =
+    grind (checked-fold-split lo (max high hi) (total + (hi - max high lo)) rest)
+
+pub checked-fold-specification : (rows : List Span) →
+    checked_fold 0 0 0 rows ≡ specified rows
+checked-fold-specification rows = grind (checked-fold-split 0 0 0 rows, remaining-cardinality rows)

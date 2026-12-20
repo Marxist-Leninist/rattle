@@ -22,17 +22,26 @@ The [reviewed core patch](../core/gcd/) has its own dependency receipts.
    A further theorem for a previously visited instruction can improve the
    guarantee while adding zero new positions.
 
-[ledger.rt](src/ledger.rt) contains five total Rattle functions. The theorem
-checks the one-step union arithmetic and bound for all valid u64 intervals,
-the exact logical predicates for sharing and admitting samples, a possible
-transient change with identical endpoints, and overflow-safe admission of a
-charge with a reserve. For sorted intervals the new contribution is the
-saturating difference `hi - max(previous_high, lo)`. The bound makes the running
-sum fit if it previously fit below the old high mark. The generic sorting,
-iteration, input provenance, command-line handling and Python orchestration
-remain trusted. The theorem and typing checks use core contracts.
-The three semantic controls deliberately double-count an overlap, allow a
-byte mismatch and ignore the resource charge already in use.
+[ledger.rt](src/ledger.rt) retains the five original total functions and now
+contains the complete `union_ordered` consumer loop. The [new fold result](fold.summary.json)
+proves its totality, accumulation bound and complete `Option` contract: valid
+intervals in nondecreasing start order return the independent finite point-set
+union cardinality; an invalid or descending interval returns `None`. Empty
+input returns `Some(0)`. The loop calls the unchanged one-step `extend` function.
+The [proof details and native tests](FOLD.md) distinguish this source theorem
+from the separately built, unproved native CLI.
+
+The original policies for shared/admitted samples, transient changes and
+resource admission remain unchanged and are checked in the same full helper
+crate. Five deliberate source mutations must fail: the three historical
+controls plus losing the running accumulator and ignoring descending order.
+Sorting, input provenance, command-line parsing and Python orchestration remain
+trusted; the new Rattle loop checks the ordering condition instead of assuming
+that the Python sort succeeded. Both theorem and typing checks still use core
+contracts without establishing full core or general compiler correctness.
+Historical [summary.json](summary.json), [counts.json](counts.json) and existing
+native receipts retain their original source and binary bindings; they have
+not been relabelled as checks of this new loop or ledger executable.
 
 The [separate general interval proof](https://github.com/Marxist-Leninist/rattle/tree/82419885d32730949cac948907b744e05abeee6e/rattle/library/child_process/verification/interval_union)
 has its own frozen examples. To check this new monitor inventory with the

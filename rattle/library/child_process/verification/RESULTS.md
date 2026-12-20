@@ -29,6 +29,24 @@ operations, dynamic type identity and hidden object fields still need proofs.
 The separate patch branch isolates its changed source from the original
 monitor's pinned core inputs.
 
+## Complete accounting loop
+
+The [ordered interval loop](accounting/FOLD.md) now has an accepted full helper
+crate theorem and typing check. For every finite slice of u64 endpoint pairs it
+returns `Some` of the independent point-set union cardinality exactly when each
+interval is valid and its starts are nondecreasing, and returns `None` otherwise.
+There is no input precondition. The proof covers iteration, overflow avoidance
+and termination using the existing core contracts. Full core and compiler
+correctness remain assumptions. All five deliberate source mutations reject.
+
+The [native command](accounting/fold-native.summary.json) calls this loop.
+It passed 1,128 direct union queries, including 1,111 exhaustive short sequences,
+and all 64 existing consumer controls. Its [SG installation](accounting/fold-installed.json)
+passed the same checks before and after replacement. The installed accounting
+binary is bound by hash. The native build still uses `--unproved`. The selected
+monitor and kernel counts below are unchanged, and their historical receipts
+retain their original source and binary bindings.
+
 ## Exact range inventory
 
 The [Rattle accounting rules](accounting/README.md) and
@@ -104,8 +122,9 @@ restoration can escape both observations.
 
 ## Regression index
 
-[79 out of 79 methods](accounting/regression.json) passed across seven
-suites. Each method is counted once. A failed first run exposed a race
+The [new ledger replay](accounting/fold.regression.json) and the earlier
+[regression receipt](accounting/regression.json) each passed 79 out of 79 methods
+across the same seven suites. The new replay is bound to the new accounting binary. Each method is counted once. A failed first run exposed a race
 between signal delivery and observing process exit. The test now waits at
 most one second for disappearance or zombie state and separately rejects a
 live control. The 20 repeat passes of the original scenario are excluded
