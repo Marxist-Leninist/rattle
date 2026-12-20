@@ -1,0 +1,283 @@
+diff --git a/rattle/library/core/proofs/Lib.antt b/rattle/library/core/proofs/Lib.antt
+--- a/rattle/library/core/proofs/Lib.antt
++++ b/rattle/library/core/proofs/Lib.antt
+@@ -12,6 +12,8 @@
+ pub from Rattle.core.crate.proofs.Sequences.DisjointArithmetic {𝓁} use
+     slice-disjoint-unproved-greatest_divisor-euclid-preserved,
+     slice-disjoint-unproved-greatest_divisor-returns
++pub from Rattle.core.crate.proofs.Sequences.AlignedArithmetic use
++    aligned_run_rules as slice-disjoint-unproved-aligned_run-default_tactic
+ pub mod Agreeing
+ pub mod HiddenAddress
+ pub from Rattle.core.crate.proofs.HiddenAddress {𝓁} use
+diff --git a/rattle/library/core/proofs/Sequences/AlignedArithmetic.antt b/rattle/library/core/proofs/Sequences/AlignedArithmetic.antt
+new file mode 100644
+--- /dev/null
++++ b/rattle/library/core/proofs/Sequences/AlignedArithmetic.antt
+@@ -0,0 +1,160 @@
++-- Arithmetic of the actual block calculation in slice::disjoint::unproved::aligned_run.
++-- Candidate proof terms: the caller pipeline has not checked this module yet.
++
++from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌∣◌, ◌≤◌
++from Rattle.core.specs.Lemmas.Auto use auto
++from Rattle.core.specs.Numbers.Unsigned use IsPowerOfTwo
++from RattleOwnership.Place.Alignments use IsAlignment
++from native.Gcd use gcd, gcd-dvd_left, gcd-dvd_right
++from native.Nat use
++    div-le_self, div-mul-le_self, div-mul_cancel, le-div_iff_mul-le, le_of_dvd,
++    lt-div-mul-add, mul-le-mul, mul-le-mul_right, mul_assoc, mul_comm, one-mul,
++    pos_of_dvd_of_pos, zero-div
++from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
++
++abbrev pub common : (old_size new_size : ℕ) → ℕ
++common old_size new_size = gcd new_size old_size
++
++abbrev pub old_per_block : (old_size new_size : ℕ) → ℕ
++old_per_block old_size new_size = new_size / common old_size new_size
++
++abbrev pub new_per_block : (old_size new_size : ℕ) → ℕ
++new_per_block old_size new_size = old_size / common old_size new_size
++
++abbrev pub blocks : (old_size new_size len start : ℕ) → ℕ
++blocks old_size new_size len start = (len - start) / old_per_block old_size new_size
++
++abbrev pub run_end : (old_size new_size len start : ℕ) → ℕ
++run_end old_size new_size len start =
++    start + blocks old_size new_size len start * old_per_block old_size new_size
++
++abbrev pub run_count : (old_size new_size len start : ℕ) → ℕ
++run_count old_size new_size len start =
++    blocks old_size new_size len start * new_per_block old_size new_size
++
++pub alignment_is_power : (align : ℕ) → IsAlignment align → IsPowerOfTwo align
++alignment_is_power align known = (known.exponent, sym known.is)
++
++pub common_positive : (old_size new_size : ℕ) → 0 < old_size → 0 < common old_size new_size
++common_positive old_size new_size positive =
++    pos_of_dvd_of_pos (gcd-dvd_right new_size old_size) positive
++
++pub exact_quotient_positive : (value divisor : ℕ)
++    → 0 < value → divisor ∣ value → 0 < value / divisor
++exact_quotient_positive value divisor positive divides =
++    let nonzero : 0 < divisor = pos_of_dvd_of_pos divides positive in
++    let below : divisor ≤ value = le_of_dvd positive divides in
++    let at_least_one : 1 ≤ value / divisor =
++        (le-div_iff_mul-le {k = divisor} {x = 1} {y = value} nonzero).1
++          (subst (λ n. n ≤ value) (sym (one-mul divisor)) below) in
++    omega only at_least_one
++
++pub old_per_block_positive : (old_size new_size : ℕ)
++    → 0 < new_size → 0 < old_per_block old_size new_size
++old_per_block_positive old_size new_size positive =
++    exact_quotient_positive new_size (common old_size new_size) positive
++      (gcd-dvd_left new_size old_size)
++
++pub new_per_block_positive : (old_size new_size : ℕ)
++    → 0 < old_size → 0 < new_per_block old_size new_size
++new_per_block_positive old_size new_size positive =
++    exact_quotient_positive old_size (common old_size new_size) positive
++      (gcd-dvd_right new_size old_size)
++
++pub old_size_exact : (old_size new_size : ℕ)
++    → new_per_block old_size new_size * common old_size new_size ≡ old_size
++old_size_exact old_size new_size =
++    div-mul_cancel (common old_size new_size) (gcd-dvd_right new_size old_size)
++
++pub new_size_exact : (old_size new_size : ℕ)
++    → old_per_block old_size new_size * common old_size new_size ≡ new_size
++new_size_exact old_size new_size =
++    div-mul_cancel (common old_size new_size) (gcd-dvd_left new_size old_size)
++
++pub used_old_elements_fit : (old_size new_size len start : ℕ)
++    → blocks old_size new_size len start * old_per_block old_size new_size ≤ len - start
++used_old_elements_fit old_size new_size len start =
++    div-mul-le_self (len - start) (old_per_block old_size new_size)
++
++pub run_end_inside : (old_size new_size len start : ℕ)
++    → start ≤ len → run_end old_size new_size len start ≤ len
++run_end_inside old_size new_size len start inside =
++    omega only (inside, used_old_elements_fit old_size new_size len start)
++
++pub old_product_fits : (old_size new_size len start limit : ℕ)
++    → len < limit
++    → blocks old_size new_size len start * old_per_block old_size new_size < limit
++old_product_fits old_size new_size len start limit length_fits =
++    omega only (length_fits, used_old_elements_fit old_size new_size len start)
++
++-- This premise comes from valid slice ownership and the retained size_of<T> fact.
++-- It is not a proposed new requires-clause for aligned_run.
++pub run_count_fits : (old_size new_size len start limit : ℕ)
++    → len * old_size < limit
++    → run_count old_size new_size len start < limit
++run_count_fits old_size new_size len start limit bytes_fit =
++    let blocks_below : blocks old_size new_size len start ≤ len =
++        omega only (div-le_self (len - start) (old_per_block old_size new_size)) in
++    let quotient_below : new_per_block old_size new_size ≤ old_size =
++        div-le_self old_size (common old_size new_size) in
++    let count_below : run_count old_size new_size len start ≤ len * old_size =
++        mul-le-mul blocks_below quotient_below in
++    omega only (count_below, bytes_fit)
++
++pub one_block_same_bytes : (old_size new_size : ℕ)
++    → new_per_block old_size new_size * new_size
++      ≡ old_per_block old_size new_size * old_size
++one_block_same_bytes old_size new_size =
++    let old = old_per_block old_size new_size in
++    let new = new_per_block old_size new_size in
++    let divisor = common old_size new_size in
++    ap (λ n. new * n) (sym (new_size_exact old_size new_size))
++    ∙ sym (mul_assoc new old divisor)
++    ∙ ap (λ n. n * divisor) (mul_comm new old)
++    ∙ mul_assoc old new divisor
++    ∙ ap (λ n. old * n) (old_size_exact old_size new_size)
++
++pub run_same_bytes : (old_size new_size len start : ℕ)
++    → run_count old_size new_size len start * new_size
++      ≡ (blocks old_size new_size len start * old_per_block old_size new_size) * old_size
++run_same_bytes old_size new_size len start =
++    let count = blocks old_size new_size len start in
++    mul_assoc count (new_per_block old_size new_size) new_size
++    ∙ ap (λ n. count * n) (one_block_same_bytes old_size new_size)
++    ∙ sym (mul_assoc count (old_per_block old_size new_size) old_size)
++
++pub run_bytes_fit : (old_size new_size len start limit : ℕ)
++    → len * old_size < limit
++    → run_count old_size new_size len start * new_size < limit
++run_bytes_fit old_size new_size len start limit bytes_fit =
++    let used_below : blocks old_size new_size len start * old_per_block old_size new_size ≤ len =
++        omega only (used_old_elements_fit old_size new_size len start) in
++    let bytes_below :
++        (blocks old_size new_size len start * old_per_block old_size new_size) * old_size
++          ≤ len * old_size = mul-le-mul_right old_size used_below in
++    omega only (run_same_bytes old_size new_size len start, bytes_below, bytes_fit)
++
++pub blocks_at_end : (old_size new_size len : ℕ) → blocks old_size new_size len len ≡ 0
++blocks_at_end old_size new_size len =
++    ap (λ n. n / old_per_block old_size new_size) (let empty : len - len ≡ 0 = omega in empty)
++    ∙ zero-div (old_per_block old_size new_size)
++
++pub end_at_end : (old_size new_size len : ℕ) → run_end old_size new_size len len ≡ len
++end_at_end old_size new_size len = omega only (blocks_at_end old_size new_size len)
++
++pub count_at_end : (old_size new_size len : ℕ) → run_count old_size new_size len len ≡ 0
++count_at_end old_size new_size len = omega only (blocks_at_end old_size new_size len)
++
++pub no_more_whole_block : (old_size new_size len start : ℕ)
++    → 0 < new_size → start ≤ len
++    → len - run_end old_size new_size len start < old_per_block old_size new_size
++no_more_whole_block old_size new_size len start positive inside =
++    let bound = lt-div-mul-add {a = len - start} {b = old_per_block old_size new_size}
++        (old_per_block_positive old_size new_size positive) in
++    omega only (bound, inside, used_old_elements_fit old_size new_size len start)
++
++-- The root imports this only for the actual aligned_run function's tactic.
++-- Ownership-to-arithmetic transfer still has to supply run_count_fits's premise.
++pub ruleset aligned_run_rules =
++    (auto, alignment_is_power, common_positive, old_per_block_positive,
++      new_per_block_positive, run_end_inside, old_product_fits, run_count_fits)
+diff --git a/rattle/library/core/proofs/Sequences/AlignedOwnership.antt b/rattle/library/core/proofs/Sequences/AlignedOwnership.antt
+new file mode 100644
+--- /dev/null
++++ b/rattle/library/core/proofs/Sequences/AlignedOwnership.antt
+@@ -0,0 +1,65 @@
++-- The real slice ownership fact needed by aligned_run's count multiplication.
++-- These candidate entailments do not add a caller precondition.
++mod AlignedOwnership {𝓁} where
++
++from Prim.Native.Nat use ℕ, ◌*◌, ◌/◌, ◌<◌
++from Rattle.core.crate.proofs.Sequences.AlignedArithmetic use run_count, run_count_fits
++from Rattle.core.specs.Lemmas.Unsafe.Slices {𝓁} use decoded_length, slice_facts
++from RattleAssertions.Assertion {𝓁} use Resources, ◌⊢◌
++from RattleAssertions.Quantifiers use truth
++from RattleLanguage.Target use address_space
++from RattleLanguage.Types use Concrete
++from RattleLanguage.Value use Value
++from RattleOwnership.Builtin {𝓁} use HasBuiltins
++from RattleOwnership.Lifetime use Lifetime
++from RattleOwnership.Meaning {𝓁} use own
++from RattleOwnership.Model use Model, unlisted
++from RattleOwnership.Name {𝓁} use Name, concrete_of
++from RattleOwnership.Setting {𝓁} use
++    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
++from RattleOwnership.Slice {𝓁} use RefSlice
++from RattleOwnership.Values use type_size
++from RattleSpecs.Proofs.SepAssertion {𝓁} use forget, ◌⨾◌
++from RattleSpecs.Proofs.SepQuantifiers use for_each, give
++from RattleTypes.Slice {𝓁} use HasSlices
++from native.List use length
++from native.Nat use div-le_self
++from std.List use map
++from std.Path use subst, sym, ◌≡◌
++
++mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃builtins : HasBuiltins⦄ ⦃slices : HasSlices⦄ where
++  pub retained_size_byte_bound :
++      {A : Type 0} (decode : Model → A)
++      (c : Concrete) (κ : Lifetime) (T : Name) (m : Model) (v : Value) (old_size : ℕ)
++      → old_size ≡ type_size (concrete_of T)
++      → own (RefSlice c κ T) m v
++        ⊢ truth (length (map decode (unlisted m)) * old_size < address_space S.declarations.target / 2)
++  retained_size_byte_bound decode c κ T m v old_size size_is =
++      slice_facts c κ T m v
++      ⨾ for_each λ facts.
++        let len_is = decoded_length decode m facts.0 in
++        let byte_bound :
++            length (map decode (unlisted m)) * type_size (concrete_of T)
++              < address_space S.declarations.target / 2 =
++            subst (λ n. n * type_size (concrete_of T) < address_space S.declarations.target / 2)
++              (sym len_is) facts.2 in
++        forget ⨾ give (
++          subst (λ n. length (map decode (unlisted m)) * n < address_space S.declarations.target / 2)
++            (sym size_is) byte_bound)
++
++  pub owned_slice_count_fits :
++      {A : Type 0} (decode : Model → A)
++      (c : Concrete) (κ : Lifetime) (T : Name) (m : Model) (v : Value)
++      (old_size new_size start : ℕ)
++      → old_size ≡ type_size (concrete_of T)
++      → own (RefSlice c κ T) m v
++        ⊢ truth (run_count old_size new_size (length (map decode (unlisted m))) start
++          < address_space S.declarations.target)
++  owned_slice_count_fits decode c κ T m v old_size new_size start size_is =
++      retained_size_byte_bound decode c κ T m v old_size size_is
++      ⨾ for_each λ half_bound.
++        let len = length (map decode (unlisted m)) in
++        let limit = address_space S.declarations.target in
++        let full_bound : len * old_size < limit =
++            omega only (half_bound, div-le_self limit 2) in
++        forget ⨾ give (run_count_fits old_size new_size len start limit full_bound)
+diff --git a/rattle/library/core/proofs/Sequences.antt b/rattle/library/core/proofs/Sequences.antt
+--- a/rattle/library/core/proofs/Sequences.antt
++++ b/rattle/library/core/proofs/Sequences.antt
+@@ -3,6 +3,8 @@
+ 
+ -- Slices, arrays and searches.
+ pub mod DisjointArithmetic
++pub mod AlignedArithmetic
++pub mod AlignedOwnership
+ pub mod Array
+ pub mod Pairs
+ pub mod Search
+diff --git a/rattle/library/third_party/rust/core/src/slice/disjoint/unproved.rt b/rattle/library/third_party/rust/core/src/slice/disjoint/unproved.rt
+--- a/rattle/library/third_party/rust/core/src/slice/disjoint/unproved.rt
++++ b/rattle/library/third_party/rust/core/src/slice/disjoint/unproved.rt
+@@ -46,12 +46,17 @@
+ #[inline]
+ fn aligned_run<T, U>(elements: &[T]) -> Option<Run> {
+     let start = elements.as_ptr().align_offset(align_of::<U>());
+-    if size_of::<T>() == 0 || size_of::<U>() == 0 || start > elements.len() {
++    let old_size = size_of::<T>();
++    if old_size == 0 {
++        return None;
++    }
++    let new_size = size_of::<U>();
++    if new_size == 0 || start > elements.len() {
+         return None;
+     }
+ 
+-    let common = greatest_divisor(size_of::<U>(), size_of::<T>());
+-    let (old_per_block, new_per_block) = (size_of::<U>() / common, size_of::<T>() / common);
++    let common = greatest_divisor(new_size, old_size);
++    let (old_per_block, new_per_block) = (new_size / common, old_size / common);
+     let blocks = (elements.len() - start) / old_per_block;
+     Some(Run {
+         start,

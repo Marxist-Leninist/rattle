@@ -1,0 +1,65 @@
+-- The real slice ownership fact needed by aligned_run's count multiplication.
+-- These candidate entailments do not add a caller precondition.
+mod AlignedOwnership {𝓁} where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌/◌, ◌<◌
+from Rattle.core.crate.proofs.Sequences.AlignedArithmetic use run_count, run_count_fits
+from Rattle.core.specs.Lemmas.Unsafe.Slices {𝓁} use decoded_length, slice_facts
+from RattleAssertions.Assertion {𝓁} use Resources, ◌⊢◌
+from RattleAssertions.Quantifiers use truth
+from RattleLanguage.Target use address_space
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value
+from RattleOwnership.Builtin {𝓁} use HasBuiltins
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Meaning {𝓁} use own
+from RattleOwnership.Model use Model, unlisted
+from RattleOwnership.Name {𝓁} use Name, concrete_of
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Slice {𝓁} use RefSlice
+from RattleOwnership.Values use type_size
+from RattleSpecs.Proofs.SepAssertion {𝓁} use forget, ◌⨾◌
+from RattleSpecs.Proofs.SepQuantifiers use for_each, give
+from RattleTypes.Slice {𝓁} use HasSlices
+from native.List use length
+from native.Nat use div-le_self
+from std.List use map
+from std.Path use subst, sym, ◌≡◌
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃builtins : HasBuiltins⦄ ⦃slices : HasSlices⦄ where
+  pub retained_size_byte_bound :
+      {A : Type 0} (decode : Model → A)
+      (c : Concrete) (κ : Lifetime) (T : Name) (m : Model) (v : Value) (old_size : ℕ)
+      → old_size ≡ type_size (concrete_of T)
+      → own (RefSlice c κ T) m v
+        ⊢ truth (length (map decode (unlisted m)) * old_size < address_space S.declarations.target / 2)
+  retained_size_byte_bound decode c κ T m v old_size size_is =
+      slice_facts c κ T m v
+      ⨾ for_each λ facts.
+        let len_is = decoded_length decode m facts.0 in
+        let byte_bound :
+            length (map decode (unlisted m)) * type_size (concrete_of T)
+              < address_space S.declarations.target / 2 =
+            subst (λ n. n * type_size (concrete_of T) < address_space S.declarations.target / 2)
+              (sym len_is) facts.2 in
+        forget ⨾ give (
+          subst (λ n. length (map decode (unlisted m)) * n < address_space S.declarations.target / 2)
+            (sym size_is) byte_bound)
+
+  pub owned_slice_count_fits :
+      {A : Type 0} (decode : Model → A)
+      (c : Concrete) (κ : Lifetime) (T : Name) (m : Model) (v : Value)
+      (old_size new_size start : ℕ)
+      → old_size ≡ type_size (concrete_of T)
+      → own (RefSlice c κ T) m v
+        ⊢ truth (run_count old_size new_size (length (map decode (unlisted m))) start
+          < address_space S.declarations.target)
+  owned_slice_count_fits decode c κ T m v old_size new_size start size_is =
+      retained_size_byte_bound decode c κ T m v old_size size_is
+      ⨾ for_each λ half_bound.
+        let len = length (map decode (unlisted m)) in
+        let limit = address_space S.declarations.target in
+        let full_bound : len * old_size < limit =
+            omega only (half_bound, div-le_self limit 2) in
+        forget ⨾ give (run_count_fits old_size new_size len start limit full_bound)
