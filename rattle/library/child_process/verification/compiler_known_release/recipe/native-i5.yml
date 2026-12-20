@@ -1,0 +1,88 @@
+name: Rattle known-owner release candidate
+on:
+  workflow_dispatch:
+    inputs:
+      full_core_seconds:
+        description: Maximum seconds for each complete core theorem attempt
+        default: '600'
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: proof-preparation-memory-ab
+  cancel-in-progress: false
+jobs:
+  matched:
+    if: github.repository == 'Marxist-Leninist/rattle'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PACKAGE: rattle/experiments/proof-known-release
+    steps:
+      - name: Fetch experiment and exact source worktree
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin https://github.com/Marxist-Leninist/rattle.git
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git fetch --no-tags --depth=1 origin 4dc633f9d4988f1ef8232f0f9603259134395325
+          git worktree add --detach "$RUNNER_TEMP/proof-known-source" 4dc633f9d4988f1ef8232f0f9603259134395325
+          test "$(df -PB1 "$RUNNER_TEMP" | awk 'NR==2{print $4}')" -ge 10737418240
+          grep -qm1 '\bavx2\b' /proc/cpuinfo
+      - name: Verify retained bootstrap seed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/proof-known-seed"
+          gh release download verification-tools-20261220 --repo Marxist-Leninist/rattle --pattern rattle-seed-31a995f7.zip --output "$RUNNER_TEMP/proof-known-seed/archive.zip"
+          echo '23d89132ef4601cbfe31db0086d51b6b64612c69ed01323c9bb4fdc14481ade6  '"$RUNNER_TEMP/proof-known-seed/archive.zip" | sha256sum -c
+          python3 -B - <<'PY'
+          import os,zipfile,hashlib,sys
+          from pathlib import Path
+          if sys.flags.optimize: raise RuntimeError('Optimized Python is not permitted')
+          p=Path(os.environ['RUNNER_TEMP'])/'proof-known-seed'
+          with zipfile.ZipFile(p/'archive.zip') as z:
+              if len(z.namelist()) != len(set(z.namelist())): raise RuntimeError('Duplicate archive names')
+              b=z.read('compiler')
+          if len(b)!=111878736: raise RuntimeError('Wrong seed size')
+          if hashlib.sha256(b).hexdigest()!='31a995f7e315c61d8dee2a4fbb08c4a20ef73233ee831d7730bd2f46b606587a': raise RuntimeError('Wrong seed hash')
+          with (p/'compiler').open('xb') as f: f.write(b)
+          (p/'compiler').chmod(0o755)
+          PY
+      - name: Download exact retained generator and native image
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/proof-known-producer"
+          gh release download verification-tools-20261220 --repo Marxist-Leninist/rattle --pattern Rattle-Compiler-Release-Kept-50587313067.zip --output "$RUNNER_TEMP/proof-known-producer/archive.zip"
+          test "$(stat -c %s "$RUNNER_TEMP/proof-known-producer/archive.zip")" = 155092625
+          echo '88d5e81c8536eb7c35efd38fa32d66850ffaa58f257801c5e1c491bc67c00751  '"$RUNNER_TEMP/proof-known-producer/archive.zip" | sha256sum -c
+      - name: Build one known-release candidate with exact tool reuse
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash "$PACKAGE/build-candidate.sh" "$RUNNER_TEMP/proof-known-source" "$RUNNER_TEMP/proof-known-seed/compiler" "$RUNNER_TEMP/proof-known-producer/archive.zip" "$RUNNER_TEMP/proof-known-artifacts"
+      - name: Check candidate controls and complete-core workload
+        shell: bash
+        env:
+          FULL_CORE_SECONDS: ${{ inputs.full_core_seconds }}
+        run: |
+          set -euo pipefail
+          python3 -B "$PACKAGE/measure_workloads.py" --source-candidate "$RUNNER_TEMP/proof-known-source" --artifacts "$RUNNER_TEMP/proof-known-artifacts" --work "$RUNNER_TEMP/proof-known-workloads" --full-core-seconds "$FULL_CORE_SECONDS"
+      - name: Preserve candidate, historical reference records and accepted objects
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: proof-known-release-${{ github.run_id }}
+          path: ${{ runner.temp }}/proof-known-artifacts
+          if-no-files-found: warn
+          retention-days: 7

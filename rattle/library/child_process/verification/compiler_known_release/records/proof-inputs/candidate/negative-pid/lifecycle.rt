@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rattle)]
+
+// Decision consumed by Child::observe: 0 calls wait, 1 uses a cached result,
+// and 2 reports permanent loss of child ownership.
+#[total]
+pub fn observation_gate(lost: bool, cached: bool) -> u8
+    ensures { result ≡ cond lost 2 (cond cached 1 0) }
+{
+    if lost { 2 } else if cached { 1 } else { 0 }
+}
+
+// Extracts one descriptor value and immediately replaces it with the sentinel.
+// A second call, with no intervening write, can only return -1.
+#[total]
+pub fn take_fd(fd: &mut i32) -> i32
+    ensures value { result ≡ fd.old }
+    ensures cleared { fd.new ≡ (pos 0 -ℤ pos 1) }
+{
+    let value = *fd;
+    *fd = -1;
+    value
+}
+
+// Marks ownership permanently lost before the caller releases the extracted fd.
+#[total]
+pub fn lose_ownership(lost: &mut bool, fd: &mut i32) -> i32
+    ensures lost { lost.new ≡ true }
+    ensures value { result ≡ fd.old }
+    ensures cleared { fd.new ≡ (pos 0 -ℤ pos 1) }
+{
+    *lost = true;
+    take_fd(fd)
+}
+
+// Linux x86-64 returns negative errno, zero for a running child,
+// 1..256 for exit codes, and 257..320 for signals 1..64.
+#[derive(Copy, Clone)]
+pub enum WaitEvent {
+    Invalid,
+    Failed(i32),
+    Running,
+    Exited(u8),
+    Signaled(u8),
+}
+
+#[total]
+pub fn decode_wait(raw: i32) -> WaitEvent
+    ensures low { raw <ℤ (pos 0 -ℤ pos 4095) → result ≡ types.lifecycle-WaitEvent.Invalid }
+    ensures error { (pos 0 -ℤ pos 4095) ≤ℤ raw → raw <ℤ pos 0 → result ≡ types.lifecycle-WaitEvent.Failed (pos 0 -ℤ raw) }
+    ensures live { raw ≡ pos 0 → result ≡ types.lifecycle-WaitEvent.Running }
+    ensures exit { (n : ℕ) → n ≤ 255 → raw ≡ pos (n + 1) → result ≡ types.lifecycle-WaitEvent.Exited n }
+    ensures signal { (n : ℕ) → 1 ≤ n → n ≤ 64 → raw ≡ pos (n + 256) → result ≡ types.lifecycle-WaitEvent.Signaled n }
+    ensures high { pos 320 <ℤ raw → result ≡ types.lifecycle-WaitEvent.Invalid }
+{
+    if raw < -4095 { return WaitEvent::Invalid; }
+    if raw < 0 { return WaitEvent::Failed(-raw); }
+    if raw == 0 { return WaitEvent::Running; }
+    if raw <= 256 { return WaitEvent::Exited((raw - 1) as u8); }
+    if raw <= 320 { return WaitEvent::Signaled((raw - 256) as u8); }
+    WaitEvent::Invalid
+}
+
+// Only a positive pid is a successful spawn. Never negate a raw foreign
+// value until its range is known, including when it equals i32::MIN.
+#[total]
+pub fn spawn_errno(raw: i32) -> i32
+    ensures invalid { raw <ℤ (pos 0 -ℤ pos 4095) → result ≡ pos 5 }
+    ensures zero_pid { raw ≡ pos 0 → result ≡ pos 5 }
+    ensures failed { (pos 0 -ℤ pos 4095) ≤ℤ raw → raw <ℤ pos 0 → result ≡ pos 0 -ℤ raw }
+    ensures child { pos 0 <ℤ raw → result ≡ pos 0 }
+{
+    if raw < -4095 { return 5; }
+    if raw == 0 { return 0; }
+    if raw < 0 { return -raw; }
+    0
+}
+
+// Unlike spawn and wait, stop returns a positive errno on failure.
+#[total]
+pub fn stop_errno(raw: i32) -> i32
+    ensures negative { raw <ℤ pos 0 → result ≡ pos 5 }
+    ensures valid { pos 0 ≤ℤ raw → raw ≤ℤ pos 4095 → result ≡ raw }
+    ensures high { pos 4095 <ℤ raw → result ≡ pos 5 }
+{
+    if raw < 0 { return 5; }
+    if raw > 4095 { return 5; }
+    raw
+}
