@@ -1,0 +1,9 @@
+# Matched compiler memory experiment
+
+The [recorded comparison](RESULTS.md) rebuilt both compiler variants and checked the same real positive and semantic negative workloads. Both complete-core attempts stopped at the 4 GiB sampled process-group RSS budget under the 8 GiB per-process virtual-address cap. Neither completed the theorem or reached its typing step. No complete-core memory improvement or compiler-correctness theorem is established.
+
+The exact experiment is [Actions run 50578831304](https://github.com/Marxist-Leninist/rattle/actions/runs/50578831304). Its [durable ZIP](https://github.com/Marxist-Leninist/rattle/releases/download/verification-tools-20261220/Rattle-Compiler-Memory-AB-50578831304.zip) contains both actual compiler binaries, the common native image, full logs, measurements, commands, accepted helper outputs, deliberate negative cases and receipts. It is 125,562,872 bytes with SHA-256 `1ab5eda263621df7ef032b698673b042bec7b9aabe335b82038ffd076162d1d3`. The [experimental tools release](https://github.com/Marxist-Leninist/rattle/releases/tag/verification-tools-20261220) also preserves the exact original seed compiler and checksums. These assets avoid reliance on the short Actions artifact retention period.
+
+`analyze_result.py` independently rechecks the downloaded ZIP bytes and receipt linkage. This is an evidence audit, not a new proof replay. The analysis, original build/workload receipts and run metadata are included here. Run source revision `604e8ff94a230ec1f8b9a620c90c76868b79edbe` remains distinct from later recipe documentation and durable-download updates.
+
+Combined ordering for the complete-core completion objective: tied, each 0/1 in this experiment. The successful CI job means its engineering controls completed, not that core's theorem was proved. No percentage of compiler or kernel semantic correctness is inferred.
