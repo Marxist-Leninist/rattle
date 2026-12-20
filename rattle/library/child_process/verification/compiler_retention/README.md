@@ -22,3 +22,7 @@ It therefore does not justify installing the tested earlier release as a
 complete-core memory fix. Any later ownership-lifetime candidate needs its own
 fresh build, controls, theorem and typing results; these source analyses cannot
 substitute for that evidence.
+
+The [source-line erratum](frontend-retention-review-erratum.md) corrects only
+anchor references in the frozen frontend review. Its ownership findings and
+required acceptance gates are unchanged.
