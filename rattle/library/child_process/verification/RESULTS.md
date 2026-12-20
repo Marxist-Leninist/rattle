@@ -73,6 +73,31 @@ result does not establish the surrounding `aligned_run`, `align_to` or
 The [summary](core_alignment/summary.json) binds the exact accepted source,
 theorem, typing, negative-control and runner receipts.
 
+## Complete-core memory comparison and composition work
+
+The [matched compiler experiment](compiler_memory_ab/README.md) rebuilt the
+baseline and buffer-lifetime candidate from one source parent, using the same
+seed and checked common native image. Both passed the same positive helper
+theorem/typing and seven semantic negative controls. Both complete-core theorem
+attempts supplied all 641 pinned proof mappings without selection or exclusions.
+Both stopped at the 4 GiB sampled process-group RSS budget under an 8 GiB
+per-process address-space cap. Neither reached complete-core typing.
+
+The stopped runs lasted 102.771 and 106.696 seconds. Those are times to a
+resource stop, not proof completion. Equal stopped RSS peaks do not measure
+equal memory requirements for successful completion. This experiment establishes
+neither a complete-core result nor a memory improvement. The [recorded results](compiler_memory_ab/RESULTS.md)
+and durable compiler/evidence release retain the exact comparison.
+
+The [same-crate composition review](core/composition/README.md) identifies the
+existing logical partition combinators and the missing frontend assembly path.
+It requires one exact shared crate description, every required body/ownership/law
+obligation, complete coverage and dependency closure, followed by final typing
+and record checks. Separate selected theorem successes cannot currently be
+summed into a complete-core certificate. This was a read-only source audit,
+with no new theorem or memory bound. The supported depth-2 proof and depth-128
+typing configuration does not remove any of those required checks.
+
 ## Complete accounting loop
 
 The [ordered interval loop](accounting/FOLD.md) now has an accepted full helper
