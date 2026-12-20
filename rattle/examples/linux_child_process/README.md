@@ -30,9 +30,10 @@ This is a synchronous Linux x86-64 prototype. It does not provide signals,
 timeouts, asynchronous handles, output capture, or custom child environments.
 Use the included fixture and normal inherited stdio to test it. It needs a
 C compiler and glibc 2.34+ for `posix_spawn_file_actions_addclosefrom_np`.
-Rattle and glibc are linked via the toolchain's foreign-image route; this is
-an **unproved FFI extension**, not a modification of Rattle's verified std
-library or proof semantics. Do not present it as a proof that a child is safe.
+Rattle and glibc are linked via the toolchain's foreign-image route. The
+[C proof](proofs/) checks the example bridge under explicit Linux and glibc
+contracts. The foreign interface remains unproved by Rattle. The program
+run by the child is outside the proof.
 
 ## Repeat the real executable test
 
