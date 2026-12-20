@@ -18,7 +18,7 @@ done
 "$r" object "${flags[@]}" --baseline --output "$out/app.rto" "$here/tests/lost_ownership.rt"
 objects+=("$out/app.rto")
 "$r" imports "${common[@]}" --crate-name app --output "$out/imports.o" "${objects[@]}"
-"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread "$out/imports.o" \
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -pthread -include "$here/abi.h" "$out/imports.o" \
     "$here/tests/lost_ownership_host.c" -o "$out/image"
 "$r" link --unproved "${common[@]}" --crate-name app --output "$out/app" \
     --image "$out/image" "${objects[@]}"

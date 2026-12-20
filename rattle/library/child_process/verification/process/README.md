@@ -1,6 +1,6 @@
 # Bounded verification of Linux process control
 
-Run `bash proofs/process/verify.sh` from the child process library. An optional
+Run `bash verification/process/verify.sh` from the child process library. An optional
 first argument selects a different `linux.c`. The script needs Bash, Python 3,
 GCC with Linux and glibc headers, standard GNU utilities and CBMC on PATH.
 It works in a temporary directory and leaves the source unchanged.

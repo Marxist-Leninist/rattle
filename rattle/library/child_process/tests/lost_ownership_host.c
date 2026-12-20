@@ -22,6 +22,8 @@ int32_t rt_child_spawn(const uint8_t *data, size_t len, int32_t *pidfd) {
     (void)data;
     (void)len;
     *pidfd = 7; /* A fake handle, not an operating-system file descriptor. */
+    if (mode == 2) return 0;
+    if (mode == 3) return INT32_MIN;
     return 12345;
 }
 
@@ -30,7 +32,17 @@ int32_t rt_child_wait(int32_t pid, int32_t poll) {
     (void)poll;
     waits++;
     if (mode == 0 && waits == 1) return -10; /* ECHILD */
-    if (mode == 1 && waits == 1) return 0;   /* running before signal */
+    if (waits == 1) {
+        switch (mode) {
+        case 1: case 7: case 8: return 0; /* running before signal */
+        case 4: return INT32_MIN;
+        case 5: return 321; /* signal 65 is invalid on Linux x86-64 */
+        case 6: return INT32_MAX;
+        case 9: return 320; /* signal 64 */
+        case 10: return 256; /* exit code 255 */
+        case 11: return -4095; /* an ordinary retryable error */
+        }
+    }
     return 1; /* A repeated wait would falsely report a different child exited. */
 }
 
@@ -39,6 +51,8 @@ int32_t rt_child_stop(int32_t pid, int32_t *pidfd, int32_t force) {
     (void)pidfd;
     (void)force;
     stops++;
+    if (mode == 7) return -1;
+    if (mode == 8) return 4096;
     return 10; /* ECHILD */
 }
 

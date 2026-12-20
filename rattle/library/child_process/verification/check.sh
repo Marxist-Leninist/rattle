@@ -8,3 +8,4 @@ python3 argv/check.py --initialization
 python3 control/check.py
 python3 spawn/check.py
 bash process/verify.sh
+python3 kernel/check.py
