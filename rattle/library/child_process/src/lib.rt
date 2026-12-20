@@ -5,7 +5,7 @@
 unsafe extern "C" {
     fn rt_child_spawn(data: &[u8], pidfd: &mut i32) -> i32;
     fn rt_child_wait(pid: i32, poll: i32) -> i32;
-    fn rt_child_stop(fd: i32, force: i32) -> i32;
+    fn rt_child_stop(pid: i32, fd: &mut i32, force: i32) -> i32;
     fn rt_child_release(fd: i32);
 }
 
@@ -55,7 +55,7 @@ impl Command {
         // All strings are terminated and the borrowed buffer lives through spawn.
         let pid = unsafe { rt_child_spawn(&self.data, &mut fd) };
         if pid < 0 { return Err(-pid); }
-        Ok(Child { pid, fd, status: None })
+        Ok(Child { pid, fd, status: None, lost: false })
     }
 
     pub fn status(&self) -> Result<ExitStatus, i32> {
@@ -69,15 +69,29 @@ pub struct Child {
     pid: i32,
     fd: i32,
     status: Option<ExitStatus>,
+    lost: bool,
 }
 
 impl Child {
     pub fn id(&self) -> i32 { self.pid }
 
+    fn lose_ownership(&mut self) {
+        self.lost = true;
+        unsafe { rt_child_release(self.fd); }
+        self.fd = -1;
+    }
+
     fn observe(&mut self, poll: i32) -> Result<Option<ExitStatus>, i32> {
+        // ECHILD permanently ends this handle's authority. Never try waitpid
+        // again on its numeric PID, which the kernel can subsequently reuse.
+        if self.lost { return Err(10); }
         if self.status.is_some() { return Ok(self.status); }
         let value = unsafe { rt_child_wait(self.pid, poll) };
-        if value < 0 { return Err(-value); }
+        if value < 0 {
+            let error = -value;
+            if error == 10 { self.lose_ownership(); }
+            return Err(error);
+        }
         if value == 0 { return Ok(None); }
         self.status = Some(if value <= 256 {
             ExitStatus::Exited((value - 1) as u8)
@@ -102,7 +116,8 @@ impl Child {
 
     fn signal(&mut self, force: i32) -> Result<(), i32> {
         if self.try_wait()?.is_some() { return Ok(()); }
-        let err = unsafe { rt_child_stop(self.fd, force) };
+        let err = unsafe { rt_child_stop(self.pid, &mut self.fd, force) };
+        if err == 10 { self.lose_ownership(); }
         if err == 0 { Ok(()) } else { Err(err) }
     }
 
