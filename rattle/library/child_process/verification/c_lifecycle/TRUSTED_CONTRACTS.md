@@ -5,6 +5,23 @@ WP. It does not prove Linux, libc, the Rattle FFI ABI, or a complete executable.
 The generated functions contain only their original C text plus ACSL comments.
 The runner verifies byte-for-byte recovery after removing its inserted comments.
 
+## Reviewed translation unit
+
+The runner accepts only the complete `linux.c` byte sequence identified by
+`REVIEWED_SOURCE_SHA256` in `verify.py`. It checks that pin before any host probe
+or function extraction, and rereads and checks the source before accepting a
+run. `--source` may choose another copy of those same bytes; it cannot select a
+new implementation for the existing proof. Any source edit requires reviewing
+the source/model correspondence before updating the pin.
+
+This gate is necessary because extracting raw function bodies drops their
+surrounding preprocessor environment. For example, a new `#define close(fd) (0)`
+outside `rt_child_release` changes the compiled program while leaving its raw
+body unchanged. The pin also covers include directives and declarations. It
+does not pin the contents of external system headers, compiler options, or
+libraries, nor prove the C preprocessor or the source/model correspondence.
+Those remain subject to the host checks and trusted machinery stated below.
+
 ## Explicit preconditions
 
 - The target is Linux with the checked LP64 sizes: 32-bit int, pid_t, id_t and

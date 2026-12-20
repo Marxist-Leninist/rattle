@@ -77,20 +77,23 @@ in command-line arguments or environment variables, not in these sources.
 The output directory must not already exist; previous evidence is preserved.
 
 The default source path is ../../linux.c relative to this directory. --source
-allows an explicit alternative for an independently reviewed replay.
+allows another copy of the identical reviewed translation unit. Any source
+change requires review of the source/model correspondence and an explicit
+update to REVIEWED_SOURCE_SHA256 before it can be verified.
 
 ## Acceptance
 
 Exit status zero means all of the following:
 
-1. Production-body correspondence passed.
+1. The complete source matched the reviewed translation-unit digest before
+   extraction, and production-body correspondence passed.
 2. The Linux ABI and header probe passed.
 3. Every selected function generated obligations.
 4. Every positive obligation was valid, including runtime-error and memory-model
    call-site checks.
 5. Each negative-control mutation left the designated semantic property
    unproved.
-6. The production source did not change during the run.
+6. The production source still matched the reviewed digest at the end of the run.
 
 receipt.json states accepted explicitly. Read the generated source, host macro
 manifest, WP JSON reports and logs alongside it. A compiler exit code alone is
@@ -127,3 +130,10 @@ at a whole-token boundary. The exact selectors match the tool's serializer;
 source changes still require a successful fresh proof run. The definitions
 are ordinary ACSL predicates; their asserted range facts are separately
 checked before they support later obligations.
+
+## Source-admission regression tests
+
+Run `python3 -B test_source_pin.py -v` from this directory. The tests reject
+macro, include and signature changes, including changes outside the extracted
+function bodies. The integration fixtures explicitly simulate prover responses
+to test the runner's gates; they do not establish a C proof.
