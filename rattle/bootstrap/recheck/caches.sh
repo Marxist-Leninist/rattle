@@ -9,11 +9,19 @@ cd "$(dirname "$0")/../.."
 source bootstrap/steps.sh
 bin=$(realpath "${BIN:-bazel-bin}")
 
-ls -d "$bin"/bazel/checked_linux_logic "$bin"/compiler/*logic 2> /dev/null
+# The compiler's logic may not have been built. An unmatched glob stays as it is, and -e skips it.
+for logic in "$bin"/bazel/checked_linux_logic "$bin"/compiler/*logic; do
+  [ ! -e "$logic" ] || printf '%s\n' "$logic"
+done
 for crate in $(crates "$1"); do
   own=$bin/${crate%:*}/$(name "$crate")
-  # A verdict type checks its own part of each crate of the library.
-  for step in contracts theorem $([[ $crate = library/* ]] || echo typing) verdict; do
-    [ ! -d "$own.$step.cache" ] || echo "$own.$step.cache"
+  # A verdict type checks its own part of each sliced crate, and takes the typing step of the others.
+  steps=(contracts theorem)
+  if ! grep -Eq '^[[:space:]]*sliced[[:space:]]*=[[:space:]]*True[[:space:]]*(,|#|$)' "${crate%:*}/BUILD.bazel" 2> /dev/null; then
+    steps+=(typing)
+  fi
+  steps+=(verdict)
+  for step in "${steps[@]}"; do
+    [ ! -d "$own.$step.cache" ] || printf '%s\n' "$own.$step.cache"
   done
 done
