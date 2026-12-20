@@ -1,0 +1,78 @@
+name: Rattle proof preparation memory A-B
+on:
+  workflow_dispatch:
+    inputs:
+      full_core_seconds:
+        description: Maximum seconds for each complete core theorem attempt
+        default: '600'
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: proof-preparation-memory-ab
+  cancel-in-progress: false
+jobs:
+  matched:
+    if: github.repository == 'Marxist-Leninist/rattle'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CARGO_BUILD_JOBS: '2'
+      PACKAGE: rattle/experiments/proof-preparation-memory
+    steps:
+      - name: Fetch experiment and exact common source parent
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin https://github.com/Marxist-Leninist/rattle.git
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git fetch --no-tags --depth=1 origin 4dc633f9d4988f1ef8232f0f9603259134395325
+          git worktree add --detach "$RUNNER_TEMP/proof-memory-source" 4dc633f9d4988f1ef8232f0f9603259134395325
+          test "$(df -PB1 "$RUNNER_TEMP" | awk 'NR==2{print $4}')" -ge 10737418240
+          grep -qm1 '\bavx2\b' /proc/cpuinfo
+      - name: Install pinned Rust and verify retained compiler seed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly-2026-08-15 --profile minimal --component clippy,rustfmt --target x86_64-unknown-linux-musl
+          mkdir -p "$RUNNER_TEMP/proof-memory-seed"
+          gh api repos/Marxist-Leninist/rattle/actions/artifacts/17334781149/zip > "$RUNNER_TEMP/proof-memory-seed/archive.zip"
+          echo '23d89132ef4601cbfe31db0086d51b6b64612c69ed01323c9bb4fdc14481ade6  '"$RUNNER_TEMP/proof-memory-seed/archive.zip" | sha256sum -c
+          python3 - <<'PY'
+          import os,zipfile,hashlib
+          from pathlib import Path
+          p=Path(os.environ['RUNNER_TEMP'])/'proof-memory-seed'
+          with zipfile.ZipFile(p/'archive.zip') as z:
+              b=z.read('compiler')
+          assert len(b)==111878736
+          assert hashlib.sha256(b).hexdigest()=='31a995f7e315c61d8dee2a4fbb08c4a20ef73233ee831d7730bd2f46b606587a'
+          (p/'compiler').write_bytes(b)
+          (p/'compiler').chmod(0o755)
+          PY
+      - name: Build matching compilers with one verified native boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash "$PACKAGE/paired-build.sh" "$RUNNER_TEMP/proof-memory-source" "$RUNNER_TEMP/proof-memory-seed/compiler" "$RUNNER_TEMP/proof-memory-artifacts"
+      - name: Check matched proof workloads and rejection controls
+        shell: bash
+        env:
+          FULL_CORE_SECONDS: ${{ inputs.full_core_seconds }}
+        run: |
+          set -euo pipefail
+          python3 -B "$PACKAGE/measure_workloads.py" --source "$RUNNER_TEMP/proof-memory-source" --artifacts "$RUNNER_TEMP/proof-memory-artifacts" --work "$RUNNER_TEMP/proof-memory-workloads" --full-core-seconds "$FULL_CORE_SECONDS"
+      - name: Preserve compilers, source patch and receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: proof-memory-ab-${{ github.run_id }}
+          path: ${{ runner.temp }}/proof-memory-artifacts
+          if-no-files-found: warn
+          retention-days: 7
