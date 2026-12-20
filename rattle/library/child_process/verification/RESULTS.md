@@ -24,10 +24,28 @@ RSS trigger and 1 GiB host and disk floors remained active. See the
 [four-stage receipt](core/gcd/summary.json). These measurements apply only
 to the selected job. The [strict runner](core/README.md) still requires
 all 641 proof files and prohibits selection. The full run has no successful
-theorem or typing artifact. Slice alignment, the ownership-sensitive memory
-operations, dynamic type identity and hidden object fields still need proofs.
+theorem or typing artifact. Slice alignment, other ownership-sensitive memory
+operations and dynamic type identity still need proofs. The separate selected
+hidden-address result below does not establish complete hidden-object handling.
 The separate patch branch isolates its changed source from the original
 monitor's pinned core inputs.
+
+## Actual core hidden-address function
+
+The [selected ownership proof](core/hidden/README.md) checks the unchanged real
+`object::unproved::address_of_hidden` body, including its `NonNull::as_ptr` callee
+and the mandatory core laws. Its theorem and required typing check passed
+under the same 8 GiB address-space cap, 4 GiB sampled RSS threshold and 1 GiB
+host/disk floors. The theorem used 3,254,972,416 bytes of peak child RSS and
+67.394 seconds; typing used 753,823,744 bytes and 2.114 seconds.
+
+The existing contract establishes safety, totality and ownership obligations.
+It has no public return-address equality clause. The accepted focused proof
+map has 30 files and selects the actual function with its required callees.
+Removing the ownership-derived representation rewrite was rejected by the
+checker as expected, without a resource stop. The [separate core candidate](https://github.com/Marxist-Leninist/rattle/commit/9b66fdb877f1eab441ff5a31724721341ee6ba2b)
+adds the exact proof to the canonical core root. That complete root has not
+yet been replayed, and no whole-core result is inferred from the selection.
 
 ## Complete accounting loop
 
