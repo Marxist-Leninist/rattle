@@ -10,11 +10,33 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* A pidfd acquired after spawn relies on this child remaining waitable.
+ * Check the policy without changing process-wide signal handling. The caller
+ * must still be the child's sole reaper; another waitpid caller is not safe. */
+static int child_reaping_policy(void) {
+    struct sigaction action;
+    if (sigaction(SIGCHLD, NULL, &action) < 0) return errno;
+    if (action.sa_handler != SIG_DFL || (action.sa_flags & SA_NOCLDWAIT))
+        return ENOTSUP;
+    return 0;
+}
+
+/* A negative result carries errno, leaving ordinary wait usable. */
+static int child_pidfd_open(pid_t pid) {
+    long fd;
+    do {
+        fd = syscall(SYS_pidfd_open, pid, 0);
+    } while (fd < 0 && errno == EINTR);
+    return fd < 0 ? -errno : (int)fd;
+}
+
 /* The byte slice is borrowed for this call. Each string includes its NUL.
  * The parent and child share neither heap pointers nor an environment. */
 int32_t rt_child_spawn(const uint8_t *data, size_t len, int32_t *pidfd) {
     *pidfd = -1;
     if (len < 2 || data[0] != '/' || data[len-1] != 0) return -EINVAL;
+    int policy = child_reaping_policy();
+    if (policy) return -policy;
     size_t n = 0;
     for (size_t i = 0; i < len; i++) {
         if (!data[i] && ++n > 4096) return -E2BIG;
@@ -47,9 +69,9 @@ int32_t rt_child_spawn(const uint8_t *data, size_t len, int32_t *pidfd) {
     if (!rc) rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
     if (!rc) rc = posix_spawn(&pid, argv[0], &actions, &attr, argv, envp);
     if (!rc) {
-        /* Never signal a recycled numeric PID. Waiting also works without pidfds. */
-        int fd = (int)syscall(SYS_pidfd_open, pid, 0);
-        *pidfd = fd < 0 ? -errno : fd;
+        /* Preserve ownership even if obtaining a pidfd fails. Waiting remains
+         * usable; cancellation can retry acquisition after a transient failure. */
+        *pidfd = child_pidfd_open(pid);
     }
     posix_spawnattr_destroy(&attr);
 destroy_actions:
@@ -75,17 +97,26 @@ int32_t rt_child_wait(int32_t pid, int32_t poll) {
     }
 }
 
-int32_t rt_child_stop(int32_t fd, int32_t force) {
-    if (fd < 0) return -fd;
+int32_t rt_child_stop(int32_t pid, int32_t *pidfd, int32_t force) {
+    if (pid <= 0 || pidfd == NULL) return EINVAL;
+    if (*pidfd < 0) {
+        int policy = child_reaping_policy();
+        if (policy) return policy;
+        *pidfd = child_pidfd_open(pid);
+        if (*pidfd < 0) return -*pidfd;
+    }
     /* Confirm the handle refers to a child before using it. */
     siginfo_t info = {0};
     int r;
     do {
-        r = waitid(P_PIDFD, (id_t)fd, &info, WEXITED | WNOHANG | WNOWAIT);
+        r = waitid(P_PIDFD, (id_t)*pidfd, &info, WEXITED | WNOHANG | WNOWAIT);
     } while (r < 0 && errno == EINTR);
     if (r < 0) return errno;
     if (info.si_pid) return 0;
-    r = (int)syscall(SYS_pidfd_send_signal, fd, force ? SIGKILL : SIGTERM, NULL, 0);
+    do {
+        r = (int)syscall(SYS_pidfd_send_signal, *pidfd,
+                         force ? SIGKILL : SIGTERM, NULL, 0);
+    } while (r < 0 && errno == EINTR);
     return r < 0 && errno != ESRCH ? errno : 0;
 }
 
