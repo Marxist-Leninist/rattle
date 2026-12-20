@@ -21,7 +21,8 @@ helper objects and raw evidence. The compact `records/` selection contains 168
 text records plus `identity.json`; it intentionally omits four helper binary
 proof objects retained in the ZIP. The original `curation.json` describes the
 larger extraction, while `compact-selection.json` and `identity.json` describe
-this published text selection.
+this published text selection. The original result report’s `analysis.json`,
+`observations.json` and `curation.json` are preserved under `records/`.
 
 The unchanged result auditor is preserved at `records/analyze.py`. Its original
 workspace layout used relative input paths. `replay_audit.py` supplies explicit
@@ -30,7 +31,7 @@ auditor with its existing checks. The three required recipe files are in
 `recipe/`. Download both this comparison ZIP and the preceding
 [phase ZIP](https://github.com/Marxist-Leninist/rattle/releases/download/verification-tools-20261220/Rattle-Compiler-Phase-Diagnostic-50584282704.zip),
 which supplies the independently bound command templates and producer inputs.
-From this directory, replay into a new output directory:
+From this directory, replay into a new JSON result file:
 
 ```sh
 python3 -B replay_audit.py --recipe recipe \
@@ -38,7 +39,7 @@ python3 -B replay_audit.py --recipe recipe \
   Rattle-Compiler-Release-Kept-50587313067.zip \
   --sha256 88d5e81c8536eb7c35efd38fa32d66850ffaa58f257801c5e1c491bc67c00751 \
   --bytes 155092625 --run 50587313067 \
-  --commit 556ddaa6ea59e5cfec13ffb0c8f6158183b707f2 --output audited-result
+  --commit 556ddaa6ea59e5cfec13ffb0c8f6158183b707f2 --output audited-result.json
 ```
 
 This rechecks evidence identity, commands, controls and nonempty accepted
