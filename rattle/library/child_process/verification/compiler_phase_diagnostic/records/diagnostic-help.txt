@@ -1,0 +1,139 @@
+usage: rattle STEP --crate-name NAME --output FILE [OPTION]... INPUT...
+
+steps:
+  build NAME=ROOT[,DEPENDENCY]...
+                          compile these crates and link them, with no proofs; for a crate that is
+                          already built, ROOT is the .rti beside its other files
+  interface ROOT          write what other crates are checked against
+  codegen-interface ROOT  write the layouts that other crates' code needs
+  shims ROOT              write the source that the crate's extern "Rust" blocks call
+  mir ROOT                write the crate's MIR
+  bodies ROOT             write the crate's MIR, for the next two steps
+  export BODIES           write the generic and inline bodies that other crates may copy
+  object BODIES EXPORT... write machine code that no theorem covers, given every crate below
+  imports OBJECT...       write an ELF object that names their foreign functions, for an image
+  link OBJECT...          write an executable that runs the crate's main
+  interpret MIR...        interpret the crate's main, print its output and write how it ended
+  expand ROOT             write what the crate's macros write outside its bodies, for a reader
+  logic                   check the logic into a folder, for the steps below
+  contracts ROOT          check the crate's specs/, and write what other crates' proofs rely on
+  theorem ROOT            check the crate's proofs/ and any --spec, and write its theorem
+  typing THEOREM          type check a theorem's MIR and check how its statics start; a library isn't
+                          proved without this, though a verdict does it if it is missing
+  verdict THEOREM...      link the theorems, with dependencies first, and compile their MIR
+  test-list ROOT          write each test's id and name, and how it has to end
+
+options:
+  --unproved                allow an executable with no verdict; build and link require this
+  --incremental             make build run again for each line of its standard input, redoing only
+                            what has changed; it prints `ok` or `failed` after each build
+  --watch                   the same, but each time that one of its files changes
+  --tests                   keep the crate's tests, for the harness to call, and read ForTests.antt
+  --if-io-tests INTERFACE   only write an empty file, unless one of the interfaces so given has a
+                            test with `io` clauses; this is for those tests' harness
+  --library-crates NAME,... the crates that are the standard library's, and so can declare
+                            intrinsics, system calls and lang items; a step needs the
+                            contracts of each that is below it, even indirectly
+  --feature CRATE/NAME      make `cfg(feature = "NAME")` hold in that crate's `.rs` files
+  --no-debug-assertions CRATE
+                            make `cfg(debug_assertions)` fail in that crate's `.rs` files, and
+                            skip their `debug_assert!`s
+  --edition CRATE/YEAR      the edition of that crate's `.rs` files; before 2024, some temporaries
+                            end later, and nothing else changes
+  --env CRATE/NAME=VALUE    what `env!("NAME")` gives in that crate
+  --interface FILE          the interface of a dependency
+  --codegen-interface FILE  the codegen interface of a dependency
+  --codegen-output FILE     where the interface step also writes the codegen interface
+  --export-output FILE      where the bodies step also writes what `export` would
+  --image FILE              what the system's linker made of the imports, foreign code and libc
+  --axiom PATH              let a verdict with an --image take the contracts of the foreign
+                            functions in a crate or MODULE::*, or of this one, as axioms
+  --axiom MODULE.NAME       let proofs use Prim.Axiom.lem, Prim.Axiom.ac or an axiom of a --logic;
+                            each step that reads those proofs needs it too, and a verdict lists it
+  --logic NAME=FOLDER       a library of the logic, after those that it imports
+  --logic-hashes FILE       the list of those libraries with their hashes
+  --untracked               don't record what a proof is made from, as the build keeps it current;
+                            otherwise each step that reads it needs its crate's --feature,
+                            --no-debug-assertions, --edition and --env too
+  --sliced                  let a verdict take only what it reaches; the crates below need it too.
+                            The typing step then writes only that it passed
+  --mir                     make a verdict write the MIR that it verified, in place of an executable;
+                            `verified compile` reads that file
+  --checked-logic FOLDER    the output of the logic step
+  --contracts FILE          the contracts of a crate below; given its own, a theorem reuses them
+  --antt NAME=FILE          a file of specs/ or proofs/, like Lib.antt=specs/Lib.antt;
+                            proofs/Impls.antt goes with the specs, as ../proofs/Impls.antt
+  --spec NAME=FILE          a file of specs/, for a theorem that isn't given its own contracts
+  --only PREFIX             prove only the functions so named, and those that they use
+  --trial                   report what is unproved, and write no theorem; the full step can still
+                            fail after it, as on an asm fn's bytes
+  --no-callees              with --trial and --only, leave the functions that those use unproved
+  --records FILE            the .contracts.records of each crate below, even indirectly, which make a
+                            trial over its cache faster
+  --unproved-module MODULE  prove only as much of it as the other modules use
+  --bodies FILE             a crate's bodies, which guide a verdict's optimizations
+  --foreign-stack BYTES     with --image, how much stack foreign code can count on
+                            (default: 100 KiB)
+  --threads COUNT           how many threads to use (default: 1, or for build, up to one per processor)
+  --seed NUMBER             what decides the interpret step's choices, such as its schedule (default: 0)
+
+options of build, object and verdict, which by default make a dev build. That specializes generic
+code, inlines small functions and allocates registers, and compiles quickly:
+  --fuel COUNT     how many times its size a dev build's function may have specialized (default: 1024)
+  --notes          name each function that a pass gave up on, as -O3 does but for a library crate
+  -O3              run every pass, for a release
+  --profile FILE   with -O3, what ran when the program was last measured
+  --whole-program  with -O3, optimize all the crates as one; object then takes every crate's bodies
+  --no-fallback    with -O3, or for a verdict, fail if the first try fails, and don't try with less
+  --baseline       use only the baseline generator, for bootstrapping and testing the compiler;
+                   object then takes the crate's ROOT
+
+the limit, which has to be the same in every step for one program:
+  --max-type-depth COUNT          how deeply types can nest by value, and how long a chain of
+                                  associated types can be; a search for an impl goes this deep,
+                                  or 128 deep if that is more (default: 128)
+
+A theorem also holds for any larger --max-type-depth, so the steps contracts and theorem may take a
+smaller one.
+
+how much work a step that reads source does before it refuses the crate, which should be the
+same in every step for one crate:
+  --search-depth COUNT              how far to search for an impl or through Deref. It also scales
+                                    how large a type may be, and is never less than
+                                    --max-type-depth (default: 128)
+  --max-macro-depth COUNT           how deeply macros nest, and rounds of expansion (default: 128)
+  --max-macro-steps COUNT           steps of matching and bytes of output, for one item's macros
+                                    (default: 4194304)
+  --max-expanded-bytes BYTES        memory for the items that macros write (default: 1 GiB)
+  --max-implied-bounds COUNT        supertraits of a trait, and bounds in a contract, counting each
+                                    way to reach one (default: 1024)
+  --max-nested-solvers COUNT        impls in a row that each need the next one's supertraits to find
+                                    their own (default: 8)
+  --max-nested-screenings COUNT     how deeply telling impls apart by their bounds may nest
+                                    (default: 2)
+  --max-guarded-alternatives COUNT  ways to choose among the |s of a pattern with a guard
+                                    (default: 256)
+  --max-foreign-types COUNT         types in a C function's signature and fields (default: 65536)
+  --max-copied-static-bytes BYTES   MIR that a static copies from its variables (default: 256 MiB)
+  --max-constant-steps COUNT        steps to compute one constant (default: 10000000)
+
+limits of the interpreter; the last three also hold for constants:
+  --max-interpreted-steps COUNT        steps of the interpret step (default: 100000000)
+  --max-interpreted-call-depth COUNT   how deeply calls nest (default: 100000)
+  --max-interpreted-block-bytes BYTES  the largest block of memory (default: 1 GiB)
+  --max-interpreted-elements COUNT     the parts of one value (default: 16777216)
+
+options of link and verdict:
+  --stack-size BYTES   the stack size to use when `ulimit -s` is too large (default: 8 MiB)
+  --table-space BYTES  room for the tables that generic code builds (default: 256 MiB)
+
+option of theorem, and of verdict with no --image:
+  --processor NAME  x86-64-v3 (default) or x86-64-v4+vbmi2+vnni+vpopcntdq, which needs VBMI
+                    too. A theorem has the code of each `asm fn` that runs on it, and a verdict
+                    with such code holds only on it
+
+`ulimit -s` sets the size of the main thread's stack, and of each thread that names no size. If it
+exceeds memory and swap, the main thread may use all of those, and the others get --stack-size. If
+Linux refuses a size, all get --stack-size or less. An executable that runs out of stack, even as it
+starts, or of table space stops with SIGTRAP and no message, unless memory runs out first. If
+`ulimit -v` or `ulimit -d` is less than the table space, Linux kills it with SIGSEGV.
