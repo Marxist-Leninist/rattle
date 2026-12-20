@@ -53,8 +53,10 @@ Both actual `align_offset` methods, on `*const T` and `*mut T`, passed the
 [selected theorem and typing check](core_alignment/README.md) with the stronger
 panic condition `panics_only_if { ¬ specs.unsigned.IsPowerOfTwo align }`.
 The executable body, signature and requirements are unchanged. This excludes
-a panic for power-of-two alignment in the checked source model. It does not
-specify the returned offset or establish termination.
+a panic for power-of-two alignment in the checked source model. The returned offset has no functional postcondition here. The accepted
+theorem also checks inherited conditional totality under fair scheduling,
+with the model's panic-report/resource/layout qualifications. The
+[scope clarification](core_alignment/TOTALITY.md) changes no proof artifact.
 
 The theorem took 69.697 seconds and 3,362,652,160 bytes of peak child RSS;
 typing took 2.841 seconds. The 8 GiB address-space cap, 4 GiB sampled RSS
@@ -72,6 +74,32 @@ result does not establish the surrounding `aligned_run`, `align_to` or
 `align_to_mut` callers, complete core, compiler correctness or a native verdict.
 The [summary](core_alignment/summary.json) binds the exact accepted source,
 theorem, typing, negative-control and runner receipts.
+
+## Actual internal aligned-run caller
+
+The actual `slice::disjoint::unproved::aligned_run` now passed its
+[selected theorem and typing check](core/aligned_run/README.md). Its existing
+contract inherits core's totality: safe ownership use, no panic, and termination
+under the model's no-starvation and resource/layout qualifications. It has no
+explicit functional postcondition describing its returned interval. The outer
+unsafe `align_to` and `align_to_mut` conversions remain unproved.
+
+The new private `element_size` helper proves the existing slice-storage bound
+from actual ownership and the same sizing intrinsic. The caller retains sizes
+in locals with the original zero-size and length guards and their order.
+No new input requirement, axiom, exclusion or callee shortcut was added.
+The theorem took 70.236 seconds at 3,367,591,936 bytes peak child RSS; typing
+took 2.829 seconds under the existing 8 GiB AS / 4 GiB sampled RSS guards.
+A fresh count-times-four mutation was rejected normally at the expected
+multiplication-overflow goal. Its fresh interface/contracts passed and no
+resource or input-binding stop was counted as the semantic control.
+
+The [incremental six-file candidate](https://github.com/Marxist-Leninist/rattle/commit/13555adbfc3b2d2abc8e0dc38a574a3a067ba5a1)
+preserves the separate GCD, hidden-address and alignment changes. Its body and
+new leaf proof files match the selected accepted execution. The complete
+canonical map with all root exports has not been replayed, so this does not
+establish complete core or a native verdict. The [summary](core/aligned_run/summary.json)
+records the exact source, proof objects, mutation, commands and measurements.
 
 ## Complete-core memory comparison and composition work
 

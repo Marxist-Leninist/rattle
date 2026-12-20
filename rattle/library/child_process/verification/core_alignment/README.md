@@ -10,7 +10,11 @@ panics_only_if { ¬ specs.unsigned.IsPowerOfTwo align }
 The previous contract allowed a panic unconditionally. The executable body,
 signature and input requirements are unchanged. In the checked Rattle model,
 the strengthened contract excludes a panic when the supplied alignment is a
-power of two. It does not specify the returned offset or establish termination.
+power of two. The returned offset has no functional postcondition here. The accepted theorem
+also checks the methods' existing conditional totality under fair scheduling
+and the model's panic-report and resource/layout qualifications. See the
+[totality clarification](TOTALITY.md), which corrects the earlier narrower
+description without changing any proof artifact or rerunning the checker.
 
 The accepted source snapshot consists of the original hydrated core source,
 the earlier checked GCD changes, and the one-line alignment contract change.

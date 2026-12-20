@@ -1,0 +1,162 @@
+-- Arithmetic of the actual block calculation in slice::disjoint::unproved::aligned_run.
+-- Candidate proof terms: the caller pipeline has not checked this module yet.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌∣◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Numbers.Unsigned use IsPowerOfTwo
+from RattleOwnership.Place.Alignments use IsAlignment
+from native.Gcd use gcd, gcd-dvd_left, gcd-dvd_right
+from native.Nat use
+    div-le_self, div-mul-le_self, div-mul_cancel, le-div_iff_mul-le, le_of_dvd,
+    lt-div-mul-add, mul-le-mul, mul-le-mul_right, mul_assoc, mul_comm, one-mul,
+    pos_of_dvd_of_pos, zero-div, zero-mul
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub common : (old_size new_size : ℕ) → ℕ
+common old_size new_size = gcd new_size old_size
+
+abbrev pub old_per_block : (old_size new_size : ℕ) → ℕ
+old_per_block old_size new_size = new_size / common old_size new_size
+
+abbrev pub new_per_block : (old_size new_size : ℕ) → ℕ
+new_per_block old_size new_size = old_size / common old_size new_size
+
+abbrev pub blocks : (old_size new_size len start : ℕ) → ℕ
+blocks old_size new_size len start = (len - start) / old_per_block old_size new_size
+
+abbrev pub run_end : (old_size new_size len start : ℕ) → ℕ
+run_end old_size new_size len start =
+    start + blocks old_size new_size len start * old_per_block old_size new_size
+
+abbrev pub run_count : (old_size new_size len start : ℕ) → ℕ
+run_count old_size new_size len start =
+    blocks old_size new_size len start * new_per_block old_size new_size
+
+pub alignment_is_power : (align : ℕ) → IsAlignment align → IsPowerOfTwo align
+alignment_is_power align known = (known.exponent, sym known.is)
+
+pub common_positive : (old_size new_size : ℕ) → 0 < old_size → 0 < common old_size new_size
+common_positive old_size new_size positive =
+    pos_of_dvd_of_pos (gcd-dvd_right new_size old_size) positive
+
+pub exact_quotient_positive : (value divisor : ℕ)
+    → 0 < value → divisor ∣ value → 0 < value / divisor
+exact_quotient_positive value divisor positive divides =
+    let nonzero : 0 < divisor = pos_of_dvd_of_pos divides positive in
+    let below : divisor ≤ value = le_of_dvd positive divides in
+    let at_least_one : 1 ≤ value / divisor =
+        (le-div_iff_mul-le {k = divisor} {x = 1} {y = value} nonzero).1
+          (subst (λ n. n ≤ value) (sym (one-mul divisor)) below) in
+    omega only at_least_one
+
+pub old_per_block_positive : (old_size new_size : ℕ)
+    → 0 < new_size → 0 < old_per_block old_size new_size
+old_per_block_positive old_size new_size positive =
+    exact_quotient_positive new_size (common old_size new_size) positive
+      (gcd-dvd_left new_size old_size)
+
+pub new_per_block_positive : (old_size new_size : ℕ)
+    → 0 < old_size → 0 < new_per_block old_size new_size
+new_per_block_positive old_size new_size positive =
+    exact_quotient_positive old_size (common old_size new_size) positive
+      (gcd-dvd_right new_size old_size)
+
+pub old_size_exact : (old_size new_size : ℕ)
+    → new_per_block old_size new_size * common old_size new_size ≡ old_size
+old_size_exact old_size new_size =
+    div-mul_cancel (common old_size new_size) (gcd-dvd_right new_size old_size)
+
+pub new_size_exact : (old_size new_size : ℕ)
+    → old_per_block old_size new_size * common old_size new_size ≡ new_size
+new_size_exact old_size new_size =
+    div-mul_cancel (common old_size new_size) (gcd-dvd_left new_size old_size)
+
+pub used_old_elements_fit : (old_size new_size len start : ℕ)
+    → blocks old_size new_size len start * old_per_block old_size new_size ≤ len - start
+used_old_elements_fit old_size new_size len start =
+    div-mul-le_self (len - start) (old_per_block old_size new_size)
+
+pub run_end_inside : (old_size new_size len start : ℕ)
+    → start ≤ len → run_end old_size new_size len start ≤ len
+run_end_inside old_size new_size len start inside =
+    omega only (inside, used_old_elements_fit old_size new_size len start)
+
+pub old_product_fits : (old_size new_size len start limit : ℕ)
+    → len < limit
+    → blocks old_size new_size len start * old_per_block old_size new_size < limit
+old_product_fits old_size new_size len start limit length_fits =
+    omega only (length_fits, used_old_elements_fit old_size new_size len start)
+
+-- This premise comes from valid slice ownership and the retained size_of<T> fact.
+-- It is not a proposed new requires-clause for aligned_run.
+pub run_count_fits : (old_size new_size len start limit : ℕ)
+    → len * old_size < limit
+    → run_count old_size new_size len start < limit
+run_count_fits old_size new_size len start limit bytes_fit =
+    let blocks_below : blocks old_size new_size len start ≤ len =
+        omega only (div-le_self (len - start) (old_per_block old_size new_size)) in
+    let quotient_below : new_per_block old_size new_size ≤ old_size =
+        div-le_self old_size (common old_size new_size) in
+    let count_below : run_count old_size new_size len start ≤ len * old_size =
+        mul-le-mul blocks_below quotient_below in
+    omega only (count_below, bytes_fit)
+
+pub one_block_same_bytes : (old_size new_size : ℕ)
+    → new_per_block old_size new_size * new_size
+      ≡ old_per_block old_size new_size * old_size
+one_block_same_bytes old_size new_size =
+    let old = old_per_block old_size new_size in
+    let new = new_per_block old_size new_size in
+    let divisor = common old_size new_size in
+    ap (λ n. new * n) (sym (new_size_exact old_size new_size))
+    ∙ sym (mul_assoc new old divisor)
+    ∙ ap (λ n. n * divisor) (mul_comm new old)
+    ∙ mul_assoc old new divisor
+    ∙ ap (λ n. old * n) (old_size_exact old_size new_size)
+
+pub run_same_bytes : (old_size new_size len start : ℕ)
+    → run_count old_size new_size len start * new_size
+      ≡ (blocks old_size new_size len start * old_per_block old_size new_size) * old_size
+run_same_bytes old_size new_size len start =
+    let count = blocks old_size new_size len start in
+    mul_assoc count (new_per_block old_size new_size) new_size
+    ∙ ap (λ n. count * n) (one_block_same_bytes old_size new_size)
+    ∙ sym (mul_assoc count (old_per_block old_size new_size) old_size)
+
+pub run_bytes_fit : (old_size new_size len start limit : ℕ)
+    → len * old_size < limit
+    → run_count old_size new_size len start * new_size < limit
+run_bytes_fit old_size new_size len start limit bytes_fit =
+    let used_below : blocks old_size new_size len start * old_per_block old_size new_size ≤ len =
+        omega only (used_old_elements_fit old_size new_size len start) in
+    let bytes_below :
+        (blocks old_size new_size len start * old_per_block old_size new_size) * old_size
+          ≤ len * old_size = mul-le-mul_right old_size used_below in
+    omega only (run_same_bytes old_size new_size len start, bytes_below, bytes_fit)
+
+pub blocks_at_end : (old_size new_size len : ℕ) → blocks old_size new_size len len ≡ 0
+blocks_at_end old_size new_size len =
+    ap (λ n. n / old_per_block old_size new_size) (let empty : len - len ≡ 0 = omega in empty)
+    ∙ zero-div (old_per_block old_size new_size)
+
+pub end_at_end : (old_size new_size len : ℕ) → run_end old_size new_size len len ≡ len
+end_at_end old_size new_size len = omega only (blocks_at_end old_size new_size len)
+
+pub count_at_end : (old_size new_size len : ℕ) → run_count old_size new_size len len ≡ 0
+count_at_end old_size new_size len =
+    ap (λ n. n * new_per_block old_size new_size) (blocks_at_end old_size new_size len)
+    ∙ zero-mul (new_per_block old_size new_size)
+
+pub no_more_whole_block : (old_size new_size len start : ℕ)
+    → 0 < new_size → start ≤ len
+    → len - run_end old_size new_size len start < old_per_block old_size new_size
+no_more_whole_block old_size new_size len start positive inside =
+    let bound = lt-div-mul-add {a = len - start} {b = old_per_block old_size new_size}
+        (old_per_block_positive old_size new_size positive) in
+    omega only (bound, inside, used_old_elements_fit old_size new_size len start)
+
+-- The root imports this only for the actual aligned_run function's tactic.
+-- Ownership-to-arithmetic transfer still has to supply run_count_fits's premise.
+pub ruleset aligned_run_rules =
+    (auto, alignment_is_power, common_positive, old_per_block_positive,
+      new_per_block_positive, run_end_inside, old_product_fits, run_count_fits)
