@@ -1,0 +1,196 @@
+--- a/rattle/compiler/cli/rattle/src/proofs.rt
++++ b/rattle/compiler/cli/rattle/src/proofs.rt
+@@ -315,12 +315,14 @@
+ pub fn theorem(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
+     panics_only_if { AnttMayPanic }
+ {
++    let _ = std::io::write_all(2, b"[rattle-phase] cli:enter\n");
+     // Every proved build runs this with `--tests` too. With no tests there is no harness to read the output.
+     if arguments.tests == Tests::Kept && !crate::testing::has_test_code(arguments, pool)? {
+         return disk::write(arguments.output, &[]);
+     }
+ 
+     let (prover, known) = start(arguments)?;
++    let _ = std::io::write_all(2, b"[rattle-phase] cli:source\n");
+     let (mut session, summed) = open_for_proofs(arguments, pool)?;
+     let batches = session.check(pool).map_err(
+         |errors|
+@@ -335,14 +337,17 @@
+             written.push(item.id());
+         }
+     }
++    let _ = std::io::write_all(2, b"[rattle-phase] cli:bodies\n");
+     let (bodies, expansions) = bodies_of(&session, &written, pool)?;
+ 
+     let mut computed = Computed::new(&mir, session.built_constants());
+     computed.interfaces = session.codegen_interfaces().to_vec();
+     let mut sources = Sources::new(arguments.crate_name, &session, computed, expansions);
++    let _ = std::io::write_all(2, b"[rattle-phase] cli:proof-files\n");
+     let specs = sources.read_library(&arguments.spec_files, arguments.tests)?;
+     let proofs = sources.read_library(&arguments.antt_files, arguments.tests)?;
+     let mut inputs = Inputs::new(arguments, &session, &summed, &sources)?;
++    let _ = std::io::write_all(2, b"[rattle-phase] cli:contracts\n");
+     let (contracts, interfaces) = read_contracts(arguments, &known, &mut inputs, pool)?;
+     if !specs.is_empty()
+         && contracts.iter().any(
+@@ -357,6 +362,7 @@
+     }
+     inputs.add_own_interfaces(arguments, pool)?;
+ 
++    let _ = std::io::write_all(2, b"[rattle-phase] cli:prover\n");
+     let proved = prover
+         .check_theorem(
+             sources.krate(),
+@@ -385,6 +391,7 @@
+             { sources.render(&errors) },
+         );
+ 
++    let _ = std::io::write_all(2, b"[rattle-phase] cli:proved-return\n");
+     // The process is about to exit, so freeing these would only waste time.
+     std::mem::forget(sources);
+     std::mem::forget((bodies, mir, batches, session));
+--- a/rattle/compiler/proving/prover/src/theorem.rt
++++ b/rattle/compiler/proving/prover/src/theorem.rt
+@@ -184,10 +184,14 @@
+     ) -> Result<Option<(Layers, Interface)>, Vec<Error>>
+         panics_only_if { AnttMayPanic }
+     {
++        let _ = std::io::write_all(2, b"[rattle-phase] theorem:inputs\n");
+         check_inputs(&definitions, whole, &known)?;
++        let _ = std::io::write_all(2, b"[rattle-phase] theorem:authored\n");
+         let authored = Authored::new(source.name, proofs)?;
+         let hidden = closures::returned::Hidden::reveal(&mut definitions, &known)?;
++        let _ = std::io::write_all(2, b"[rattle-phase] theorem:solve\n");
+         let solved = solve_all(definitions.items(), bodies, pool)?;
++        let _ = std::io::write_all(2, b"[rattle-phase] theorem:state\n");
+         let all = state_crate(
+             source,
+             definitions,
+@@ -198,6 +202,7 @@
+             specs,
+             pool,
+         )?;
++        let _ = std::io::write_all(2, b"[rattle-phase] theorem:linked-types\n");
+         let moved = move_linked_types(whole, all.headers.definitions.items(), &all.known)?;
+         let proved = self.prove_stated(
+             source, all, interfaces, &moved, bodies, &solved, authored, selection, type_depth, pool,
+@@ -223,6 +228,7 @@
+     ) -> Result<Option<(Layers, Interface)>, Vec<Error>>
+         panics_only_if { AnttMayPanic }
+     {
++        let _ = std::io::write_all(2, b"[rattle-phase] theorem:prepare\n");
+         let krate = source.name;
+         let StatedCrate {
+             known,
+@@ -248,6 +254,7 @@
+ 
+         let mut src = Module::new();
+         let mentioned = authored.mentioned();
++        let _ = std::io::write_all(2, b"[rattle-phase] theorem:plan\n");
+         let items = headers::closed_items(&headers.definitions, &headers.earlier)?;
+         let plan = plan_crate(
+             &headers, items, type_depth, source, whole, bodies, &inferred, contracts, &mentioned,
+@@ -264,6 +271,7 @@
+             ..
+         } = validation;
+         let refused = first_refusals(selection.statement_errors(&headers, &errors), undescribed);
++        let _ = std::io::write_all(2, b"[rattle-phase] theorem:select\n");
+         let mut selected = select_usable(
+             &plan,
+             &headers,
+@@ -286,6 +294,7 @@
+ 
+         define_functions(&mut src, whole);
+ 
++        let _ = std::io::write_all(2, b"[rattle-phase] theorem:inferred\n");
+         let words = authored.words_to_state(selection);
+         let in_scope = select(&plan, contracts, whole, selection, &words);
+ 
+@@ -315,6 +324,7 @@
+         } else {
+             Step::Theorem(krate)
+         };
++        let _ = std::io::write_all(2, b"[rattle-phase] theorem:project-base\n");
+         let (mut project, mut hiding) = begin_project(
+             self.project_over(contracts, interfaces, step),
+             &headers,
+@@ -337,11 +347,13 @@
+             pool,
+         );
+ 
++        let _ = std::io::write_all(2, b"[rattle-phase] theorem:goals\n");
+         // The generated proofs cite the goals, and are rewritten as they are made.
+         let mut goals = state_with_laws(&plan, &in_scope, &headers, &laws)?;
+         hiding.rewrite_on(&Library::Goals.path(krate), &mut goals, pool);
+ 
+         let mut answers = authored.answers(krate, &headers);
++        let _ = std::io::write_all(2, b"[rattle-phase] theorem:generate\n");
+         let Generated {
+             mut given,
+             needs,
+@@ -370,6 +382,7 @@
+             pool,
+         );
+ 
++        let _ = std::io::write_all(2, b"[rattle-phase] theorem:after-generate\n");
+         let claims = Claims::new(source, solved, &selected, &headers, &generated, &mut given);
+         let mut theorems = cite_proofs(
+             &plan,
+@@ -384,6 +397,7 @@
+         laws::cite_proofs(&plan, &laws, &mut theorems);
+         parametric::cite_proofs(&plan, &headers, &mut theorems);
+ 
++        let _ = std::io::write_all(2, b"[rattle-phase] theorem:project-finish\n");
+         let assembly_goals = assembly.take_goals(&selected, selection.uses_avx512);
+         let stubs = assembly.stubs(&plan, &selected)?;
+         if stubs.is_some() {
+@@ -418,6 +432,7 @@
+             add_citing(path, generated, &homes, &mut hiding, &mut project, pool);
+         }
+ 
++        let _ = std::io::write_all(2, b"[rattle-phase] theorem:layers\n");
+         // A trial doesn't link the functions' proofs.
+         let mut layers = None;
+         if selection.is_trial {
+@@ -442,6 +457,7 @@
+         if let Some(mentions) = mentions {
+             project.drop_unmentioned(mentions, pool);
+         }
++        let _ = std::io::write_all(2, b"[rattle-phase] theorem:pre-check\n");
+         let outcome = check_and_assemble(
+             self,
+             project,
+@@ -461,6 +477,7 @@
+             pool,
+         );
+ 
++        let _ = std::io::write_all(2, b"[rattle-phase] theorem:checked-return\n");
+         // As in `check_theorem`. Each goes before what it borrows from.
+         std::mem::forget((wanted, trimmed, in_scope, selected, opaque, of_closures));
+         std::mem::forget((plan, hiding, debts, answers, words, owed, laws));
+--- a/rattle/compiler/proving/prover/src/theorem/checking.rt
++++ b/rattle/compiler/proving/prover/src/theorem/checking.rt
+@@ -44,6 +44,7 @@
+ ) -> Result<(Interface, Vec<Code>), Vec<Error>>
+     panics_only_if { AnttMayPanic }
+ {
++    let _ = std::io::write_all(2, b"[rattle-phase] antt:check\n");
+     let checked = match prover.check_on(project, pool) {
+         Ok(it) => it,
+         Err(errors) => {
+@@ -59,12 +60,15 @@
+             return Err(claims.explain(errors));
+         }
+     };
++    let _ = std::io::write_all(2, b"[rattle-phase] antt:accepted\n");
+     claims.check()?;
+     if is_trial {
+         return Ok((checked, Vec::new()));
+     }
+ 
++    let _ = std::io::write_all(2, b"[rattle-phase] theorem:assembly\n");
+     let machine_code = assembly.assemble(prover, &checked, below)?;
++    let _ = std::io::write_all(2, b"[rattle-phase] theorem:assembled\n");
+     Ok((checked, machine_code))
+ }
+ 
