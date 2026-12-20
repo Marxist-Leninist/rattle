@@ -1,0 +1,494 @@
+// SPDX-License-Identifier: Apache-2.0
+#![targets("x86_64-linux")]
+
+/// Fence the whole row, including the phase and generation. MAX cannot advance.
+#[total]
+pub fn fresh(target: u64, requested_target: u64, actor: u64, generation: u64,
+             expected_generation: u64, phase: u8, expected_phase: u8) -> bool
+    ensures {
+        result ≡ (ltb 0 target && eqb target requested_target && ltb 0 actor
+        && eqb generation expected_generation && ltb generation 18446744073709551615
+        && eqb phase expected_phase)
+    }
+{
+    target != 0 && target == requested_target && actor != 0 && generation == expected_generation
+        && generation < 18446744073709551615 && phase == expected_phase
+}
+
+/// Compare every bit of the two decoded 32-byte digest fields.
+#[total]
+pub fn same_digest(a: u64, b: u64, c: u64, d: u64, w: u64, x: u64, y: u64, z: u64) -> bool
+    ensures { result ≡ (eqb a w && eqb b x && eqb c y && eqb d z) }
+{
+    a == w && b == x && c == y && d == z
+}
+
+#[total]
+pub fn proof_matches(present: bool, restored: bool, equal: bool, size: u64, restored_size: u64) -> bool
+    ensures { result ≡ (present && restored && equal && ltb 0 size && eqb size restored_size) }
+{
+    present && restored && equal && size != 0 && size == restored_size
+}
+
+#[total]
+pub fn claimable(phase: u8, owner: u64, now: u64, expires: u64, new_expires: u64) -> bool
+    ensures {
+        result ≡ (ltb now new_expires && ((eqb phase 0 && eqb owner 0)
+        || (ltb 0 phase && leb phase 4 && ltb 0 owner && leb expires now)))
+    }
+{
+    if now >= new_expires { return false; }
+    if phase == 0 { return owner == 0; }
+    phase <= 4 && owner != 0 && expires <= now
+}
+
+/// Only call after an accepted decision. Stale reservations and exhausted rows fail closed.
+#[total]
+pub fn advance(generation: u64, expected: u64) -> u64
+    ensures changed { generation ≡ expected → generation < 18446744073709551615 → result ≡ generation + 1 }
+    ensures stale { generation ≢ expected → result ≡ generation }
+    ensures full { generation ≡ 18446744073709551615 → result ≡ generation }
+    ensures fenced { generation ≡ expected → generation < 18446744073709551615 → result ≢ expected }
+{
+    if generation != expected || generation == 18446744073709551615 { return generation; }
+    generation + 1
+}
+
+#[total]
+pub fn active(phase: u8, action: u8, extend: bool, backed: bool, verified: bool) -> u8
+    ensures {
+        result ≡ cond (eqb action 9) 0
+          (cond (eqb action 10 && extend) phase
+          (cond (eqb phase 1 && eqb action 2 && backed) 2
+          (cond (eqb phase 2 && eqb action 3 && verified) 3
+          (cond (eqb phase 3 && eqb action 4 && verified) 4
+          (cond (eqb phase 4 && eqb action 5 && verified) 5 255)))))
+    }
+{
+    if action == 9 { return 0; }
+    if action == 10 && extend { return phase; }
+    if phase == 1 && action == 2 && backed { return 2; }
+    if phase == 2 && action == 3 && verified { return 3; }
+    if phase == 3 && action == 4 && verified { return 4; }
+    if phase == 4 && action == 5 && verified { return 5; }
+    255
+}
+
+/// A reservation cannot be stolen while applying or waiting for repair.
+#[total]
+pub fn route(phase: u8, action: u8, owner: u64, actor: u64,
+             now: u64, expires: u64, new_expires: u64,
+             backed: bool, verified: bool) -> u8
+    ensures claim {
+        action ≡ 1 → result ≡ cond (ltb now new_expires && ((eqb phase 0 && eqb owner 0)
+          || (ltb 0 phase && leb phase 4 && ltb 0 owner && leb expires now))) 1 255
+    }
+    ensures foreign { action ≢ 1 → owner ≢ actor → result ≡ 255 }
+    ensures terminal {
+        phase ≡ 5 → actor ≡ owner → result ≡ cond (eqb action 6) 0 (cond (eqb action 7) 6 255)
+    }
+    ensures repair {
+        phase ≡ 6 → actor ≡ owner → result ≡ cond (eqb action 8 && ltb now new_expires) 1 255
+    }
+    ensures expired { action ≢ 1 → phase ≤ 4 → expires ≤ now → result ≡ 255 }
+    ensures invalid { 6 < phase → result ≡ 255 }
+    ensures vacant { phase ≡ 0 → action ≢ 1 → result ≡ 255 }
+    ensures regular {
+        action ≢ 1 → owner ≡ actor → 0 < phase → phase ≤ 4 → now < expires →
+          result ≡ cond (eqb action 9) 0
+          (cond (eqb action 10 && ltb expires new_expires) phase
+          (cond (eqb phase 1 && eqb action 2 && backed) 2
+          (cond (eqb phase 2 && eqb action 3 && verified) 3
+          (cond (eqb phase 3 && eqb action 4 && verified) 4
+          (cond (eqb phase 4 && eqb action 5 && verified) 5 255)))))
+    }
+    ensures apply { result ≡ 5 → (phase ≡ 4) × (action ≡ 5) × (owner ≡ actor) × (now < expires) × (verified ≡ true) }
+{
+    if action == 1 {
+        if claimable(phase, owner, now, expires, new_expires) { return 1; }
+        return 255;
+    }
+    if actor != owner { return 255; }
+    if phase == 5 {
+        if action == 6 { return 0; }
+        if action == 7 { return 6; }
+        return 255;
+    }
+    if phase == 6 {
+        if action == 8 && now < new_expires { return 1; }
+        return 255;
+    }
+    if phase == 0 || phase > 4 || now >= expires { return 255; }
+    active(phase, action, expires < new_expires, backed, verified)
+}
+
+#[total]
+pub fn decide(target: u64, requested_target: u64, owner: u64, actor: u64,
+              generation: u64, expected_generation: u64, phase: u8, expected_phase: u8,
+              action: u8, now: u64, expires: u64, new_expires: u64,
+              digest_present: bool, restore_present: bool,
+              a: u64, b: u64, c: u64, d: u64, w: u64, x: u64, y: u64, z: u64,
+              size: u64, restored_size: u64) -> u8
+    ensures accepted {
+        result ≢ 255 → (0 < target) × (target ≡ requested_target) × (0 < actor)
+           × (generation ≡ expected_generation) × (phase ≡ expected_phase)
+           × (generation < 18446744073709551615)
+    }
+    ensures apply {
+        result ≡ 5 → (phase ≡ 4) × (action ≡ 5) × (owner ≡ actor) × (now < expires)
+          × (digest_present ≡ true) × (restore_present ≡ true) × (a ≡ w) × (b ≡ x) × (c ≡ y) × (d ≡ z)
+          × (0 < size) × (size ≡ restored_size)
+    }
+    ensures exclusive {
+        result ≢ 255 → actor ≢ owner → (action ≡ 1) × (phase ≤ 4)
+          × ((phase ≡ 0) ⊎ (expires ≤ now))
+    }
+    ensures completion { action ≡ 6 → result ≢ 255 → (phase ≡ 5) × (owner ≡ actor) × (result ≡ 0) }
+    ensures decision {
+        let ok = ltb 0 target && eqb target requested_target && ltb 0 actor
+               && eqb generation expected_generation && ltb generation 18446744073709551615
+               && eqb phase expected_phase in
+        let digest_equal = eqb a w && eqb b x && eqb c y && eqb d z in
+        let valid = digest_present && restore_present && digest_equal && ltb 0 size && eqb size restored_size in
+        let free = ltb now new_expires && ((eqb phase 0 && eqb owner 0)
+            || (ltb 0 phase && leb phase 4 && ltb 0 owner && leb expires now)) in
+        result ≡ cond ok
+          (cond (eqb action 1) (cond free 1 255)
+          (cond (eqb actor owner)
+             (cond (eqb phase 5) (cond (eqb action 6) 0 (cond (eqb action 7) 6 255))
+             (cond (eqb phase 6) (cond (eqb action 8 && ltb now new_expires) 1 255)
+             (cond (ltb 0 phase && leb phase 4 && ltb now expires)
+               (cond (eqb action 9) 0
+               (cond (eqb action 10 && ltb expires new_expires) phase
+               (cond (eqb phase 1 && eqb action 2 && digest_present && ltb 0 size) 2
+               (cond (eqb phase 2 && eqb action 3 && valid) 3
+               (cond (eqb phase 3 && eqb action 4 && valid) 4
+               (cond (eqb phase 4 && eqb action 5 && valid) 5 255)))))) 255))) 255)) 255
+    }
+{
+    if !fresh(target, requested_target, actor, generation, expected_generation, phase, expected_phase) {
+        return 255;
+    }
+    let digest_equal = same_digest(a, b, c, d, w, x, y, z);
+    let good = proof_matches(digest_present, restore_present, digest_equal, size, restored_size);
+    route(phase, action, owner, actor, now, expires, new_expires, digest_present && size > 0, good)
+}
+
+/// A competing request against the same snapshot cannot pass the next CAS.
+#[total]
+pub fn stale_after_commit(target: u64, actor: u64, generation: u64, phase: u8) -> bool
+    ensures { result ≡ false }
+{
+    let next = advance(generation, generation);
+    fresh(target, target, actor, next, generation, phase, phase)
+}
+
+#[total]
+fn group_0() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(17, 17, 0, 8, 5, 5, 0, 0, 1, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 1 { return 1; }
+    if decide(17, 17, 0, 8, 5, 5, 0, 0, 2, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 2; }
+    if decide(17, 17, 0, 8, 5, 5, 0, 0, 3, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 3; }
+    if decide(17, 17, 0, 8, 5, 5, 0, 0, 4, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 4; }
+    if decide(17, 17, 0, 8, 5, 5, 0, 0, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 5; }
+    0
+}
+
+#[total]
+fn group_5() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(17, 17, 0, 8, 5, 5, 0, 0, 6, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 6; }
+    if decide(17, 17, 0, 8, 5, 5, 0, 0, 7, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 7; }
+    if decide(17, 17, 0, 8, 5, 5, 0, 0, 8, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 8; }
+    if decide(17, 17, 0, 8, 5, 5, 0, 0, 9, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 9; }
+    if decide(17, 17, 0, 8, 5, 5, 0, 0, 10, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 10; }
+    0
+}
+
+#[total]
+fn group_10() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(17, 17, 8, 8, 5, 5, 1, 1, 1, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 11; }
+    if decide(17, 17, 8, 8, 5, 5, 1, 1, 2, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 2 { return 12; }
+    if decide(17, 17, 8, 8, 5, 5, 1, 1, 3, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 13; }
+    if decide(17, 17, 8, 8, 5, 5, 1, 1, 4, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 14; }
+    if decide(17, 17, 8, 8, 5, 5, 1, 1, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 15; }
+    0
+}
+
+#[total]
+fn group_15() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(17, 17, 8, 8, 5, 5, 1, 1, 6, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 16; }
+    if decide(17, 17, 8, 8, 5, 5, 1, 1, 7, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 17; }
+    if decide(17, 17, 8, 8, 5, 5, 1, 1, 8, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 18; }
+    if decide(17, 17, 8, 8, 5, 5, 1, 1, 9, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 0 { return 19; }
+    if decide(17, 17, 8, 8, 5, 5, 1, 1, 10, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 1 { return 20; }
+    0
+}
+
+#[total]
+fn group_20() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(17, 17, 8, 8, 5, 5, 2, 2, 1, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 21; }
+    if decide(17, 17, 8, 8, 5, 5, 2, 2, 2, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 22; }
+    if decide(17, 17, 8, 8, 5, 5, 2, 2, 3, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 3 { return 23; }
+    if decide(17, 17, 8, 8, 5, 5, 2, 2, 4, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 24; }
+    if decide(17, 17, 8, 8, 5, 5, 2, 2, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 25; }
+    0
+}
+
+#[total]
+fn group_25() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(17, 17, 8, 8, 5, 5, 2, 2, 6, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 26; }
+    if decide(17, 17, 8, 8, 5, 5, 2, 2, 7, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 27; }
+    if decide(17, 17, 8, 8, 5, 5, 2, 2, 8, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 28; }
+    if decide(17, 17, 8, 8, 5, 5, 2, 2, 9, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 0 { return 29; }
+    if decide(17, 17, 8, 8, 5, 5, 2, 2, 10, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 2 { return 30; }
+    0
+}
+
+#[total]
+fn group_30() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(17, 17, 8, 8, 5, 5, 3, 3, 1, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 31; }
+    if decide(17, 17, 8, 8, 5, 5, 3, 3, 2, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 32; }
+    if decide(17, 17, 8, 8, 5, 5, 3, 3, 3, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 33; }
+    if decide(17, 17, 8, 8, 5, 5, 3, 3, 4, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 4 { return 34; }
+    if decide(17, 17, 8, 8, 5, 5, 3, 3, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 35; }
+    0
+}
+
+#[total]
+fn group_35() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(17, 17, 8, 8, 5, 5, 3, 3, 6, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 36; }
+    if decide(17, 17, 8, 8, 5, 5, 3, 3, 7, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 37; }
+    if decide(17, 17, 8, 8, 5, 5, 3, 3, 8, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 38; }
+    if decide(17, 17, 8, 8, 5, 5, 3, 3, 9, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 0 { return 39; }
+    if decide(17, 17, 8, 8, 5, 5, 3, 3, 10, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 3 { return 40; }
+    0
+}
+
+#[total]
+fn group_40() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 1, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 41; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 2, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 42; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 3, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 43; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 4, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 44; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 5 { return 45; }
+    0
+}
+
+#[total]
+fn group_45() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 6, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 46; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 7, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 47; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 8, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 48; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 9, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 0 { return 49; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 10, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 4 { return 50; }
+    0
+}
+
+#[total]
+fn group_50() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(17, 17, 8, 8, 5, 5, 5, 5, 1, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 51; }
+    if decide(17, 17, 8, 8, 5, 5, 5, 5, 2, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 52; }
+    if decide(17, 17, 8, 8, 5, 5, 5, 5, 3, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 53; }
+    if decide(17, 17, 8, 8, 5, 5, 5, 5, 4, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 54; }
+    if decide(17, 17, 8, 8, 5, 5, 5, 5, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 55; }
+    0
+}
+
+#[total]
+fn group_55() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(17, 17, 8, 8, 5, 5, 5, 5, 6, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 0 { return 56; }
+    if decide(17, 17, 8, 8, 5, 5, 5, 5, 7, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 6 { return 57; }
+    if decide(17, 17, 8, 8, 5, 5, 5, 5, 8, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 58; }
+    if decide(17, 17, 8, 8, 5, 5, 5, 5, 9, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 59; }
+    if decide(17, 17, 8, 8, 5, 5, 5, 5, 10, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 60; }
+    0
+}
+
+#[total]
+fn group_60() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(17, 17, 8, 8, 5, 5, 6, 6, 1, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 61; }
+    if decide(17, 17, 8, 8, 5, 5, 6, 6, 2, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 62; }
+    if decide(17, 17, 8, 8, 5, 5, 6, 6, 3, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 63; }
+    if decide(17, 17, 8, 8, 5, 5, 6, 6, 4, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 64; }
+    if decide(17, 17, 8, 8, 5, 5, 6, 6, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 65; }
+    0
+}
+
+#[total]
+fn group_65() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(17, 17, 8, 8, 5, 5, 6, 6, 6, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 66; }
+    if decide(17, 17, 8, 8, 5, 5, 6, 6, 7, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 67; }
+    if decide(17, 17, 8, 8, 5, 5, 6, 6, 8, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 1 { return 68; }
+    if decide(17, 17, 8, 8, 5, 5, 6, 6, 9, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 69; }
+    if decide(17, 17, 8, 8, 5, 5, 6, 6, 10, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 70; }
+    0
+}
+
+#[total]
+fn group_70() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(17, 17, 8, 12, 5, 5, 1, 1, 1, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 71; }
+    if decide(17, 17, 8, 12, 5, 5, 1, 1, 1, 31, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 1 { return 72; }
+    if decide(17, 17, 8, 12, 5, 5, 2, 2, 1, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 73; }
+    if decide(17, 17, 8, 12, 5, 5, 2, 2, 1, 31, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 1 { return 74; }
+    if decide(17, 17, 8, 12, 5, 5, 3, 3, 1, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 75; }
+    0
+}
+
+#[total]
+fn group_75() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(17, 17, 8, 12, 5, 5, 3, 3, 1, 31, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 1 { return 76; }
+    if decide(17, 17, 8, 12, 5, 5, 4, 4, 1, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 77; }
+    if decide(17, 17, 8, 12, 5, 5, 4, 4, 1, 31, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 1 { return 78; }
+    if decide(17, 17, 8, 12, 5, 5, 5, 5, 1, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 79; }
+    if decide(17, 17, 8, 12, 5, 5, 5, 5, 1, 31, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 80; }
+    0
+}
+
+#[total]
+fn group_80() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(17, 17, 8, 12, 5, 5, 6, 6, 1, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 81; }
+    if decide(17, 17, 8, 12, 5, 5, 6, 6, 1, 31, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 82; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 255, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 83; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 0, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 84; }
+    if decide(17, 17, 8, 8, 5, 5, 255, 255, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 85; }
+    0
+}
+
+#[total]
+fn group_85() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(17, 17, 8, 8, 5, 5, 4, 2, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 86; }
+    if decide(17, 17, 0, 8, 5, 5, 4, 4, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 87; }
+    if decide(17, 17, 8, 0, 5, 5, 4, 4, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 88; }
+    if decide(17, 17, 8, 9, 5, 5, 4, 4, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 89; }
+    if decide(17, 19, 8, 8, 5, 5, 4, 4, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 90; }
+    0
+}
+
+#[total]
+fn group_90() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(0, 0, 8, 8, 5, 5, 4, 4, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 91; }
+    if decide(17, 17, 8, 8, 5, 4, 4, 4, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 92; }
+    if decide(17, 17, 8, 8, 5, 6, 4, 4, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 93; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 900) != 255 { return 94; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 5, 30, 31, 32, false, true, 0, 0, 0, 0, 1, 2, 3, 4, 901, 901) != 255 { return 95; }
+    0
+}
+
+#[total]
+fn group_95() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 5, 30, 31, 32, true, false, 1, 2, 3, 4, 0, 0, 0, 0, 901, 901) != 255 { return 96; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 5, 30, 31, 32, false, false, 0, 0, 0, 0, 0, 0, 0, 0, 901, 901) != 255 { return 97; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 0, 0) != 255 { return 98; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 5, 31, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 99; }
+    if decide(17, 17, 8, 8, 18446744073709551615, 18446744073709551615, 4, 4, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 100; }
+    0
+}
+
+#[total]
+fn group_100() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(18446744073709551615, 18446744073709551615, 18446744073709551615, 18446744073709551615, 5, 5, 4, 4, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 18446744073709551615, 18446744073709551615) != 5 { return 101; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 5, 18446744073709551614, 18446744073709551615, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 5 { return 102; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 5, 18446744073709551615, 18446744073709551615, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 103; }
+    if decide(17, 17, 8, 8, 5, 4, 5, 5, 6, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 104; }
+    if decide(17, 17, 8, 8, 5, 5, 5, 5, 6, 18446744073709551615, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 0 { return 105; }
+    0
+}
+
+#[total]
+fn group_105() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(17, 17, 8, 9, 5, 5, 5, 5, 6, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 106; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 10, 30, 31, 31, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 107; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 10, 31, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 108; }
+    if decide(17, 17, 8, 8, 5, 5, 6, 6, 8, 30, 31, 30, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 255 { return 109; }
+    if decide(17, 17, 0, 8, 9, 9, 0, 0, 1, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 4, 901, 901) != 1 { return 110; }
+    0
+}
+
+#[total]
+fn group_110() -> u8
+    ensures { result ≡ 0 }
+{
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 18446744073709551615, 2, 3, 4, 901, 901) != 255 { return 111; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 18446744073709551615, 3, 4, 901, 901) != 255 { return 112; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 18446744073709551615, 4, 901, 901) != 255 { return 113; }
+    if decide(17, 17, 8, 8, 5, 5, 4, 4, 5, 30, 31, 32, true, true, 1, 2, 3, 4, 1, 2, 3, 18446744073709551615, 901, 901) != 255 { return 114; }
+    0
+}
+
+#[total]
+fn main() -> u8
+    ensures { result ≡ 0 }
+{
+    if group_0() != 0 { return 1; }
+    if group_5() != 0 { return 6; }
+    if group_10() != 0 { return 11; }
+    if group_15() != 0 { return 16; }
+    if group_20() != 0 { return 21; }
+    if group_25() != 0 { return 26; }
+    if group_30() != 0 { return 31; }
+    if group_35() != 0 { return 36; }
+    if group_40() != 0 { return 41; }
+    if group_45() != 0 { return 46; }
+    if group_50() != 0 { return 51; }
+    if group_55() != 0 { return 56; }
+    if group_60() != 0 { return 61; }
+    if group_65() != 0 { return 66; }
+    if group_70() != 0 { return 71; }
+    if group_75() != 0 { return 76; }
+    if group_80() != 0 { return 81; }
+    if group_85() != 0 { return 86; }
+    if group_90() != 0 { return 91; }
+    if group_95() != 0 { return 96; }
+    if group_100() != 0 { return 101; }
+    if group_105() != 0 { return 106; }
+    if group_110() != 0 { return 111; }
+    if stale_after_commit(17, 8, 5, 1) { return 247; }
+    if stale_after_commit(18446744073709551615, 18446744073709551615, 18446744073709551615, 5) { return 248; }
+    if advance(4, 3) != 4 { return 249; }
+    if advance(4, 4) != 5 { return 250; }
+    if advance(18446744073709551615, 18446744073709551615) != 18446744073709551615 { return 251; }
+    0
+}

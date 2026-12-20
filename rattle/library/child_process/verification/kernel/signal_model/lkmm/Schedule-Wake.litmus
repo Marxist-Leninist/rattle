@@ -1,0 +1,43 @@
+C Schedule-Wake
+
+(*
+ * SPDX-License-Identifier: GPL-2.0+
+ * Result: Never
+ * Non-preempting __schedule versus remote signal_wake_up_state.
+ * rq, sig and pi are distinct spinlocks. State starts at TASK_RUNNING.
+ * pending abstracts the single transition from clear to TIF_SIGPENDING.
+ *)
+
+{}
+
+P0(int *state, atomic_t *pending, spinlock_t *rq)
+{
+  int r0;
+  int r1;
+
+  WRITE_ONCE(*state, 1);
+  spin_lock(rq);
+  smp_mb__after_spinlock();
+  r1 = READ_ONCE(*state);
+  if (r1 == 1)
+    r0 = atomic_read(pending);
+  else
+    r0 = 2;
+  spin_unlock(rq);
+}
+
+P1(int *state, atomic_t *pending, spinlock_t *sig, spinlock_t *pi)
+{
+  int r0;
+  int r1;
+
+  spin_lock(sig);
+  r1 = atomic_fetch_add_relaxed(1, pending);
+  spin_lock(pi);
+  smp_mb__after_spinlock();
+  r0 = READ_ONCE(*state);
+  spin_unlock(pi);
+  spin_unlock(sig);
+}
+
+exists (0:r0=0 /\ 1:r0=0)

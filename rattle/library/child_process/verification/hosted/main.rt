@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The Rattle controller handles status conversion, polling and escalation.
+//! Host operations can block. There is no liveness assumption about a child.
+#![targets("x86_64-linux")]
+#![never_panics]
+
+unsafe extern "C" {
+    #[never_panics]
+    safe fn sg_setup() -> i32;
+    #[never_panics]
+    safe fn sg_spawn() -> i32;
+    #[never_panics]
+    safe fn sg_poll() -> i32;
+    #[never_panics]
+    safe fn sg_deadline() -> i32;
+    #[never_panics]
+    safe fn sg_pause() -> i32;
+    #[never_panics]
+    safe fn sg_stop(force: i32) -> i32
+        requires { (force ≡ pos 0) ⊎ (force ≡ pos 1) };
+    #[never_panics]
+    safe fn sg_grace() -> i32;
+    #[never_panics]
+    safe fn sg_reap() -> i32;
+    #[never_panics]
+    safe fn sg_release(code: i32) -> u8
+        requires { code ≤ℤ pos 255 };
+}
+
+// Mark a still-running observation using a value outside the exit-code range.
+#[total]
+pub fn status(raw: i32) -> i32
+    ensures low { raw <ℤ (pos 0 -ℤ pos 4095) → result ≡ (pos 0 -ℤ pos 5) }
+    ensures error { (pos 0 -ℤ pos 4095) ≤ℤ raw → raw <ℤ pos 0 → result ≡ raw }
+    ensures live { raw ≡ pos 0 → result ≡ pos 256 }
+    ensures exited { pos 1 ≤ℤ raw → raw ≤ℤ pos 256 → result ≡ (raw -ℤ pos 1) }
+    ensures signaled { pos 257 ≤ℤ raw → raw ≤ℤ pos 320 → result ≡ (raw -ℤ pos 128) }
+    ensures high { pos 320 <ℤ raw → result ≡ (pos 0 -ℤ pos 5) }
+    ensures range { result ≤ℤ pos 256 }
+{
+    if raw < -4095 { return -5; }
+    if raw < 0 { return raw; }
+    if raw == 0 { return 256; }
+    if raw <= 256 { return raw - 1; }
+    if raw <= 320 { return raw - 128; }
+    -5
+}
+
+#[total]
+fn failure(code: i32) -> i32
+    ensures negative { result <ℤ pos 0 }
+    ensures keep { code <ℤ pos 0 → result ≡ code }
+    ensures malformed { pos 0 ≤ℤ code → result ≡ (pos 0 -ℤ pos 5) }
+{
+    if code < 0 { code } else { -5 }
+}
+
+fn escalate() -> i32
+    ensures { (result <ℤ pos 0) ⊎ (result ≡ pos 124) }
+{
+    let term = sg_stop(0);
+    if term != 0 { return failure(term); }
+    loop {
+        let finished = status(sg_poll());
+        if finished < 0 { return finished; }
+        if finished != 256 { return 124; }
+        let grace = sg_grace();
+        if grace == 1 {
+            let kill = sg_stop(1);
+            if kill != 0 { return failure(kill); }
+            let final_code = status(sg_reap());
+            if final_code < 0 { return final_code; }
+            if final_code == 256 { return -5; }
+            return 124;
+        }
+        if grace != 0 { return failure(grace); }
+        let paused = sg_pause();
+        if paused != 0 { return failure(paused); }
+    }
+}
+
+fn supervise() -> i32
+    ensures { result ≤ℤ pos 255 }
+{
+    let setup = sg_setup();
+    if setup == 2 { return 2; }
+    if setup != 0 { return failure(setup); }
+    let spawned = sg_spawn();
+    if spawned != 0 { return failure(spawned); }
+    loop {
+        let finished = status(sg_poll());
+        if finished != 256 { return finished; }
+        let deadline = sg_deadline();
+        if deadline == 1 { return escalate(); }
+        if deadline != 0 { return failure(deadline); }
+        let paused = sg_pause();
+        if paused != 0 { return failure(paused); }
+    }
+}
+
+// The host prints diagnostics and releases its handle. Ignore its return
+// byte so that the result is defined and checked in this language.
+fn finish(code: i32) -> u8
+    requires { code ≤ℤ pos 255 }
+    ensures error { code <ℤ pos 0 → result ≡ 125 }
+    ensures ok { pos 0 ≤ℤ code → pos result ≡ code }
+{
+    let _ = sg_release(code);
+    if code < 0 { 125 } else { code as u8 }
+}
+
+fn main() -> u8 {
+    finish(supervise())
+}

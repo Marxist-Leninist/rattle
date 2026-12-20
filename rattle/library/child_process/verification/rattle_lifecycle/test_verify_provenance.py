@@ -114,14 +114,14 @@ class ProofFixture:
         return ["--logic-hashes", str(manifest), "--logic", "RattleChecker=" + str(self.logic)]
 
     def run(self, name, reuse=None, mutate=None, mutate_step="broken_lost",
-            accepted_control=None, wrong_goal_control=None):
+            accepted_control=None, wrong_goal_control=None, core_proof="contracts"):
         work = self.root / name
         args = argparse.Namespace(
             compiler=str(self.compiler), source_root=self.source, work_dir=work,
             checked_logic=(reuse / "checked_logic") if reuse else None,
             core_artifacts=(reuse / "core") if reuse else None,
             reuse_receipt=(reuse / "receipt.json") if reuse else None,
-            threads=1, step_timeout=10,
+            threads=1, step_timeout=10, core_proof=core_proof,
         )
         disk = shutil._ntuple_diskusage(10 * 1024**3, 1024**3, 9 * 1024**3)
         env = {"TEST_PROOF_MUTATE": str(mutate) if mutate else "",
@@ -294,6 +294,41 @@ class ProvenanceTests(unittest.TestCase):
             fixture.run("reuse", reuse=first, mutate=first / "receipt.json")
         receipt = json.loads((fixture.root / "reuse/receipt.json").read_text())
         self.assertNotEqual(receipt["status"], "passed")
+
+    def test_core_check_modes_record_scope_commands_and_artifacts(self):
+        for mode in ("upstream", "full"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
+                fixture = ProofFixture(Path(folder))
+                work = fixture.run("core", core_proof=mode)
+                receipt = json.loads((work / "receipt.json").read_text())
+                steps = {s["name"]: s["command"] for s in receipt["steps"]}
+                self.assertTrue(receipt["core_theorem_checked"])
+                self.assertEqual(receipt["core_unexcluded_theorem_checked"], mode == "full")
+                excluded = list(verify.CORE_EXCLUSIONS) if mode == "upstream" else []
+                self.assertEqual(receipt["core_proof"]["excluded_modules"], excluded)
+                flags = steps["core_theorem"]
+                self.assertEqual([flags[i+1] for i,t in enumerate(flags)
+                                  if t=="--unproved-module"], excluded)
+                self.assertIn("--sliced", flags)
+                self.assertIn("--sliced", steps["core_typing"])
+                self.assertIn(str(work/"core.theorem"), steps["core_typing"])
+                self.assertIn(str(work/"core/core.contracts"), flags)
+                for artifact in ("theorem","typing"):
+                    self.assertEqual(receipt["core_proof"][artifact+"_sha256"],
+                                     verify.sha256(work/("core."+artifact)))
+                self.assertFalse(receipt["linked_executable_verdict"])
+
+    def test_core_artifact_change_after_typing_rejected(self):
+        for artifact in ("theorem","typing"):
+            with self.subTest(artifact=artifact), tempfile.TemporaryDirectory() as folder:
+                fixture = ProofFixture(Path(folder))
+                work = fixture.root / "changed"
+                with self.assertRaisesRegex(RuntimeError, "final core "+artifact):
+                    fixture.run("changed", core_proof="upstream",
+                                mutate=work/("core."+artifact), mutate_step="broken_lost")
+                receipt = json.loads((work / "receipt.json").read_text())
+                self.assertFalse(receipt["core_theorem_checked"])
+                self.assertNotEqual(receipt["status"], "passed")
 
     def test_intended_generated_inputs_are_recorded(self):
         fixture = ProofFixture(self.root)

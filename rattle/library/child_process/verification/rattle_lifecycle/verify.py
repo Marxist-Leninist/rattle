@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check the production lifecycle helpers with Rattle/AnTT and negative controls.
 
-This checks helper MIR given core's contracts. It does not check core's theorem,
-the C bridge, Linux, or a linked executable verdict.
+The default checks helper MIR given core's contracts. Optional core proof modes
+also run the library theorem and typing commands on those same contracts.
+The C bridge, Linux and linked executable verdict remain separate obligations.
 Input checks compare observed bytes at step boundaries. They do not lock files
 or detect a concurrent writer that changes and restores them between checks.
 """
@@ -138,6 +139,22 @@ def check_reuse(prior, *, compiler, manifest, checked_logic=None,
         require_same("reused core sources", provenance.get("core_sources"), core_sources)
 
 
+CORE_EXCLUSIONS = (
+    "any-outline-unproved", "mem-unproved", "object-unproved", "slice-disjoint-unproved",
+)
+
+
+def core_proofs(core):
+    root = core / "proofs"
+    paths = sorted(root.rglob("*.antt"))
+    if root / "Lib.antt" not in paths:
+        raise RuntimeError("Missing core proof root")
+    result = []
+    for path in paths:
+        result += ["--antt", path.relative_to(root).as_posix() + "=" + str(path)]
+    return result
+
+
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", default=os.environ.get("RATTLE", "rattle"))
@@ -151,6 +168,10 @@ def arguments():
                         help="Reuse matching core.rti/core.rtc/core.contracts and sidecars")
     parser.add_argument("--reuse-receipt", type=Path,
                         help="Successful prior receipt binding every reused dependency")
+    parser.add_argument("--core-proof", choices=("contracts", "upstream", "full"),
+                        default="contracts",
+                        help="Also check core theorem and typing with the four upstream exclusions "
+                             "(upstream), or without any excluded module (full)")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--step-timeout", type=int, default=600)
     return parser.parse_args()
@@ -234,6 +255,9 @@ def core_specs(core):
 
 def main():
     args = arguments()
+    core_mode = getattr(args, "core_proof", "contracts")
+    check_core = core_mode != "contracts"
+    core_limits = ["--max-type-depth", "2"] if check_core else []
     if args.threads < 1 or args.step_timeout < 1:
         raise ValueError("Thread count and timeout must be positive")
     reusing = args.checked_logic is not None or args.core_artifacts is not None
@@ -255,6 +279,8 @@ def main():
         raise RuntimeError("Use a new work directory to avoid stale proof caches")
     work.parent.mkdir(parents=True, exist_ok=True)
     needed = 128 * 1024**2 if args.checked_logic and args.core_artifacts else 2 * 1024**3
+    if check_core:
+        needed += 3 * 1024**3
     if shutil.disk_usage(work.parent).free < needed:
         raise RuntimeError("Insufficient free space for fresh proof outputs; choose another disk")
     work.mkdir(mode=0o700)
@@ -262,6 +288,8 @@ def main():
         "status": "running",
         "scope": "production_lifecycle_helper_theorem_and_typing_given_core_contracts",
         "core_theorem_checked": False,
+        "core_proof_mode": core_mode,
+        "core_unexcluded_theorem_checked": False,
         "foreign_contract_axioms_added": False,
         "linked_executable_verdict": False,
         "compiler_sha256": sha256(compiler),
@@ -386,7 +414,7 @@ def main():
         run("core_interface", ["interface", "--crate-name", "core", "--library-crates", "core",
                                "--output", deps / "core.rti", "--codegen-output", deps / "core.rtc",
                                core / "src/lib.rt"])
-        run("core_contracts", ["contracts", "--crate-name", "core", "--library-crates", "core",
+        run("core_contracts", ["contracts", *core_limits, "--crate-name", "core", "--library-crates", "core",
                                "--output", deps / "core.contracts", "--threads", args.threads,
                                *logic, *core_specs(core), core / "src/lib.rt"])
     receipt["dependency_hashes"] = {
@@ -406,6 +434,31 @@ def main():
         "core_sources": initial_inputs["core_sources"],
     }
     save()
+
+    if check_core:
+        excluded = list(CORE_EXCLUSIONS) if core_mode == "upstream" else []
+        proof_args = core_proofs(core)
+        receipt["core_proof"] = {
+            "selection": core_mode, "excluded_modules": excluded,
+            "sliced": True, "type_depth": 2, "proof_file_count": len(proof_args) // 2,
+            "linked_verdict": False,
+        }
+        save()
+        module_options = [word for name in excluded for word in ("--unproved-module", name)]
+        core_common = ["--crate-name", "core", "--library-crates", "core",
+                       "--threads", args.threads, *logic]
+        core_theorem = work / "core.theorem"
+        core_typing = work / "core.typing"
+        run("core_theorem", ["theorem", *core_common, *core_limits, "--output", core_theorem,
+                             "--contracts", deps / "core.contracts", *module_options,
+                             *proof_args, "--sliced", "--untracked", core / "src/lib.rt"])
+        theorem_digest = sha256(core_theorem)
+        run("core_typing", ["typing", *core_common, "--output", core_typing,
+                            core_theorem, "--sliced"])
+        require_same("core theorem during typing", theorem_digest, sha256(core_theorem))
+        receipt["core_proof"].update(theorem_sha256=theorem_digest,
+                                     typing_sha256=sha256(core_typing))
+        save()
 
     root_text = '#![targets("x86_64-linux")]\npub mod lifecycle;\n'
     probe = work / "production"
@@ -458,6 +511,12 @@ def main():
     if reusing:
         require_same("reuse receipt during proof", prior_digest, sha256(args.reuse_receipt))
     check_generated_inputs()
+    if check_core:
+        for artifact in ("theorem", "typing"):
+            require_same("final core " + artifact, receipt["core_proof"][artifact + "_sha256"],
+                         sha256(work / ("core." + artifact)))
+        receipt.update(core_theorem_checked=True,
+                       core_unexcluded_theorem_checked=not excluded)
     receipt.update(status="passed", same_production_bytes=True,
                    proof_inputs_unchanged=True,
                    theorem_sha256=sha256(theorem), typing_sha256=sha256(typing))

@@ -70,3 +70,35 @@ signal delivery, kernel behaviour, compiler correctness, the Rattle wrapper
 or the complete foreign interface. The checks of selected compiled functions
 are specific to their emitted code and entry assumptions. The native build still uses
 `--unproved`. External C proofs cannot grant a Rattle proof verdict.
+
+## Additional verification targets
+
+Start with a fresh work directory on x86-64 Linux and a compatible Rattle
+compiler. From this directory set REPO to the absolute repository root,
+RATTLE to the compiler and OUT to a new writable directory.
+
+```sh
+ulimit -s 65536
+mkdir -p "$OUT"
+python3 -B rattle_lifecycle/verify.py --compiler "$RATTLE" --source-root "$REPO" --core-proof upstream --work-dir "$OUT/core"
+for case in hosted kernel/signal_model kernel/signal_model/barriers cleanup_claim; do
+  script=check.py
+  if test "$case" = hosted; then script=build.py; fi
+  python3 -B "$case/$script" --compiler "$RATTLE" --source-root "$REPO" --core-run "$OUT/core" --work-dir "$OUT/$case"
+done
+python3 -B kernel/signal_model/live/check.py kernel/signal_model/main.rt
+python3 -B kernel/signal_model/lkmm/check.py "$LINUX68" --barrier-receipt "$OUT/kernel/signal_model/barriers/receipt.json"
+python3 -B hosted/tests/integration.py "$OUT/hosted/monitor" --library "$REPO/rattle/library/child_process" --ubsan
+python3 -B hosted/tests/linked.py "$OUT/hosted/monitor" --library "$REPO/rattle/library/child_process" --emit "$OUT/queries"
+(cd cleanup_claim && python3 -B crosscheck.py && python3 -B -m unittest test_track && python3 -B race.py)
+```
+
+The upstream profile honours the listed module exclusions. Use
+`--core-proof full` with a different work directory to examine the
+unexcluded obligations. A failed theorem never counts as a verdict.
+
+* [Hosted monitor](hosted/README.md) checks an alternative controller with nine explicit foreign contracts. The original native path is unchanged.
+* [Barrier proof](kernel/signal_model/barriers/README.md), [Linux memory model](kernel/signal_model/lkmm/README.md) and [live tests](kernel/signal_model/live/README.md) have different assumptions. The Linux check needs herd7 and LINUX68 pointing to Linux v6.8 source.
+* [Cleanup policy](cleanup_claim/README.md) checks the pure state transitions. Database transactions and evidence verification are separate. The CLI changes coordination records only.
+
+No per-machine receipts are shipped for these additions. Generate the receipts with the commands above.
