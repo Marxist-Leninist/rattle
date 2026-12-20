@@ -1,0 +1,102 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Compose the accepted byte decoder and instruction body through upstream
+-- Instr.run, including CET admission and execution-unit dispatch.
+-- No fetch, complete instruction-cycle, adapter or whole-native theorem is claimed.
+
+use WaitAdapter.{movsxd32_64}
+use WaitAdapter.Decode.{decode_rdi, decode_rsi, decode_rax,
+  dialect64, extend_self, rdi_bytes, rsi_bytes, rax_bytes}
+use X86.Base.Bits
+use X86.Base.Size.{Size16Up, Size32Down}
+use X86.Base.Table
+use X86.Decode.Encodable.{decodeBytes}
+use X86.Decode.Head.{Dialect}
+use X86.Init.{Bool, false, some, refl, ◌&&◌, ◌≡◌}
+use X86.Insn.ExecUnit as ExecUnit
+use X86.Insn.Instr as Instruction
+use X86.Machine.Prog
+use X86.Machine.Prog.Prog.{ret}
+use X86.Sem.ControlFlow.{checkEndbranch}
+use X86.Sem.Sem.{Env, regs, startRegs, pure, when, ◌>>=◌}
+use X86.State.Mode.{Mode, Regs-mode, Regs-awaitsEndbranch}
+use X86.State.Regs.{Gpr, Regs, eqGpr}
+use X86.Std.Option as Option
+use X86.Syntax.General.{Move, Sign}
+use X86.Syntax.Instr.{Instr}
+use X86.Syntax.Operand.{Reg, RegMem}
+
+abbrev pub extend_register : Gpr → Gpr → Instr
+extend_register dst src =
+  Instr.move (Move.extend Sign.signed Size16Up.b64 dst Size32Down.b32
+    (RegMem.reg (Reg.low src)))
+
+abbrev pub extended : Regs → Gpr → Gpr → Regs
+extended r dst src = record r {
+  gpr = Table.set r.gpr dst
+    (Bits.zext 64 (Bits.sext 64 (Bits.zext 32 (Table.get r.gpr src))));
+}
+
+-- The mode and APX switch come from the actual starting register state.
+-- Both segment-prefix flag values are covered by the imported decoder theorem.
+abbrev pub dialect_at_start : Env → Bool → Dialect
+dialect_at_start e segments = record {
+  cpu = e.cpu;
+  mode = Regs-mode e.start;
+  apxEnabled = e.start.cr4.osxsave && e.start.xcr0.apx;
+  allSegments = segments;
+}
+
+pub movsxd_execution : (e : Env) (r : Regs) (dst src : Gpr)
+    → Regs-awaitsEndbranch e.start ≡ false
+    → Instruction.run (extend_register dst src) e r
+      ≡ ret (tt, extended r dst src)
+unfolding Instruction.run Instruction.isBranchTarget Instruction.dispatch
+    Instruction.exec ExecUnit.enter ExecUnit.Instr-unit checkEndbranch
+    regs startRegs when pure ◌>>=◌ Prog.bind
+movsxd_execution e r dst src admitted =
+  rw admitted (movsxd32_64 e r dst src)
+
+pub decode_rdi_at_start : (e : Env) (segments : Bool)
+    → Regs-mode e.start ≡ Mode.long64
+    → decodeBytes (dialect_at_start e segments) rdi_bytes ≡ some (extend_self Gpr.rdi)
+decode_rdi_at_start e segments mode =
+  rw mode (decode_rdi e.cpu (e.start.cr4.osxsave && e.start.xcr0.apx) segments)
+
+pub decode_rsi_at_start : (e : Env) (segments : Bool)
+    → Regs-mode e.start ≡ Mode.long64
+    → decodeBytes (dialect_at_start e segments) rsi_bytes ≡ some (extend_self Gpr.rsi)
+decode_rsi_at_start e segments mode =
+  rw mode (decode_rsi e.cpu (e.start.cr4.osxsave && e.start.xcr0.apx) segments)
+
+pub decode_rax_at_start : (e : Env) (segments : Bool)
+    → Regs-mode e.start ≡ Mode.long64
+    → decodeBytes (dialect_at_start e segments) rax_bytes ≡ some (extend_self Gpr.rax)
+decode_rax_at_start e segments mode =
+  rw mode (decode_rax e.cpu (e.start.cr4.osxsave && e.start.xcr0.apx) segments)
+
+pub execute_rdi_bytes : (e : Env) (r : Regs) (segments : Bool)
+    → Regs-mode e.start ≡ Mode.long64
+    → Regs-awaitsEndbranch e.start ≡ false
+    → Option.map (λ i. Instruction.run i e r)
+        (decodeBytes (dialect_at_start e segments) rdi_bytes)
+      ≡ some (ret (tt, extended r Gpr.rdi Gpr.rdi))
+execute_rdi_bytes e r segments mode admitted =
+  rw (decode_rdi_at_start e segments mode, movsxd_execution e r Gpr.rdi Gpr.rdi admitted) refl
+
+pub execute_rsi_bytes : (e : Env) (r : Regs) (segments : Bool)
+    → Regs-mode e.start ≡ Mode.long64
+    → Regs-awaitsEndbranch e.start ≡ false
+    → Option.map (λ i. Instruction.run i e r)
+        (decodeBytes (dialect_at_start e segments) rsi_bytes)
+      ≡ some (ret (tt, extended r Gpr.rsi Gpr.rsi))
+execute_rsi_bytes e r segments mode admitted =
+  rw (decode_rsi_at_start e segments mode, movsxd_execution e r Gpr.rsi Gpr.rsi admitted) refl
+
+pub execute_rax_bytes : (e : Env) (r : Regs) (segments : Bool)
+    → Regs-mode e.start ≡ Mode.long64
+    → Regs-awaitsEndbranch e.start ≡ false
+    → Option.map (λ i. Instruction.run i e r)
+        (decodeBytes (dialect_at_start e segments) rax_bytes)
+      ≡ some (ret (tt, extended r Gpr.rax Gpr.rax))
+execute_rax_bytes e r segments mode admitted =
+  rw (decode_rax_at_start e segments mode, movsxd_execution e r Gpr.rax Gpr.rax admitted) refl
