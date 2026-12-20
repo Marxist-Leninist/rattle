@@ -28,7 +28,17 @@ bash build.sh "$out" /absolute/path/to/main.rt
 "$out/app"
 ```
 
-The script builds the direct dependencies and links a native executable through the compiler's object, imports and link steps. It uses `--unproved`. The [C proof suite](proofs/) checks argument handling, resource cleanup and process control under Linux and glibc contracts. The Rattle foreign interface still has no Rattle proof verdict. Runtime tests cover status codes, signals, literal argument handling, inherited resources, launch failures, repeat waits and cancellation. Focused regressions inject transient pidfd failures and interruptions, reject unsupported reaping policies, and compare actual descriptor counts across repeated spawn/wait/release pairs. A separate Rattle executable uses a mock host to check that ECHILD permanently disables further waits and signals and releases the handle once, including on drop.
+The script builds the direct dependencies and links a native executable through the compiler's object, imports and link steps. The native executable build uses `--unproved`. The component checks and their assumptions are described below; they do not grant a Rattle proof verdict for the linked executable. Runtime tests cover status codes, signals, literal argument handling, inherited resources, launch failures, repeat waits and cancellation. Focused regressions inject transient pidfd failures and interruptions, reject unsupported reaping policies, and compare actual descriptor counts across repeated spawn/wait/release pairs. A separate Rattle executable uses a mock host to check that ECHILD permanently disables further waits and signals and releases the handle once, including on drop.
+
+## Formal checks
+
+The [C proof suite](proofs/) checks source-extracted argument construction, spawn setup and cleanup, and process control under explicit Linux/libc contracts. Inductive WP checks cover the argument scans and arbitrary finite retry histories. Separate bounded CBMC checks include the production C and real Linux headers. The suite documents its allocation, storage, ownership and retry bounds; its overlapping goal counts are not a percentage of total program correctness. The [integrated spawn audit](verification/c_spawn/) reuses that model, checks source-token correspondence and pinned dependencies, disables proof caches, and requires a cleanup mutation to fail its intended release property.
+
+The [direct-source lifecycle checks](verification/c_lifecycle/) additionally extract unchanged production function bodies, insert only ACSL annotations, and check that removing those annotations recovers the original bytes. They use the host's actual wait macros, probe the target ABI, check every selected function's obligations and reject deliberate semantic faults. Their receipt records the source, contract and generated-proof hashes.
+
+The [Rattle lifecycle helper checks](verification/rattle_lifecycle/) prove total contracts for the exact production helpers used by `Child`: lost/cached/live observation selection, descriptor extraction and clearing, and marking ownership lost. The fresh run checks the helper theorem and typing given core's contracts and rejects three deliberately broken bodies. It does not check core's complete theorem or the whole `Child` wrapper.
+
+These results assume the stated Linux/libc contracts, valid separate storage, exclusive child ownership and stable signal policy. They do not prove the kernel, libc implementations, the foreign ABI, compiler correctness, actual signal delivery or termination under permanent interruption. The complete wrapper/C/OS composition remains outside the checked theorems. See each proof directory for reproducible commands, exact scope and receipts.
 
 ## Behaviour and limits
 

@@ -2,6 +2,8 @@
 //! Opt-in Linux child processes. This crate crosses an unproved libc boundary.
 #![dialect(Rust)]
 
+mod lifecycle;
+
 unsafe extern "C" {
     fn rt_child_spawn(data: &[u8], pidfd: &mut i32) -> i32;
     fn rt_child_wait(pid: i32, poll: i32) -> i32;
@@ -76,16 +78,16 @@ impl Child {
     pub fn id(&self) -> i32 { self.pid }
 
     fn lose_ownership(&mut self) {
-        self.lost = true;
-        unsafe { rt_child_release(self.fd); }
-        self.fd = -1;
+        let fd = lifecycle::lose_ownership(&mut self.lost, &mut self.fd);
+        unsafe { rt_child_release(fd); }
     }
 
     fn observe(&mut self, poll: i32) -> Result<Option<ExitStatus>, i32> {
         // ECHILD permanently ends this handle's authority. Never try waitpid
         // again on its numeric PID, which the kernel can subsequently reuse.
-        if self.lost { return Err(10); }
-        if self.status.is_some() { return Ok(self.status); }
+        let gate = lifecycle::observation_gate(self.lost, self.status.is_some());
+        if gate == 2 { return Err(10); }
+        if gate == 1 { return Ok(self.status); }
         let value = unsafe { rt_child_wait(self.pid, poll) };
         if value < 0 {
             let error = -value;
@@ -98,8 +100,8 @@ impl Child {
         } else {
             ExitStatus::Signaled((value - 256) as u8)
         });
-        unsafe { rt_child_release(self.fd); }
-        self.fd = -1;
+        let fd = lifecycle::take_fd(&mut self.fd);
+        unsafe { rt_child_release(fd); }
         Ok(self.status)
     }
 
@@ -130,6 +132,7 @@ impl Drop for Child {
         if self.status.is_none() {
             let _ = self.try_wait();
         }
-        unsafe { rt_child_release(self.fd); }
+        let fd = lifecycle::take_fd(&mut self.fd);
+        unsafe { rt_child_release(fd); }
     }
 }
