@@ -99,6 +99,8 @@ class ProofFixture:
             path = self.core / folder
             path.mkdir(parents=True)
             (path / ("lib.rt" if folder == "src" else "Lib.antt")).write_text(folder)
+        (self.core / "proofs/Lib.antt").write_bytes(
+            b"mod proofs where\npub mod Alignment\npub mod Values\n\npub answer = 42\n")
         (self.core / "strict").mkdir()
         (self.core / "strict/RawAlignment.antt").write_text("strict fixture")
         self.logic = self.source / "logic"
@@ -141,6 +143,12 @@ class ProofFixture:
 
 
 class ProvenanceTests(unittest.TestCase):
+    def test_strict_overlay_rejects_ambiguous_headers(self):
+        marker = b"\npub mod Alignment\n"
+        for source in (b"mod proofs where\n", marker * 2, marker + b"pub mod RawAlignment\n"):
+            with self.subTest(source=source), self.assertRaises(RuntimeError):
+                verify.strict_proof_root(source)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -238,8 +246,11 @@ class ProvenanceTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Unexpected proof result"):
                     fixture.run("accepted-mutant", accepted_control=control)
                 receipt = json.loads((fixture.root / "accepted-mutant/receipt.json").read_text())
-                self.assertNotEqual(receipt["status"], "passed")
+                self.assertEqual(receipt["status"], "failed")
+                self.assertEqual(receipt["failed_step"], control)
                 self.assertEqual(receipt["steps"][-1]["name"], control)
+                log = fixture.root / "accepted-mutant" / receipt["steps"][-1]["log"]
+                self.assertEqual(receipt["steps"][-1]["log_sha256"], verify.sha256(log))
                 self.assertFalse(receipt["steps"][-1]["accepted"])
 
     def test_each_unrelated_mutant_failure_fails_the_run(self):
@@ -316,8 +327,8 @@ class ProvenanceTests(unittest.TestCase):
                 self.assertEqual(any(s.startswith("RawAlignment.antt=") for s in flags), mode == "full")
                 if mode == "full":
                     self.assertEqual((work / "strict-Lib.antt").read_bytes(),
-                                     (fixture.core / "proofs/Lib.antt").read_bytes()
-                                     + b"\npub mod RawAlignment\n")
+                                     b"mod proofs where\npub mod Alignment\npub mod RawAlignment\n"
+                                     b"pub mod Values\n\npub answer = 42\n")
                     self.assertIn("strict-Lib.antt", receipt["generated_proof_inputs"])
                 self.assertIn("--sliced", flags)
                 self.assertIn("--sliced", steps["core_typing"])

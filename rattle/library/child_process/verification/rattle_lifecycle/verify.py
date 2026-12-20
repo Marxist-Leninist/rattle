@@ -144,6 +144,14 @@ CORE_EXCLUSIONS = (
 )
 
 
+def strict_proof_root(source):
+    # AnTT requires child module declarations in the header.
+    anchor = b"\npub mod Alignment\n"
+    if source.count(anchor) != 1 or b"mod RawAlignment" in source:
+        raise RuntimeError("Missing or ambiguous core alignment module header")
+    return source.replace(anchor, anchor + b"pub mod RawAlignment\n")
+
+
 def core_proofs(core, strict_root=None):
     root = core / "proofs"
     paths = sorted(root.rglob("*.antt"))
@@ -388,7 +396,10 @@ def main():
         row = {"name": label, "returncode": code, "expected_rejection": rejected_goal is not None,
                "accepted": accepted, "seconds": round(time.monotonic() - start, 3),
                "command": command, "log": log.name}
+        row["log_sha256"] = sha256(log)
         receipt["steps"].append(row)
+        if not accepted:
+            receipt.update(status="failed", failed_step=label)
         save()
         print(json.dumps({k: row[k] for k in ("name", "returncode", "accepted", "seconds")}),
               flush=True)
@@ -447,8 +458,7 @@ def main():
         strict_root = None
         if core_mode == "full":
             strict_root = work / "strict-Lib.antt"
-            stage_proof_input(strict_root, (core / "proofs/Lib.antt").read_bytes()
-                              + b"\npub mod RawAlignment\n")
+            stage_proof_input(strict_root, strict_proof_root((core / "proofs/Lib.antt").read_bytes()))
         proof_args = core_proofs(core, strict_root)
         receipt["core_proof"] = {
             "selection": core_mode, "excluded_modules": excluded,
