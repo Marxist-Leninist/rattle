@@ -16,6 +16,7 @@
 #define EPERM 1
 #define ESRCH 3
 #define EBADF 9
+#define EAGAIN 11
 #define EINVAL 22
 #define O_RDWR 2
 #define O_NONBLOCK 2048
@@ -57,9 +58,19 @@ static int arbitrary(void) {
     __CPROVER_havoc_object(&x);
     return x;
 }
+static long arbitrary_long(void) {
+    long x;
+    __CPROVER_havoc_object(&x);
+    return x;
+}
 enum outcome { NO_PID, NO_TASK, NO_SLOT, NO_FILE, BAD_NAMESPACE, DISPATCH };
 static int outcome, number, slot, signal_number, dispatch_rc;
 static int pidrefs, file_refs, reserved, installed, lookups, sent;
+static int put_pid_calls, wait_calls;
+static long wait_rc;
+static unsigned expected_wait_flags;
+static struct waitid_info *expected_wait_info;
+static struct rusage *expected_wait_rusage;
 static int pidfd_fops;
 static struct file object;
 static struct pid child, replacement, bad_pid;
@@ -87,6 +98,7 @@ static void get_pid(struct pid *p) {
 static void put_pid(struct pid *p) {
     check(p == &child && pidrefs > 0);
     --pidrefs;
+    ++put_pid_calls;
 }
 static int get_unused_fd_flags(int flags) {
     check(!reserved && !installed && (flags & O_CLOEXEC));
@@ -137,6 +149,19 @@ static int kill_pid_info(int signo, kernel_siginfo_t *info, struct pid *p) {
     check(signo == signal_number && info->si_signo == signo);
     ++sent;
     return dispatch_rc;
+}
+// Explicit lower-level contract, not an implementation of Linux do_wait.
+// It returns an arbitrary signed long, terminates, and preserves the pid/flags
+// fields and resource counters. Caller guarantees are checked before return.
+static long do_wait(struct wait_opts *wo) {
+    check(wo->wo_pid == &child);
+    check(wo->wo_type == PIDTYPE_PID);
+    check(wo->wo_flags == expected_wait_flags);
+    check(wo->wo_info == expected_wait_info);
+    check(wo->wo_rusage == expected_wait_rusage);
+    check(pidrefs == 2 && !file_refs && lookups == 1 && !wait_calls);
+    ++wait_calls;
+    return wait_rc;
 }
 // Paths outside the direct-child, ordinary pidfd and null siginfo interface.
 #define current 0

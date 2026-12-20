@@ -1,0 +1,57 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Universal instruction-body facts in the pinned upstream X86 semantics.
+-- No instruction decoder, fetch, commit, foreign call, or stack-memory theorem is asserted here.
+pub mod Decode
+
+use X86.Arith.Scalar.{Sign-extend}
+use X86.Base.Bits
+use X86.Base.Size.{Size, Size16Up, Size32Down}
+use X86.Base.Table
+use X86.Init.{addBits, refl, ◌+◌, ◌≡◌}
+use X86.Insn.General.Move.{run as runMove}
+use X86.Insn.ReadWrite.{
+  AddrOrigin-value, Address-width, effectiveAddress, RegMem-read, RegMem-write,
+  RegMemImm-read, TwoOperands-left, TwoOperands-readRight,
+  readGpr, writeGpr, readReg, writeReg,
+}
+use X86.Machine.Prog
+use X86.Machine.Prog.Prog.{ret}
+use X86.Sem.Registers.{gpr, setGpr}
+use X86.Sem.Sem.{Env, regs, modifyRegs, pure, ◌>>=◌}
+use X86.State.Regs.{Gpr, Regs, eqGpr}
+use X86.Syntax.General.{Move, Sign}
+use X86.Syntax.Operand.{Address, Reg, RegMem, RegMemImm, TwoOperands}
+
+pub movsxd32_64 : (e : Env) (r : Regs) (dst src : Gpr)
+    → runMove (Move.extend Sign.signed Size16Up.b64 dst Size32Down.b32
+        (RegMem.reg (Reg.low src))) e r
+      ≡ ret (tt, record r {
+          gpr = Table.set r.gpr dst
+            (Bits.zext 64 (Bits.sext 64 (Bits.zext 32 (Table.get r.gpr src))));
+        })
+unfolding runMove RegMem-read readReg readGpr writeGpr Sign-extend
+    gpr setGpr regs modifyRegs pure ◌>>=◌ Prog.bind
+movsxd32_64 e r dst src = refl
+
+pub lea64 : (e : Env) (r : Regs) (dst : Gpr) (a : Address)
+    → runMove (Move.lea Size16Up.b64 dst a) e r
+      ≡ ret (tt, record r {
+          gpr = Table.set r.gpr dst
+            (Bits.zext 64 (Bits.zext 64 (Bits.zext 64
+              (Bits.zext (Address-width a) (AddrOrigin-value r a.origin + a.disp)))));
+        })
+unfolding runMove effectiveAddress writeGpr gpr setGpr
+    regs modifyRegs pure ◌>>=◌ Prog.bind
+lea64 e r dst a = refl
+
+pub mov32 : (e : Env) (r : Regs) (dst src : Gpr)
+    → runMove (Move.mov Size.b32
+        (TwoOperands.reg (Reg.low dst) (RegMemImm.reg (Reg.low src)))) e r
+      ≡ ret (tt, record r {
+          gpr = Table.set r.gpr dst
+            (Bits.zext 64 (Bits.zext 32 (Table.get r.gpr src)));
+        })
+unfolding runMove RegMem-write TwoOperands-left TwoOperands-readRight
+    RegMemImm-read readReg writeReg readGpr writeGpr
+    gpr setGpr regs modifyRegs pure ◌>>=◌ Prog.bind
+mov32 e r dst src = refl
