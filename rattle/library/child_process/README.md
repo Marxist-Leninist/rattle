@@ -28,7 +28,7 @@ bash build.sh "$out" /absolute/path/to/main.rt
 "$out/app"
 ```
 
-The script builds the direct dependencies and links a native executable through the compiler's object, imports and link steps. It uses --unproved. Neither the C boundary nor process behaviour has a proof verdict. Runtime tests cover status codes, signals, literal argument handling, inherited resources, launch failures, repeat waits and cancellation. Focused regressions inject transient pidfd failures and interruptions, reject unsupported reaping policies, and compare actual descriptor counts across repeated spawn/wait/release pairs. A separate Rattle executable uses a mock host to check that ECHILD permanently disables further waits and signals and releases the handle once, including on drop.
+The script builds the direct dependencies and links a native executable through the compiler's object, imports and link steps. It uses `--unproved`. The [C proof suite](proofs/) checks argument handling, resource cleanup and process control under Linux and glibc contracts. The Rattle foreign interface still has no Rattle proof verdict. Runtime tests cover status codes, signals, literal argument handling, inherited resources, launch failures, repeat waits and cancellation. Focused regressions inject transient pidfd failures and interruptions, reject unsupported reaping policies, and compare actual descriptor counts across repeated spawn/wait/release pairs. A separate Rattle executable uses a mock host to check that ECHILD permanently disables further waits and signals and releases the handle once, including on drop.
 
 ## Behaviour and limits
 
