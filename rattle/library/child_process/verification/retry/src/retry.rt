@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rattle)]
+
+// A budget counts additional attempts after an interrupted one-shot operation.
+// No foreign call is performed here. The caller must make each attempt finite.
+#[total]
+pub fn retry(remaining: &mut u32, interrupted: bool) -> bool
+    ensures decision { result ≡ (interrupted && ltb 0 remaining.old) }
+    ensures consumed { result ≡ true → remaining.old ≡ remaining.new + 1 }
+    ensures stopped { result ≡ false → remaining.new ≡ remaining.old }
+{
+    if !interrupted { return false; }
+    if *remaining == 0 { return false; }
+    *remaining -= 1;
+    true
+}
+
+// The worst case: every one-shot attempt reports EINTR. The loop terminates
+// after exactly the original budget many successful retry decisions.
+#[total]
+pub fn exhaust(mut remaining: u32) -> u32
+    ensures { result ≡ remaining }
+{
+    let mut used = 0u32;
+    'retries: while retry(&mut remaining, true) {
+        used += 1;
+    }
+    used
+}

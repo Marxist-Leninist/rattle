@@ -1,5 +1,8 @@
 # Verification of the Linux child process bridge
 
+[Updated core, native, libc and kernel results](RESULTS.md) include the
+selected core theorem and [deduplicated counts](accounting/counts.json).
+
 The [checked build](../build_checked.sh) validates the exact linked monitor
 before making it available. The other proofs below can be reproduced
 independently. Run commands from the child process library.

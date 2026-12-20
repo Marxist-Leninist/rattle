@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: Apache-2.0
+#![targets("x86_64-linux")]
+
+/// Bit projections of the sleep mode, thread flags and private pending SIGKILL.
+#[total]
+pub fn signal_pending_state(interruptible: bool, wakekill: bool, pending: bool,
+                            notify: bool, private_kill: bool) -> bool
+    ensures { result ≡ ((pending || notify) && (interruptible || (wakekill && private_kill))) }
+{
+    if !interruptible && !wakekill { return false; }
+    if !notify && !pending { return false; }
+    interruptible || private_kill
+}
+
+/// In one order each side publishes before its own load. Return a witness
+/// 1 when the sleeper sees pending, 2 when only the waker sees sleep.
+#[total]
+pub fn observed(state_visible: u64, pending_visible: u64,
+                read_state: u64, read_pending: u64) -> u8
+    requires sleeper { state_visible < read_pending }
+    requires waker { pending_visible < read_state }
+    ensures seen { (result ≡ 1) ⊎ (result ≡ 2) }
+    ensures by_sleeper { result ≡ 1 → pending_visible < read_pending }
+    ensures prefer_sleeper { pending_visible < read_pending → result ≡ 1 }
+    ensures by_waker { result ≡ 2 → state_visible < read_state }
+{
+    if pending_visible < read_pending { return 1; }
+    if state_visible < read_state { return 2; }
+    0
+}
+
+#[total]
+fn main() -> u8
+    ensures { result ≡ 0 }
+{
+    if signal_pending_state(false, false, false, false, false) { return 1; }
+    if signal_pending_state(false, false, false, false, true) { return 2; }
+    if signal_pending_state(false, false, false, true, false) { return 3; }
+    if signal_pending_state(false, false, false, true, true) { return 4; }
+    if signal_pending_state(false, false, true, false, false) { return 5; }
+    if signal_pending_state(false, false, true, false, true) { return 6; }
+    if signal_pending_state(false, false, true, true, false) { return 7; }
+    if signal_pending_state(false, false, true, true, true) { return 8; }
+    if signal_pending_state(false, true, false, false, false) { return 9; }
+    if signal_pending_state(false, true, false, false, true) { return 10; }
+    if signal_pending_state(false, true, false, true, false) { return 11; }
+    if !signal_pending_state(false, true, false, true, true) { return 12; }
+    if signal_pending_state(false, true, true, false, false) { return 13; }
+    if !signal_pending_state(false, true, true, false, true) { return 14; }
+    if signal_pending_state(false, true, true, true, false) { return 15; }
+    if !signal_pending_state(false, true, true, true, true) { return 16; }
+    if signal_pending_state(true, false, false, false, false) { return 17; }
+    if signal_pending_state(true, false, false, false, true) { return 18; }
+    if !signal_pending_state(true, false, false, true, false) { return 19; }
+    if !signal_pending_state(true, false, false, true, true) { return 20; }
+    if !signal_pending_state(true, false, true, false, false) { return 21; }
+    if !signal_pending_state(true, false, true, false, true) { return 22; }
+    if !signal_pending_state(true, false, true, true, false) { return 23; }
+    if !signal_pending_state(true, false, true, true, true) { return 24; }
+    if signal_pending_state(true, true, false, false, false) { return 25; }
+    if signal_pending_state(true, true, false, false, true) { return 26; }
+    if !signal_pending_state(true, true, false, true, false) { return 27; }
+    if !signal_pending_state(true, true, false, true, true) { return 28; }
+    if !signal_pending_state(true, true, true, false, false) { return 29; }
+    if !signal_pending_state(true, true, true, false, true) { return 30; }
+    if !signal_pending_state(true, true, true, true, false) { return 31; }
+    if !signal_pending_state(true, true, true, true, true) { return 32; }
+    if observed(0, 1, 2, 3) != 1 { return 33; }
+    if observed(0, 1, 3, 2) != 1 { return 34; }
+    if observed(0, 2, 3, 1) != 2 { return 35; }
+    if observed(1, 0, 2, 3) != 1 { return 36; }
+    if observed(1, 0, 3, 2) != 1 { return 37; }
+    if observed(2, 0, 1, 3) != 1 { return 38; }
+    0
+}

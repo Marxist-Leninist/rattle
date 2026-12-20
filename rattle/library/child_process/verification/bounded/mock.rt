@@ -1,0 +1,56 @@
+#![dialect(Rust)]
+use child_process::{Command, ExitStatus};
+unsafe extern "C" {
+    fn rt_mock_reset(mode: i32);
+    fn rt_mock_count(which: i32) -> i32;
+    fn rt_mock_finish();
+}
+fn count(which: i32) -> i32 { unsafe { rt_mock_count(which) } }
+fn wait_case(mode: i32, error: i32) {
+    unsafe { rt_mock_reset(mode); }
+    {
+        let mut child = Command::new("/not-executed").spawn().unwrap();
+        if error == 0 { assert!(child.wait().unwrap() == ExitStatus::Exited(0)); }
+        else {
+            assert!(child.wait().err() == Some(error));
+            assert!(count(0) == 64);
+            unsafe { rt_mock_finish(); }
+            assert!(child.wait().unwrap() == ExitStatus::Exited(0));
+        }
+        assert!(count(0) == if error == 0 { 64 } else { 65 });
+    }
+    assert!(count(2) == 1 && count(3) == 1);
+}
+fn stop_case(mode: i32, error: i32) {
+    unsafe { rt_mock_reset(mode); }
+    {
+        let mut child = Command::new("/not-executed").spawn().unwrap();
+        if error == 0 { assert!(child.terminate().is_ok()); }
+        else { assert!(child.kill().err() == Some(error)); }
+        assert!(count(1) == 64 && count(0) == 1);
+        unsafe { rt_mock_finish(); }
+        assert!(child.wait().unwrap() == ExitStatus::Exited(0));
+    }
+    assert!(count(2) == 1 && count(3) == 1);
+}
+fn main() {
+    wait_case(0,4); wait_case(1,11); wait_case(2,0); wait_case(7,0); wait_case(8,11);
+    stop_case(4,4); stop_case(5,0);
+    unsafe { rt_mock_reset(3); }
+    {
+        let mut child = Command::new("/not-executed").spawn().unwrap();
+        assert!(child.wait().err() == Some(10));
+        assert!(child.try_wait().err() == Some(10));
+        assert!(child.kill().err() == Some(10));
+    }
+    assert!(count(0) == 1 && count(1) == 0 && count(2) == 1 && count(3) == 1);
+    unsafe { rt_mock_reset(6); }
+    {
+        let mut child = Command::new("/not-executed").spawn().unwrap();
+        assert!(child.terminate().err() == Some(10));
+        assert!(child.wait().err() == Some(10));
+        assert!(child.kill().err() == Some(10));
+    }
+    assert!(count(0) == 1 && count(1) == 1 && count(2) == 1 && count(3) == 1);
+    println!("PASS nine bounded retry scenarios; single spawn and descriptor close");
+}

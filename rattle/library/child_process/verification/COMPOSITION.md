@@ -1,5 +1,9 @@
 # Obligations for a whole-native executable verdict
 
+[Updated core, native, libc and kernel results](RESULTS.md) include the
+selected core theorem and [deduplicated counts](accounting/counts.json).
+The original snapshot below describes the earlier checks at `a1fcbbde3`.
+
 This ledger describes the native process monitor at the pinned project revision.
 It records concrete proof interfaces that still need to compose. The current
 native build retains `--unproved`; no complete native theorem is asserted.
