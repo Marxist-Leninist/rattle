@@ -297,3 +297,72 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
                 (add_emp
                   ⨾ mono (scalar_owned G Ty.unit Value.unit ⨾ give refl)
                       (mono (to_clause λ _ h. h) (first _))))
+
+  -- Raw payload operations on the transparent ManuallyDrop wrapper.
+  pub mem-unproved-impl-ManuallyDrop-T-take-by_hand : goals.mem-unproved-impl-ManuallyDrop-T-take
+  mem-unproved-impl-ManuallyDrop-T-take-by_hand G B g _ _ _ =
+      implementing src.mem-unproved-impl-ManuallyDrop-T-take [ concrete_of g.T.name ]
+        (goal_contract contracts.mem-unproved-impl-ManuallyDrop-T-take-contract none B g) nothing_known refl refl
+        λ (a, _) τ t _ _. do
+          have [ "pre" ] [ "_", "_", "place" ] itself
+          v ← obtain "place" itself
+          have [ "place" ] [ "place", "value" ] itself
+          past_copies refl
+          loading _ _ "place" refl itself
+          returning refl
+          leaving [ "value", "place" ] refl (
+              choosing _ ((ghost_of a).model, v)
+                (mono (give refl) (
+                  add_emp
+                  ⨾ mono (observed_always λ _. tt)
+                      (add_emp ⨾ mono (give refl) (points_room _ _ _)))))
+
+  pub mem-unproved-impl-ManuallyDrop-T-drop-by_hand : goals.mem-unproved-impl-ManuallyDrop-T-drop
+  mem-unproved-impl-ManuallyDrop-T-drop-by_hand G B g _ met _ =
+      implementing src.mem-unproved-impl-ManuallyDrop-T-drop [ concrete_of g.T.name, g.T-Drop-witness ]
+        (goal_contract contracts.mem-unproved-impl-ManuallyDrop-T-drop-contract none B g) nothing_known refl refl
+        λ (a, _) τ t lasts suits. do
+          let instance calm = entered B t suits
+          let p = pointer_of (first_value a.values)
+          let bounds =
+              (contracts.mem-unproved-impl-ManuallyDrop-T-drop-contract.at_generics S.declarations g).constraints
+          let has_drop =
+              (all_met_above G B.wanted.is_total bounds (to_height B B.witnesses.during 0 ⊑_refl)
+                met).1.0
+          let Requires = λ (value : Ends → g.T.Value) (π : Ends).
+              Unit {𝓁}
+              × (B.wanted.is_total ≡ true
+                  → Raised (g.T-Drop.drop-total_if (this_call B π) (value π)))
+              × AreCovered
+                  (keeping_to no_more
+                    ((at_some g.T.Value (g.T-Drop.drop-allows (this_call B π)) ∪ no_effects) ∪ no_effects)
+                    (Raised (g.T-Drop.drop-allows (this_call B π) (value π) panic)))
+                  B.wanted.may
+              × Unit {0}
+          have [ "pre" ] [ "_", "wanted", "place", "is_value" ] itself
+          is_value ← obtain "is_value" itself
+          have [ "wanted" ] [ "wanted" ] (along (λ value. observed (Requires value)) is_value)
+          is_place ←
+              learn [ "place" ]
+                (for_each λ v. first _ ⨾ points_place (concrete_of g.T.name) whole p v)
+          naming_pointer 0 refl λ typed. typed
+          past_copies refl
+          converting refl (as_non_null {v = ptr p} is_place.not_null) refl
+          _ ←
+              invoking_method _ _ (method_found B.wanted has_drop)
+                (passing_in [] [ (ghost_of a).model ] [ ptr p ]) [ "place", "wanted" ] "post" refl
+                (⊑_meet ⊑_static lasts) (passed_on B t _ suits)
+                (may_call_at B B.witnesses.during B.witnesses.level 0)
+                (mono (on_left _ ⨾ alone) (
+                  observed_mono λ _ h. (h.0, implies h.1, by_bound B.wanted.may h.2 (λ c. record { lower = c }) (λ _ does. inl (inl (_, does))), h.3)))
+          _ ← obtain "post" itself
+          have [ "post" ] [ "left", "dropped" ] (mono itself (from_clause λ _ h. h))
+          have [ "dropped" ] [ "dropped" ] (
+              along (λ (value : Ends → g.T.Value). observed λ π. g.T-Drop.dropped (value π))
+                (sym is_value))
+          returning refl
+          leaving [ "dropped", "left" ] refl (
+              choosing _ (nil, Value.unit)
+                (add_emp
+                  ⨾ mono (scalar_owned G Ty.unit Value.unit ⨾ give refl)
+                      (mono (to_clause λ _ h. h) (first _))))

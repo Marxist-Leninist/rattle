@@ -99,6 +99,8 @@ class ProofFixture:
             path = self.core / folder
             path.mkdir(parents=True)
             (path / ("lib.rt" if folder == "src" else "Lib.antt")).write_text(folder)
+        (self.core / "strict").mkdir()
+        (self.core / "strict/RawAlignment.antt").write_text("strict fixture")
         self.logic = self.source / "logic"
         self.logic.mkdir()
         (self.logic / "Lib.antt").write_text("logic fixture")
@@ -309,6 +311,14 @@ class ProvenanceTests(unittest.TestCase):
                 flags = steps["core_theorem"]
                 self.assertEqual([flags[i+1] for i,t in enumerate(flags)
                                   if t=="--unproved-module"], excluded)
+                self.assertEqual(verify.CORE_EXCLUSIONS, ("slice-disjoint-unproved",))
+                self.assertEqual(receipt["core_proof"]["raw_alignment_overlay"], mode == "full")
+                self.assertEqual(any(s.startswith("RawAlignment.antt=") for s in flags), mode == "full")
+                if mode == "full":
+                    self.assertEqual((work / "strict-Lib.antt").read_bytes(),
+                                     (fixture.core / "proofs/Lib.antt").read_bytes()
+                                     + b"\npub mod RawAlignment\n")
+                    self.assertIn("strict-Lib.antt", receipt["generated_proof_inputs"])
                 self.assertIn("--sliced", flags)
                 self.assertIn("--sliced", steps["core_typing"])
                 self.assertIn(str(work/"core.theorem"), steps["core_typing"])

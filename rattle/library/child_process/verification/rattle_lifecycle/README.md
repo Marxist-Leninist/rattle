@@ -94,6 +94,47 @@ Those tests use explicitly synthetic subprocess fixtures. They exercise all
 seven controls, receipt admission and mutations of all sixteen generated
 source files; they do not replace a real Rattle theorem run.
 
+## Checking the core dependency
+
+The option `--core-proof upstream` runs library theorem and typing checks using
+the same core contracts as the helpers, the full proof-file list and the
+selection declared by `rattle/library/core/BUILD.bazel`. It sets type depth 2
+and uses the library's sliced theorem. Rattle combines only the slices a
+program reaches when checking a linked verdict. An accepted library check
+therefore leaves program reachability and linkage as separate obligations.
+
+In this fork the upstream profile excludes only `slice-disjoint-unproved`.
+Its two functions are `align_to` and `align_to_mut`. The arithmetic helpers
+`aligned_run` and `greatest_divisor` now belong to `slice-disjoint-alignment`,
+which participates in the default theorem. The public raw view operations
+retain their original implementations and still need type-specific ownership
+transfer and mutable write-back proofs. See the core README for the breaking
+change to `ManuallyDrop` and the layout change to `Option<Outline>`.
+
+To include both wrappers, select `--core-proof full`. The verifier stages
+a copy of the proof root importing `core/strict/RawAlignment.antt`, which
+supplies four bounds proofs for the slice splits. Both the overlay and the
+staged root are checked against their recorded inputs. This mode removes every
+module exclusion and stops if theorem or typing fails. Both modes create
+fresh theorem and typing outputs even when the logic and contract artifacts
+come from a matching earlier run. A valid result requires `status=passed`,
+the two core steps and their artifact hashes. Only a successful run with no
+excluded module sets `core_unexcluded_theorem_checked`. The legacy invocation
+uses `--core-proof contracts` and retains the original scope.
+
+Changes to the source, proofs or strict overlay require a fresh dependency
+receipt before reusing core artifacts. A fresh invocation needs at least 5 GiB free for the checked logic, contracts,
+library proof caches and theorem artifacts. The compiler build rules reserve
+roughly 8 GB of memory for this large library theorem.
+
+```sh
+python3 verification/rattle_lifecycle/verify.py \
+  --compiler /path/to/rattle \
+  --source-root /path/to/full/repository \
+  --work-dir /path/to/new/upstream-proof \
+  --threads 3 --step-timeout 1500 --core-proof upstream
+```
+
 ## Scope
 
 The proof covers the helper functions' Rattle intermediate representation

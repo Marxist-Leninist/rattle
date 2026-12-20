@@ -117,4 +117,35 @@ impl<T> MaybeUninit<T> {
         intrinsics::size_of::<Slot<T>>();
         unsafe { intrinsics::retype(self) }
     }
+
+    /// Zeros initialise the storage. They need not be a valid T.
+    #[inline]
+    pub const fn zeroed() -> Self
+        ensures { result ≡ None }
+    {
+        unsafe {
+            let mut room: intrinsics::MaybeUninit<T> = intrinsics::uninit();
+            intrinsics::fill_bytes(
+                &raw mut room as *mut u8, 0, intrinsics::size_of::<intrinsics::MaybeUninit<T>>(),
+            );
+            MaybeUninit(room)
+        }
+    }
+
+    /// A shared reference alone does not grant another owner. The caller
+    /// supplies a readable share of these bytes and separate rights to the
+    /// decoded value. Reading returns the same byte share.
+    #[inline]
+    pub const unsafe fn assume_init_read(&self) -> T
+        ghost share: { specs.Share }
+        ghost bytes: { specs.Bytes }
+        ghost model: { specs.Model }
+        requires* { specs.bytes_behind self-mir share (specs.size_of T-name) bytes }
+        requires* { specs.read_as T-name bytes model }
+        ensures* { specs.fact (result-model ≡ model) }
+        ensures* { specs.bytes_behind self-mir share (specs.size_of T-name) bytes }
+    {
+        intrinsics::size_of::<T>();
+        unsafe { intrinsics::load_unaligned(intrinsics::retype(self)) }
+    }
 }

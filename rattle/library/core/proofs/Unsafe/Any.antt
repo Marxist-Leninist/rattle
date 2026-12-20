@@ -89,6 +89,15 @@ identity_use = mir_impl identity_id mir.any-spelling-impl-Identity-for-T
 abbrev id_of : Name → (spelling : Concrete) → Concrete
 id_of T spelling = witness_of identity_id (to_args [ concrete_of T, spelling ])
 
+abbrev outline_id : ℕ
+outline_id = impl_among src.any-outline-table.generics.terms
+
+abbrev outline_use : Use
+outline_use = mir_impl outline_id mir.any-outline-impl-Identity-for-T-fn
+
+abbrev outline_id_of : Name → Concrete
+outline_id_of T = witness_of outline_id (to_args [ concrete_of T ])
+
 abbrev Shortens : (Lifetime → Name → Name) → Type (𝓁 + 1)
 Shortens P = (α β : Lifetime) (T : Name) → β ⊑ α → Subtype (P α T) (P β T)
 
@@ -123,6 +132,16 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
       let w = id_of T spelling in
       let same : eqb mir.any-spelling-impl-Identity-for-T.trait S.declarations.any_trait ≡ true =
         sym (ap (eqb mir.any-spelling-impl-Identity-for-T.trait) G.runtime.compares) in
+      ap (λ o. bind o λ (it : Impl). only_if (eqb it.trait S.declarations.any_trait) w) found.lower
+      ∙ ap (λ b. only_if b w) same
+
+  is_outline : (G : Basics) (callees : ℕ)
+      → UseHolds G callees outline_use
+      → (T : Name) → IsAnyWitness (outline_id_of T)
+  is_outline G _ found T =
+      let w = outline_id_of T in
+      let same : eqb mir.any-outline-impl-Identity-for-T-fn.trait S.declarations.any_trait ≡ true =
+        sym (ap (eqb mir.any-outline-impl-Identity-for-T-fn.trait) G.runtime.compares) in
       ap (λ o. bind o λ (it : Impl). only_if (eqb it.trait S.declarations.any_trait) w) found.lower
       ∙ ap (λ b. only_if b w) same
 
@@ -240,14 +259,33 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
                 give is_id ⨾ id_in ids _ (arguments_of IdName) (code_of id) _ ⨾ with_plain λ _. tt))
 
   pub any-outline-table-by_hand : goals.any-outline-table
-  any-outline-table-by_hand G B it uses _ _ =
+  any-outline-table-by_hand G B it uses met _ =
+      let all = goals.any-outline-table-uses in
+      let has = use_among G B.callees all uses in
       implementing src.any-outline-table [ concrete_of it.T.name ]
         (goal_contract private.any-outline-table-contract none B it)
-        (known_by G B.callees goals.any-outline-table-uses uses) refl refl
-        λ _ _ _ _ _. do
+        (known_by G B.callees all uses) refl refl
+        λ g _ _ _ _. do
+          let id = outline_id_of it.T.name
+          let is_any =
+              is_outline G B.callees (has outline_use refl) it.T.name
+          let ids = has contracts.any-spelling-IdTable-ownership refl
+          past_words refl
           made ← pointing_to_table refl refl
+          past_words refl
           returning refl
-          leaving [] refl (plain_result G _ _ (ptr made.0) λ _. tt)
+          let is_id : IsId (concrete_of IdName) (code_of id)
+                (aggregate (concrete_of IdName) 0 (to_values [ ptr made.0 ])) =
+              record {
+                id = id;
+                table = ptr made.0;
+                has_model = refl;
+                has_value = refl;
+                is_table = (made.1, is_any);
+              }
+          leaving [] refl (
+              choosing _ (code_of id) (
+                give is_id ⨾ id_in ids _ (arguments_of IdName) (code_of id) _ ⨾ with_plain λ _. tt))
 
   pub any-spelling-impl-IdTable-is_same-by_hand : goals.any-spelling-impl-IdTable-is_same
   any-spelling-impl-IdTable-is_same-by_hand G B it uses met _ =

@@ -140,18 +140,25 @@ def check_reuse(prior, *, compiler, manifest, checked_logic=None,
 
 
 CORE_EXCLUSIONS = (
-    "any-outline-unproved", "mem-unproved", "object-unproved", "slice-disjoint-unproved",
+    "slice-disjoint-unproved",
 )
 
 
-def core_proofs(core):
+def core_proofs(core, strict_root=None):
     root = core / "proofs"
     paths = sorted(root.rglob("*.antt"))
     if root / "Lib.antt" not in paths:
         raise RuntimeError("Missing core proof root")
     result = []
     for path in paths:
-        result += ["--antt", path.relative_to(root).as_posix() + "=" + str(path)]
+        relative = path.relative_to(root).as_posix()
+        source = strict_root if strict_root is not None and relative == "Lib.antt" else path
+        result += ["--antt", relative + "=" + str(source)]
+    if strict_root is not None:
+        overlay = core / "strict/RawAlignment.antt"
+        if not overlay.is_file() or (root / "RawAlignment.antt").exists():
+            raise RuntimeError("Missing or conflicting strict alignment proofs")
+        result += ["--antt", "RawAlignment.antt=" + str(overlay)]
     return result
 
 
@@ -170,7 +177,7 @@ def arguments():
                         help="Successful prior receipt binding every reused dependency")
     parser.add_argument("--core-proof", choices=("contracts", "upstream", "full"),
                         default="contracts",
-                        help="Also check core theorem and typing with the four upstream exclusions "
+                        help="Also check core theorem and typing with only the raw slice wrappers excluded "
                              "(upstream), or without any excluded module (full)")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--step-timeout", type=int, default=600)
@@ -308,7 +315,7 @@ def main():
 
     def core_source_inputs():
         result = {}
-        for name in ("src", "specs", "lemmas", "proofs"):
+        for name in ("src", "specs", "lemmas", "proofs", "strict"):
             path = core / name
             # core_specs also permits absent optional source directories.
             # Bind their absence so an added directory invalidates reuse.
@@ -437,9 +444,15 @@ def main():
 
     if check_core:
         excluded = list(CORE_EXCLUSIONS) if core_mode == "upstream" else []
-        proof_args = core_proofs(core)
+        strict_root = None
+        if core_mode == "full":
+            strict_root = work / "strict-Lib.antt"
+            stage_proof_input(strict_root, (core / "proofs/Lib.antt").read_bytes()
+                              + b"\npub mod RawAlignment\n")
+        proof_args = core_proofs(core, strict_root)
         receipt["core_proof"] = {
             "selection": core_mode, "excluded_modules": excluded,
+            "raw_alignment_overlay": strict_root is not None,
             "sliced": True, "type_depth": 2, "proof_file_count": len(proof_args) // 2,
             "linked_verdict": False,
         }

@@ -1,0 +1,48 @@
+// Modified by Anthropic, 2026-12-14
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Compute the aligned middle and its element count independently of reinterpreting memory.
+
+/// The elements from `start` to `end` take as many bytes as `count` of the other type.
+#[derive(Drop)]
+pub(super) struct Run {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) count: usize,
+}
+
+#[inline]
+pub(super) fn aligned_run<T, U>(elements: &[T]) -> Option<Run>
+    ensures {
+        elim result [ Some run ↦ (run.start ≤ run.end) × (run.end ≤ length elements.now) | None ↦ ⊤ ]
+    }
+{
+    let start = elements.as_ptr().align_offset(align_of::<U>());
+    let old_size = size_of::<T>();
+    let new_size = size_of::<U>();
+    if old_size == 0 || new_size == 0 || start > elements.len() {
+        return None;
+    }
+
+    let common = greatest_divisor(new_size, old_size);
+    let (old_per_block, new_per_block) = (new_size / common, old_size / common);
+    let blocks = (elements.len() - start) / old_per_block;
+    let Some(count) = blocks.checked_mul(new_per_block) else { return None };
+    Some(Run {
+        start,
+        end: start + blocks * old_per_block,
+        count,
+    })
+}
+
+ghost { from native.Gcd use gcd };
+
+#[inline]
+fn greatest_divisor(mut one: usize, mut other: usize) -> usize
+    ensures { result ≡ gcd one other }
+{
+    while other != 0 {
+        (one, other) = (other, one % other);
+    }
+    one
+}

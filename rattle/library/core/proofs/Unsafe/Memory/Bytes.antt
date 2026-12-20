@@ -43,6 +43,21 @@ from std.List use [], ◌∷◌
 from std.Option use none
 from std.Path use refl
 
+from Rattle.core.specs.Lemmas.Unsafe.Memory.Rooms {𝓁} use empty_owned
+from Rattle.core.specs.Lemmas.Written use with_clause
+use Rattle.core.types {𝓁} as types
+from RattleDescriptions.Derived {𝓁} use arguments_of
+from RattleLanguage.Bytes use to_list
+from RattleLanguage.Types use maybe_uninit_of
+from RattleLanguage.Value use any_bytes
+from RattleOwnership.Model use nil
+from RattleOwnership.Values use layout_for
+from RattleSep.Places.Laws {𝓁} use maybe_uninit_is
+from RattleStatements.Proofs.Calls {𝓁} use known_by
+from RattleTyping.Givens {𝓁} use use_among
+from std.Option use some
+from std.Path use ap, ◌≡◌
+
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
   pub mem-bytes-transmute-by_hand : goals.mem-bytes-transmute
   mem-bytes-transmute-by_hand G B g _ _ _ =
@@ -143,3 +158,78 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           leaving [ "value" ] refl (
               choosing _ ((ghost_of a).model, z.0)
                 (alone ⨾ mono (give refl) (add_emp ⨾ mono (observed_always λ _. tt) (give refl))))
+
+  pub mem-maybe_uninit-impl-MaybeUninit-T-assume_init_read-by_hand : goals.mem-maybe_uninit-impl-MaybeUninit-T-assume_init_read
+  mem-maybe_uninit-impl-MaybeUninit-T-assume_init_read-by_hand G B g _ _ _ =
+      implementing src.mem-maybe_uninit-impl-MaybeUninit-T-assume_init_read [ concrete_of g.T.name ]
+        (goal_contract contracts.mem-maybe_uninit-impl-MaybeUninit-T-assume_init_read-contract none B g) nothing_known refl refl
+        λ (a, _) _ _ _ _. do
+          let c = concrete_of g.T.name
+          let ghosts = ghost_of a
+          have [ "pre" ] [ "_", "_", "bytes", "value" ] itself
+          are_bytes ← obtain "bytes" itself
+          z ← obtain "value" itself
+          naming_pointer 0 refl as_raw
+          laid ← sizing refl
+          converting refl as_raw refl
+          past_copies refl
+          let typed = typed_from c ghosts.bytes z.0 laid are_bytes z.1
+          have [ "bytes" ] [ "half", "rest" ] (run_split _ _ _ _)
+          loading_unaligned (half ghosts.share) z.0 "half" refl refl
+              (choosing _ (ghosts.bytes, z.1, typed, are_bytes) itself)
+          _ ← obtain "half" itself
+          have [ "rest", "half" ] [ "bytes" ] (run_join _ _ _ _ _)
+          returning refl
+          leaving [ "value", "bytes" ] refl (
+              choosing _ (ghosts.model, z.0) (
+                mono (give refl) (
+                  add_emp
+                  ⨾ mono (observed_always λ _. tt) (add_emp ⨾ mono (give refl) (give are_bytes)))))
+
+  pub mem-maybe_uninit-impl-MaybeUninit-T-zeroed-by_hand :
+      goals.mem-maybe_uninit-impl-MaybeUninit-T-zeroed
+  unfolding points raw_bytes
+  mem-maybe_uninit-impl-MaybeUninit-T-zeroed-by_hand G B x uses _ _ =
+      let used = goals.mem-maybe_uninit-impl-MaybeUninit-T-zeroed-uses in
+      let K = known_by G B.callees used uses in
+      let defined =
+        use_among G B.callees used uses contracts.mem-maybe_uninit-MaybeUninit-ownership refl in
+      implementing src.mem-maybe_uninit-impl-MaybeUninit-T-zeroed [ concrete_of x.T.name ]
+        (goal_contract contracts.mem-maybe_uninit-impl-MaybeUninit-T-zeroed-contract none B x) K refl
+        refl
+        λ _ _ _ _ _. do
+          let U = types.mem-maybe_uninit-MaybeUninit-name x.T.name
+
+          let c = concrete_of x.T.name
+          let d = maybe_uninit_of c
+          p ← reserving "room" "storage" refl
+          is_room ← learn [ "room" ] (room_place _ _)
+          _ ← leaving_blank refl
+          storing "room" refl itself
+          addressing refl is_room
+          past_copies refl
+          _ ← sizing refl
+          past_copies refl
+          have [ "room" ] [ "room" ] (points_room _ _ _ ⨾ room_raw _ _)
+          old ← obtain "room" itself
+          _ ← obtain "room" itself
+          filling_bytes old "room" refl itself
+          let v = any_bytes c (to_list (layout_for c).size zeros)
+          let decode : (layout_for d).decode zeros ≡ some v =
+                ap (λ l. l.decode zeros) (maybe_uninit_is is_room.has_layout).1
+          loading whole v "room" refl (
+              choosing {X = Bytes} _ zeros (
+                give (record {
+                  place = is_room;
+                  typed = typed_from d zeros v is_room.has_layout (λ _. refl) decode;
+                  decodes = decode;
+                  are_bytes = λ _. refl;
+                })))
+          past_copies refl
+          assigning refl
+          past_copies refl
+          releasing "room" "storage" refl (mono (points_room _ _ _) itself)
+          past_copies refl
+          returning refl
+          leaving [] refl (
+              choosing _ nil (empty_owned defined (arguments_of U) 0 _ ⨾ with_clause λ _. refl))

@@ -1,37 +1,37 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! What has no contract yet. A program that reaches this gets no verdict.
-//!
-//! `assume_init_read` makes a second owner. `take` and `drop` leave a `&mut` with nothing to give back.
+//! Raw consuming operations. Both require the live payload and return its storage.
 
 use crate::intrinsics;
-use crate::mem::{ManuallyDrop, MaybeUninit};
-use crate::ptr;
-
-impl<T> MaybeUninit<T> {
-    #[inline]
-    pub const fn zeroed() -> Self {
-        let mut room = Self::uninit();
-        unsafe { ptr::write_bytes(room.as_mut_ptr(), 0, 1) };
-        room
-    }
-
-    #[inline]
-    pub const unsafe fn assume_init_read(&self) -> T {
-        unsafe { intrinsics::load(self.as_ptr()) }
-    }
-}
+use crate::mem::ManuallyDrop;
 
 impl<T> ManuallyDrop<T> {
-    pub unsafe fn take(slot: &mut Self) -> T {
-        unsafe { intrinsics::load::<T>(&**slot) }
+    /// Move the unique T out. Do not access the old wrapper until reinitialized.
+    /// The caller must own a live, aligned T at the wrapper's address.
+    pub unsafe fn take(slot: *mut Self) -> T
+        ghost model: { specs.Model }
+        requires* { specs.value_at T-name slot model }
+        ensures* { specs.fact (result-model ≡ model) }
+        ensures* { specs.room_at T-name slot }
+    {
+        unsafe { intrinsics::load::<T>(slot as *const T) }
     }
 
-    pub unsafe fn drop(slot: &mut Self)
+    /// Destroy the live T in place exactly once. The address then holds only room.
+    /// Reinitialize before using the wrapper again.
+    pub unsafe fn drop(slot: *mut Self)
     where
         T: Drop,
+        ghost model: { specs.Model }
+        ghost value: { specs.Ends → T }
+        requires* { specs.value_at T-name slot model }
+        requires* { specs.fact (value ≡ λ ends. T-decode ends model) }
+        ensures* { specs.room_at T-name slot }
+        ensures { T-Drop.dropped (value this-call.ends) }
+        total_if { T-Drop.drop-total_if this-call (value this-call.ends) }
+        panics_only_if { T-Drop.drop-allows this-call (value this-call.ends) panic }
     {
-        unsafe { intrinsics::drop_in_place::<T>(&mut **slot) }
+        unsafe { intrinsics::drop_in_place::<T>(slot as *mut T) }
     }
 }
