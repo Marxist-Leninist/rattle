@@ -13,7 +13,11 @@ RECENT = 8
 STATES = {"staging", "removing", "applied", "restored", "interrupted_or_blocked"}
 
 
-def sample(directory=ROOT):
+def sample(directory=ROOT, *, receipt_id=None):
+    if receipt_id is not None and (type(receipt_id) is not str or
+                                   not re.fullmatch(r"[0-9a-f]{32}", receipt_id)):
+        raise ValueError("expected a lowercase 32-hex guard receipt ID")
+
     def entries(fd):
         with os.scandir(fd) as scan:
             for entry in scan:
@@ -29,7 +33,19 @@ def sample(directory=ROOT):
     result = []
     root = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
     try:
-        for mtime, name, ino, size in heapq.nlargest(RECENT, entries(root)):
+        if receipt_id is None:
+            selected = heapq.nlargest(RECENT, entries(root))
+        else:
+            # A known ID needs one directory-relative stat, never a directory walk.
+            name = receipt_id + ".json"
+            try:
+                info = os.stat(name, dir_fd=root, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("not a regular file")
+            except (OSError, ValueError):
+                return dict(ok=False, receipt_id=receipt_id, reason="unavailable_or_not_regular")
+            selected = [(info.st_mtime_ns, name, info.st_ino, info.st_size)]
+        for mtime, name, ino, size in selected:
             item = dict(receipt_id=name[:-5], modified=mtime//10**9, receipt_bytes=size)
             result.append(item)
             if size > LIMIT:
@@ -44,7 +60,7 @@ def sample(directory=ROOT):
                                 (info.st_ino,info.st_size,info.st_mtime_ns) != (ino,size,mtime)):
                             raise ValueError("changed")
                         if pass_number == 0:
-                            data=f.read(LIMIT+1)
+                            data=f.read(size+1)
                     if len(data) != size:
                         raise ValueError("changed")
                 receipt=json.loads(data)
@@ -56,6 +72,8 @@ def sample(directory=ROOT):
                 item["state"]="unreadable_or_changed"
     finally:
         os.close(root)
+    if receipt_id is not None:
+        return dict(ok=True, requested=result[0], max_bytes_per_receipt=LIMIT)
     return dict(ok=True, recent=result, max_bytes_per_receipt=LIMIT, max_receipts=RECENT)
 
 

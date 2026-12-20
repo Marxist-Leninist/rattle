@@ -59,7 +59,8 @@ def parse(argv):
     cli = argparse.ArgumentParser(description=__doc__, epilog=GUIDE)
     cli.add_argument("--db", default=DB, help="SQLite coordinator path for an isolated deployment")
     subs = cli.add_subparsers(dest="verb")
-    subs.add_parser("guard-status",help="read-only summary of recent cleanup guard receipts")
+    guard = subs.add_parser("guard-status", help="read recent receipt metadata (directory scan) or one guard receipt by ID")
+    guard.add_argument("--receipt", help="read one lowercase 32-hex guard receipt ID without a directory scan")
     for verb in VERBS:
         sub = subs.add_parser(verb)
         if verb == "status":
@@ -163,7 +164,7 @@ def conflict(db, path, pin, parents, now):
     return None
 
 
-def status(db, path, now):
+def status(db, path, now, *, compact=False):
     if path:
         pin, parents = inspect(path)
         item = public(lookup(db,path),now)
@@ -171,12 +172,29 @@ def status(db, path, now):
                     pin_matches=bool(pin and pin==item["pin"]),
                     overlap=conflict(db,path,pin,parents,now))
         return dict(guide=GUIDE, row=item)
-    rows = db.execute("""SELECT t.*,a.name AS agent FROM targets t LEFT JOIN agents a ON t.owner=a.id
-                       WHERE t.phase != 0 ORDER BY t.phase DESC, t.path LIMIT 100""")
-    active = [public(r,now) for r in rows]
-    recent = db.execute("""SELECT e.*,a.name AS actor,t.path FROM events e
-                           JOIN agents a ON e.agent=a.id JOIN targets t ON e.target=t.target
-                           ORDER BY e.id DESC LIMIT 20""")
+    if compact:
+        # Mixed descending/ascending sort otherwise builds a temporary B-tree.
+        # Each range can stream from the existing occupied(phase,path) index.
+        active = []
+        for phase in range(len(STATES)-1, 0, -1):
+            rows = db.execute("""SELECT t.target,t.path,t.phase,t.generation,t.expires,
+                                        t.size,t.restored_size,a.name AS agent
+                                 FROM targets t LEFT JOIN agents a ON t.owner=a.id
+                                 WHERE t.phase != 0 AND t.phase = ?
+                                 ORDER BY t.path LIMIT ?""", (phase,24-len(active)))
+            active.extend(public(r,now) for r in rows)
+            if len(active)==24:
+                break
+        recent = db.execute("""SELECT e.at,e.target,e.verb,a.name AS actor,e.generation,e.bytes
+                               FROM events e JOIN agents a ON e.agent=a.id
+                               JOIN targets t ON e.target=t.target ORDER BY e.id DESC LIMIT 12""")
+    else:
+        rows = db.execute("""SELECT t.*,a.name AS agent FROM targets t LEFT JOIN agents a ON t.owner=a.id
+                           WHERE t.phase != 0 ORDER BY t.phase DESC, t.path LIMIT 100""")
+        active = [public(r,now) for r in rows]
+        recent = db.execute("""SELECT e.*,a.name AS actor,t.path FROM events e
+                               JOIN agents a ON e.agent=a.id JOIN targets t ON e.target=t.target
+                               ORDER BY e.id DESC LIMIT 20""")
     history = [dict(r, bytes=int(r["bytes"]), generation=int(r["generation"])) for r in recent]
     return dict(guide=GUIDE, states=dict(enumerate(STATES)), active=active,
                 active_count=db.execute("SELECT count(*) FROM targets WHERE phase != 0").fetchone()[0],
@@ -249,10 +267,13 @@ def change(db, arg, now):
     return dict(action=arg.verb,row=public(lookup(db,path),now))
 
 
-def run(arg, clock=time.time):
+def run(arg, clock=time.time, *, compact=False):
     if arg.verb == "guard-status":
         import guard_status
-        return guard_status.sample()
+        try:
+            return guard_status.sample(receipt_id=getattr(arg, "receipt", None))
+        except ValueError as e:
+            raise Refusal(str(e)) from e
     path=Path(arg.db)
     write = arg.verb != "status"
     if not path.is_absolute() or path.is_symlink():
@@ -270,7 +291,7 @@ def run(arg, clock=time.time):
             for statement in SCHEMA:
                 db.execute(statement)
         now=int(clock())
-        result=change(db,arg,now) if write else status(db,arg.path,now)
+        result=change(db,arg,now) if write else status(db,arg.path,now,compact=compact)
         db.commit()
         return dict(ok=True, server_time=now, **result)
 

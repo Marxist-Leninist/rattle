@@ -158,3 +158,17 @@ The separate `python3 -B race.py` test starts 32 competing claim processes
 in eight slots against a temporary database and one free target snapshot.
 It checks one commit, 31 stale refusals, generation 1, one event and unchanged
 fixture contents. `race.json` records the local run and code hashes.
+
+## Bounded status reads
+
+For a known guard receipt, use `sg-reclaim guard-status --receipt ID`.
+An ID must contain exactly 32 lowercase hexadecimal digits. The reader
+checks a single regular file relative to the guard directory without
+following a link. The response gives metadata only. An oversized or
+changed file has no usable status. Without an ID the command enumerates
+the directory to select the eight most recently modified records.
+
+The optional compact status projection reads up to 24 active rows and
+12 events in one SQLite read transaction. It uses one ordered index
+range per active phase. An exact active count still requires a count
+over the occupied index. The ordinary CLI retains its previous limits.
