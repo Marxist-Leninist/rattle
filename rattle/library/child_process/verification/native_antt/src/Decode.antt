@@ -1,0 +1,109 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Exact MOVSXD bytes decoded by the pinned upstream encoder-correctness theorem.
+use X86.Base.Bits.{Byte}
+use X86.Base.Size.{Size, Size16Up, Size32Down}
+use X86.Config.Config.{CpuModel}
+use X86.Decode.DecodeM.{TupleType-unscaled}
+use X86.Decode.Encodable.{decodeBytes}
+use X86.Decode.Head.{Dialect}
+use X86.Decode.Line.{When, WBit}
+use X86.Encode.Encoder.{forms}
+use X86.Encode.Field as Field
+use X86.Encode.Form as Form
+use X86.Encode.Form.{Form}
+use X86.Encode.Operands.{join}
+use X86.Init.{Bool, List, [], false, true, some, refl, ◌#◌, ◌∈◌, ◌∷◌, ◌≡◌}
+use X86.Proofs.Encode.Terms.Forms.General.{decodes-move_extend}
+use X86.Proofs.Encode.Terms.Tables.{tables}
+use X86.State.Mode.{Mode}
+use X86.State.Regs.{Gpr}
+use X86.Syntax.General.{Move, Sign}
+use X86.Syntax.Instr.{Instr}
+use X86.Syntax.Operand.{Encoding, Reg, RegMem}
+
+abbrev pub dialect64 : CpuModel → Bool → Bool → Dialect
+dialect64 cpu apx segments = record {
+  cpu = cpu; mode = Mode.long64; apxEnabled = apx; allSegments = segments;
+}
+
+abbrev pub extend_self : Gpr → Instr
+extend_self r = Instr.move (Move.extend Sign.signed Size16Up.b64 r Size32Down.b32
+    (RegMem.reg (Reg.low r)))
+
+abbrev pub selected_form : Gpr → Form
+selected_form r = record {
+  opcode = 0x63;
+  variant = record {
+    encoding = Encoding.legacy;
+    conditions = [ When.only64, When.w WBit.w1 ];
+    tuple = TupleType-unscaled;
+  };
+  operands = join [ Field.regGpr r, Field.rm {sz = Size.b32} (RegMem.reg (Reg.low r)) ];
+}
+
+abbrev pub rdi_bytes : List Byte
+rdi_bytes = [ 0x48 # 8, 0x63 # 8, 0xff # 8 ]
+abbrev pub rsi_bytes : List Byte
+rsi_bytes = [ 0x48 # 8, 0x63 # 8, 0xf6 # 8 ]
+abbrev pub rax_bytes : List Byte
+rax_bytes = [ 0x48 # 8, 0x63 # 8, 0xc0 # 8 ]
+
+pub rdi_form : selected_form Gpr.rdi ∈ forms (extend_self Gpr.rdi)
+unfolding tables Form.op X86.Encode.Operands.merge Field.regGpr Field.inReg
+    X86.Encode.Operands.blank Field.rm Field.rmReg Field.inRm
+rdi_form = ◌∈◌.head
+
+pub rsi_form : selected_form Gpr.rsi ∈ forms (extend_self Gpr.rsi)
+unfolding tables Form.op X86.Encode.Operands.merge Field.regGpr Field.inReg
+    X86.Encode.Operands.blank Field.rm Field.rmReg Field.inRm
+rsi_form = ◌∈◌.head
+
+pub rax_form : selected_form Gpr.rax ∈ forms (extend_self Gpr.rax)
+unfolding tables Form.op X86.Encode.Operands.merge Field.regGpr Field.inReg
+    X86.Encode.Operands.blank Field.rm Field.rmReg Field.inRm
+rax_form = ◌∈◌.tail ◌∈◌.head
+
+pub rdi_encoding : (cpu : CpuModel) (apx segments : Bool)
+    → Form.bytes 0 (dialect64 cpu apx segments) (selected_form Gpr.rdi) ≡ some rdi_bytes
+unfolding tables Form.op X86.Encode.Operands.merge Field.regGpr Field.inReg
+    X86.Encode.Operands.blank Field.rm Field.rmReg Field.inRm
+rdi_encoding cpu apx false = refl
+rdi_encoding cpu apx true = refl
+
+pub rsi_encoding : (cpu : CpuModel) (apx segments : Bool)
+    → Form.bytes 0 (dialect64 cpu apx segments) (selected_form Gpr.rsi) ≡ some rsi_bytes
+unfolding tables Form.op X86.Encode.Operands.merge Field.regGpr Field.inReg
+    X86.Encode.Operands.blank Field.rm Field.rmReg Field.inRm
+rsi_encoding cpu apx false = refl
+rsi_encoding cpu apx true = refl
+
+pub rax_encoding : (cpu : CpuModel) (apx segments : Bool)
+    → Form.bytes 0 (dialect64 cpu apx segments) (selected_form Gpr.rax) ≡ some rax_bytes
+unfolding tables Form.op X86.Encode.Operands.merge Field.regGpr Field.inReg
+    X86.Encode.Operands.blank Field.rm Field.rmReg Field.inRm
+rax_encoding cpu apx false = refl
+rax_encoding cpu apx true = refl
+
+pub decode_rdi : (cpu : CpuModel) (apx segments : Bool)
+    → decodeBytes (dialect64 cpu apx segments) rdi_bytes ≡ some (extend_self Gpr.rdi)
+decode_rdi cpu apx segments =
+    (decodes-move_extend Sign.signed Size16Up.b64 Gpr.rdi Size32Down.b32
+      (RegMem.reg (Reg.low Gpr.rdi))).all
+      (selected_form Gpr.rdi) rdi_form 0 (dialect64 cpu apx segments) rdi_bytes
+      (rdi_encoding cpu apx segments)
+
+pub decode_rsi : (cpu : CpuModel) (apx segments : Bool)
+    → decodeBytes (dialect64 cpu apx segments) rsi_bytes ≡ some (extend_self Gpr.rsi)
+decode_rsi cpu apx segments =
+    (decodes-move_extend Sign.signed Size16Up.b64 Gpr.rsi Size32Down.b32
+      (RegMem.reg (Reg.low Gpr.rsi))).all
+      (selected_form Gpr.rsi) rsi_form 0 (dialect64 cpu apx segments) rsi_bytes
+      (rsi_encoding cpu apx segments)
+
+pub decode_rax : (cpu : CpuModel) (apx segments : Bool)
+    → decodeBytes (dialect64 cpu apx segments) rax_bytes ≡ some (extend_self Gpr.rax)
+decode_rax cpu apx segments =
+    (decodes-move_extend Sign.signed Size16Up.b64 Gpr.rax Size32Down.b32
+      (RegMem.reg (Reg.low Gpr.rax))).all
+      (selected_form Gpr.rax) rax_form 0 (dialect64 cpu apx segments) rax_bytes
+      (rax_encoding cpu apx segments)
