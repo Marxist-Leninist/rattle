@@ -51,14 +51,48 @@ python3 verification/rattle_lifecycle/verify.py \
   --work-dir /path/to/new/proof-output
 ```
 
-The default run rebuilds the checked logic and core contracts. To reproduce
-the helper-only check with trusted artifacts from a successful matching run,
-use another new output path and add `--checked-logic /path/to/proof-output/checked_logic`
-and `--core-artifacts /path/to/proof-output/core`. The recorded run reused
-these dependencies. The source manifest, compiler, proof rules and core
-artifact hashes matched the earlier fresh run. All helper proofs and mutation
-checks used fresh outputs. The receipt is a compact record. A new run writes
-full commands and logs in the chosen work directory.
+The default run rebuilds the checked logic and core contracts. A new run writes
+full commands and logs in the chosen work directory. To reproduce the helper
+checks with dependencies from a successful matching run, use a new output path
+and supply all three reuse arguments:
+
+```sh
+python3 verification/rattle_lifecycle/verify.py \
+  --compiler /path/to/rattle \
+  --source-root /path/to/matching/repository \
+  --work-dir /path/to/new/helper-recheck \
+  --checked-logic /path/to/prior/proof-output/checked_logic \
+  --core-artifacts /path/to/prior/proof-output/core \
+  --reuse-receipt /path/to/prior/proof-output/receipt.json
+```
+
+Reuse requires a successful prior receipt in the current provenance format.
+The receipt must include successful theorem and typing checks and all seven
+current semantic negative controls. The runner compares the compiler, logic
+manifest, checked-logic cache contents, core artifacts and core source inputs
+with that receipt. Legacy receipts without these bindings or the complete
+current control set are rejected; run a fresh baseline to produce a compatible
+one. The helper theorem, typing and each negative control always get fresh
+output paths.
+
+Before recording success, the runner fingerprints the source and tool inputs,
+logic sources, checked-logic cache, core artifacts and any reused receipt again.
+It also checks all sixteen generated positive/control source files against
+their intended bytes before and after each proof subprocess and at final
+acceptance. A mismatch fails the run. These checks detect stale or changed
+inputs under a trusted build environment; hashes do not establish their
+correctness or protect against a hostile compiler, forged receipts, or a change
+restored between checks.
+
+Run the focused orchestration regressions with:
+
+```sh
+python3 -B verification/rattle_lifecycle/test_verify_provenance.py -v
+```
+
+Those tests use explicitly synthetic subprocess fixtures. They exercise all
+seven controls, receipt admission and mutations of all sixteen generated
+source files; they do not replace a real Rattle theorem run.
 
 ## Scope
 
@@ -68,3 +102,7 @@ artifacts. It does not establish core's full theorem, correct compilation
 to the linked executable, or the behaviour of the surrounding wrapper,
 foreign calls, glibc or Linux. Those layers require separate evidence.
 The native integration tests exercise the wiring in `src/lib.rt`.
+
+The checked-in `receipt.json` is a compact record of one successful run and its
+native integration checks. It is evidence from that run, not a substitute for
+rerunning the verifier after a source change.

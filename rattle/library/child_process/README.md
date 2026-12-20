@@ -93,3 +93,19 @@ bash build.sh "$out" examples/monitor.rt
 ```
 
 The monitor writes elapsed time to standard error. When the deadline expires it requests termination, waits up to 500 ms before escalation, then collects the status and returns 124. An OS failure returns 125. A failure to signal can leave a child running. This example does not impose a hard real-time bound or manage grandchildren.
+
+## Proof evidence integrity
+
+The verification runners also check that their evidence belongs to the reviewed
+inputs. The C lifecycle runner pins the full reviewed linux.c source file,
+including declarations and preprocessing directives outside extracted bodies.
+The Rattle helper runner binds reused caches to a successful receipt and checks
+source, tool, dependency and generated-input bytes at the recorded boundaries.
+
+The [20 December 2026 replay receipt](verification/proof-admission-receipt.json)
+records a fresh logic/core-contract check, the final helper replay, the 184-goal
+C lifecycle replay, deliberate-fault checks, 21 runner regressions and three
+real command-line input rejections. The regression index is a score for those
+21 defined tests; it is not whole-system proof coverage. The native build's
+existing `--unproved` status and the documented foreign/kernel assumptions
+remain unchanged.

@@ -14,8 +14,24 @@ import time
 sys.dont_write_bytecode = True
 import proof_spec as spec
 
+# Extraction deliberately replaces the surrounding translation unit with the
+# reviewed proof model. Pin that complete source first: a macro, declaration or
+# include outside a function can change its compiled behavior without changing
+# the raw body extracted below. Updating this pin requires reviewing that
+# correspondence again; --source selects a location, never a new proof scope.
+REVIEWED_SOURCE_SHA256 = "69a39446eda3df4e14fc53059b2001bb05588e173c7996dc43a1a0a4c2e4cd37"
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+def require_reviewed_source(source_bytes):
+    actual = sha(source_bytes)
+    if actual != REVIEWED_SOURCE_SHA256:
+        raise ValueError(
+            "Unreviewed production translation unit; review source/model "
+            "correspondence before updating REVIEWED_SOURCE_SHA256 "
+            f"(expected {REVIEWED_SOURCE_SHA256}, got {actual}).")
+    return actual
 
 def run(command, *, timeout, env=None, cwd=None):
     return subprocess.run(command, capture_output=True, text=True,
@@ -177,12 +193,14 @@ def main():
     if args.goal_timeout <= 0 or args.wall_timeout <= 0:
         raise ValueError("Timeouts must be positive.")
     source_bytes = source_path.read_bytes()
-    source = source_bytes.decode("utf-8")
     source_hash = sha(source_bytes)
     receipt = {
         "schema": 1, "accepted": False,
         "scope": "direct-source C partial correctness under explicit OS contracts",
         "source": str(source_path), "source_sha256": source_hash,
+        "reviewed_source_sha256": REVIEWED_SOURCE_SHA256,
+        "reviewed_source_checked_at_start": False,
+        "reviewed_source_checked_at_finish": False,
         "functions": {}, "runs": [], "trusted_contracts": "TRUSTED_CONTRACTS.md",
         "proof_tool_command": command, "home_changed": False,
         "complete_library_proof": False,
@@ -194,6 +212,9 @@ def main():
         receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True)+"\n")
     save()
     try:
+        require_reviewed_source(source_bytes)
+        receipt["reviewed_source_checked_at_start"] = True
+        source = source_bytes.decode("utf-8")
         receipt["host_model"] = linux_constants(shlex.split(args.cc), out)
         bodies = {}
         for name in spec.FUNCTIONS:
@@ -303,8 +324,11 @@ def main():
         for name, digest in receipt["verification_files"].items():
             if sha((here / name).read_bytes()) != digest:
                 raise ValueError("Verification file changed during run: " + name)
-        if source_path.read_bytes() != source_bytes:
+        final_source_bytes = source_path.read_bytes()
+        require_reviewed_source(final_source_bytes)
+        if final_source_bytes != source_bytes:
             raise ValueError("Production source changed during verification.")
+        receipt["reviewed_source_checked_at_finish"] = True
         receipt["accepted"] = True
         receipt["source_unchanged_at_finish"] = True
         save()
