@@ -1,5 +1,9 @@
 # Verification coverage snapshot
 
+[Updated core, native, libc and kernel results](RESULTS.md) include the
+selected core theorem and [deduplicated counts](accounting/counts.json).
+The original snapshot below describes the earlier checks at `a1fcbbde3`.
+
 This snapshot records the evidence available on 20 December 2026.
 **A whole-native or whole-system theorem has not been established.**
 Compiler-wide and whole-system semantic proof percentages are **unavailable**

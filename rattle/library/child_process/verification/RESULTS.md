@@ -1,0 +1,114 @@
+# Child-process verification update, 20 December 2026
+
+The checked default monitor retains `--unproved`. No complete core, compiler,
+kernel or hosted program verdict has been issued. The accepted results below
+have different targets and premises. The new checks run separately from
+the default build admission script.
+
+## Selected core theorem
+
+The [six-file change](https://github.com/Marxist-Leninist/rattle/commit/f44b3a0dd5916b7a33105d8ec313953c81f86462)
+adds a zero-safe Euclidean loop to the real core function
+`slice::disjoint::unproved::greatest_divisor`. Its theorem states the exact
+greatest common divisor on every pair of usize inputs. Rattle accepted the
+theorem and the required typing check. The [replay](core/gcd/README.md)
+regenerates interfaces and contracts at their current paths. The compiler
+uses `--only` with the required callees, 35 by-hand laws, five parametricity
+witnesses and 29 proof entries. It uses no added axiom, trial mode, slicing
+or module exclusion.
+
+The replay took 66.133 s for the theorem and 1.947 s for typing. Peak child
+RSS in the theorem step was 3,241,480,192 bytes. Peak sampled virtual memory
+was 8,125,472,768 bytes under the 8,589,934,592-byte cap. The 4 GiB sampled
+RSS trigger and 1 GiB host and disk floors remained active. See the
+[four-stage receipt](core/gcd/summary.json). These measurements apply only
+to the selected job. The [strict runner](core/README.md) still requires
+all 641 proof files and prohibits selection. The full run has no successful
+theorem or typing artifact. Slice alignment, the ownership-sensitive memory
+operations, dynamic type identity and hidden object fields still need proofs.
+The separate patch branch isolates its changed source from the original
+monitor's pinned core inputs.
+
+## Exact range inventory
+
+The [Rattle accounting rules](accounting/README.md) and
+[replayed counts](accounting/counts.json) use half-open byte ranges, one
+coordinate system at a time. The percentages measure selected ranges.
+
+| Selection | Distinct units | Reference | Share |
+| --- | ---: | ---: | ---: |
+| C bridge wait, release and stop | 424 bytes | 1,076 bytes in four C exports | 39.4052% |
+| Default monitor, all selected C and adapter-related ranges | 1,223 bytes | 306,369 bytes of executable PROGBITS | 0.399192% |
+| Linux v6.8 C sources | 945 lines | 23,576 lines in six files | 4.00831% |
+| Ubuntu 107 header sources | 41 lines | 3,224 lines across four headers | 1.27171% |
+| Versioned source inventory | 986 lines | 26,800 lines in ten distinct files | 3.67910% |
+
+The old C validator supplied 147 wait bytes and 14 release bytes. A new
+[block checker](accounting/stop.py) supplies 263 stop bytes under its own
+memory and foreign-call assumptions. Spawn's compiled body remains open.
+The 799 wrapper, adapter and import bytes overlap all 18 selected MOVSXD
+bytes and have zero overlap with those 424 C bytes. The duplicate correction
+is 18. The independent [manifest replay](accounting/monitor.crosscheck.json)
+reproduced both counts. Neither a path witness nor a union of selections
+establishes every semantic property at its selected positions.
+
+The [wakeup and signal review](kernel/extended/README.md) checked preserved
+source spans, receipts, logs and artifacts. The original ten bodies and
+23 further bodies have disjoint spans. The bounds include comments and blanks.
+The wakeup model has one runqueue, at most two group members and assumptions
+about queues, barriers and locks. The separate signal-decision proof is a
+Boolean/order abstraction using an upstream sliced core profile. Replay of
+that historical proof requires the original revision's lifecycle verifier,
+as the strict runner in this tree has a different interface. These models do
+not establish arbitrary scheduling, SMP concurrency, IRQ behavior or delivery.
+
+## Comparing a live kernel with its image
+
+Two [samples](accounting/evidence/window.json) within a 6.979431423-second
+observation window matched on all 68 captured bytes while bracketing
+one check. The disk model selected 68 offsets. The runtime model selected
+44, all within that disk selection after symbol-relative normalization.
+Of the 44 shared offsets, 35 held equal byte values and nine differed.
+The other 24 offsets occurred only in the disk selection. Each
+representation keeps its own evidence against the same 23,068,672-byte
+reference section. There are 68 projected positions across both. The
+on-demand policy avoids permanent kernel changes. A change followed by
+restoration can escape both observations.
+
+## Execution, libraries and progress
+
+* [Upstream AnTT execution](native_execution/README.md) adds 15 accepted
+  propositions through instruction dispatch and a profiled post-fetch
+  transition. The entry profile includes a working RIP already advanced
+  by three, long mode, and disabled CET, trapping and breakpoints. Fetch,
+  commit and complete machine execution remain open.
+  The [parallel post-fetch work](native_antt/post_fetch/README.md)
+  uses a different version of the WaitExecution dependency and a different
+  entry premise. Give each check a fresh cache and keep their bindings
+  separate. The six MOVSXD sites still contribute only 18 selected bytes.
+* [Frame checks](accounting/evidence/frames.json) discharge adapter conditions
+  for four calls and strengthen C wait and release with a symbolic preserved
+  caller byte. They require the corresponding rule from external calls.
+* [glibc checks](libc/README.md) validate the pinned errno accessor, waitpid
+  tail transfer, single-threaded wait4 path and their selected composition.
+  The single-thread premise was not observed at a running call site. The
+  cancellation branch and kernel syscall implementation remain open.
+* [Retry theorem](retry/README.md) gives an exact decreasing count even for
+  uninterrupted sequences of EINTR returns. The optional
+  [bounded build](bounded/README.md) permits 64 attempts per observation
+  and separately per stop phase. No attempt is guaranteed to return.
+  [Installation evidence](bounded/installed.json) records SG success,
+  normal failure and deadline exits before and after installation. The
+  default executable stayed unchanged. The default executable's machine
+  evidence is specific to that binary.
+
+## Regression index
+
+[79 out of 79 methods](accounting/regression.json) passed across seven
+suites. Each method is counted once. A failed first run exposed a race
+between signal delivery and observing process exit. The test now waits at
+most one second for disappearance or zombie state and separately rejects a
+live control. The 20 repeat passes of the original scenario are excluded
+from the index. No resource safeguard was removed. The test runner accepts
+`--ledger`, `--elf`, `--solver`, `--libc-inputs` and a new `--out` directory.
+See [composition requirements](COMPOSITION.md) for the outstanding end-to-end work.

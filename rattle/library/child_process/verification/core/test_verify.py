@@ -298,6 +298,26 @@ class SupervisedWorkerTests(unittest.TestCase):
 
 
 class SupervisedCompletionTests(unittest.TestCase):
+    def assert_stopped(self, status, timeout=1.0):
+        # killpg delivers a signal asynchronously. The supervisor waits for
+        # its direct child, but a grandchild may still be processing SIGKILL.
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                rows = status.read_text().splitlines()
+            except (FileNotFoundError, ProcessLookupError):
+                return
+            state = next((line for line in rows if line.startswith('State:')), '')
+            if state.split()[1:2] == ['Z']:
+                return
+            if time.monotonic() >= deadline:
+                self.fail(f"{status} did not disappear or become a zombie: {state}")
+            time.sleep(0.01)
+
+    def test_stopped_check_rejects_a_live_process(self):
+        with self.assertRaisesRegex(AssertionError, 'did not disappear'):
+            self.assert_stopped(Path('/proc/self/status'), timeout=0)
+
     def test_unresponsive_worker_fallback_only_signals_owned_worker(self):
         unrelated = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)
         program = ("import json,os,signal,subprocess,sys,time; sys.path.insert(0,sys.argv[1]); import verify; "
@@ -313,8 +333,7 @@ class SupervisedCompletionTests(unittest.TestCase):
             worker.communicate(timeout=5)
             self.assertEqual(worker.returncode, -signal.SIGKILL)
             status = Path('/proc') / str(child['pid']) / 'status'
-            if status.exists():
-                self.assertTrue(any(line.startswith('State:') and 'Z' in line for line in status.read_text().splitlines()))
+            self.assert_stopped(status)
             self.assertIsNone(unrelated.poll())
         finally:
             if worker.poll() is None:
@@ -343,8 +362,7 @@ class SupervisedCompletionTests(unittest.TestCase):
                 self.assertEqual(driver.returncode, -signal.SIGKILL)
                 for pid in (live['worker_pid'], child['pid']):
                     status = Path('/proc') / str(pid) / 'status'
-                    if status.exists():
-                        self.assertTrue(any(line.startswith('State:') and 'Z' in line for line in status.read_text().splitlines()))
+                    self.assert_stopped(status)
                 self.assertFalse((root/'metrics.json').exists())
             finally:
                 if driver.poll() is None:
@@ -364,8 +382,7 @@ class SupervisedCompletionTests(unittest.TestCase):
             self.assertEqual(watched['status'], 'completed')
             self.assertTrue(watched['owned_group_cleanup_before_reap'])
             status = Path('/proc')/(root/'child.pid').read_text()/'status'
-            if status.exists():
-                self.assertTrue(any(line.startswith('State:') and 'Z' in line for line in status.read_text().splitlines()))
+            self.assert_stopped(status)
 
 
 if __name__ == "__main__":
