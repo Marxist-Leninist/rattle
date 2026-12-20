@@ -1,0 +1,64 @@
+name: Rattle legacy routing qualification
+on:
+  push:
+    branches: [experiments/i5-link-routing-20261220]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: native-i5-build
+  cancel-in-progress: false
+jobs:
+  stage-one:
+    if: github.repository == 'Marxist-Leninist/rattle'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - name: Fetch exact fork revision
+        shell: bash
+        run: |
+          git init .
+          git fetch --no-tags --depth=1 https://github.com/Marxist-Leninist/rattle.git "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          grep -qm1 '\bavx2\b' /proc/cpuinfo
+      - name: Install pinned AnTT build inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly-2026-08-15 --profile minimal --component clippy,rustfmt --target x86_64-unknown-linux-musl
+          p="$GITHUB_WORKSPACE/experiments/i5-link-routing"
+          cargo +nightly-2026-08-15 build --manifest-path antt/Cargo.toml --locked --package antt --jobs 2 --target-dir "$p/antt-target"
+          test -x "$p/antt-target/debug/antt"
+      - name: Verify retained compiler and qualify only the routing change
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          t="$RUNNER_TEMP/legacy-routing"
+          p="$GITHUB_WORKSPACE/experiments/i5-link-routing"
+          mkdir -p "$t"
+          gh api repos/Marxist-Leninist/rattle/actions/artifacts/17334781149/zip > "$t/seed.zip"
+          echo "23d89132ef4601cbfe31db0086d51b6b64612c69ed01323c9bb4fdc14481ade6  $t/seed.zip" | sha256sum -c
+          unzip -p "$t/seed.zip" compiler > "$t/compiler"
+          chmod 700 "$t/compiler"
+          patch --fuzz=0 -p1 < "$p/routing.patch"
+          /usr/bin/time -v -o "$t/time.txt" bash "$p/pilot.sh" "$t/compiler" "$GITHUB_WORKSPACE" | tee "$t/pilot.log"
+          cp "$p/stock" "$p/legacy" "$t/"
+          sha256sum "$t/stock" "$t/legacy" > "$t/outputs.sha256"
+      - name: Preserve result and resource receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-i5-routing-receipt
+          path: |
+            ${{ runner.temp }}/legacy-routing/time.txt
+            ${{ runner.temp }}/legacy-routing/pilot.log
+            ${{ runner.temp }}/legacy-routing/outputs.sha256
+            ${{ runner.temp }}/legacy-routing/stock
+            ${{ runner.temp }}/legacy-routing/legacy
+          if-no-files-found: warn
+          retention-days: 2

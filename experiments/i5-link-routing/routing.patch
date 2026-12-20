@@ -1,0 +1,73 @@
+--- a/rattle/compiler/backend/codegen/src/program.rt
++++ b/rattle/compiler/backend/codegen/src/program.rt
+@@ -82,16 +82,30 @@
+     config: RuntimeConfig,
+     pool: &Pool,
+ ) -> Result<Rope, BuildError> {
+-    link_calling(objects, declare_main(main_crate), limits, config, pool)
+-}
+-
+-#[never_panics]
+-pub(crate) fn link_calling(
++    link_program_with_legacy_memory(objects, main_crate, limits, config, pool, false)
++}
++
++/// Standalone unproved build on explicitly selected experimental scalar helpers.
++#[never_panics]
++pub fn link_program_with_legacy_memory(
++    objects: Vec<Object>,
++    main_crate: &str,
++    limits: CompilationConfig,
++    config: RuntimeConfig,
++    pool: &Pool,
++    legacy_memory: bool,
++) -> Result<Rope, BuildError> {
++    link_calling(objects, declare_main(main_crate), limits, config, pool, legacy_memory)
++}
++
++#[never_panics]
++fn link_calling(
+     mut objects: Vec<Object>,
+     main: Declaration,
+     limits: CompilationConfig,
+     config: RuntimeConfig,
+     pool: &Pool,
++    legacy_memory: bool,
+ ) -> Result<Rope, BuildError> {
+     let fills = fills::unproved(&[fills::holders(&objects, pool)])?;
+     let reserve = tables::stack_reserve();
+@@ -104,7 +118,7 @@
+         limits,
+         config,
+         reserve,
+-        false,
++        legacy_memory,
+     ));
+ 
+     let linked = link::link(&objects, pool);
+--- a/rattle/compiler/backend/codegen/src/lib.rt
++++ b/rattle/compiler/backend/codegen/src/lib.rt
+@@ -56,7 +56,7 @@
+ pub use locals::check_locals;
+ pub use output::{define_body, define_pointee, define_thunk};
+ pub use piece::{check_compiled, compile_piece, compile_piece_with, draft_piece};
+-pub use program::{Program, Seen, link_hosted, link_program, runtime_config};
++pub use program::{Program, Seen, link_hosted, link_program, link_program_with_legacy_memory, runtime_config};
+ pub use recipe::{define_recipe, define_tables, is_scope};
+ pub use separate::{Context, Definitions, Series, compile, declare, own_declarations};
+ pub use unit::{Named, Part, Unit, without_body};
+--- a/rattle/compiler/cli/src/steps.rt
++++ b/rattle/compiler/cli/src/steps.rt
+@@ -217,9 +217,9 @@
+     parallel::leave(pool, inputs);
+ 
+     let (limits, config) = (arguments.limits, arguments.runtime());
+-    let program = codegen::link_program(needed, arguments.crate_name, limits, config, pool).map_err(
+-        |error| link_error(arguments, &error),
+-    )?;
++    let program = codegen::link_program_with_legacy_memory(
++        needed, arguments.crate_name, limits, config, pool, arguments.legacy_memory,
++    ).map_err(|error| link_error(arguments, &error))?;
+ 
+     let outcome = disk::write_executable(arguments.output, &program);
+     parallel::leave(pool, program.into_runs());
