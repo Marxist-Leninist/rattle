@@ -51,11 +51,21 @@ for crate in $(crates compiler/cli/bootstrap); do
 done
 link "$SEED" "$out" bootstrap
 sha256sum "$out/bootstrap"
-step "$SEED" "$out" fixture object --baseline \
+RT=$(realpath "$out/bootstrap")
+# Objects encode the exact compiler version. Build this entire runtime/fixture
+# closure with the same binary that will link both benchmark candidates.
+out=build/legacy-route-stage2-fixture
+mkdir -p "$out"
+for crate in $(crates library/std); do
+  echo "candidate-version runtime interfaces and object: $crate"
+  source_step "$RT" "$out" "$crate" interface
+  source_step "$RT" "$out" "$crate" codegen-interface
+  source_step "$RT" "$out" "$crate" object
+done
+step "$RT" "$out" fixture object --baseline \
   --interface "$out/core.interface" --codegen-interface "$out/core.codegen-interface" \
   --interface "$out/std.interface" --codegen-interface "$out/std.codegen-interface" \
   "$D/fixture.rt"
-RT="$PWD/$out/bootstrap"
 objs=()
 for n in core os access global heap alloc std fixture; do
   objs+=("$PWD/$out/$n.object")
