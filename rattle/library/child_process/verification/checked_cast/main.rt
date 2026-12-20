@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: Apache-2.0
+#![targets("x86_64-linux")]
+
+/// Only initialise a bool after validating the representation. This is
+/// a checked copy and cannot grant a mutable alias into a foreign slice.
+#[total]
+pub fn decode_byte(x: u8) -> Option<bool>
+    ensures rejects { result ≡ None ↔ 2 ≤ x }
+    ensures low { result ≡ Some false ↔ x ≡ 0 }
+    ensures high { result ≡ Some true ↔ x ≡ 1 }
+{
+    if x == 0 { return Some(false); }
+    if x == 1 { return Some(true); }
+    None
+}
+
+/// A proposed write must leave a valid bool when the loan ends.
+/// On rejection no byte is changed.
+#[total]
+pub fn write_back(slot: &mut bool, candidate: u8) -> bool
+    ensures accepted { result ≡ ltb candidate 2 }
+    ensures unchanged { 2 ≤ candidate → slot.new ≡ slot.old }
+    ensures low { candidate ≡ 0 → slot.new ≡ false }
+    ensures high { candidate ≡ 1 → slot.new ≡ true }
+{
+    if let Some(value) = decode_byte(candidate) {
+        *slot = value;
+        true
+    } else {
+        false
+    }
+}
+
+#[total]
+fn main() -> u8
+    ensures { result ≡ 0 }
+{
+    let mut live = true;
+    if write_back(&mut live, 2) { return 1; }
+    if !live { return 2; }
+    if !write_back(&mut live, 0) { return 3; }
+    if live { return 4; }
+    if !write_back(&mut live, 1) { return 5; }
+    if !live { return 6; }
+    if write_back(&mut live, 255) { return 7; }
+    0
+}
