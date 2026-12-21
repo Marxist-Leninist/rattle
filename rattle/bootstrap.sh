@@ -16,7 +16,28 @@
 
 set -euo pipefail
 
-given=${1:+$(realpath "$1")}
+usage() {
+  printf 'Usage: %s [EXISTING_COMPILER]\n' "$0"
+}
+
+if [[ $# -eq 1 && ( $1 == -h || $1 == --help ) ]]; then
+  usage
+  exit 0
+fi
+if (( $# > 1 )); then
+  usage >&2
+  exit 2
+fi
+
+given=
+if (( $# == 1 )); then
+  if [[ ! -f $1 || ! -x $1 ]]; then
+    printf 'Error: not an executable compiler file: %s\n' "$1" >&2
+    exit 2
+  fi
+  given=$(realpath -- "$1")
+fi
+
 cd "$(dirname "$0")"
 source bootstrap/steps.sh
 
