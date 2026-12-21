@@ -1,0 +1,59 @@
+name: Pinned Boros proof pilot
+on:
+  push:
+    branches: [experiments/boros-proof]
+    paths:
+      - '.github/workflows/boros-proof.yml'
+      - 'experiments/boros/official-proof.sh'
+permissions:
+  contents: read
+concurrency:
+  group: boros-proof-pilot
+  cancel-in-progress: false
+jobs:
+  pinned-workflow:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Fetch immutable public source
+        shell: bash
+        run: |
+          set -euo pipefail
+          fetch() {
+            git init -q "$1"
+            git -C "$1" fetch --quiet --no-tags --depth 1 "$2" "$3"
+            git -C "$1" checkout -q --detach FETCH_HEAD
+            test "$(git -C "$1" rev-parse HEAD)" = "$3"
+          }
+          fetch fork "https://github.com/Marxist-Leninist/rattle.git" "$GITHUB_SHA"
+          fetch upstream "https://github.com/anthropics/rattle.git" 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          fetch boros "https://github.com/RattleSolana/boros.git" 09a130a8bb7bd44781cc690d7bc270a6489f7969
+          free -m
+          df -h .
+      - name: Install pinned Bazel
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=9.3.1
+          file="bazel-${version}-linux-x86_64"
+          url="https://github.com/bazelbuild/bazel/releases/download/${version}/${file}"
+          dir="$RUNNER_TEMP/boros-bazel"
+          mkdir "$dir"
+          curl -fLsS --retry 2 "$url" -o "$dir/$file"
+          hash=7f775b54bbec487efaf0f49ccda1d2ed02cd34f582edfdd6aeeec76e39ef585c
+          printf '%s  %s\n' "$hash" "$dir/$file" | sha256sum -c -
+          install -m 0755 "$dir/$file" "$dir/bazel"
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Bootstrap pinned upstream compiler
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: '2'
+        run: |
+          set -euo pipefail
+          (cd upstream/antt && rustup target add x86_64-unknown-linux-musl)
+          (cd upstream/rattle && /usr/bin/time -v bash ./bootstrap.sh)
+      - name: Enforce release hash and build upstream proof targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash fork/experiments/boros/official-proof.sh "$PWD/boros" "$PWD/upstream"
