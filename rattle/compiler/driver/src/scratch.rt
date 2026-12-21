@@ -155,19 +155,29 @@ impl Scratch {
 #[derive(Drop)]
 pub struct Scratches {
     spare: Arc<Mutex<Vec<Box<Scratch>>>>,
+    /// Whether code is generated for the experimental legacy lane. Every pool that shares these
+    /// buffers sees it, so one crate's choice can't leak into another's through a spare buffer.
+    legacy: Arc<Mutex<bool>>,
 }
 
 impl Scratches {
     pub fn new() -> Self {
         Scratches {
             spare: Arc::new(Mutex::new(Vec::new())),
+            legacy: Arc::new(Mutex::new(false)),
         }
     }
 
     pub fn share(&self) -> Self {
         Scratches {
             spare: self.spare.clone(),
+            legacy: self.legacy.clone(),
         }
+    }
+
+    /// Chooses the experimental legacy lane for the code that these buffers are used for from now on.
+    pub fn set_legacy(&self, legacy: bool) {
+        *self.legacy.lock() = legacy;
     }
 
     pub fn take(&self) -> Box<Scratch> {
@@ -175,6 +185,8 @@ impl Scratches {
         let mut scratch = spare.unwrap_or_else(|| Scratch::new());
         // It may come from another crate.
         scratch.forget();
+        let legacy = *self.legacy.lock();
+        scratch.codegen.set_legacy(legacy);
         scratch
     }
 

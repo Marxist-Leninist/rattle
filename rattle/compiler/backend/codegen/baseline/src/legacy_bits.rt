@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Bit counts for the experimental legacy lane, which may run on a processor older than Haswell.
+//!
+//! LZCNT and TZCNT don't fault there. Their bytes run as BSR and BSF, which give another answer, so a
+//! program can't be tested for them by running it. These use only instructions that Nehalem has, and
+//! give 64 for a zero word as the newer ones do. They leave other flags than LZCNT and TZCNT do, and
+//! no caller reads the flags. No proof covers these sequences.
+
+use crate::codegen::Codegen;
+use assembler::Instruction::*;
+use assembler::Register;
+use assembler::Source::{Imm, Reg};
+use assembler::{AluOp, BitsOp, ShiftOp};
+
+/// Follows the trap that stands for a fused product on the legacy lane. It is the bytes of "LEGACYFM",
+/// which no other code loads, so that a linked program can be checked for one.
+pub(crate) const FUSED_MARKER: u64 = 0x4C45_4741_4359_464D;
+
+impl<'a> Codegen<'a> {
+    /// Leaves in `word` how many zeros lead it. It overwrites `spare`, which is another register.
+    ///
+    /// Each bit below the highest set one is set too, so the zeros that lead are those of the result.
+    pub(crate) fn legacy_leading_zeros(&mut self, word: Register, spare: Register) {
+        self.smear(word, spare, 1);
+        self.smear(word, spare, 2);
+        self.smear(word, spare, 4);
+        self.smear(word, spare, 8);
+        self.smear(word, spare, 16);
+        self.smear(word, spare, 32);
+        self.emit(Alu(AluOp::Xor, word, Imm(-1)));
+        self.emit(Bits(BitsOp::Popcnt, word, word));
+    }
+
+    fn smear(&mut self, word: Register, spare: Register, by: u8) {
+        self.emit(Mov(spare, Reg(word)));
+        self.emit(ShiftImm(ShiftOp::Shr, spare, by));
+        self.emit(Alu(AluOp::Or, word, Reg(spare)));
+    }
+
+    /// Leaves in `word` how many zeros trail it. It overwrites `spare`, which is another register.
+    ///
+    /// One less than the word has ones where its zeros trail, and differs from it at its lowest one.
+    pub(crate) fn legacy_trailing_zeros(&mut self, word: Register, spare: Register) {
+        self.emit(Mov(spare, Reg(word)));
+        self.emit(Alu(AluOp::Sub, spare, Imm(1)));
+        self.emit(Alu(AluOp::Xor, word, Imm(-1)));
+        self.emit(Alu(AluOp::And, word, Reg(spare)));
+        self.emit(Bits(BitsOp::Popcnt, word, word));
+    }
+
+    /// LZCNT or TZCNT of `word` in place, or the legacy sequence for it.
+    pub(crate) fn count_zeros_in(&mut self, op: BitsOp, word: Register, spare: Register) {
+        if !self.legacy {
+            self.emit(Bits(op, word, word));
+            return;
+        }
+        match op {
+            BitsOp::Lzcnt => self.legacy_leading_zeros(word, spare),
+            BitsOp::Tzcnt => self.legacy_trailing_zeros(word, spare),
+            BitsOp::Popcnt => self.emit(Bits(op, word, word)),
+        }
+    }
+}
