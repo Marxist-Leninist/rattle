@@ -12,3 +12,10 @@ Pinned upstream: 3237c1496bb7566637d2bacf51c67d8c984d4e56. No shared upstream ch
 4. Extend the x86 model scope to Ivy Bridge, parameterize PlainHost and refinement assumptions, and prove the narrower emitted bytes and runtime routines; replay independently. Current model does not cover Intel before Haswell even though it models legacy BSF and BSR encodings.
 
 Whole compiler build unverified; leave this branch experimental. Reproducible native helper checks live in the sibling native-v2-probes branch.
+
+
+## Update, 21 December 2026 (branch experiments/boros-i5-native)
+- Gate 2, in part: the opt-in lane now counts leading and trailing zeros without LZCNT or TZCNT at all four baseline emit sites, and compiles a fused multiply-add to a marked trap instead of rounding twice. A correctly rounded software fallback is still missing. BMI2 and AVX are not emitted by the baseline generator outside the stock byte helpers, which the lane replaces.
+- The option reached no link before: a build with it gave the same ELF as one without. It is now routed through `link_program`, and accepted by `object --baseline` and `link --baseline`.
+- First whole programs on the physical i5-3330: four legacy-lane programs, among them unmodified Boros examples, passed a static instruction gate and ran natively with the build host's output. See experiments/boros/PROOF-AND-I5.md.
+- Gates 1, 3 and 4 are unchanged: there is no architecture profile in the object format, the compiler itself has not run on the i5, and no proof covers the lane.

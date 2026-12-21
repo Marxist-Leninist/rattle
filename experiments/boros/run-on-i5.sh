@@ -43,8 +43,8 @@ cat native/compat.stdout native/bits.stdout
 # accident of code that never runs. A program that reaches none of them may still exit 0.
 for program in workflow products compat bits; do
   code=$(run "avx2/$program" "native/$program.stock.stdout")
-  same=differs
-  cmp -s "native/$program.stock.stdout" "avx2/$program.stdout" && same=same
-  echo "control avx2/$program (stock lane): exit $code, output $same as the build host's"
+  same="differs from"
+  cmp -s "native/$program.stock.stdout" "avx2/$program.stdout" && same="same as"
+  echo "control avx2/$program (stock lane): exit $code, output $same the build host's"
 done
 echo "PASS: candidate set ran natively on $model"

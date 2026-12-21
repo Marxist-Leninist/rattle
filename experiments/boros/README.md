@@ -2,7 +2,7 @@
 
 [Boros](https://github.com/RattleSolana/boros) is a separate Apache-2.0 Rattle CPU ML project. This directory is an optional test harness, not a compiler dependency. No Boros code is vendored. It is not enabled in CI or production.
 
-The harness builds the pinned Boros revision `09a130a8bb7bd44781cc690d7bc270a6489f7969` from a separately supplied Git checkout. It requires x86-64 Linux with AVX2, Git, Python 3 and a bootstrapped Rattle compiler. Ivy Bridge i5-3330 does not have AVX2 and is not a target for this test. The harness makes no network requests and uses a temporary directory.
+The harness builds the pinned Boros revision `09a130a8bb7bd44781cc690d7bc270a6489f7969` from a separately supplied Git checkout. It requires x86-64 Linux with AVX2, Git, Python 3 and a bootstrapped Rattle compiler. The harness makes no network requests and uses a temporary directory. `check.sh` builds in the stock lane, whose programs need AVX2. A processor without it, such as the Ivy Bridge i5-3330, is served by the separate legacy lane in [PROOF-AND-I5.md](PROOF-AND-I5.md).
 
 From the Rattle repository root:
 
