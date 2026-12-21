@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: Apache-2.0
+#![targets("x86_64-linux")]
+use boros::{Linear, Tensor};
+
+fn main() -> u8 {
+    let mut count = 0;
+    for n in [1usize,7,8,9,15,16,17,31,64] {
+        let m = 13usize;
+        let k = 17usize;
+        let a: Vec<f64> = (0..m*k).map(|i| ((i*5%19) as i32 - 9) as f64 / 8.0).collect();
+        let b: Vec<f64> = (0..k*n).map(|i| ((i*7%23) as i32 - 11) as f64 / 16.0).collect();
+        let Some(ta)=Tensor::cpu(&a,m,k) else {return 1;};
+        let Some(tb)=Tensor::cpu(&b,k,n) else {return 2;};
+        let Some(c)=ta.matmul(&tb) else {return 3;};
+        for i in 0..m {
+            for j in 0..n {
+                let mut wanted=0.0;
+                for t in 0..k {wanted+=a[i*k+t]*b[t*n+j];}
+                if c.values()[i*n+j].to_bits()!=wanted.to_bits() {return 4;}
+                count+=1;
+            }
+        }
+    }
+    let Some(x)=Tensor::cpu(&[1.0, 2.0, -1.0, 1.0, 0.5, -1.5],3,2) else {return 5;};
+    let Some(y)=Tensor::cpu(&[4.0, -1.0, -2.0, 0.25, 3.0, 0.5],3,2) else {return 6;};
+    let Some(model)=Linear::zeros(2,2) else {return 7;};
+    let Some(all)=model.fit(&x,&y,0.03125,7) else {return 8;};
+    let Some(first)=model.fit(&x,&y,0.03125,3) else {return 9;};
+    let first_bytes=first.to_bytes();
+    let Some(r)=Linear::from_bytes(&first_bytes) else {return 10;};
+    let Some(rest)=r.fit(&x,&y,0.03125,4) else {return 11;};
+    if all.to_bytes()!=rest.to_bytes(){return 12;}
+    if Linear::from_bytes(&first_bytes[..first_bytes.len()-1]).is_some(){return 13;}
+    println!("{} bit-exact matmul outputs; byte-identical 3+4 resume; truncated checkpoint rejected.",count);
+    0
+}
