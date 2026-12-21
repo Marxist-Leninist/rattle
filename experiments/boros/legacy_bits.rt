@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Checks the legacy lane's bit counts against the stock lane's LZCNT and TZCNT.
+//!
+//! The same source is built in both lanes and run on a host that has the instructions. The two
+//! programs must print the same line. It covers each width's leading and trailing zeros, with zero,
+//! single bits, runs and mixed words, and the 128-bit division and the conversions to floats that
+//! count zeros inside. It is a test of the two lanes against each other, not a proof of either.
+#![targets("x86_64-linux")]
+
+fn next(word: u64) -> u64 {
+    let mut x = word;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    x
+}
+
+fn mix(sum: u64, value: u64) -> u64 {
+    ((sum << 5) | (sum >> 59)) ^ value
+}
+
+fn counts(sum: u64, w: u64) -> u64 {
+    let mut s = sum;
+    s = mix(s, w.leading_zeros() as u64);
+    s = mix(s, w.trailing_zeros() as u64);
+    s = mix(s, (w as i64).leading_zeros() as u64);
+    s = mix(s, (w as i64).trailing_zeros() as u64);
+    s = mix(s, (w as u32).leading_zeros() as u64);
+    s = mix(s, (w as u32).trailing_zeros() as u64);
+    s = mix(s, (w as i32).leading_zeros() as u64);
+    s = mix(s, (w as u16).leading_zeros() as u64);
+    s = mix(s, (w as u16).trailing_zeros() as u64);
+    s = mix(s, (w as u8).leading_zeros() as u64);
+    s = mix(s, (w as u8).trailing_zeros() as u64);
+    s = mix(s, (w as i8).trailing_zeros() as u64);
+    s = mix(s, (w as usize).leading_zeros() as u64);
+    s = mix(s, (w as usize).trailing_zeros() as u64);
+    s
+}
+
+fn wide(sum: u64, high: u64, low: u64, divisor: u128) -> u64 {
+    let mut s = sum;
+    let value = ((high as u128) << 64) | (low as u128);
+    s = mix(s, value.leading_zeros() as u64);
+    s = mix(s, value.trailing_zeros() as u64);
+    s = mix(s, (value as i128).leading_zeros() as u64);
+    s = mix(s, (value as i128).trailing_zeros() as u64);
+    let quotient = value / divisor;
+    let remainder = value % divisor;
+    s = mix(s, quotient as u64);
+    s = mix(s, (quotient >> 64) as u64);
+    s = mix(s, remainder as u64);
+    s = mix(s, (remainder >> 64) as u64);
+    s = mix(s, (value as f64).to_bits());
+    s = mix(s, ((value as i128) as f64).to_bits());
+    s = mix(s, (value as f32).to_bits() as u64);
+    s = mix(s, ((value as i128) as f32).to_bits() as u64);
+    s
+}
+
+fn main() -> u8 {
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut sum: u64 = 0;
+    let mut cases: u64 = 0;
+    let mut round = 0;
+    while round < 60000 {
+        state = next(state);
+        let other = next(state ^ 0x5555_5555_5555_5555);
+        let bit = (state >> 58) as u32;
+        let low_run = (1u64 << bit) - 1;
+        let words = [
+            state, other, 0u64, !0u64, 1u64 << bit, low_run, !low_run, state >> bit, state << bit,
+            (state >> bit) << bit, other & low_run, other | (1u64 << 63), 1u64, 1u64 << 63,
+        ];
+        for w in words {
+            sum = counts(sum, w);
+            cases += 1;
+        }
+        // Divisors below and above one word, so that the long division raises its divisor too.
+        let shift = (other >> 57) as u32;
+        let small = ((other >> bit) | 1) as u128;
+        let large = (((state | 1) as u128) << shift) | 1;
+        let highs = [0u64, state, 1u64 << bit, low_run, !0u64, other >> bit];
+        let lows = [0u64, other, 1u64 << bit, !low_run, !0u64, state];
+        let mut i = 0;
+        while i < 6 {
+            sum = wide(sum, highs[i], lows[i], small);
+            sum = wide(sum, highs[i], lows[5 - i], large);
+            cases += 2;
+            i += 1;
+        }
+        round += 1;
+    }
+    println!("{} cases; checksum {}", cases, sum);
+    0
+}

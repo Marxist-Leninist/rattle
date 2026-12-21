@@ -1,0 +1,72 @@
+name: Boros Ivy Bridge lane
+# Not run yet: GitHub Actions was disabled on this fork when the lane was written. The same script
+# passed on another x86-64 host with AVX2. This job only repeats it on a standard runner.
+on:
+  push:
+    branches: [experiments/boros-i5-native]
+    paths:
+      - '.github/workflows/boros-i5-native.yml'
+      - 'experiments/boros/**'
+      - 'rattle/compiler/**'
+      - 'rattle/third_party/**/compiler/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: boros-i5-native
+  cancel-in-progress: false
+jobs:
+  build-and-gate:
+    if: github.repository == 'Marxist-Leninist/rattle'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - name: Fetch exact sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q .
+          git fetch --quiet --no-tags --depth=1 https://github.com/Marxist-Leninist/rattle.git "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git init -q "$RUNNER_TEMP/boros"
+          git -C "$RUNNER_TEMP/boros" fetch --quiet --no-tags --depth=1 https://github.com/RattleSolana/boros.git 09a130a8bb7bd44781cc690d7bc270a6489f7969
+          git -C "$RUNNER_TEMP/boros" checkout -q --detach FETCH_HEAD
+          grep -qm1 '\bavx2\b' /proc/cpuinfo
+      - name: Build antt with the pinned toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly-2026-08-15 --profile minimal --target x86_64-unknown-linux-musl
+          cargo +nightly-2026-08-15 build --manifest-path antt/Cargo.toml --locked --package antt --jobs 2 --target-dir "$RUNNER_TEMP/antt-target"
+          test -x "$RUNNER_TEMP/antt-target/debug/antt"
+      - name: Fetch the seed compiler that Boros pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The same prebuilt of upstream 3237c1496 that native-i5.yml uses. Its digest is the one in
+          # Boros's own RATTLE_COMPILER.sha256, which is checked here against the pinned Boros checkout.
+          mkdir -p "$RUNNER_TEMP/seed"
+          cd "$RUNNER_TEMP/seed"
+          curl --fail --location --retry 3 --max-time 900 -o bootstrap.tar.zst https://github.com/Decryptu/rattle-prebuilt/releases/download/build-3237c1496/rattle-bootstrapped.tar.zst
+          echo '90d6f508b55c08c34d7ed2f948891975eb593b5cfc6d047a7a9200d4191fb03c  bootstrap.tar.zst' | sha256sum -c
+          mkdir build
+          tar --zstd -xf bootstrap.tar.zst --strip-components=3 -C build rattle/rattle/build/rattle
+          sha256sum -c "$RUNNER_TEMP/boros/RATTLE_COMPILER.sha256"
+          rm bootstrap.tar.zst
+      - name: Build, compare and gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          OVERLAY=1 ANTT_BIN="$RUNNER_TEMP/antt-target/debug/antt" \
+            bash experiments/boros/i5-native.sh "$RUNNER_TEMP/seed/build/rattle" "$RUNNER_TEMP/boros" "$RUNNER_TEMP/boros-i5"
+      - name: Keep the programs and receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: boros-i5-native
+          path: "${{ runner.temp }}/boros-i5"
+          if-no-files-found: warn
+          retention-days: 14
