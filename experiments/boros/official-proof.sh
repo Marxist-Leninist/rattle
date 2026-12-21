@@ -20,6 +20,8 @@ git -C "$boros" diff --cached --quiet
 cd "$boros"
 export BOROS_STRICT_TOOLCHAIN=1
 sh scripts/check-rattle.sh "$rattle"
+printf 'Boros %s; upstream Rattle %s\n' "$boros_pin" "$rattle_pin"
+sha256sum "$rattle/rattle/build/rattle"
 sh scripts/link-rattle.sh "$rattle"
 [[ "$(bazel --version)" == "bazel $(cat .bazelversion)" ]]
 bazel --batch build --jobs=1 --lockfile_mode=error //examples/workflow //examples/products
