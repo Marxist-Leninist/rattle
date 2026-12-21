@@ -35,21 +35,29 @@ v2_ctz:
 v2_shift v2_shl, shl
 v2_shift v2_shr, shr
 v2_shift v2_sar, sar
-# Make flags live across each candidate; CF, PF, AF, ZF, SF, OF are checked.
+# SysV x86-64: x in rdi, count in rsi, candidate in rdx, seed in rcx.
+# Return seeded arithmetic flags in bits 16..31, final flags in bits 0..15.
 .globl v2_test_flags
 .type v2_test_flags,@function
 v2_test_flags:
-    push %rbx
-    mov %rdx,%rbx
-    cmp %rdi,%rsi
-    pushfq
-    pop %r11
-    call *%rbx
+    push %r12
     pushfq
     pop %rax
-    xor %r11,%rax
+    and $~0x8d5,%rax
+    and $0x8d5,%ecx
+    or %rcx,%rax
+    push %rax
+    popfq
+    pushfq
+    pop %r12
+    call *%rdx
+    pushfq
+    pop %rax
     and $0x8d5,%eax
-    pop %rbx
+    and $0x8d5,%r12d
+    shl $16,%r12d
+    or %r12d,%eax
+    pop %r12
     ret
 .size v2_test_flags, .-v2_test_flags
 .section .note.GNU-stack,"",@progbits
