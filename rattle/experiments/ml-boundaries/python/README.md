@@ -31,7 +31,7 @@ matching library hash file can be set with `RATTLE_LOGIC_HASHES`.
 Validation: all 256 byte values in 17 fixtures (150,185 elements), including
 chunk boundaries, zero input, exact-limit input and oversize rejection. The
 PyTorch 2.10 CPU adapter passed noncontiguous, sliced, empty, scalar and wrong
-dtype tests. The pre-existing scale_byte proof passed with a wrong-multiplier
-negative control; the new contracts must be verified separately. The worker
+dtype tests. Rattle verified the exact arithmetic crate’s theorem and MIR typing, including
+wire length, both encoded bytes, and the two-byte scratch slot bounds. The worker
 build remains `--unproved`. The next proof target is preservation of order and
 bounds for the complete buffer loop, then refinement through stdin/stdout.
