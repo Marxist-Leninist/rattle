@@ -1083,8 +1083,8 @@ fn decode_reports_with(
                 kernel_peak_charged_bytes: memory.get(3)?.as_u64()?,
             },
             counters: DeclCounters {
-                metas_created: metas.first()?.as_u64()? as u32,
-                metas_solved: metas.get(1)?.as_u64()? as u32,
+                metas_created: u32::try_from(metas.first()?.as_u64()?).ok()?,
+                metas_solved: u32::try_from(metas.get(1)?.as_u64()?).ok()?,
                 elab_micros: 0,
                 kernel_micros: 0,
             },
@@ -1579,11 +1579,15 @@ mod tests {
                 .unwrap_err()
                 .contains("[0,4294967296] counted from")
         );
-        // and an encoding of another shape says that instead
+        // and an encoding of another shape says that instead, as does a count past 32 bits
         let odd = ReportJson(serde_json::json!([{"name": "f"}]));
-        assert_eq!(
-            decode(&odd, 0, src).unwrap_err(),
-            "its report is not in this build's form"
-        );
+        let mut counted = recorded.clone();
+        counted.0[0]["metas"] = serde_json::json!([4294967296u64, 0]);
+        for (r, origin) in [(odd, 0), (counted, 5)] {
+            assert_eq!(
+                decode(&r, origin, src).unwrap_err(),
+                "its report is not in this build's form"
+            );
+        }
     }
 }
