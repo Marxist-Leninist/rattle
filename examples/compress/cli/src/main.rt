@@ -1,0 +1,75 @@
+#![dialect(Rust)]
+#![forbid(unsafe_code)]
+
+mod app;
+
+use std::io;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn read_stdin_fd() -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 65536];
+    loop {
+        match io::read(0, &mut chunk) {
+            Ok(0) => return Ok(out),
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(_) => return Err(String::from("stdin read failed")),
+        }
+    }
+}
+
+fn write_stdout_fd(data: &[u8]) -> Result<(), String> {
+    let mut rem = data;
+    while !rem.is_empty() {
+        match io::write(1, rem) {
+            Ok(0) => return Err(String::from("stdout write returned 0")),
+            Ok(n) => rem = &rem[n..],
+            Err(_) => return Err(String::from("stdout write failed")),
+        }
+    }
+    Ok(())
+}
+
+fn read_input(path: &str) -> Result<Vec<u8>, String> {
+    if path == "-" {
+        read_stdin_fd()
+    } else {
+        match std::fs::read(path) {
+            Ok(v) => Ok(v),
+            Err(_) => Err(format!("read '{}' failed", path)),
+        }
+    }
+}
+
+fn write_output(path: &str, data: &[u8]) -> Result<(), String> {
+    if path == "-" {
+        write_stdout_fd(data)
+    } else {
+        match std::fs::write(path, data) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(format!("write '{}' failed", path)),
+        }
+    }
+}
+
+fn now_us() -> u64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_micros() as u64,
+        Err(_) => 0,
+    }
+}
+
+fn main() {
+    let mut args: Vec<String> = Vec::new();
+    let mut it = std::env::args();
+    while let Some(bytes) = it.next_bytes() {
+        match std::str::from_utf8(bytes) {
+            Ok(s) => args.push(String::from(s)),
+            Err(_) => args.push(String::new()),
+        }
+    }
+    if let Err(err) = app::run_cli(&args, read_input, write_output, now_us) {
+        eprintln!("error: {}", err);
+        std::process::exit(1);
+    }
+}
