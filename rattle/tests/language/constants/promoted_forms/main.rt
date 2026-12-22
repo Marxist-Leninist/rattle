@@ -5,6 +5,8 @@
 
 #![dialect(Rust)]
 
+use std::marker::PhantomData;
+
 struct Pair {
     first: u8,
     second: u8,
@@ -62,6 +64,25 @@ fn beside_a_plain_block<T>() -> u64 {
     second(&block, &(None, 7))
 }
 
+const fn measure<F>() -> (usize, PhantomData<F>) {
+    (size_of::<F>(), PhantomData)
+}
+
+/// This gives a pointer, so what it borrows goes in a static wherever one can hold the value.
+fn point_to<F>(block: &F, measured: &(usize, PhantomData<F>)) -> *const F {
+    assert!(measured.0 == size_of::<F>());
+    block
+}
+
+/// A static would hold the block's size as if `T` had none.
+fn measures_an_unassigned_variable<T>() {
+    let block = async {
+        let _unassigned: T;
+        std::future::ready(()).await;
+    };
+    point_to(&block, &const { measure() });
+}
+
 fn repeats_vectors_of_closures<T>(value: T) -> (u8, T) {
     let [mut first, mut second] = [const { Vec::new() }; 2];
     for number in [1u8, 2] {
@@ -78,6 +99,7 @@ fn repeats_vectors_of_closures<T>(value: T) -> (u8, T) {
 fn main() {
     assert!(repeats_vectors_of_closures(String::from("a")) == (3, String::from("a")));
     assert!(beside_a_plain_block::<[u64; 9]>() == 7);
+    measures_an_unassigned_variable::<[u64; 9]>();
     assert_eq!(*block(), 5);
     assert_eq!((update().first, update().second), (5, 2));
     assert_eq!(*field_of_const_block(), 2);
