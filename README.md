@@ -109,3 +109,27 @@ See [Rattle's related work](rattle/RELATED_WORK.md), [AnTT's sources](antt/docs/
 Copyright 2026 Anthropic PBC
 
 The code is under the [Apache License 2.0](LICENSE), except where a folder's `NOTICE` or license file says otherwise. [`NOTICE`](NOTICE) lists the notices for the work of others.
+
+## This fork: additions maintained separately from upstream
+
+The README above is Anthropic’s upstream text. The additions below are independent work in this fork, not supported or endorsed by Anthropic. **Upstream’s research-preview and security warnings still apply.**
+
+### Included on `main`
+
+- **[Optional Linux child-process library](rattle/library/child_process/README.md):** spawn a trusted executable, poll or wait for its exit, and use pidfd-based control where supported. Includes a deadline-monitor example, a C bridge, regression tests, and separate checks for selected Rattle contracts, C functions and native adapters.
+- **[Proof coverage and composition ledger](rattle/library/child_process/verification/):** links checks to their exact source or artifact and states which dependencies are still assumed. The [composition checklist](rattle/library/child_process/verification/COMPOSITION.md) separates component evidence from a complete executable theorem.
+- **[Solana compiler boundary and offline checks](docs/solana-rattlec-evaluation.md):** records the toolchain boundary and regression scope, rather than claiming a new verified target.
+
+### Separate experiment branches
+
+These are not part of the default build. Each has its own build instructions and proof limits.
+
+| Experiment | What the fork adds | Not established |
+| --- | --- | --- |
+| [ML boundaries](../../tree/experiments/ml-boundaries/rattle/experiments/ml-boundaries) and [native ML worker](../../tree/experiments/native-ml-worker/rattle/experiments/ml-boundaries/python) | Software bf16 conversions, checked tensor spans, read-only sealed weight snapshots, and a native byte worker with an optional CPU PyTorch adapter. The worker's pure encoding, length and slot arithmetic has checked contracts. | Native bf16 MIR support, a proved FFI or Linux mapping boundary, or a whole-worker proof. |
+| [GPU barrier model](../../tree/experiments/gpu-barrier-model/rattle/experiments/gpu-barrier-model) | Bounds and synchronization reasoning for a small shared-memory example, with a separate physical CUDA parity test. | A verified CUDA backend, PTX JIT, driver or GPU. |
+| [MCP streaming relay](../../tree/experiments/rattle-mcp-stream-relay/rattle/experiments/mcp-stream-relay) | Bounded relay for an existing authenticated gateway; the gateway remains responsible for authorization. | Production ingress and failover qualification. |
+| [Boros proof and older-CPU experiments](../../tree/experiments/boros-proof/experiments/boros) | A pinned upstream proof workflow and a separately labeled scalar compatibility experiment. See the branch for the actual test receipts and AVX2 runtime blocker. | A fully verified or demonstrated i5 build. |
+| [Compression](../../tree/experiments/rattle-compress/experiments/rattle-compress) and [PPMd](../../tree/experiments/rattle-ppmd/rattle/examples/ppmd) | Codec prototypes, test fixtures and benchmark drivers. | General speed or full-verification claims beyond each recorded test. |
+
+**How to read the results:** a passing theorem or typing check applies to the named component under its stated assumptions. A native regression or benchmark is an execution result, not a proof. The whole-program chain across the compiler, foreign calls, and kernel is still open; the experiments do not remove any upstream trust assumptions.
