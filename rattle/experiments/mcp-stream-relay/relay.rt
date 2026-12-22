@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+
+// A byte-preserving hop behind an HTTP ingress. Authentication and tool
+// authorization stay with the downstream service; this program asserts no identity.
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpStream};
+use std::os::unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}};
+use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+use std::time::{Duration, Instant};
+use std::{env, fs, thread};
+
+const MAX_CONNECTIONS: usize = 64;
+const BUFFER: usize = 16384;
+
+struct Direction {
+    bytes: Vec<u8>,
+    start: usize,
+    end: usize,
+    eof: bool,
+    finished: bool,
+}
+
+impl Direction {
+    fn new() -> Self {
+        Self { bytes: vec![0; BUFFER], start: 0, end: 0, eof: false, finished: false }
+    }
+
+    fn step<R: Read, W: Write>(&mut self, from: &mut R, to: &mut W) -> io::Result<bool> {
+        let mut changed = false;
+        if self.start == self.end && !self.eof {
+            match from.read(&mut self.bytes) {
+                Ok(0) => { self.eof = true; changed = true; }
+                Ok(n) => { self.start = 0; self.end = n; changed = true; }
+                Err(e) if retry(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if self.start < self.end {
+            match to.write(&self.bytes[self.start..self.end]) {
+                Ok(0) => return Err(io::Error::from(ErrorKind::WriteZero)),
+                Ok(n) => { self.start += n; changed = true; }
+                Err(e) if retry(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(changed)
+    }
+
+    fn close_write(&mut self) -> bool {
+        if self.eof && self.start == self.end && !self.finished {
+            self.finished = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn retry(e: &io::Error) -> bool {
+    e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted
+}
+
+fn pump(mut front: UnixStream, origin: SocketAddr, idle: Duration) -> io::Result<()> {
+    let mut back = TcpStream::connect_timeout(&origin, Duration::from_secs(2))?;
+    back.set_nodelay(true)?;
+    back.set_nonblocking(true)?;
+    front.set_nonblocking(true)?;
+    let mut upload = Direction::new();
+    let mut download = Direction::new();
+    let mut last = Instant::now();
+    loop {
+        let up = upload.step(&mut front, &mut back)?;
+        let down = download.step(&mut back, &mut front)?;
+        if upload.close_write() { back.shutdown(Shutdown::Write)?; }
+        if download.close_write() { front.shutdown(Shutdown::Write)?; }
+        if upload.finished && download.finished { return Ok(()); }
+        if up || down {
+            last = Instant::now();
+        } else {
+            if last.elapsed() >= idle { return Ok(()); }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+struct Permit(Arc<AtomicUsize>);
+impl Drop for Permit {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
+}
+
+fn run() -> io::Result<()> {
+    let args: Vec<String> = env::args().collect();
+    if args.len() != 4 {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "usage: relay PRIVATE_DIRECTORY ORIGIN_PORT IDLE_SECONDS"));
+    }
+    let dir = fs::canonicalize(&args[1])?;
+    let meta = fs::metadata(&dir)?;
+    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::new(ErrorKind::PermissionDenied, "socket directory must be private (0700)"));
+    }
+    let port = args[2].parse::<u16>().unwrap_or(0);
+    let idle = args[3].parse::<u64>().unwrap_or(0);
+    if port == 0 || idle == 0 || idle > 3600 {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "nonzero port and idle timeout in 1..=3600 required"));
+    }
+    let origin = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+    // Binding never replaces a socket or a file left by another process.
+    let listener = UnixListener::bind(dir.join("relay.sock"))?;
+    let active = Arc::new(AtomicUsize::new(0));
+    loop {
+        let (client, _) = match listener.accept() {
+            Ok(pair) => pair,
+            Err(e) if retry(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        // The accept loop is the only producer. Workers only decrement.
+        if active.load(Ordering::SeqCst) >= MAX_CONNECTIONS { continue; }
+        active.fetch_add(1, Ordering::SeqCst);
+        let permit = Permit(active.clone());
+        let _ = thread::Builder::new().spawn(move || {
+            let _permit = permit;
+            let _ = pump(client, origin, Duration::from_secs(idle));
+        });
+    }
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("relay: {}", e);
+        std::process::exit(1);
+    }
+}
+
