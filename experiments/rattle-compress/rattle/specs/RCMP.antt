@@ -1,0 +1,63 @@
+-- Copyright 2026 Scott / Rattle Compression Suite Contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- RCMP v1 wire container specification in AnTT:
+--   Bytes 0..4   : ASCII magic "RCMP" (0x52, 0x43, 0x4D, 0x50)
+--   Byte  4      : format version (1)
+--   Byte  5      : codec mode ID (0 = STORE, 1 = LZRC, 2 = BWT-RC, 3 = CM)
+--   Bytes 6..14  : original uncompressed length (u64 little-endian)
+--   Bytes 14..18 : IEEE 802.3 CRC32 of uncompressed bytes (u32 little-endian)
+--   Bytes 18..   : mode-specific payload
+--
+-- Note: This specification defines the container framing, header invariants,
+-- and lossless round-trip contract. The native -O3 --whole-program Rattle binary
+-- is currently built with `--unproved`; formal proofs for the full SA-IS /
+-- range-coder / context-mixer bodies are future work.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from native.List use drop, length, take
+
+abbrev pub MAGIC : List ℕ
+MAGIC = 82 ∷ 67 ∷ 77 ∷ 80 ∷ []
+
+abbrev pub VERSION : ℕ
+VERSION = 1
+
+abbrev pub HEADER_LEN : ℕ
+HEADER_LEN = 18
+
+abbrev pub MODE_STORE : ℕ
+MODE_STORE = 0
+
+abbrev pub MODE_LZRC : ℕ
+MODE_LZRC = 1
+
+abbrev pub MODE_BWT : ℕ
+MODE_BWT = 2
+
+abbrev pub MODE_CM : ℕ
+MODE_CM = 3
+
+abbrev pub little_endian : ℕ → ℕ → List ℕ
+little_endian zero _ = []
+little_endian (suc k) v = v % 256 ∷ little_endian k (v / 256)
+
+abbrev pub from_little_endian : List ℕ → ℕ
+from_little_endian [] = zero
+from_little_endian (b ∷ bs) = b + 256 * from_little_endian bs
+
+abbrev pub valid_mode : ℕ → Bool
+valid_mode m =
+  m == MODE_STORE || m == MODE_LZRC || m == MODE_BWT || m == MODE_CM
+
+abbrev pub header_bytes : ℕ → ℕ → ℕ → List ℕ
+header_bytes mode orig_len crc =
+  MAGIC ++ (VERSION ∷ mode ∷ []) ++ little_endian 8 orig_len ++ little_endian 4 crc
+
+-- Round-trip contract: a compressor and decompressor satisfy RCMP v1
+-- soundness when decoding any encoded frame recovers the exact input bytes.
+abbrev pub RoundTrips : (List ℕ → List ℕ) → (List ℕ → Option (List ℕ)) → Type 0
+RoundTrips encode decode = (input : List ℕ) → decode (encode input) ≡ some input

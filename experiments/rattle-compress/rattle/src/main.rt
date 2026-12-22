@@ -1,0 +1,258 @@
+// Copyright 2026 Scott / Rattle Compression Suite Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-rcmp` — Native Rattle RCMP v1 compressor / decompressor CLI.
+//!
+//! Usage:
+//!   rattle-rcmp c [store|lzrc|bwt|cm|auto] < input > output.rcmp
+//!   rattle-rcmp d < input.rcmp > output
+//!
+//! Exit codes: 0 = ok, 1 = I/O error, 2 = invalid usage or corrupt RCMP stream.
+//! Bit-exact wire parity with the pure-Rust `rcmp` CLI.
+
+#![targets("x86_64-linux")]
+
+mod bwt;
+mod cm;
+mod lzrc;
+mod rcmp_core;
+
+use rcmp_core::{
+    HEADER_LEN, MODE_BWT, MODE_CM, MODE_LZRC, MODE_STORE, crc32, read_header, write_header,
+};
+use std::io;
+
+const DONE: u8 = 0;
+const CALL_FAILED: u8 = 1;
+const INVALID: u8 = 2;
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+const ROOM: usize = 1 << 18;
+const LEAST_GROWTH: usize = 1 << 24;
+
+const CMD_COMPRESS: u8 = 1;
+const CMD_DECOMPRESS: u8 = 2;
+
+const REQ_STORE: u8 = 0;
+const REQ_LZRC: u8 = 1;
+const REQ_BWT: u8 = 2;
+const REQ_CM: u8 = 3;
+const REQ_AUTO: u8 = 4;
+
+fn read_input() -> Option<Vec<u8>> {
+    let mut buffer = Vec::zeroed(2 * ROOM);
+    let mut filled = 0usize;
+    loop {
+        if buffer.len() - filled < ROOM {
+            buffer.extend_zeroed(filled.max(LEAST_GROWTH));
+            continue;
+        }
+        let Ok(count) = io::read(INPUT, &mut buffer[filled..]) else {
+            return None;
+        };
+        if count == 0 {
+            buffer.truncate(filled);
+            return Some(buffer);
+        }
+        filled += count;
+    }
+}
+
+fn write_output(output: &[u8]) -> u8 {
+    let mut waiting = output;
+    while waiting.len() > 0 {
+        let Ok(count) = io::write(OUTPUT, waiting) else {
+            return CALL_FAILED;
+        };
+        waiting = &waiting[count..];
+    }
+    DONE
+}
+
+fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn parse_mode(arg: &[u8]) -> Option<u8> {
+    if eq_bytes(arg, b"store") || eq_bytes(arg, b"0") {
+        Some(REQ_STORE)
+    } else if eq_bytes(arg, b"lzrc") || eq_bytes(arg, b"fast") || eq_bytes(arg, b"1") {
+        Some(REQ_LZRC)
+    } else if eq_bytes(arg, b"bwt") || eq_bytes(arg, b"balanced") || eq_bytes(arg, b"2") {
+        Some(REQ_BWT)
+    } else if eq_bytes(arg, b"cm") || eq_bytes(arg, b"max") || eq_bytes(arg, b"3") {
+        Some(REQ_CM)
+    } else if eq_bytes(arg, b"auto") {
+        Some(REQ_AUTO)
+    } else {
+        None
+    }
+}
+
+fn copy_slice(data: &[u8]) -> Vec<u8> {
+    let n = data.len();
+    let mut v = Vec::zeroed(n);
+    let mut i = 0usize;
+    while i < n {
+        v[i] = data[i];
+        i += 1;
+    }
+    v
+}
+
+fn compress_frame(data: &[u8], req_mode: u8) -> Vec<u8> {
+    let crc = crc32(data);
+    let mut chosen_mode = MODE_STORE;
+    let mut payload = Vec::new();
+
+    if req_mode == REQ_STORE {
+        chosen_mode = MODE_STORE;
+        payload = copy_slice(data);
+    } else if req_mode == REQ_LZRC {
+        let p = lzrc::compress_payload(data);
+        if p.len() < data.len() {
+            chosen_mode = MODE_LZRC;
+            payload = p;
+        } else {
+            chosen_mode = MODE_STORE;
+            payload = copy_slice(data);
+        }
+    } else if req_mode == REQ_BWT {
+        let p = bwt::compress_payload(data);
+        if p.len() < data.len() {
+            chosen_mode = MODE_BWT;
+            payload = p;
+        } else {
+            chosen_mode = MODE_STORE;
+            payload = copy_slice(data);
+        }
+    } else if req_mode == REQ_CM {
+        let p = cm::compress_payload(data);
+        if p.len() < data.len() {
+            chosen_mode = MODE_CM;
+            payload = p;
+        } else {
+            chosen_mode = MODE_STORE;
+            payload = copy_slice(data);
+        }
+    } else {
+        // REQ_AUTO: evaluate all three codecs and pick smallest payload
+        let p_lz = lzrc::compress_payload(data);
+        let p_bwt = bwt::compress_payload(data);
+        let p_cm = cm::compress_payload(data);
+        chosen_mode = MODE_STORE;
+        payload = copy_slice(data);
+        if p_lz.len() < payload.len() {
+            chosen_mode = MODE_LZRC;
+            payload = p_lz;
+        }
+        if p_bwt.len() < payload.len() {
+            chosen_mode = MODE_BWT;
+            payload = p_bwt;
+        }
+        if p_cm.len() < payload.len() {
+            chosen_mode = MODE_CM;
+            payload = p_cm;
+        }
+    }
+
+    let mut out = Vec::new();
+    write_header(&mut out, chosen_mode, data.len(), crc);
+    let plen = payload.len();
+    let mut i = 0usize;
+    while i < plen {
+        out.push(payload[i]);
+        i += 1;
+    }
+    out
+}
+
+fn decompress_frame(input: &[u8]) -> Option<Vec<u8>> {
+    let Some(hdr) = read_header(input) else {
+        return None;
+    };
+    let payload = &input[HEADER_LEN..];
+    let orig_len = hdr.orig_len as usize;
+
+    let out = if hdr.mode == MODE_STORE {
+        if payload.len() != orig_len {
+            return None;
+        }
+        copy_slice(payload)
+    } else if hdr.mode == MODE_LZRC {
+        let Some(v) = lzrc::decompress_payload(payload, orig_len) else {
+            return None;
+        };
+        v
+    } else if hdr.mode == MODE_BWT {
+        let Some(v) = bwt::decompress_payload(payload, orig_len) else {
+            return None;
+        };
+        v
+    } else if hdr.mode == MODE_CM {
+        let Some(v) = cm::decompress_payload(payload, orig_len) else {
+            return None;
+        };
+        v
+    } else {
+        return None;
+    };
+
+    if out.len() != orig_len {
+        return None;
+    }
+    if crc32(&out) != hdr.crc {
+        return None;
+    }
+    Some(out)
+}
+
+fn main() -> u8 {
+    let mut args = std::env::args();
+    let _prog = args.next_bytes();
+    let Some(cmd_arg) = args.next_bytes() else {
+        return INVALID;
+    };
+    let cmd = if eq_bytes(cmd_arg, b"c") || eq_bytes(cmd_arg, b"compress") {
+        CMD_COMPRESS
+    } else if eq_bytes(cmd_arg, b"d") || eq_bytes(cmd_arg, b"decompress") {
+        CMD_DECOMPRESS
+    } else {
+        return INVALID;
+    };
+
+    let mut req_mode = REQ_BWT;
+    if cmd == CMD_COMPRESS {
+        if let Some(m_arg) = args.next_bytes() {
+            let Some(m) = parse_mode(m_arg) else {
+                return INVALID;
+            };
+            req_mode = m;
+        }
+    }
+
+    let Some(input) = read_input() else {
+        return CALL_FAILED;
+    };
+
+    if cmd == CMD_COMPRESS {
+        let out = compress_frame(&input, req_mode);
+        write_output(&out)
+    } else {
+        let Some(out) = decompress_frame(&input) else {
+            return INVALID;
+        };
+        write_output(&out)
+    }
+}

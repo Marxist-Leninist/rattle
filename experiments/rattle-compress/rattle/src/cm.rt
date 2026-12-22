@@ -1,0 +1,648 @@
+// Copyright 2026 Scott / Rattle Compression Suite Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Mode 3 (`CM`) in native Rattle (.rt):
+//! PAQ/ZPAQ-class Bit-Level Logistic Context Mixer + Long-Range Match Model + Calibrated Dual SSE.
+//! 12 orthogonal integer models + 512-context logistic mixer + 256-state bit-history StateMaps.
+//! Bit-exact wire parity with `crates/rcmp-cm/src/lib.rs`.
+
+use crate::rcmp_core::{
+    LogisticTables, PROB_HALF, RangeDecoder, RangeEncoder, vec_filled_u32, vec_zero_i32,
+    vec_zero_u16, vec_zero_u32, vec_zero_u8,
+};
+
+const NUM_MODELS: usize = 12;
+const MIXER_STRIDE: usize = 13; // NUM_MODELS + 1
+const MIXER_CONTEXTS: usize = 512;
+
+const O2_MASK: usize = (1 << 22) - 1;
+const O3_MASK: usize = (1 << 23) - 1;
+const O4_MASK: usize = (1 << 23) - 1;
+const O5_MASK: usize = (1 << 23) - 1;
+const O6_MASK: usize = (1 << 23) - 1;
+const O8_MASK: usize = (1 << 22) - 1;
+const WORD_MASK: usize = (1 << 21) - 1;
+const SPARSE_MASK: usize = (1 << 20) - 1;
+const STRIDE_MASK: usize = (1 << 21) - 1;
+
+const MATCH_WIN_MASK: usize = (1 << 22) - 1;
+const MATCH_H7_MASK: usize = (1 << 21) - 1;
+const MATCH_H4_MASK: usize = (1 << 20) - 1;
+const U32_MAX: u32 = 0xFFFF_FFFF;
+
+#[derive(Drop)]
+struct BitStateTable {
+    next: [[u8; 2]; 256],
+    init_prob: [u16; 256],
+}
+
+fn find_closest_state(grid: &[[u8; 42]; 42], mut n0: u16, mut n1: u16) -> u8 {
+    loop {
+        if (n0 as usize) < 42 && (n1 as usize) < 42 {
+            let g = grid[n0 as usize][n1 as usize];
+            if g != 255 {
+                return g;
+            }
+        }
+        if n0 == 0 && n1 > 40 {
+            n1 = 40;
+        } else if n1 == 0 && n0 > 40 {
+            n0 = 40;
+        } else {
+            let min0: u16 = if n0 > 0 { 1 } else { 0 };
+            let min1: u16 = if n1 > 0 { 1 } else { 0 };
+            n0 = (n0 >> 1).max(min0);
+            n1 = (n1 >> 1).max(min1);
+        }
+    }
+}
+
+impl BitStateTable {
+    fn build() -> BitStateTable {
+        let mut p_n0 = [0u16; 256];
+        let mut p_n1 = [0u16; 256];
+        let mut plen = 0usize;
+        let mut grid = [[255u8; 42]; 42];
+
+        let mut sum = 0u16;
+        while sum <= 14 {
+            let mut n0 = 0u16;
+            while n0 <= sum {
+                let n1 = sum - n0;
+                let id = plen as u8;
+                p_n0[plen] = n0;
+                p_n1[plen] = n1;
+                plen += 1;
+                grid[n0 as usize][n1 as usize] = id;
+                n0 += 1;
+            }
+            sum += 1;
+        }
+        let mut n0 = 15u16;
+        while n0 <= 40 {
+            let id = plen as u8;
+            p_n0[plen] = n0;
+            p_n1[plen] = 0;
+            plen += 1;
+            grid[n0 as usize][0] = id;
+            n0 += 1;
+        }
+        let mut n1 = 15u16;
+        while n1 <= 40 {
+            let id = plen as u8;
+            p_n0[plen] = 0;
+            p_n1[plen] = n1;
+            plen += 1;
+            grid[0][n1 as usize] = id;
+            n1 += 1;
+        }
+        let mut hi = 14u16;
+        while hi <= 34 {
+            let id0 = plen as u8;
+            p_n0[plen] = hi;
+            p_n1[plen] = 1;
+            plen += 1;
+            grid[hi as usize][1] = id0;
+
+            let id1 = plen as u8;
+            p_n0[plen] = 1;
+            p_n1[plen] = hi;
+            plen += 1;
+            grid[1][hi as usize] = id1;
+            hi += 1;
+        }
+        let mut hi2 = 13u16;
+        while hi2 <= 33 {
+            if plen < 256 {
+                let id0 = plen as u8;
+                p_n0[plen] = hi2;
+                p_n1[plen] = 2;
+                plen += 1;
+                grid[hi2 as usize][2] = id0;
+            }
+            if plen < 256 {
+                let id1 = plen as u8;
+                p_n0[plen] = 2;
+                p_n1[plen] = hi2;
+                plen += 1;
+                grid[2][hi2 as usize] = id1;
+            }
+            hi2 += 1;
+        }
+
+        let mut next = [[0u8; 2]; 256];
+        let mut init_prob = [PROB_HALF; 256];
+        let mut id = 0usize;
+        while id < 256 {
+            let a = p_n0[id];
+            let b = p_n1[id];
+            let next0 = if b > 1 {
+                find_closest_state(&grid, a + 1, (b >> 1).max(1))
+            } else {
+                find_closest_state(&grid, a + 1, b)
+            };
+            let next1 = if a > 1 {
+                find_closest_state(&grid, (a >> 1).max(1), b + 1)
+            } else {
+                find_closest_state(&grid, a, b + 1)
+            };
+            next[id][0] = next0;
+            next[id][1] = next1;
+            let num = (2 * (a as u32) + 1) * 4096;
+            let den = 2 * ((a as u32) + (b as u32)) + 2;
+            init_prob[id] = (num / den).clamp(1, 4095) as u16;
+            id += 1;
+        }
+        BitStateTable { next, init_prob }
+    }
+}
+
+#[inline(always)]
+fn mix_hash(mut h: u64) -> usize {
+    h = h ^ (h >> 33);
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h = h ^ (h >> 33);
+    h = h.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    (h ^ (h >> 33)) as usize
+}
+
+#[inline(always)]
+fn is_word_byte(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_'
+}
+
+#[inline(always)]
+fn to_ascii_lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+#[inline(always)]
+fn update_sse_bin(table: &mut [u16], idx: usize, bit: u32) {
+    let p = table[idx] as u32;
+    let np = if bit == 0 {
+        p + ((4096 - p) >> 5)
+    } else {
+        p - (p >> 5)
+    };
+    table[idx] = np.clamp(1, 4095) as u16;
+}
+
+#[derive(Drop)]
+struct CmEngine {
+    tables: LogisticTables,
+    bit_table: BitStateTable,
+    o0: [u8; 256],
+    o1: Vec<u8>,
+    o2: Vec<u8>,
+    o3: Vec<u8>,
+    o4: Vec<u8>,
+    o5: Vec<u8>,
+    o6: Vec<u8>,
+    o8: Vec<u8>,
+    word: Vec<u8>,
+    sparse: Vec<u8>,
+    stride: Vec<u8>,
+    // Flattened 11 x 256 StateMaps
+    smap_probs: Vec<u32>,
+    smap_counts: Vec<u16>,
+    buf: Vec<u8>,
+    pos: usize,
+    match_h7: Vec<u32>,
+    match_h4: Vec<u32>,
+    match_pos: usize,
+    match_len: usize,
+    word_h: u32,
+    prev_word_h: u32,
+    // Flattened MIXER_CONTEXTS x MIXER_STRIDE
+    weights: Vec<i32>,
+    // Flattened 256 x 33
+    sse1: Vec<u16>,
+    sse2: Vec<u16>,
+    states: [u8; 11],
+    idxs: [usize; 11],
+    x_vec: [i32; NUM_MODELS],
+    mctx: usize,
+    p_mix: u16,
+    sse1_ctx: usize,
+    sse1_bucket: usize,
+    sse2_ctx: usize,
+    sse2_bucket: usize,
+}
+
+impl CmEngine {
+    fn new() -> CmEngine {
+        let tables = LogisticTables::build();
+        let bit_table = BitStateTable::build();
+
+        let mut smap_probs = vec_zero_u32(11 * 256);
+        let smap_counts = vec_zero_u16(11 * 256);
+        let mut m = 0usize;
+        while m < 11 {
+            let base = m * 256;
+            let mut i = 0usize;
+            while i < 256 {
+                smap_probs[base + i] = (bit_table.init_prob[i] as u32) << 8;
+                i += 1;
+            }
+            m += 1;
+        }
+
+        let init_w: [i32; MIXER_STRIDE] =
+            [150, 280, 380, 460, 500, 480, 440, 380, 360, 220, 220, 660, 0];
+        let mut weights = vec_zero_i32(MIXER_CONTEXTS * MIXER_STRIDE);
+        let mut c = 0usize;
+        while c < MIXER_CONTEXTS {
+            let base = c * MIXER_STRIDE;
+            let mut k = 0usize;
+            while k < MIXER_STRIDE {
+                weights[base + k] = init_w[k];
+                k += 1;
+            }
+            c += 1;
+        }
+
+        let mut sse1 = vec_zero_u16(256 * 33);
+        let mut sse2 = vec_zero_u16(256 * 33);
+        let mut b = 0usize;
+        while b < 33 {
+            let logit = (b as i32) * 128 - 2048;
+            let p = tables.squash_val(logit);
+            let mut row = 0usize;
+            while row < 256 {
+                sse1[row * 33 + b] = p;
+                sse2[row * 33 + b] = p;
+                row += 1;
+            }
+            b += 1;
+        }
+
+        CmEngine {
+            tables,
+            bit_table,
+            o0: [0u8; 256],
+            o1: vec_zero_u8(65536),
+            o2: vec_zero_u8(O2_MASK + 1),
+            o3: vec_zero_u8(O3_MASK + 1),
+            o4: vec_zero_u8(O4_MASK + 1),
+            o5: vec_zero_u8(O5_MASK + 1),
+            o6: vec_zero_u8(O6_MASK + 1),
+            o8: vec_zero_u8(O8_MASK + 1),
+            word: vec_zero_u8(WORD_MASK + 1),
+            sparse: vec_zero_u8(SPARSE_MASK + 1),
+            stride: vec_zero_u8(STRIDE_MASK + 1),
+            smap_probs,
+            smap_counts,
+            buf: vec_zero_u8(MATCH_WIN_MASK + 1),
+            pos: 0,
+            match_h7: vec_filled_u32(MATCH_H7_MASK + 1, U32_MAX),
+            match_h4: vec_filled_u32(MATCH_H4_MASK + 1, U32_MAX),
+            match_pos: 0,
+            match_len: 0,
+            word_h: 0,
+            prev_word_h: 0,
+            weights,
+            sse1,
+            sse2,
+            states: [0; 11],
+            idxs: [0; 11],
+            x_vec: [0; NUM_MODELS],
+            mctx: 0,
+            p_mix: PROB_HALF,
+            sse1_ctx: 0,
+            sse1_bucket: 16,
+            sse2_ctx: 0,
+            sse2_bucket: 16,
+        }
+    }
+
+    #[inline(always)]
+    fn prev(&self, back: usize) -> u8 {
+        if self.pos >= back {
+            self.buf[(self.pos - back) & MATCH_WIN_MASK]
+        } else {
+            0
+        }
+    }
+
+    fn begin_byte(&mut self) -> [u64; 9] {
+        let b1 = self.prev(1) as u64;
+        let b2 = self.prev(2) as u64;
+        let b3 = self.prev(3) as u64;
+        let b4 = self.prev(4) as u64;
+        let b5 = self.prev(5) as u64;
+        let b6 = self.prev(6) as u64;
+        let b7 = self.prev(7) as u64;
+        let b8 = self.prev(8) as u64;
+
+        let h2 = (b2 << 8) | b1;
+        let h3 = (b3 << 16) | h2;
+        let h4 = (b4 << 24) | h3;
+        let h5 = (b5 << 32) | h4;
+        let h6 = (b6 << 40) | h5;
+        let h7 = (b7 << 48) | h6;
+        let h8 = (b8 << 56) | h7;
+        let hw = ((self.prev_word_h as u64) << 32) | (self.word_h as u64);
+        let hs = (b4 << 24) | (b2 << 8) | (b1 & 0xC0);
+        let hst = (b4 << 24) | ((b8 & 0xF0) << 12) | ((b1 & 0xF0) << 4) | ((self.pos as u64) & 3);
+
+        if self.match_len > 0 {
+            self.match_pos += 1;
+            if self.match_len < 255 {
+                self.match_len += 1;
+            }
+        }
+        if self.match_len == 0 && self.pos >= 7 {
+            let k7 = mix_hash(h7) & MATCH_H7_MASK;
+            let cand7 = self.match_h7[k7] as usize;
+            if cand7 != (U32_MAX as usize)
+                && self.pos > cand7
+                && self.pos - cand7 < MATCH_WIN_MASK - 16
+                && self.buf[(cand7 - 1) & MATCH_WIN_MASK] == b1 as u8
+                && self.buf[(cand7 - 2) & MATCH_WIN_MASK] == b2 as u8
+                && self.buf[(cand7 - 3) & MATCH_WIN_MASK] == b3 as u8
+                && self.buf[(cand7 - 4) & MATCH_WIN_MASK] == b4 as u8
+            {
+                let mut ml = 4usize;
+                while ml < 64 && ml < cand7 && ml < self.pos {
+                    if self.buf[(cand7 - 1 - ml) & MATCH_WIN_MASK]
+                        != self.buf[(self.pos - 1 - ml) & MATCH_WIN_MASK]
+                    {
+                        break;
+                    }
+                    ml += 1;
+                }
+                self.match_pos = cand7;
+                self.match_len = ml;
+            } else {
+                let k4 = mix_hash(h4) & MATCH_H4_MASK;
+                let cand4 = self.match_h4[k4] as usize;
+                if cand4 != (U32_MAX as usize)
+                    && self.pos > cand4
+                    && self.pos - cand4 < MATCH_WIN_MASK - 16
+                    && self.buf[(cand4 - 1) & MATCH_WIN_MASK] == b1 as u8
+                    && self.buf[(cand4 - 2) & MATCH_WIN_MASK] == b2 as u8
+                    && self.buf[(cand4 - 3) & MATCH_WIN_MASK] == b3 as u8
+                    && self.buf[(cand4 - 4) & MATCH_WIN_MASK] == b4 as u8
+                {
+                    let mut ml = 4usize;
+                    while ml < 32 && ml < cand4 && ml < self.pos {
+                        if self.buf[(cand4 - 1 - ml) & MATCH_WIN_MASK]
+                            != self.buf[(self.pos - 1 - ml) & MATCH_WIN_MASK]
+                        {
+                            break;
+                        }
+                        ml += 1;
+                    }
+                    self.match_pos = cand4;
+                    self.match_len = ml;
+                }
+            }
+        }
+        [h2, h3, h4, h5, h6, h8, hw, hs, hst]
+    }
+
+    fn finish_byte(&mut self, byte: u8) {
+        if self.pos >= 7 {
+            let h7 = ((self.prev(7) as u64) << 48)
+                | ((self.prev(6) as u64) << 40)
+                | ((self.prev(5) as u64) << 32)
+                | ((self.prev(4) as u64) << 24)
+                | ((self.prev(3) as u64) << 16)
+                | ((self.prev(2) as u64) << 8)
+                | (self.prev(1) as u64);
+            let h4 = h7 & 0xFFFF_FFFF;
+            self.match_h7[mix_hash(h7) & MATCH_H7_MASK] = self.pos as u32;
+            self.match_h4[mix_hash(h4) & MATCH_H4_MASK] = self.pos as u32;
+        }
+        if self.match_len > 0 && self.buf[self.match_pos & MATCH_WIN_MASK] != byte {
+            self.match_len = 0;
+        }
+        self.buf[self.pos & MATCH_WIN_MASK] = byte;
+        self.pos += 1;
+
+        if is_word_byte(byte) {
+            let lc = to_ascii_lower(byte) as u32;
+            self.word_h = self.word_h.wrapping_mul(16777619) ^ lc;
+        } else if self.word_h != 0 {
+            self.prev_word_h = self.word_h;
+            self.word_h = 0;
+        }
+    }
+
+    #[inline(always)]
+    fn predict_bit(&mut self, c0: usize, bit_pos: usize, b1: usize, hashes: &[u64; 9]) -> u16 {
+        let c0_64 = c0 as u64;
+        let i0 = c0;
+        let i1 = (b1 << 8) | c0;
+        let i2 = mix_hash((hashes[0] << 8) | c0_64) & O2_MASK;
+        let i3 = mix_hash((hashes[1] << 8) | c0_64) & O3_MASK;
+        let i4 = mix_hash((hashes[2] << 8) | c0_64) & O4_MASK;
+        let i5 = mix_hash(hashes[3] ^ c0_64.wrapping_mul(0x9E37_79B9_7F4A_7C15)) & O5_MASK;
+        let i6 = mix_hash(hashes[4] ^ c0_64.wrapping_mul(0xA076_1D64_78BD_642F)) & O6_MASK;
+        let i8 = mix_hash(hashes[5] ^ c0_64.wrapping_mul(0xD1B5_4A32_D192_ED03)) & O8_MASK;
+        let iw = mix_hash(hashes[6] ^ c0_64.wrapping_mul(0xBF58_476D_1CE4_E5B9)) & WORD_MASK;
+        let is = mix_hash((hashes[7] << 8) | c0_64) & SPARSE_MASK;
+        let ist = mix_hash((hashes[8] << 8) | c0_64) & STRIDE_MASK;
+
+        self.idxs = [i0, i1, i2, i3, i4, i5, i6, i8, iw, is, ist];
+        self.states = [
+            self.o0[i0],
+            self.o1[i1],
+            self.o2[i2],
+            self.o3[i3],
+            self.o4[i4],
+            self.o5[i5],
+            self.o6[i6],
+            self.o8[i8],
+            self.word[iw],
+            self.sparse[is],
+            self.stride[ist],
+        ];
+
+        let mut m = 0usize;
+        while m < 11 {
+            let p_raw = (self.smap_probs[m * 256 + (self.states[m] as usize)] >> 8) as u16;
+            let p = p_raw.clamp(1, 4095);
+            self.x_vec[m] = self.tables.stretch_val(p);
+            m += 1;
+        }
+
+        let pm = if self.match_len > 0 {
+            let mb = self.buf[self.match_pos & MATCH_WIN_MASK] as usize;
+            let expected_prefix = (mb >> (8 - bit_pos)) | (1 << bit_pos);
+            if expected_prefix == c0 {
+                let mbit = (mb >> (7 - bit_pos)) & 1;
+                let ml = self.match_len.min(128) as u32;
+                let tail = (2048 / (ml + 1)).clamp(1, 2047) as u16;
+                if mbit == 0 { 4096 - tail } else { tail }
+            } else {
+                self.match_len = 0;
+                PROB_HALF
+            }
+        } else {
+            PROB_HALF
+        };
+        self.x_vec[11] = self.tables.stretch_val(pm);
+
+        let match_flag = if self.match_len >= 12 {
+            3
+        } else if self.match_len >= 7 {
+            2
+        } else if self.match_len >= 4 {
+            1
+        } else {
+            0
+        };
+        self.mctx = ((b1 >> 4) << 5) | (bit_pos << 2) | match_flag;
+        let wbase = self.mctx * MIXER_STRIDE;
+        let mut dot = (self.weights[wbase + NUM_MODELS] as i64) << 8;
+        let mut i = 0usize;
+        while i < NUM_MODELS {
+            dot += (self.weights[wbase + i] as i64) * (self.x_vec[i] as i64);
+            i += 1;
+        }
+        let logit = (dot >> 12).clamp(-2047, 2047) as i32;
+        self.p_mix = self.tables.squash_val(logit);
+
+        let shifted = (logit + 2048).clamp(0, 4095) as u32;
+        let bucket = (shifted >> 7) as usize;
+        let frac = shifted & 127;
+
+        self.sse1_ctx = c0;
+        self.sse1_bucket = bucket;
+        let s1_idx = c0 * 33 + bucket;
+        let s10 = self.sse1[s1_idx] as u32;
+        let s11 = self.sse1[s1_idx + 1] as u32;
+        let p_sse1 = ((s10 * (128 - frac) + s11 * frac + 64) >> 7).clamp(1, 4095);
+
+        let mf: usize = if self.match_len >= 4 { 1 } else { 0 };
+        let c2 = ((b1 >> 4) << 4) | (bit_pos << 1) | mf;
+        self.sse2_ctx = c2;
+        self.sse2_bucket = bucket;
+        let s2_idx = c2 * 33 + bucket;
+        let s20 = self.sse2[s2_idx] as u32;
+        let s21 = self.sse2[s2_idx + 1] as u32;
+        let p_sse2 = ((s20 * (128 - frac) + s21 * frac + 64) >> 7).clamp(1, 4095);
+
+        (((self.p_mix as u32) + 2 * p_sse1 + p_sse2 + 2) >> 2).clamp(1, 4095) as u16
+    }
+
+    #[inline(always)]
+    fn update_bit(&mut self, bit: u32) {
+        let b_idx = bit as usize;
+        let target20: i32 = if bit == 0 { 4096i32 << 8 } else { 0i32 };
+        let mut m = 0usize;
+        while m < 11 {
+            let sidx = m * 256 + (self.states[m] as usize);
+            let c = self.smap_counts[sidx];
+            if c < 1023 {
+                self.smap_counts[sidx] = c + 1;
+            }
+            let p = self.smap_probs[sidx] as i32;
+            let err = target20 - p;
+            let shift: u32 = if c < 4 {
+                3
+            } else if c < 16 {
+                4
+            } else if c < 64 {
+                5
+            } else if c < 256 {
+                6
+            } else {
+                7
+            };
+            let np = (p + (err >> shift)).clamp(256, (4095 << 8) + 255);
+            self.smap_probs[sidx] = np as u32;
+            m += 1;
+        }
+
+        self.o0[self.idxs[0]] = self.bit_table.next[self.states[0] as usize][b_idx];
+        self.o1[self.idxs[1]] = self.bit_table.next[self.states[1] as usize][b_idx];
+        self.o2[self.idxs[2]] = self.bit_table.next[self.states[2] as usize][b_idx];
+        self.o3[self.idxs[3]] = self.bit_table.next[self.states[3] as usize][b_idx];
+        self.o4[self.idxs[4]] = self.bit_table.next[self.states[4] as usize][b_idx];
+        self.o5[self.idxs[5]] = self.bit_table.next[self.states[5] as usize][b_idx];
+        self.o6[self.idxs[6]] = self.bit_table.next[self.states[6] as usize][b_idx];
+        self.o8[self.idxs[7]] = self.bit_table.next[self.states[7] as usize][b_idx];
+        self.word[self.idxs[8]] = self.bit_table.next[self.states[8] as usize][b_idx];
+        self.sparse[self.idxs[9]] = self.bit_table.next[self.states[9] as usize][b_idx];
+        self.stride[self.idxs[10]] = self.bit_table.next[self.states[10] as usize][b_idx];
+
+        let target = if bit == 0 { 4096i32 } else { 0i32 };
+        let err = target - (self.p_mix as i32);
+        let wbase = self.mctx * MIXER_STRIDE;
+        let mut i = 0usize;
+        while i < NUM_MODELS {
+            let delta = ((err as i64 * self.x_vec[i] as i64) >> 15) as i32;
+            self.weights[wbase + i] = (self.weights[wbase + i] + delta).clamp(-32768, 32767);
+            i += 1;
+        }
+        self.weights[wbase + NUM_MODELS] =
+            (self.weights[wbase + NUM_MODELS] + (err >> 7)).clamp(-32768, 32767);
+
+        let s1 = self.sse1_ctx * 33 + self.sse1_bucket;
+        let s2 = self.sse2_ctx * 33 + self.sse2_bucket;
+        update_sse_bin(&mut self.sse1, s1, bit);
+        update_sse_bin(&mut self.sse1, s1 + 1, bit);
+        update_sse_bin(&mut self.sse2, s2, bit);
+        update_sse_bin(&mut self.sse2, s2 + 1, bit);
+    }
+}
+
+pub fn compress_payload(data: &[u8]) -> Vec<u8> {
+    let mut enc = RangeEncoder::new();
+    let n = data.len();
+    if n == 0 {
+        return enc.finish();
+    }
+    let mut cm = CmEngine::new();
+    let mut pos = 0usize;
+    while pos < n {
+        let byte = data[pos];
+        let b1 = cm.prev(1) as usize;
+        let hashes = cm.begin_byte();
+        let mut c0 = 1usize;
+        let mut bit_pos = 0usize;
+        while bit_pos < 8 {
+            let bit = ((byte >> (7 - bit_pos)) & 1) as u32;
+            let p = cm.predict_bit(c0, bit_pos, b1, &hashes);
+            enc.encode_bit(p, bit);
+            cm.update_bit(bit);
+            c0 = (c0 << 1) | (bit as usize);
+            bit_pos += 1;
+        }
+        cm.finish_byte(byte);
+        pos += 1;
+    }
+    enc.finish()
+}
+
+pub fn decompress_payload(payload: &[u8], orig_len: usize) -> Option<Vec<u8>> {
+    let mut out = vec_zero_u8(orig_len);
+    if orig_len == 0 {
+        return Some(out);
+    }
+    let Some(mut dec) = RangeDecoder::new(payload) else {
+        return None;
+    };
+    let mut cm = CmEngine::new();
+    let mut pos = 0usize;
+    while pos < orig_len {
+        let b1 = cm.prev(1) as usize;
+        let hashes = cm.begin_byte();
+        let mut c0 = 1usize;
+        let mut bit_pos = 0usize;
+        while bit_pos < 8 {
+            let p = cm.predict_bit(c0, bit_pos, b1, &hashes);
+            let bit = dec.decode_bit(p);
+            cm.update_bit(bit);
+            c0 = (c0 << 1) | (bit as usize);
+            bit_pos += 1;
+        }
+        let byte = (c0 & 0xFF) as u8;
+        cm.finish_byte(byte);
+        out[pos] = byte;
+        pos += 1;
+    }
+    Some(out)
+}

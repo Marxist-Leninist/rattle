@@ -1,0 +1,628 @@
+// Copyright 2026 Scott / Rattle Compression Suite Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Mode 2 (`BWT-RC`) in native Rattle (.rt):
+//! Exact O(n) SA-IS Sentinel-BWT (4 MiB blocks) + MTF-1 + Bijective RLE0 +
+//! 64-context adaptive binary Range Coder.
+//! Bit-exact wire parity with `crates/rcmp-bwt/src/lib.rs`.
+
+use crate::rcmp_core::{
+    PROB_HALF, RangeDecoder, RangeEncoder, vec_filled_usize, vec_zero_u32, vec_zero_u8, vec_zero_usize,
+};
+
+pub const BLOCK_SIZE: usize = 4 * 1024 * 1024;
+const ADAPT_SHIFT: u32 = 5;
+const NUM_CTX: usize = 64;
+const USIZE_MAX: usize = 0xFFFF_FFFF_FFFF_FFFF;
+
+#[inline(always)]
+fn msb32(mut v: u32) -> u32 {
+    let mut r = 0u32;
+    if v >= (1u32 << 16) { v = v >> 16; r += 16; }
+    if v >= (1u32 << 8) { v = v >> 8; r += 8; }
+    if v >= (1u32 << 4) { v = v >> 4; r += 4; }
+    if v >= (1u32 << 2) { v = v >> 2; r += 2; }
+    if v >= (1u32 << 1) { r += 1; }
+    r
+}
+
+#[inline(always)]
+fn is_lms(i: usize, is_s: &[u8]) -> bool {
+    i > 0 && is_s[i] != 0 && is_s[i - 1] == 0
+}
+
+fn get_heads(bs: &[usize]) -> Vec<usize> {
+    let len = bs.len();
+    let mut heads = vec_zero_usize(len);
+    let mut sum = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        heads[i] = sum;
+        sum += bs[i];
+        i += 1;
+    }
+    heads
+}
+
+fn get_tails(bs: &[usize]) -> Vec<usize> {
+    let len = bs.len();
+    let mut tails = vec_zero_usize(len);
+    let mut sum = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        sum += bs[i];
+        tails[i] = sum;
+        i += 1;
+    }
+    tails
+}
+
+fn induce(sa: &mut [usize], s: &[u32], is_s: &[u8], bs: &[usize]) {
+    let n = s.len();
+    let mut heads = get_heads(bs);
+    let mut i = 0usize;
+    while i < n {
+        let v = sa[i];
+        if v != USIZE_MAX && v > 0 && is_s[v - 1] == 0 {
+            let c = s[v - 1] as usize;
+            sa[heads[c]] = v - 1;
+            heads[c] += 1;
+        }
+        i += 1;
+    }
+    let mut tails = get_tails(bs);
+    let mut j = n;
+    while j > 0 {
+        j -= 1;
+        let v = sa[j];
+        if v != USIZE_MAX && v > 0 && is_s[v - 1] != 0 {
+            let c = s[v - 1] as usize;
+            tails[c] -= 1;
+            sa[tails[c]] = v - 1;
+        }
+    }
+}
+
+fn sais(s: &[u32], alpha_size: usize) -> Vec<usize> {
+    let n = s.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        let mut r = Vec::new();
+        r.push(0);
+        return r;
+    }
+    if n == 2 {
+        let mut r = Vec::new();
+        if s[0] < s[1] {
+            r.push(0);
+            r.push(1);
+        } else {
+            r.push(1);
+            r.push(0);
+        }
+        return r;
+    }
+
+    let mut is_s = vec_zero_u8(n);
+    is_s[n - 1] = 1;
+    let mut i = n - 1;
+    while i > 0 {
+        i -= 1;
+        if s[i] < s[i + 1] {
+            is_s[i] = 1;
+        } else if s[i] > s[i + 1] {
+            is_s[i] = 0;
+        } else {
+            is_s[i] = is_s[i + 1];
+        }
+    }
+
+    let mut bucket_sizes = vec_zero_usize(alpha_size);
+    let mut k = 0usize;
+    while k < n {
+        bucket_sizes[s[k] as usize] += 1;
+        k += 1;
+    }
+
+    let mut sa = vec_filled_usize(n, USIZE_MAX);
+    let mut tails = get_tails(&bucket_sizes);
+    let mut idx = 1usize;
+    while idx < n {
+        if is_lms(idx, &is_s) {
+            let c = s[idx] as usize;
+            tails[c] -= 1;
+            sa[tails[c]] = idx;
+        }
+        idx += 1;
+    }
+    induce(&mut sa, s, &is_s, &bucket_sizes);
+
+    let mut lms_names = vec_filled_usize(n, USIZE_MAX);
+    let mut cur_name = 0usize;
+    let mut prev_lms = USIZE_MAX;
+    let mut p_idx = 0usize;
+    while p_idx < n {
+        let pos = sa[p_idx];
+        if pos != USIZE_MAX && is_lms(pos, &is_s) {
+            if prev_lms != USIZE_MAX {
+                let mut diff = false;
+                let mut d = 0usize;
+                loop {
+                    if s[pos + d] != s[prev_lms + d] || is_s[pos + d] != is_s[prev_lms + d] {
+                        diff = true;
+                        break;
+                    }
+                    if d > 0 && (is_lms(pos + d, &is_s) || is_lms(prev_lms + d, &is_s)) {
+                        break;
+                    }
+                    d += 1;
+                }
+                if diff {
+                    cur_name += 1;
+                }
+            }
+            lms_names[pos] = cur_name;
+            prev_lms = pos;
+        }
+        p_idx += 1;
+    }
+
+    let mut summary_s: Vec<u32> = Vec::new();
+    let mut summary_offsets: Vec<usize> = Vec::new();
+    let mut j = 1usize;
+    while j < n {
+        if lms_names[j] != USIZE_MAX {
+            summary_s.push(lms_names[j] as u32);
+            summary_offsets.push(j);
+        }
+        j += 1;
+    }
+
+    let summary_sa = if cur_name + 1 == summary_s.len() {
+        let slen = summary_s.len();
+        let mut ssa = vec_zero_usize(slen);
+        let mut t = 0usize;
+        while t < slen {
+            ssa[summary_s[t] as usize] = t;
+            t += 1;
+        }
+        ssa
+    } else {
+        sais(&summary_s, cur_name + 1)
+    };
+
+    let mut f = 0usize;
+    while f < n {
+        sa[f] = USIZE_MAX;
+        f += 1;
+    }
+    let mut tails2 = get_tails(&bucket_sizes);
+    let mut r = summary_sa.len();
+    while r > 0 {
+        r -= 1;
+        let pos = summary_offsets[summary_sa[r]];
+        let c = s[pos] as usize;
+        tails2[c] -= 1;
+        sa[tails2[c]] = pos;
+    }
+    induce(&mut sa, s, &is_s, &bucket_sizes);
+    sa
+}
+
+fn bwt_forward(block: &[u8]) -> (Vec<u8>, u32) {
+    let n = block.len();
+    let mut s = vec_zero_u32(n + 1);
+    let mut i = 0usize;
+    while i < n {
+        s[i] = (block[i] as u32) + 1;
+        i += 1;
+    }
+    s[n] = 0;
+    let sa = sais(&s, 257);
+    let mut out = vec_zero_u8(n);
+    let mut primary = 0u32;
+    let mut out_pos = 0usize;
+    let mut row = 0usize;
+    while row <= n {
+        let pos = sa[row];
+        if pos == 0 {
+            primary = row as u32;
+        } else {
+            out[out_pos] = block[pos - 1];
+            out_pos += 1;
+        }
+        row += 1;
+    }
+    (out, primary)
+}
+
+fn bwt_inverse(bwt: &[u8], primary: u32) -> Option<Vec<u8>> {
+    let n = bwt.len();
+    let p = primary as usize;
+    if p > n {
+        return None;
+    }
+    let mut counts = [0usize; 256];
+    let mut i = 0usize;
+    while i < n {
+        counts[bwt[i] as usize] += 1;
+        i += 1;
+    }
+    let mut next = [0usize; 256];
+    let mut sum = 1usize;
+    let mut c = 0usize;
+    while c < 256 {
+        next[c] = sum;
+        sum += counts[c];
+        c += 1;
+    }
+
+    let mut lf = vec_zero_u32(n + 1);
+    let mut row = 0usize;
+    while row <= n {
+        if row == p {
+            lf[row] = 0;
+        } else {
+            let bi = if row < p { row } else { row - 1 };
+            let b = bwt[bi] as usize;
+            lf[row] = next[b] as u32;
+            next[b] += 1;
+        }
+        row += 1;
+    }
+
+    let mut out = vec_zero_u8(n);
+    let mut cur = 0usize;
+    let mut k = n;
+    while k > 0 {
+        k -= 1;
+        if cur == p {
+            return None;
+        }
+        let bi = if cur < p { cur } else { cur - 1 };
+        out[k] = bwt[bi];
+        cur = lf[cur] as usize;
+    }
+    if cur != p {
+        return None;
+    }
+    Some(out)
+}
+
+#[inline(always)]
+fn mtf_class(mtf_val: u8) -> usize {
+    if mtf_val == 1 {
+        2
+    } else if mtf_val == 2 {
+        3
+    } else if mtf_val <= 4 {
+        4
+    } else if mtf_val <= 8 {
+        5
+    } else if mtf_val <= 16 {
+        6
+    } else {
+        7
+    }
+}
+
+#[inline(always)]
+fn push_ctx(ctx: usize, cls: usize) -> usize {
+    ((ctx & 7) << 3) | (cls & 7)
+}
+
+#[derive(Drop)]
+struct BwtRangeModel {
+    is_zero: [u16; NUM_CTX],
+    run_bit: [[u16; 16]; 4],
+    is_eob: [u16; NUM_CTX],
+    is_one: [u16; NUM_CTX],
+    bucket_probs: [[u16; 7]; NUM_CTX],
+    extra_1: [[u16; 2]; 8],
+    extra_2: [[u16; 4]; 8],
+    extra_3: [[u16; 8]; 8],
+    extra_4: [u16; 16],
+    extra_5: [u16; 32],
+    extra_6: [u16; 64],
+    extra_7: [u16; 128],
+}
+
+impl BwtRangeModel {
+    fn new() -> BwtRangeModel {
+        BwtRangeModel {
+            is_zero: [PROB_HALF; NUM_CTX],
+            run_bit: [[PROB_HALF; 16]; 4],
+            is_eob: [PROB_HALF; NUM_CTX],
+            is_one: [PROB_HALF; NUM_CTX],
+            bucket_probs: [[PROB_HALF; 7]; NUM_CTX],
+            extra_1: [[PROB_HALF; 2]; 8],
+            extra_2: [[PROB_HALF; 4]; 8],
+            extra_3: [[PROB_HALF; 8]; 8],
+            extra_4: [PROB_HALF; 16],
+            extra_5: [PROB_HALF; 32],
+            extra_6: [PROB_HALF; 64],
+            extra_7: [PROB_HALF; 128],
+        }
+    }
+
+    fn encode_zero_run(&mut self, enc: &mut RangeEncoder, run: usize, ctx: &mut usize) {
+        let mut r = run;
+        let mut bit_pos = 0usize;
+        let mut run_hist = 0usize;
+        while r > 0 {
+            enc.encode_bit_adapt(&mut self.is_zero[*ctx], 0, ADAPT_SHIFT);
+            let is_b = ((r - 1) & 1) as u32;
+            let bp = if bit_pos < 15 { bit_pos } else { 15 };
+            enc.encode_bit_adapt(&mut self.run_bit[run_hist][bp], is_b, ADAPT_SHIFT);
+            *ctx = push_ctx(*ctx, is_b as usize);
+            run_hist = ((run_hist << 1) | (is_b as usize)) & 3;
+            bit_pos += 1;
+            r = (r - 1) >> 1;
+        }
+    }
+
+    fn encode_nonzero(&mut self, enc: &mut RangeEncoder, mtf_val: u8, ctx: &mut usize) {
+        enc.encode_bit_adapt(&mut self.is_zero[*ctx], 1, ADAPT_SHIFT);
+        enc.encode_bit_adapt(&mut self.is_eob[*ctx], 0, ADAPT_SHIFT);
+        if mtf_val == 1 {
+            enc.encode_bit_adapt(&mut self.is_one[*ctx], 0, ADAPT_SHIFT);
+            *ctx = push_ctx(*ctx, 2);
+            return;
+        }
+        enc.encode_bit_adapt(&mut self.is_one[*ctx], 1, ADAPT_SHIFT);
+        let v = mtf_val as u32;
+        let bucket = (msb32(v) as usize) - 1;
+        let mut b = 0usize;
+        while b < 6 {
+            if b == bucket {
+                enc.encode_bit_adapt(&mut self.bucket_probs[*ctx][b], 0, ADAPT_SHIFT);
+                break;
+            } else {
+                enc.encode_bit_adapt(&mut self.bucket_probs[*ctx][b], 1, ADAPT_SHIFT);
+            }
+            b += 1;
+        }
+        let extra = v - (1u32 << ((bucket + 1) as u32));
+        let c8 = *ctx & 7;
+        if bucket == 0 {
+            enc.encode_bit_tree(&mut self.extra_1[c8], 1, extra, ADAPT_SHIFT);
+        } else if bucket == 1 {
+            enc.encode_bit_tree(&mut self.extra_2[c8], 2, extra, ADAPT_SHIFT);
+        } else if bucket == 2 {
+            enc.encode_bit_tree(&mut self.extra_3[c8], 3, extra, ADAPT_SHIFT);
+        } else if bucket == 3 {
+            enc.encode_bit_tree(&mut self.extra_4, 4, extra, ADAPT_SHIFT);
+        } else if bucket == 4 {
+            enc.encode_bit_tree(&mut self.extra_5, 5, extra, ADAPT_SHIFT);
+        } else if bucket == 5 {
+            enc.encode_bit_tree(&mut self.extra_6, 6, extra, ADAPT_SHIFT);
+        } else {
+            enc.encode_bit_tree(&mut self.extra_7, 7, extra, ADAPT_SHIFT);
+        }
+        *ctx = push_ctx(*ctx, mtf_class(mtf_val));
+    }
+
+    fn encode_eob(&mut self, enc: &mut RangeEncoder, ctx: usize) {
+        enc.encode_bit_adapt(&mut self.is_zero[ctx], 1, ADAPT_SHIFT);
+        enc.encode_bit_adapt(&mut self.is_eob[ctx], 1, ADAPT_SHIFT);
+    }
+}
+
+fn encode_block(block: &[u8], enc: &mut RangeEncoder) {
+    let (bwt, primary) = bwt_forward(block);
+    enc.encode_direct(block.len() as u32, 24);
+    enc.encode_direct(primary, 24);
+
+    let mut present = [0u8; 256];
+    let n = bwt.len();
+    let mut i = 0usize;
+    while i < n {
+        present[bwt[i] as usize] = 1;
+        i += 1;
+    }
+    let mut mtf = [0u8; 256];
+    let mut mtf_len = 0usize;
+    let mut c = 0usize;
+    while c < 256 {
+        let bit = present[c] as u32;
+        enc.encode_direct(bit, 1);
+        if bit != 0 {
+            mtf[mtf_len] = c as u8;
+            mtf_len += 1;
+        }
+        c += 1;
+    }
+
+    let mut model = BwtRangeModel::new();
+    let mut ctx = 0usize;
+    let mut zero_run = 0usize;
+
+    let mut pos = 0usize;
+    while pos < n {
+        let b = bwt[pos];
+        let mut idx = 0usize;
+        while mtf[idx] != b {
+            idx += 1;
+        }
+        if idx == 0 {
+            zero_run += 1;
+        } else {
+            if zero_run > 0 {
+                model.encode_zero_run(enc, zero_run, &mut ctx);
+                zero_run = 0;
+            }
+            let sym = mtf[idx];
+            if idx == 1 {
+                mtf[1] = mtf[0];
+                mtf[0] = sym;
+            } else {
+                let mut j = idx;
+                while j > 1 {
+                    mtf[j] = mtf[j - 1];
+                    j -= 1;
+                }
+                mtf[1] = sym;
+            }
+            model.encode_nonzero(enc, idx as u8, &mut ctx);
+        }
+        pos += 1;
+    }
+    if zero_run > 0 {
+        model.encode_zero_run(enc, zero_run, &mut ctx);
+    }
+    model.encode_eob(enc, ctx);
+}
+
+fn decode_block(dec: &mut RangeDecoder<'_>, expected_rem: usize) -> Option<Vec<u8>> {
+    let block_len = dec.decode_direct(24) as usize;
+    if block_len == 0 || block_len > BLOCK_SIZE || block_len > expected_rem {
+        return None;
+    }
+    let primary = dec.decode_direct(24);
+    let mut mtf = [0u8; 256];
+    let mut mtf_len = 0usize;
+    let mut c = 0usize;
+    while c < 256 {
+        if dec.decode_direct(1) != 0 {
+            mtf[mtf_len] = c as u8;
+            mtf_len += 1;
+        }
+        c += 1;
+    }
+    if mtf_len == 0 {
+        return None;
+    }
+
+    let mut model = BwtRangeModel::new();
+    let mut bwt = vec_zero_u8(block_len);
+    let mut bwt_len = 0usize;
+    let mut ctx = 0usize;
+    let mut run_shift = 0u32;
+    let mut run_acc = 0usize;
+    let mut run_hist = 0usize;
+
+    loop {
+        if dec.decode_bit_adapt(&mut model.is_zero[ctx], ADAPT_SHIFT) == 0 {
+            let bp = if (run_shift as usize) < 15 { run_shift as usize } else { 15 };
+            let is_b = dec.decode_bit_adapt(&mut model.run_bit[run_hist][bp], ADAPT_SHIFT);
+            if run_shift >= 30 {
+                return None;
+            }
+            let add = ((is_b as usize) + 1) << run_shift;
+            if add > block_len || run_acc > block_len - add || bwt_len + run_acc + add > block_len {
+                return None;
+            }
+            run_acc += add;
+            ctx = push_ctx(ctx, is_b as usize);
+            run_hist = ((run_hist << 1) | (is_b as usize)) & 3;
+            run_shift += 1;
+        } else {
+            if run_acc > 0 {
+                let sym = mtf[0];
+                let mut r = 0usize;
+                while r < run_acc {
+                    bwt[bwt_len] = sym;
+                    bwt_len += 1;
+                    r += 1;
+                }
+                run_acc = 0;
+                run_shift = 0;
+                run_hist = 0;
+            }
+            if dec.decode_bit_adapt(&mut model.is_eob[ctx], ADAPT_SHIFT) != 0 {
+                break;
+            }
+            let idx = if dec.decode_bit_adapt(&mut model.is_one[ctx], ADAPT_SHIFT) == 0 {
+                ctx = push_ctx(ctx, 2);
+                1usize
+            } else {
+                let mut bucket = 6usize;
+                let mut b = 0usize;
+                while b < 6 {
+                    if dec.decode_bit_adapt(&mut model.bucket_probs[ctx][b], ADAPT_SHIFT) == 0 {
+                        bucket = b;
+                        break;
+                    }
+                    b += 1;
+                }
+                let c8 = ctx & 7;
+                let extra = if bucket == 0 {
+                    dec.decode_bit_tree(&mut model.extra_1[c8], 1, ADAPT_SHIFT)
+                } else if bucket == 1 {
+                    dec.decode_bit_tree(&mut model.extra_2[c8], 2, ADAPT_SHIFT)
+                } else if bucket == 2 {
+                    dec.decode_bit_tree(&mut model.extra_3[c8], 3, ADAPT_SHIFT)
+                } else if bucket == 3 {
+                    dec.decode_bit_tree(&mut model.extra_4, 4, ADAPT_SHIFT)
+                } else if bucket == 4 {
+                    dec.decode_bit_tree(&mut model.extra_5, 5, ADAPT_SHIFT)
+                } else if bucket == 5 {
+                    dec.decode_bit_tree(&mut model.extra_6, 6, ADAPT_SHIFT)
+                } else {
+                    dec.decode_bit_tree(&mut model.extra_7, 7, ADAPT_SHIFT)
+                };
+                let v = ((1u32 << ((bucket + 1) as u32)) + extra) as usize;
+                ctx = push_ctx(ctx, mtf_class(v as u8));
+                v
+            };
+            if idx >= mtf_len || bwt_len >= block_len {
+                return None;
+            }
+            let sym = mtf[idx];
+            if idx == 1 {
+                mtf[1] = mtf[0];
+                mtf[0] = sym;
+            } else {
+                let mut j = idx;
+                while j > 1 {
+                    mtf[j] = mtf[j - 1];
+                    j -= 1;
+                }
+                mtf[1] = sym;
+            }
+            bwt[bwt_len] = sym;
+            bwt_len += 1;
+        }
+    }
+
+    if bwt_len != block_len {
+        return None;
+    }
+    bwt_inverse(&bwt, primary)
+}
+
+pub fn compress_payload(data: &[u8]) -> Vec<u8> {
+    let mut enc = RangeEncoder::new();
+    let n = data.len();
+    let mut pos = 0usize;
+    while pos < n {
+        let end = (pos + BLOCK_SIZE).min(n);
+        encode_block(&data[pos..end], &mut enc);
+        pos = end;
+    }
+    enc.finish()
+}
+
+pub fn decompress_payload(payload: &[u8], orig_len: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    if orig_len == 0 {
+        return Some(out);
+    }
+    let Some(mut dec) = RangeDecoder::new(payload) else {
+        return None;
+    };
+    while out.len() < orig_len {
+        let Some(block) = decode_block(&mut dec, orig_len - out.len()) else {
+            return None;
+        };
+        let mut i = 0usize;
+        let blen = block.len();
+        while i < blen {
+            out.push(block[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
