@@ -13,6 +13,7 @@ use antt_elab::layout::layout;
 use antt_elab::names::Name;
 use antt_elab::parse::parse;
 use antt_elab::plugin::Plugins;
+use antt_elab::plugin::TermNames;
 use antt_elab::plugin::names_in_term;
 use antt_elab::span::Span;
 use antt_elab::token::Guests;
@@ -126,13 +127,22 @@ pub(crate) fn free_words(term: &Snippet) -> Option<Words> {
     on_large_stack(move |stack| free_words_in(&text, stack))
 }
 
+/// The names that a term binds, and those that it mentions. It has none if it doesn't parse.
+pub(crate) fn names_in(term: &Snippet, stack: StackBudget) -> Option<TermNames> {
+    names_in_text(&placed(term), stack)
+}
+
 fn placed(term: &Snippet) -> String {
     " ".repeat(term.column as usize) + &term.text
 }
 
-fn free_words_in(text: &str, stack: StackBudget) -> Option<Words> {
+fn names_in_text(text: &str, stack: StackBudget) -> Option<TermNames> {
     let (plugins, whole) = (Plugins::default(), Span::new(0, text.len()));
-    let names = names_in_term(text, whole, &[], Guests::new(&plugins, stack)).ok()?;
+    names_in_term(text, whole, &[], Guests::new(&plugins, stack)).ok()
+}
+
+fn free_words_in(text: &str, stack: StackBudget) -> Option<Words> {
+    let names = names_in_text(text, stack)?;
 
     let free = names.mentioned.iter().filter(|it| it.binder.is_none());
     let matched = names.bound.iter().filter(|it| it.in_pattern);

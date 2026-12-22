@@ -39,7 +39,7 @@ use crate::module::tactics_module;
 use crate::outline::unescaped;
 use crate::packed::Named;
 use crate::packed::Subterm;
-use crate::positions::has_dollar_pattern;
+use crate::positions::binds_dollar_name;
 use crate::project::Path;
 use crate::term::Snippet;
 use crate::term::Term;
@@ -445,9 +445,10 @@ impl<'t> Replay<'_, '_, '_, 't> {
             .stretch(self.snippets.partition_point(|other| *other < snippet));
         let node = self.filling.term(&mut self.names, group, text, &self.scope);
 
-        // A macro's `$name` reads as its value, even in a pattern.
-        if node.is_ok() && has_dollar_pattern(snippet, self.filling.stack()) {
-            let message = "a `$name` would match anything in a pattern; compare with it instead";
+        // A macro's `$name` reads as its value, wherever it stands.
+        if node.is_ok() && binds_dollar_name(snippet, self.filling.stack()) {
+            let message =
+                "a `$name` bound again would match anything; compare with it, or bind another name";
             return Err(Refusal::new(at, message));
         }
         node

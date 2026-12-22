@@ -269,7 +269,7 @@ upright = up";
 fn rejects_a_macros_variable_in_a_pattern() {
     let specs = "pub data Two : Type 0 where\n  both : Unit {0} → Unit {0} → Two";
     let matching = |names: &str| {
-        let text = format!("let $it = tt in elim (specs.both $it tt) [ specs.both {names} ↦ 1 ]");
+        let text = format!("elim (specs.both tt tt) [ specs.both {names} ↦ 1 ]");
         check_beside(specs, &text)
     };
 

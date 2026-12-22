@@ -128,7 +128,7 @@ echo 'mod m { #![dialect(Rust)] pub trait Wide { const BYTES: u8; } }
 fails step theorem
 grep -qF '`BYTES` is a method' "$work/errors"
 
-# A macro's argument is part of the contract that it writes, and a pattern would ignore it.
+# A macro's argument is part of the contract that it writes, and a pattern or a `let` of its name would ignore it.
 rules='macro_rules! m { ($n:literal) => { fn main() -> u8 ensures { result ≡ $n } { 7 } }; }'
 echo "$rules m!(7);" > "$work/main.rt"
 step contracts
@@ -139,6 +139,10 @@ echo "$rules m!(3);" > "$work/main.rt"
 refused "out of date"
 
 echo "${rules/'result ≡ $n'/'elim (Some result) [ Some $n ↦ ⊤ | _ ↦ ⊥ ]'} m!(3);" > "$work/main.rt"
+fails step contracts
+grep -q "match anything" "$work/errors"
+
+echo "${rules/'result ≡ $n'/'let ($n , rest) : ℕ × ℕ = (result , 3) in result ≡ $n'} m!(3);" > "$work/main.rt"
 fails step contracts
 grep -q "match anything" "$work/errors"
 

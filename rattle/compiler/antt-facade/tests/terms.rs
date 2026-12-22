@@ -12,7 +12,12 @@ use antt_facade::Path;
 use antt_facade::Project;
 use antt_facade::Term;
 
-const PRELUDE: &str = "pub from Prim.Native.Nat use ℕ, ◌+◌\n";
+const PRELUDE: &str = "pub from Prim.Native.Nat use ℕ, ◌+◌
+
+infixl 10 ◌>>=◌
+abbrev pub ◌>>=◌ : ℕ × ℕ → (ℕ × ℕ → ℕ) → ℕ
+pair >>= function = function pair
+";
 
 const HELPERS: &str = "from Prim.Native.Nat use ℕ, ◌+◌
 pub from Prim use search as find
@@ -361,11 +366,58 @@ fn a_macros_variable_is_refused_in_a_pattern() {
 }
 
 #[test]
+fn a_macros_variable_is_refused_in_every_other_binder() {
+    for text in [
+        "let $n : ℕ = 2 in $n",
+        "let ($n , rest) : ℕ × ℕ = (2 , 3) in $n",
+        "let (m , ($n , rest)) : ℕ × (ℕ × ℕ) = (3 , (2 , 3)) in $n",
+        "let record { a = $n } : record { a : ℕ } = record { a = 2 } in $n",
+        "let first : ℕ → ℕ → ℕ = λ $n rest. $n in first 2 3",
+        "let first : ℕ → ℕ → ℕ = λ ($n rest : ℕ). $n in first 2 3",
+        "let first : ℕ × ℕ → ℕ = λ ($n , rest). $n in first (2 , 3)",
+        "let first : ℕ × ℕ → ℕ = λ (($n , rest) : ℕ × ℕ). $n in first (2 , 3)",
+        "let a_of : record { a : ℕ } → ℕ = λ record { a = $n }. $n in a_of (record { a = 2 })",
+        "do let $n : ℕ = 2 ; $n",
+        "do let ($n , rest) : ℕ × ℕ = (2 , 3) ; $n",
+        "do $n ← (2 , 3) ; $n.0",
+        "do ($n , rest) ← (2 , 3) ; $n",
+        "let ty : Type 0 = ($n : ℕ) → ℕ in 2",
+        "let ty : Type 0 = ($n : ℕ) × ℕ in 2",
+        "let ty : Type 0 = record { $n : ℕ } in 2",
+    ] {
+        let checked = |text: &str| check_value(let_number("$n", 1, snippet(text)), 2);
+
+        // It has no other fault.
+        checked(&text.replace("$n", "n")).expect(text);
+        let result = checked(text);
+        assert!(result.is_err(), "{text}");
+        assert_refused(result, SNIPPET, "match anything");
+    }
+}
+
+#[test]
+fn a_macros_variable_is_its_value_beside_other_binders() {
+    for (text, value) in [
+        ("let m : ℕ = $n in m + $n", 2),
+        ("let (m , rest) : ℕ × ℕ = ($n , 3) in m + $n", 2),
+        ("let add : ℕ × ℕ → ℕ = λ (m , rest). m + $n in add (4 , $n)", 5),
+        ("do (m , rest) ← ($n , 3) ; let sum : ℕ = m + rest ; sum + $n", 5),
+        ("$n + {- let $n = 2 in -} $n", 2),
+    ] {
+        check_value(let_number("$n", 1, snippet(text)), value).expect(text);
+    }
+}
+
+#[test]
 fn a_snippets_lines_line_up_with_its_column() {
     for column in [0, 8] {
         // The second statement is below the first, in the author's file.
         let indent = " ".repeat(column + "do ".len());
         let text = format!("do let a = given\n{indent}a + a");
         assert_value(Term::snippet(&text, column, SNIPPET, ""), 2 * GIVEN);
+
+        // So do they where a macro's variable is looked for.
+        let text = format!("do let a = $n\n{indent}a + a");
+        assert_value(let_number("$n", 3, Term::snippet(&text, column, SNIPPET, "")), 6);
     }
 }

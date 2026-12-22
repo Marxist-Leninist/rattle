@@ -18,6 +18,7 @@ use antt_elab::token::Tokens;
 use antt_elab::token::lex;
 use antt_terms::StackBudget;
 
+use crate::import_line::names_in;
 use crate::outline::Names;
 use crate::product::as_file;
 use crate::product::may_spell;
@@ -61,21 +62,18 @@ fn outer_part(head: &str) -> Option<&str> {
     head.strip_prefix('.').or(head.strip_suffix('.'))
 }
 
-/// Whether the left side of one of the term's cases has a `$name`, which it would then bind afresh. A term
-/// that doesn't parse may have one.
-pub(crate) fn has_dollar_pattern(snippet: &Snippet, stack: StackBudget) -> bool {
-    let may_have = snippet.text.contains('$') && snippet.text.contains('↦');
-    may_have && read_dollar_pattern(snippet, stack).unwrap_or(true)
-}
-
-fn read_dollar_pattern(snippet: &Snippet, stack: StackBudget) -> Option<bool> {
-    let file = as_file(&(" ".repeat(snippet.column as usize) + &snippet.text));
-    let tokens = layout(&file, lex(&file).ok()?).ok()?;
-    let tree = parse(&file, &tokens, stack).ok()?;
-
-    let in_patterns = patterns_in(&tree).into_iter().flatten();
-    let mut words = in_patterns.map(|it| tokens.text(&file, TokIx(it)));
-    Some(words.any(|word| word.len() > 1 && word.starts_with('$')))
+/// Whether a term itself binds a `$name`, in a pattern or by any other binder, which would hide the
+/// macro's argument of that name. A term that doesn't parse may bind one.
+pub(crate) fn binds_dollar_name(snippet: &Snippet, stack: StackBudget) -> bool {
+    // This only saves parsing.
+    if !snippet.text.contains('$') {
+        return false;
+    }
+    let Some(names) = names_in(snippet, stack) else {
+        return true;
+    };
+    let mut bound = names.bound.iter().map(|it| it.name.as_str());
+    bound.any(|name| name.len() > 1 && name.starts_with('$'))
 }
 
 fn read_binders(file: &str, stack: StackBudget) -> Option<Vec<String>> {
