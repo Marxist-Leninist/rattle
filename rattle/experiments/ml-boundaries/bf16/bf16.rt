@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+// Software storage format only. No native bf16 arithmetic or ABI is implied.
+
+/// Decode bfloat16 losslessly to the corresponding binary32 bit pattern.
+/// A signaling NaN stays signaling in this bit-level API.
+pub fn bf16_to_f32_bits(value: u16) -> u32 {
+    (value as u32) << 16
+}
+
+/// Encode binary32 as bfloat16, rounding to nearest, ties to even.
+/// For NaN retain the sign and high payload bits, and set the quiet bit.
+/// A discarded payload can therefore never become infinity.
+pub fn f32_bits_to_bf16(bits: u32) -> u16 {
+    let high = (bits >> 16) as u16;
+    let low = bits as u16;
+    if bits & 0x7fff_ffff > 0x7f80_0000 {
+        return high | 0x0040;
+    }
+    if low > 0x8000 || (low == 0x8000 && high & 1 != 0) {
+        // In the non-NaN branch high <= 0xff80, so adding 1 cannot overflow.
+        high + 1
+    } else {
+        high
+    }
+}
+
+pub fn from_f32(value: f32) -> u16 {
+    f32_bits_to_bf16(value.to_bits())
+}
+
+pub fn to_f32(value: u16) -> f32 {
+    f32::from_bits(bf16_to_f32_bits(value))
+}

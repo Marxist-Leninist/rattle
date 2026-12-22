@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Optional Linux sealed-file read-only mapping via an unproved C bridge.
+#![dialect(Rust)]
+unsafe extern "C" {
+    fn rt_weights_open(fd: i32, expected: usize, handle: &mut usize) -> i32;
+    fn rt_weights_read(handle: usize, offset: usize, out: &mut [u8]) -> i32;
+    fn rt_weights_drop(handle: usize);
+}
+
+/// Owns a read-only view of an already-sealed file. No raw mapping pointer escapes.
+pub struct SealedWeights {
+    handle: usize,
+    len: usize,
+}
+impl SealedWeights {
+    /// The source descriptor remains owned by the caller. Expected size must be exact.
+    /// A mutable source, including an ordinary read-only file, is rejected.
+    pub fn open(fd: i32, len: usize) -> Result<SealedWeights, i32> {
+        let mut handle = 0usize;
+        let rc = unsafe { rt_weights_open(fd, len, &mut handle) };
+        if rc != 0 { return Err(rc); }
+        if handle == 0 { return Err(5); }
+        Ok(SealedWeights { handle, len })
+    }
+
+    pub fn read_at(&self, offset: usize, out: &mut [u8]) -> Result<(), i32> {
+        if offset > self.len || out.len() > self.len - offset { return Err(22); }
+        let rc = unsafe { rt_weights_read(self.handle, offset, out) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
+    }
+}
+impl Drop for SealedWeights {
+    fn drop(&mut self) {
+        unsafe { rt_weights_drop(self.handle); }
+    }
+}
