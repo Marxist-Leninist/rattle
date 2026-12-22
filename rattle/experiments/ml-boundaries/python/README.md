@@ -1,37 +1,45 @@
 # Native Rattle worker and Python/PyTorch compatibility
 
-The whole existing byte-worker entry point uses the Rattle dialect: bounded
-input, little-endian encoding, buffered output and exit status. Run the worker
-directly without Python or PyTorch. The optional tensor adapter still uses
-PyTorch to translate strided CPU uint8 tensors and reshape CPU int16 outputs.
-This does not port PyTorch itself, CUDA tensors or autograd. No new third-party
-source is vendored.
+This ports the complete existing byte-worker entry point to the Rattle dialect:
+bounded input, little-endian output, buffering and exit status. Run the worker
+directly with no Python or PyTorch installed. The tensor adapter is retained:
+it translates a strided CPU uint8 tensor to bytes and returns a CPU int16 tensor
+with the original shape. PyTorch itself, CUDA tensors and autograd are not
+ported. No new third-party implementation is vendored.
 
-The worker reads up to 65,536 bytes until EOF. It emits two little-endian bytes
-for each input byte, encoding four times that byte. It rejects oversize inputs
-before emitting any output, with exit status 2. Write errors can leave partial
-output; callers must check exit status and exact length. Encoding uses a
-fixed 4 KiB scratch buffer instead of a second buffer sized to the entire input.
+The worker takes up to 65,536 bytes on stdin until EOF and emits two bytes per
+input byte, little-endian, encoding four times that byte. It rejects oversize
+input before emitting any output (exit 2). Write errors can produce partial
+output; callers must check the exit code and size. Output is encoded in a
+fixed 4 KiB scratch buffer, not a second buffer sized to the whole input.
+No pointers or framework state cross the subprocess boundary.
 
-Use the compiler and standard-library artifacts compatible with fork commit
-a1fcbbde3998bcfded484ad5845cb13f01453dd1. Tested compiler SHA-256:
-31a995f7e315c61d8dee2a4fbb08c4a20ef73233ee831d7730bd2f46b606587a.
+Use the compiler and standard-library artifacts matching fork commit
+a1fcbbde3998bcfded484ad5845cb13f01453dd1. The compiler SHA-256 used for
+validation was 31a995f7e315c61d8dee2a4fbb08c4a20ef73233ee831d7730bd2f46b606587a.
 
     RATTLE_COMPILER=/path/to/compiler RATTLE_BUILT_STD=/path/to/interfaces bash check.sh
     printf '\377' | ./worker | od -An -tx1
     # expected: fc 03
 
-Pass `--torch` for framework compatibility tests or `--proof` to attempt the
-arithmetic crate's theorem and MIR typing. Proofs need `RATTLE_CHECKED_CORE`
-containing checked, logic.hashes, core/core.rti and core/core.contracts.
-If the checked cache omits libraries, supply matching source-library arguments
-as a file in `RATTLE_LOGIC_ARGS` (one compiler argument per line). An alternate
-matching library hash file can be set with `RATTLE_LOGIC_HASHES`.
+Pass `--torch` for the compatibility tests or `--proof` to additionally
+check the contracts and MIR of the pure arithmetic crate. The latter needs
+`RATTLE_CHECKED_CORE` containing checked, logic.hashes, core/core.rti and
+core/core.contracts. If the checked cache omits libraries, supply the matching
+source-library arguments in `RATTLE_LOGIC_ARGS`, one argument per line.
+No source is downloaded by these scripts.
 
-Validation: all 256 byte values in 17 fixtures (150,185 elements), including
-chunk boundaries, zero input, exact-limit input and oversize rejection. The
-PyTorch 2.10 CPU adapter passed noncontiguous, sliced, empty, scalar and wrong
-dtype tests. Rattle verified the exact arithmetic crate’s theorem and MIR typing, including
-wire length, both encoded bytes, and the two-byte scratch slot bounds. The worker
-build remains `--unproved`. The next proof target is preservation of order and
-bounds for the complete buffer loop, then refinement through stdin/stdout.
+The executable is built with `--unproved`. The arithmetic contracts cover
+chunk progress, the 4096-byte scratch-span bound, and adjacency of the
+global output intervals. They also prove that recombining the same low and
+high byte helpers as little endian yields exactly four times the input.
+
+The native writer now uses the checked chunk endpoint and width helpers.
+The theorem does **not** cover the native loop, actual buffer writes,
+compiler lowering, stdin/stdout, whole executable, or Python/PyTorch.
+
+`python3 test_chunk_order.py` checks every supported input length and
+chunk transition, all scratch lanes, all 256 encoded bytes and an off-by-two
+negative control. Add `--worker ./worker --previous /path/to/prior/worker`
+to compare both native programs with a Python wire oracle at all 32 chunk
+seams and verify rejection of oversized inputs without partial output.
