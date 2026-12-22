@@ -7,7 +7,8 @@ set -euo pipefail
 
 here=$(dirname "$(realpath "$0")")
 root=$(realpath "$here/../..")
-work=$(mktemp -d)
+# caches.sh prints resolved paths, so this one has no symbolic link in it either.
+work=$(realpath "$(mktemp -d)")
 trap 'rm -rf "$work"' EXIT
 repo="$work/repo with space"
 bin=$repo/bazel-bin
@@ -69,6 +70,9 @@ program_test(
     ],
 )
 EOF
+
+# This one is the real file. The crate has foreign functions, so it is unproved, and a build leaves no cache of it.
+crate library/child_process < "$root/library/child_process/BUILD.bazel"
 
 # reset_bin: starts a Bazel output tree with the crates' caches, but no logic cache.
 reset_bin() {
@@ -150,6 +154,16 @@ check compiler/sliced_helper \
   "$bin/library/core/core.theorem.cache" \
   "$bin/compiler/sliced_helper/sliced_helper.contracts.cache" \
   "$bin/compiler/sliced_helper/sliced_helper.theorem.cache"
+
+# An unproved crate has nothing to list, which is no error, but the crates below it do.
+reset_bin
+mkdir -p "$bin/bazel/checked_linux_logic"
+check library/child_process \
+  "$bin/bazel/checked_linux_logic" \
+  "$bin/library/core/core.contracts.cache" \
+  "$bin/library/core/core.theorem.cache" \
+  "$bin/library/std/std.contracts.cache" \
+  "$bin/library/std/std.theorem.cache"
 
 # No logic cache at all is fine, and an output tree with no caches lists nothing.
 reset_bin

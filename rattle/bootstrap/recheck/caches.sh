@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # caches.sh FOLDER: lists, in order, the caches that `bazel build //FOLDER` left as it proved that program.
+# After a change here, run caches_test.sh, which needs no build.
 
 set -euo pipefail
 cd "$(dirname "$0")/../.."
