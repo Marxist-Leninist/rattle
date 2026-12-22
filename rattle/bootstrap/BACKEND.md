@@ -13,6 +13,7 @@ The backend is proved. Plain AnTT checks the proof, so it rests on no Rattle bin
 | `steps.sh`, `image/` | The steps of `../bootstrap.sh`, and the foreign code that it links into the compiler. |
 | `skipped`, `uncompiled` | The headers, impls, constants and statics that the reference may leave out of stage 1, and the functions that the backend may. Anything else of these kinds stops the build at the end of that stage, which prints the lines to read and add. |
 | `check-steps.sh` | Checks that a stage's files stay in its folder. |
+| `check-parallelism.sh` | Checks how many jobs a stage runs at once, and how it ends when one fails, with stand-ins for the compiler. |
 
 `assemble.sh` checks the proof, for the program at hand as `Compiled.antt` states it. To check it by hand, run `mounts/generate.sh` and then `antt check proof`.
 

@@ -44,6 +44,18 @@ crates() (
   visit "$1"
 )
 
+# jobs_that_fit KIB: how many jobs can run at once if each takes that much memory. That is one for each core, but only
+# as many as the free memory holds, and at least one. A container's own limits don't show here, so set $JOBS in one.
+jobs_that_fit() {
+  awk -v size="$1" -v cores="$(nproc)" '/^MemAvailable/ { fit = int($2 / size) }
+    END { print (fit < 1 ? 1 : fit < cores ? fit : cores) }' /proc/meminfo
+}
+
+# Cargo's option for $JOBS, if that is set. Cargo refuses a huge number, and has no use for more jobs than cores.
+cargo_jobs() {
+  [ ! "${JOBS:-}" ] || echo "--jobs=$((JOBS < $(nproc) ? JOBS : $(nproc)))"
+}
+
 # Fails if Cargo has put into this lock file a crate from outside that antt's lacks.
 require_same_crates() {
   awk 'NR == FNR { known[$0]; next } /^(source|checksum) / && !($0 in known) { print; found = 1 } END { exit found }' \
@@ -54,7 +66,7 @@ require_same_crates() {
 # Its copy of antt's lock file changes only in the allocator.
 build_antt() {
   install -D -m 644 ../antt/Cargo.lock build/cargo/antt/Cargo.lock
-  env -C ../antt cargo build --release --package antt --target $musl "$@" \
+  env -C ../antt cargo build --release --package antt --target $musl $(cargo_jobs) "$@" \
     --config "resolver.lockfile-path='$PWD/build/cargo/antt/Cargo.lock'" \
     --config "patch.crates-io.mimalloc.path='$PWD/bootstrap/image/for-antt'"
   require_same_crates build/cargo/antt/Cargo.lock
@@ -131,13 +143,12 @@ hash_logic() {
 
 # compile_with_antt OUTPUT. Each job takes up to 4 GiB.
 compile_with_antt() {
-  local crate dependency fit
+  local crate dependency
   for crate in $(crates compiler/cli/bootstrap); do
     echo "$(name "$crate") $PWD/$(root "$crate")" $(for dependency in $(dependencies "$crate"); do name "$dependency"; done)
   done > "$1.crates"
 
-  fit=$(awk '/^MemAvailable/ { print ($2 < 4.3e6 ? 1 : int($2 / 4.3e6)) }' /proc/meminfo)
-  JOBS=${JOBS:-$((fit < $(nproc) ? fit : $(nproc)))} WORK=$PWD/$1.work SKIPPED=$PWD/bootstrap/skipped UNCOMPILED=$PWD/bootstrap/uncompiled \
+  JOBS=${JOBS:-$(jobs_that_fit 4.3e6)} WORK=$PWD/$1.work SKIPPED=$PWD/bootstrap/skipped UNCOMPILED=$PWD/bootstrap/uncompiled \
     reference/stage0/stage0.sh --unproved "$1.crates" "$1"
 }
 
@@ -204,8 +215,10 @@ bootstrap_wait() {
   return "$status"
 }
 
+# The pool's size is $JOBS, or else as many jobs as fit if each takes 1 GiB. That is a cautious estimate: in the
+# measurements of upstream's pull request 1605, stages with 16 jobs at once stayed under 8 GiB in all.
 bootstrap_job_limit() {
-  local limit=${JOBS:-$(nproc)}
+  local limit=${JOBS:-$(jobs_that_fit 1048576)}
   [[ $limit =~ ^[1-9][0-9]*$ && ${#limit} -le 10 ]] && ((limit <= 2147483647)) ||
     { echo "error: JOBS must be an integer between 1 and 2147483647" >&2; return 2; }
   echo "$limit"
@@ -276,7 +289,7 @@ build_image() {
   cp build/stage2/{antt.shims,rattle.imports} $workspace
   env -i -C ../antt PATH="$PATH" HOME="$HOME" ${CARGO_HOME:+"CARGO_HOME=$CARGO_HOME"} ${RUSTUP_HOME:+"RUSTUP_HOME=$RUSTUP_HOME"} \
     RUSTFLAGS="$RUSTFLAGS" RUSTC_WRAPPER="$RUSTC_WRAPPER" \
-    cargo rustc --release --offline --target $musl --target-dir "$CARGO_TARGET_DIR" \
+    cargo rustc --release --offline --target $musl $(cargo_jobs) --target-dir "$CARGO_TARGET_DIR" \
     --manifest-path "$PWD/$workspace/Cargo.toml" --bin image -- -Lnative=. -Clink-arg=--build-id=sha1
   require_same_crates $workspace/Cargo.lock
 }

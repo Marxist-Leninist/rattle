@@ -61,8 +61,29 @@ source bootstrap/steps.sh
 crates() { for ((i = 0; i < 9; i++)); do echo "test/$i"; done; }
 source_step() { python3 "$2/../task.py" "$2" "${3##*/}" "$4"; }
 optimize_crate() { python3 "$2/../task.py" "$2" "${3##*/}" optimized; }
+if [ "${FIT:-}" ]; then jobs_that_fit() { echo "$FIT"; }; fi
 "$3" unused "$2" compiler/cli/rattle
 SH
+
+# steps COMMAND...: runs a function of steps.sh, on what looks like a machine with four cores.
+steps() { (cd "$repo/rattle" && source bootstrap/steps.sh && nproc() { echo 4; } && "$@"); }
+large=$(awk '/^MemAvailable/ { print int($2 / 2.5) }' /proc/meminfo)
+[ "$(steps jobs_that_fit 1) $(steps jobs_that_fit "$large") $(steps jobs_that_fit 1e15)" = "4 2 1" ] ||
+  { echo "the number of jobs that fit is wrong" >&2; exit 1; }
+[ "$(JOBS='' steps cargo_jobs) $(JOBS=2 steps cargo_jobs) $(JOBS=2147483647 steps cargo_jobs)" = " --jobs=2 --jobs=4" ] ||
+  { echo "Cargo's number of jobs is wrong" >&2; exit 1; }
+
+# Without JOBS, the limit is the number that fits.
+mkdir "$work/default"
+env -u JOBS FIT=2 bash "$work/driver.sh" "$repo" "$work/default" optimize > /dev/null
+python3 - "$work/default/state.json" <<'PY'
+import json
+import sys
+
+state = json.load(open(sys.argv[1]))
+assert 0 < state["maximum"] <= 2, state
+assert len(state["completed"]) == 36, state
+PY
 
 for limit in 1 2 3 20 2147483647; do
   for mode in compile optimize; do
