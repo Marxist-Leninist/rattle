@@ -1,0 +1,251 @@
+#![dialect(Rattle)]
+
+/// Theorem 1: 13B CNTFLAT1 Checkpoint Layout & Index-Tail Integrity.
+/// Proves exact header frame limit, index start offset, and non-overflowing
+/// total compressed file byte accounting for the 13B checkpoint.
+#[total]
+pub fn validate_header_13b(
+    header_frame_end: u64,
+    vocab_size: u64,
+    max_order: u64,
+    num_blocks: u64,
+    idx_pos: u64,
+    file_size: u64
+) -> bool
+    requires {
+        header_frame_end ≤ 1024 ×
+        vocab_size ≤ 1000000 ×
+        max_order ≤ 16 ×
+        num_blocks ≤ 100000000 ×
+        idx_pos ≤ 1000000000000 ×
+        file_size ≤ 1000000000000
+    }
+    ensures {
+        (result ≡ true) → (
+            1 ≤ header_frame_end × header_frame_end ≤ 504 ×
+            vocab_size ≡ 201000 ×
+            max_order ≡ 8 ×
+            num_blocks ≡ 19371171 ×
+            idx_pos + 48 + 64 * num_blocks ≡ file_size
+        )
+    }
+{
+    header_frame_end >= 1
+        && header_frame_end <= 504
+        && vocab_size == 201000
+        && max_order == 8
+        && num_blocks == 19371171
+        && idx_pos + 48 + 64 * num_blocks == file_size
+}
+
+/// Theorem 2: CNTIDX01 Frame Metadata Bounds & Stride Alignment Proof.
+/// Formally guarantees every zstd frame read before decompression stays strictly
+/// inside [512, idx_pos), has bounded compressed/uncompressed length, and aligns
+/// cleanly to record stride (depth + 2).
+#[total]
+pub fn validate_frame_meta(
+    depth: u64,
+    frame_k: u64,
+    tail_pad: u64,
+    off: u64,
+    comp_sz: u64,
+    idx_pos: u64,
+    n_words: u64,
+    start_word: u64,
+    low_word: u64,
+    end_word: u64
+) -> bool
+    requires {
+        depth ≤ 8 ×
+        frame_k ≤ 16 ×
+        tail_pad ≤ 4294967295 ×
+        off ≤ 1000000000000 ×
+        comp_sz ≤ 1000000 ×
+        idx_pos ≤ 1000000000000 ×
+        n_words ≤ 100000 ×
+        start_word ≤ 1000000000000 ×
+        low_word ≤ 1000000000000 ×
+        end_word ≤ 1000000000000
+    }
+    ensures {
+        (result ≡ true) → (
+            frame_k ≡ depth ×
+            tail_pad ≡ 0 ×
+            512 ≤ off ×
+            off + comp_sz ≤ idx_pos ×
+            1 ≤ comp_sz × comp_sz ≤ 32768 ×
+            1 ≤ n_words × n_words ≤ 4096 ×
+            low_word ≤ start_word ×
+            start_word + n_words ≤ end_word
+        )
+    }
+{
+    let stride = depth + 2;
+    frame_k == depth
+        && tail_pad == 0
+        && off >= 512
+        && off < idx_pos
+        && comp_sz >= 1
+        && comp_sz <= 32768
+        && off + comp_sz <= idx_pos
+        && n_words >= 1
+        && n_words <= 4096
+        && n_words % stride == 0
+        && low_word <= start_word
+        && start_word + n_words <= end_word
+        && (start_word - low_word) % stride == 0
+}
+
+/// Theorem 3: Overflow-Free Binary Search Midpoint & Strict Progress.
+/// Guarantees lo <= mid < hi and strict halving progress over all 19,371,171 blocks.
+#[total]
+pub fn bsearch_midpoint(lo: u64, hi: u64) -> u64
+    requires {
+        lo < hi × hi ≤ 100000000
+    }
+    ensures {
+        lo ≤ result ×
+        result < hi ×
+        (result - lo) < (hi - lo) ×
+        (hi - result) ≤ (hi - lo)
+    }
+{
+    lo + (hi - lo) / 2
+}
+
+/// Theorem 4: Boundary-Span Clamping for Cross-Block N-Gram Groups.
+/// When a query group starts inside block (lb - 1) of the same depth, backs up
+/// by 1 block safely and proves span_lo <= span_hi <= num_blocks.
+#[total]
+pub fn span_start_safe(lb: u64, prev_matches_depth: u64, num_blocks: u64) -> u64
+    requires {
+        lb ≤ num_blocks ×
+        prev_matches_depth ≤ 1 ×
+        num_blocks ≤ 100000000
+    }
+    ensures {
+        result ≤ lb ×
+        result ≤ num_blocks ×
+        (lb - result) ≤ 1
+    }
+{
+    if lb > 0 && prev_matches_depth == 1 {
+        lb - 1
+    } else {
+        lb
+    }
+}
+
+/// Theorem 5: Bounded Span Width Gate (DoS / Corrupt-Index Protection).
+/// Ensures a single context lookup never decompresses more than max_span blocks.
+#[total]
+pub fn span_width_valid(span_lo: u64, span_hi: u64, num_blocks: u64, max_span: u64) -> bool
+    requires {
+        span_lo ≤ 100000000 ×
+        span_hi ≤ 100000000 ×
+        num_blocks ≤ 100000000 ×
+        max_span ≤ 1024
+    }
+    ensures {
+        (result ≡ true) → (span_lo ≤ span_hi × span_hi ≤ num_blocks × span_hi - span_lo ≤ max_span)
+    }
+{
+    span_lo <= span_hi && span_hi <= num_blocks && (span_hi - span_lo) <= max_span
+}
+
+/// Theorem 6: Total Lexicographic Key Comparator Step.
+/// Returns 0 if a < b, 1 if a == b, 2 if a > b with proved trichotomy.
+#[total]
+pub fn lex_cmp_u64(a: u64, b: u64) -> u64
+    requires {
+        a ≤ 4294967295 × b ≤ 4294967295
+    }
+    ensures {
+        result ≤ 2 ×
+        (result ≡ 0 ↔ a < b) ×
+        (result ≡ 1 ↔ a ≡ b) ×
+        (result ≡ 2 ↔ b < a)
+    }
+{
+    if a < b {
+        0
+    } else if a == b {
+        1
+    } else {
+        2
+    }
+}
+
+/// Theorem 7: Absolute-Discounted Count Score (Non-Negative & Monotone).
+/// Computes count * 1000 - discount_milli for discount in [0, 950] (e.g. beta=0.35 -> 350).
+/// Proves strictly positive discounted mass for every count >= 1 with zero underflow/overflow.
+#[total]
+pub fn discounted_milli_count(count: u64, discount_milli: u64) -> u64
+    requires {
+        1 ≤ count × count ≤ 13000000000 ×
+        discount_milli ≤ 950
+    }
+    ensures {
+        50 ≤ result ×
+        result ≤ count * 1000 ×
+        result + discount_milli ≡ count * 1000
+    }
+{
+    count * 1000 - discount_milli
+}
+
+/// Theorem 8: Convex Backoff Probability Interpolation (Simplex Preservation).
+/// Blends higher-order probability p_hi with backoff probability p_lo using
+/// lambda in [0, 10000] bp. Proves output stays strictly inside [pmin, pmax].
+#[total]
+pub fn backoff_blend_bp(p_hi: u64, p_lo: u64, lam_bp: u64, w_lo: u64, pmin: u64, pmax: u64) -> u64
+    requires {
+        lam_bp ≤ 10000 × w_lo ≤ 10000 ×
+        lam_bp + w_lo ≡ 10000 ×
+        pmin ≤ p_hi × p_hi ≤ pmax ×
+        pmin ≤ p_lo × p_lo ≤ pmax ×
+        pmax ≤ 1000000000
+    }
+    ensures {
+        pmin ≤ result × result ≤ pmax
+    }
+{
+    let num = lam_bp * p_hi + w_lo * p_lo;
+    let den = lam_bp + w_lo;
+    num / den
+}
+
+/// Theorem 9: Deterministic Tie-Breaking Strict Ordering for Top-K Candidates.
+/// Proves candidate A beats candidate B strictly by higher score, breaking exact
+/// ties by smaller token_id (irreflexive and asymmetric across all 201,000 tokens).
+#[total]
+pub fn cand_strictly_better(score_a: u64, tok_a: u64, score_b: u64, tok_b: u64) -> bool
+    requires {
+        score_a ≤ 1000000000000 ×
+        score_b ≤ 1000000000000 ×
+        tok_a < 201000 ×
+        tok_b < 201000
+    }
+    ensures {
+        ((result ≡ true) → score_b ≤ score_a) ×
+        ((result ≡ true × score_a ≡ score_b) → tok_a < tok_b) ×
+        ((score_b < score_a) → result ≡ true) ×
+        ((score_a ≡ score_b × tok_a ≡ tok_b) → result ≡ false)
+    }
+{
+    score_a > score_b || (score_a == score_b && tok_a < tok_b)
+}
+
+/// Theorem 10: Order Backoff Termination Step.
+/// Decrements context depth strictly toward 0 (unigram prior) when depth > 0.
+#[total]
+pub fn backoff_next_depth(depth: u64) -> u64
+    requires {
+        1 ≤ depth × depth ≤ 8
+    }
+    ensures {
+        result < depth × result + 1 ≡ depth
+    }
+{
+    depth - 1
+}

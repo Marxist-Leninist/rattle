@@ -1,0 +1,220 @@
+#![dialect(Rattle)]
+
+/// Theorem 1: Multi-Scale Suffix Kernel Distance (Exact & Monotone).
+/// For context horizon L <= 12 and exact matched suffix length ell <= L,
+/// distance d = L - ell lies in [0, L] and strictly decreases as ell grows.
+#[total]
+pub fn suffix_kernel_distance(horizon: u64, match_len: u64) -> u64
+    requires {
+        horizon ≤ 12 ×
+        match_len ≤ horizon
+    }
+    ensures {
+        result ≤ horizon ×
+        result + match_len ≡ horizon
+    }
+{
+    horizon - match_len
+}
+
+/// Theorem 2: Non-Parametric Nadaraya-Watson Evidence Kernel Weight.
+/// Computes scale * count / (count + tau) with zero learned parameters.
+/// Proves boundedness [0, scale] and exact zero-evidence suppression (count == 0 -> 0).
+#[total]
+pub fn nw_evidence_weight(scale: u64, count: u64, tau: u64) -> u64
+    requires {
+        scale ≤ 100000 ×
+        count ≤ 100000000 ×
+        1 ≤ tau × tau ≤ 100000
+    }
+    ensures {
+        result ≤ scale ×
+        (count ≡ 0 → result ≡ 0)
+    }
+{
+    (scale * count) / (count + tau)
+}
+
+/// Theorem 3: 2-Source Nadaraya-Watson Simplex Convex Combination.
+/// Blends corpus kernel probability p_c with dynamic in-prompt kernel probability p_loc.
+/// Proves exact convex-hull preservation [pmin, pmax] with strictly positive denominator.
+#[total]
+pub fn nw_simplex_blend_2(
+    w_c: u64,
+    w_loc: u64,
+    p_c: u64,
+    p_loc: u64,
+    pmin: u64,
+    pmax: u64
+) -> u64
+    requires {
+        w_c ≤ 100000 × w_loc ≤ 100000 ×
+        1 ≤ w_c + w_loc ×
+        pmin ≤ p_c × p_c ≤ pmax ×
+        pmin ≤ p_loc × p_loc ≤ pmax ×
+        pmax ≤ 1000000
+    }
+    ensures {
+        pmin ≤ result × result ≤ pmax
+    }
+{
+    (w_c * p_c + w_loc * p_loc) / (w_c + w_loc)
+}
+
+/// Theorem 4: 3-Scale Corpus Nadaraya-Watson Smoother (Simplex & Constant Preservation).
+/// Combines short, medium, and long suffix kernel distributions inside [pmin, pmax].
+#[total]
+pub fn nw_multiscale_blend_3(
+    w0: u64, w1: u64, w2: u64,
+    p0: u64, p1: u64, p2: u64,
+    pmin: u64, pmax: u64
+) -> u64
+    requires {
+        w0 ≤ 100000 × w1 ≤ 100000 × w2 ≤ 100000 ×
+        1 ≤ w0 + w1 + w2 ×
+        pmin ≤ p0 × p0 ≤ pmax ×
+        pmin ≤ p1 × p1 ≤ pmax ×
+        pmin ≤ p2 × p2 ≤ pmax ×
+        pmax ≤ 1000000
+    }
+    ensures {
+        pmin ≤ result × result ≤ pmax
+    }
+{
+    (w0 * p0 + w1 * p1 + w2 * p2) / (w0 + w1 + w2)
+}
+
+/// Theorem 5: Analytical 3-Segment Continuous Piecewise-Linear (CPWL / Tropical) Spline.
+/// Pure closed-form reaction operator with fixed knots 0 < k1 < k2 and slopes (s0, s1, s2)
+/// in hundredths (100 = slope 1.0). Zero gradients, zero neural weights.
+/// Proves exact non-overflowing evaluation and exact boundary continuity at k1 and k2.
+#[total]
+pub fn cpwl_spline_3seg(
+    x: u64,
+    k1: u64,
+    k2: u64,
+    s0: u64,
+    s1: u64,
+    s2: u64
+) -> u64
+    requires {
+        x ≤ 1000000 ×
+        k1 < k2 × k2 ≤ 1000000 ×
+        s0 ≤ 400 × s1 ≤ 400 × s2 ≤ 400
+    }
+    ensures {
+        result ≤ 4000000 ×
+        (x ≤ k1 → result ≡ (s0 * x) / 100) ×
+        ((k1 < x × x ≤ k2) → result ≡ (s0 * k1 + s1 * (x - k1)) / 100) ×
+        (k2 < x → result ≡ (s0 * k1 + s1 * (k2 - k1) + s2 * (x - k2)) / 100)
+    }
+{
+    if x <= k1 {
+        (s0 * x) / 100
+    } else if x <= k2 {
+        (s0 * k1 + s1 * (x - k1)) / 100
+    } else {
+        (s0 * k1 + s1 * (k2 - k1) + s2 * (x - k2)) / 100
+    }
+}
+
+/// Theorem 6: Analytical CPWL Spline Strictly Escapes the Nadaraya-Watson Convex Hull.
+/// When base segments preserve scale (s0 == 100, s1 == 100) and the high-confidence
+/// hinge sharpens (s2 >= 150) at x >= k2 + 200, output strictly exceeds x (y > x).
+#[total]
+pub fn cpwl_escapes_nw_hull(x: u64, k1: u64, k2: u64, s2: u64) -> u64
+    requires {
+        k1 < k2 ×
+        k2 + 200 ≤ x × x ≤ 1000000 ×
+        150 ≤ s2 × s2 ≤ 400
+    }
+    ensures {
+        x < result
+    }
+{
+    cpwl_spline_3seg(x, k1, k2, 100, 100, s2)
+}
+
+/// Theorem 7: Analytical Confidence / Margin Gate for Entropy-Adaptive Spline Sharpening.
+/// Computes margin = p_top1 - p_top2 in [0, 10000] bp.
+/// Proves exact zero sharpening under exact tie (p_top1 == p_top2) and boundedness <= 10000.
+#[total]
+pub fn confidence_margin_gate(p_top1: u64, p_top2: u64) -> u64
+    requires {
+        p_top2 ≤ p_top1 × p_top1 ≤ 10000
+    }
+    ensures {
+        result ≤ 10000 ×
+        (p_top1 ≡ p_top2 → result ≡ 0) ×
+        result + p_top2 ≡ p_top1
+    }
+{
+    p_top1 - p_top2
+}
+
+/// Theorem 8: Dynamic Zero-Shot In-Context Recall Without Weight Updates.
+/// When a novel token has corpus probability p_c < p_loc (e.g., unseen word 'Zorvantis'
+/// repeated in the live prompt) and positive local NW kernel weight w_loc >= 1 with
+/// sufficient separation, the blended NW score strictly exceeds p_c with zero backprop.
+#[total]
+pub fn incontext_recall_strict_gain(
+    w_c: u64,
+    w_loc: u64,
+    p_c: u64,
+    p_loc: u64
+) -> u64
+    requires {
+        w_c ≤ 10000 ×
+        1 ≤ w_loc × w_loc ≤ 10000 ×
+        p_c ≤ 1000000 ×
+        p_loc ≤ 1000000 ×
+        w_c + w_loc ≤ w_loc * (p_loc - p_c) ×
+        p_c < p_loc
+    }
+    ensures {
+        p_c < result × result ≤ p_loc
+    }
+{
+    let num = w_c * p_c + w_loc * p_loc;
+    let den = w_c + w_loc;
+    num / den
+}
+
+/// Theorem 9: Full Lie-Trotter Operator-Splitting Step Envelope.
+/// Composes NW smoother output u_nw, analytical CPWL reaction delta_r, and strictly
+/// positive smoothing floor eps >= 1 into a strictly positive non-overflowing mass.
+#[total]
+pub fn lie_trotter_mass_step(u_nw: u64, delta_r: u64, eps: u64) -> u64
+    requires {
+        u_nw ≤ 1000000 ×
+        delta_r ≤ 4000000 ×
+        1 ≤ eps × eps ≤ 10000
+    }
+    ensures {
+        1 ≤ result ×
+        result ≤ 5010000 ×
+        result ≡ u_nw + delta_r + eps
+    }
+{
+    u_nw + delta_r + eps
+}
+
+/// Theorem 10: Deterministic Byte Argmax Tie-Breaker (0..256).
+/// Guarantees strict irreflexive total ordering over all 256 UTF-8 byte candidates.
+#[total]
+pub fn byte_cand_better(score_a: u64, byte_a: u64, score_b: u64, byte_b: u64) -> bool
+    requires {
+        score_a ≤ 1000000000 ×
+        score_b ≤ 1000000000 ×
+        byte_a < 256 ×
+        byte_b < 256
+    }
+    ensures {
+        ((result ≡ true) → score_b ≤ score_a) ×
+        ((result ≡ true × score_a ≡ score_b) → byte_a < byte_b) ×
+        ((score_b < score_a) → result ≡ true) ×
+        ((score_a ≡ score_b × byte_a ≡ byte_b) → result ≡ false)
+    }
+{
+    score_a > score_b || (score_a == score_b && byte_a < byte_b)
+}
