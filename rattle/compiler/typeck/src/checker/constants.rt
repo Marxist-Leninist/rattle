@@ -81,6 +81,12 @@ impl Checker<'_> {
         if let Some((span, error)) = self.first_uncomputable(purpose, Span::new(0, u32::MAX)) {
             return self.report(span, error);
         }
+        // The size of an `async` block may depend on a variable that no expression shows.
+        if purpose == Purpose::Value
+            && let Some(span) = self.first_generic_variable()
+        {
+            return self.report(span, Error::GenericConstant);
+        }
 
         if purpose == Purpose::Value {
             self.promote_pointed(value);
@@ -421,19 +427,19 @@ impl Checker<'_> {
                 return true;
             }
         }
-        self.has_generic_variable()
+        self.first_generic_variable().is_some()
     }
 
     /// An `async` block's future may keep a variable that nothing assigns or reads, so no expression
     /// shows its type.
-    fn has_generic_variable(&self) -> bool {
+    fn first_generic_variable(&self) -> Option<Span> {
         let (mut searched, blocks) = (Seen::new(), self.async_spans());
         for &(_, ty, span) in self.cx.all_patterns() {
             if is_in_any(span, &blocks) && self.has_parameter(&[ty], &mut searched) {
-                return true;
+                return Some(span);
             }
         }
-        false
+        None
     }
 
     fn async_spans(&self) -> Vec<Span> {
