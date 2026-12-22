@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+src_dir="$(cd "$(dirname "$0")" && pwd)"
+rattle="${RATTLE_BIN:?set RATTLE_BIN to the bootstrapped compiler}"
+rattle_root="${RATTLE_ROOT:?set RATTLE_ROOT to the checkout rattle/ directory}"
+out_in="${1:?give a new output directory}"
+mkdir -- "$out_in"
+out="$(cd "$out_in" && pwd)"
+core="$rattle_root/library/core/src/lib.rt"
+"$rattle" interface --crate-name core --library-crates core --output "$out/core.rti" --codegen-output "$out/core.rtc" "$core"
+"$rattle" bodies --crate-name core --library-crates core --output "$out/core.rtb" --export-output "$out/core.rtg" "$core"
+"$rattle" object -O3 --crate-name core --library-crates core --output "$out/core.rto" "$out/core.rtb"
+"$rattle" bodies --crate-name ffi_export --library-crates core --interface "$out/core.rti" --codegen-interface "$out/core.rtc" --output "$out/ffi.rtb" "$src_dir/ffi_export.rt"
+"$rattle" object -O3 --crate-name ffi_export --library-crates core --output "$out/ffi.rto" "$out/ffi.rtb" "$out/core.rtg"
+"$rattle" imports --crate-name ffi_export --output "$out/imports.o" "$out/core.rto" "$out/ffi.rto"
+"${CC:-cc}" -shared -Wl,-z,nodelete "$out/imports.o" -pthread -o "$out/image.so"
+"$rattle" link --unproved --crate-name ffi_export --output "$out/libffi_example.so" --image "$out/image.so" "$out/core.rto" "$out/ffi.rto"

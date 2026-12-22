@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+use sealed_snapshot::Snapshot;
+
+fn main() {
+    let mut args = std::env::args();
+    let _ = args.next();
+    let path = args.next().unwrap();
+    let empty = args.next().unwrap();
+    let link = args.next().unwrap();
+    let s = match Snapshot::open(path.as_str(), 8) {
+        Ok(v) => v,
+        Err(e) => { println!("snapshot errno {}", e); std::process::exit(1); }
+    };
+    assert!(s.len() == 8);
+    let mut out = [0u8; 3];
+    assert!(s.copy_at(2, &mut out).is_ok());
+    assert!(out[0] == 99 && out[1] == 100 && out[2] == 101);
+    assert!(s.copy_at(6, &mut out).err() == Some(22));
+    assert!(s.copy_at(usize::MAX, &mut out).err() == Some(22));
+    assert!(s.copy_at(8, &mut []).is_ok());
+    assert!(Snapshot::open(path.as_str(), 7).err() == Some(27));
+    assert!(Snapshot::open(link.as_str(), 8).err() == Some(40));
+    assert!(Snapshot::open("/does-not-exist-rattle-snapshot", 8).err() == Some(2));
+    assert!(Snapshot::open("relative", 8).err() == Some(22));
+    let zero = match Snapshot::open(empty.as_str(), 0) {
+        Ok(v) => v,
+        Err(_) => { std::process::exit(2); }
+    };
+    assert!(zero.is_empty() && zero.copy_at(0, &mut []).is_ok());
+    println!("PASS native Rattle FFI reads, bounds, caps, empty file, symlink and missing file");
+}

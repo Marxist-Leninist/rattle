@@ -1,0 +1,27 @@
+#![dialect(Rust)]
+mod bf16_bridge;
+fn reference(bits:u32)->u16 {
+    let raw=bits as u64;
+    if (raw & 0x7fffffff)>0x7f800000 { return 0x7fc0; }
+    ((raw+0x7fff+((raw>>16)&1))>>16) as u16
+}
+fn main() {
+    let offsets=[0u32,1,32766,32767,32768,32769,65534,65535];
+    let mut edge=0u64;
+    let mut round_trip=0u64;
+    for high in 0u32..65536u32 {
+        let encoded=high as u16;
+        let wide=bf16_bridge::widen(encoded);
+        assert!(wide==(high<<16));
+        let back=bf16_bridge::narrow(wide);
+        if high&0x7fff>0x7f80 { assert!(back==0x7fc0); }
+        else { assert!(back==encoded); }
+        round_trip+=1;
+        for i in 0usize..8usize {
+            let bits=(high<<16)|offsets[i];
+            assert!(bf16_bridge::narrow(bits)==reference(bits));
+            edge+=1;
+        }
+    }
+    println!("bf16_edge={} bf16_roundtrip={}",edge,round_trip);
+}

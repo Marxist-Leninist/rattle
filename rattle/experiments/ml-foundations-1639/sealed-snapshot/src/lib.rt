@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Opt-in sealed Linux snapshot. This C boundary is not proved.
+#![dialect(Rust)]
+
+unsafe extern "C" {
+    fn rt_snapshot_open(path: &[u8], cap: usize, handle: &mut usize, len: &mut usize) -> i32;
+    fn rt_snapshot_copy(handle: usize, offset: usize, out: &mut [u8]) -> i32;
+    fn rt_snapshot_close(handle: usize);
+}
+
+/// An owned handle. No pointer, mutable mapping, or descriptor is exposed.
+pub struct Snapshot {
+    handle: usize,
+    len: usize,
+}
+
+impl Snapshot {
+    pub fn open(path: &str, cap: usize) -> Result<Snapshot, i32> {
+        if !path.starts_with("/") || path.len() >= 4096 || cap > 16777216 { return Err(22); }
+        let mut bytes = Vec::new();
+        for &byte in path.as_bytes() {
+            if byte == 0 { return Err(22); }
+            bytes.push(byte);
+        }
+        bytes.push(0);
+        let mut handle = 0;
+        let mut len = 0;
+        let status = unsafe { rt_snapshot_open(&bytes, cap, &mut handle, &mut len) };
+        if status != 0 { return Err(status); }
+        Ok(Snapshot { handle, len })
+    }
+
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+
+    pub fn copy_at(&self, at: usize, out: &mut [u8]) -> Result<(), i32> {
+        if at > self.len || out.len() > self.len - at { return Err(22); }
+        let status = unsafe { rt_snapshot_copy(self.handle, at, out) };
+        if status != 0 { return Err(status); }
+        Ok(())
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) { unsafe { rt_snapshot_close(self.handle); } }
+}
