@@ -915,7 +915,8 @@ impl PackHeader {
             mut digest,
             mut body_len,
         ) = (None, None, None, None, None, None, None);
-        let mut pos = 0;
+        // (each line stands once, as in a checked file's header: of two, the later would be believed)
+        let (mut pos, mut met) = (0, Vec::new());
         while bytes[pos..].starts_with(b"--@ ") {
             let end = bytes[pos..]
                 .iter()
@@ -928,6 +929,10 @@ impl PackHeader {
             let (key, val) = line["--@ ".len()..]
                 .split_once(' ')
                 .unwrap_or((&line[4..], ""));
+            if met.contains(&key) {
+                return Err(format!("two {key} lines"));
+            }
+            met.push(key);
             match key {
                 "antt-records" => {}
                 "kernel" => kernel = Some(val.to_string()),
@@ -947,7 +952,6 @@ impl PackHeader {
                             .map_err(|e| format!("bad records line: {e}"))?,
                     )
                 }
-                "digest" if digest.is_some() => return Err("two digest lines".into()),
                 "digest" => digest = Some(val.to_string()),
                 "body" => {
                     body_len = Some(
@@ -1347,6 +1351,21 @@ mod tests {
         std::fs::write(&path, rewritten(&bytes, "library", "other")).unwrap();
         assert!(Pack::read(&path, "M", "std").1.unwrap().contains("library"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Each file here has the digest of what it says, so nothing but the second line is wrong with it.
+    #[test]
+    fn a_header_line_of_a_pack_stands_once() {
+        let good = Pack::empty("M", "std").encode();
+        let text = String::from_utf8_lossy(&good);
+        let lines = text.lines().take_while(|l| !l.starts_with("--@ digest "));
+        let lines = Vec::from_iter(lines);
+        assert_eq!(lines.len(), 6, "{lines:?}");
+        for line in lines {
+            let (key, value) = line["--@ ".len()..].split_once(' ').expect("a value");
+            let two = rewritten(&good, key, &format!("{value}\n{line}"));
+            assert_eq!(Pack::decode(&two).err(), Some(format!("two {key} lines")));
+        }
     }
 
     #[test]
