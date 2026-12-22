@@ -144,16 +144,17 @@ pub fn heights(t: &Table, p: &Part, named: &[T]) -> Res<Vec<u64>> {
     Ok(all)
 }
 
-pub fn enter(t: &mut Table, p: &Part, Notes(rank, used, below): Notes) -> Res {
+pub fn enter(t: &mut Table, p: &Part, Notes(rank, used, below): Notes) -> Result<(), Said> {
     if let Body::Def(_, 3, ..) = p.body {
         advice::cof::install(&mut t.m.adv, p.id, below.ok_or(INVALID_SEAL)?);
     }
     // (a limit in the grammar's item tables leaves the table torn, as a commit that did not return)
     t.torn = true;
-    learn(t, key_of(p), rank, used);
-    t.items.add(p);
-    t.items.trusted += usize::from(p.trusted);
-    Ok(())
+    within(|| {
+        learn(t, key_of(p), rank, used);
+        t.items.add(p);
+        t.items.trusted += usize::from(p.trusted);
+    })
 }
 
 /// The steps that reading a part may take (wire.md), from those of its frame.

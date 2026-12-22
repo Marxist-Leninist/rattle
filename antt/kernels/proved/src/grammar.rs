@@ -262,7 +262,7 @@ struct Info {
     mixed: bool,
     /// a variable past the 64 occurs in it
     far: bool,
-    /// its number, and where its steps end
+    /// its number, and where its steps end (`walk` tests once for the part that both fit)
     at: u32,
     steps: u32,
 }
@@ -618,7 +618,6 @@ impl Walk<'_> {
     #[inline(always)]
     fn tagged(&mut self, n: &Node, tag: u8) -> Res {
         let (i, mut it) = (self.infos.len(), Info::default());
-        let at = count_u32(i);
         let named = if matches!(tag, 1 | 4 | 11..=15 | 49) {
             self.reference(n, &mut it)?
         } else {
@@ -626,7 +625,7 @@ impl Walk<'_> {
         };
         let mut it = Taking(
             Info {
-                at,
+                at: i as u32,
                 far: tag == 0 && n.a >= 64,
                 ..it
             },
@@ -766,9 +765,8 @@ impl Walk<'_> {
             }
         };
         self.plan.push(usize::from(tag != 7 && it.places != 0));
-        let steps = count_u32(it.1.len());
         self.infos.push(Info {
-            steps,
+            steps: it.1.len() as u32,
             ..it.0
         });
         Ok(())
@@ -973,6 +971,7 @@ pub fn walk(
     bytes: u64,
 ) -> Res<(Vec<usize>, Res)> {
     items.takes(p)?;
+    // (here and behind the loop, since a test at each node would cost every part something)
     count_u32(p.nodes.len());
     let own = if let Body::Data(_, params, sorts, cons) = &p.body {
         Some(counts(p, params, sorts, cons))
@@ -999,6 +998,8 @@ pub fn walk(
         bytes: bytes.max(8 << 20),
     };
     p.nodes.iter().try_for_each(|n| w.node(n))?;
+    // (the steps have only grown so far, and nothing has yet read where those of a node end)
+    count_u32(w.steps.len());
     match &p.body {
         &Body::Def(_, 0, ty, body) => w.closed(&[(ty, K), (body, T)])?,
         &Body::Def(_, 3, bound, _) => {
