@@ -177,8 +177,8 @@ These are rarer:
 
 - A trait or a type that is imported or aliased under another name still goes by its own, as in `T-Shape` and `result-Shape`.
 - With two returned `impl Trait`s, `result-Shape` is the first's, even if only the second writes `Shape`.
-- With several `dyn`s or function pointers in a header, `dyn-Shape` and `the-fn` may not be the first that is written. It is the same for `Queue-ghosts`, with a `Queue<u8>` and a `Queue<u16>`.
-- An impl's name drops signs, `&`, `*`, brackets, parentheses and a word's leading `_`. So `types.impl-T-for-S-K` may be the constant of the impl for `&S`, and `types.impl-W-1-K` one of `W<-1>`.
+- `dyn-Shape`, `the-fn` and `Queue-ghosts` go by a header's order once its aliases are replaced and each `dyn`'s associated types stand in their trait's order. So an alias that swaps its parameters also swaps which `dyn-Shape` comes first.
+- An impl's name drops a `()`, the signs of a `char`, the operators of a computed argument, and the leading `_` of a module, an alias or an import's new name. So `types.impl-T-for-W-K` may be the constant of the impl for `W<()>`, `types.impl-T-for-W-n-K` that of the one for `W<'\n'>`, and `types.impl-T-for-W-1-K` that of the one for `W<{ !1 }>`.
 - A constant, a ghost field or an associated type doesn't hide an import in `ghost { .. };` of the same name.
 - An imported constructor or `pattern` turns a pattern's variable of that name into a match.
 - If a clause leaves out an instance, an imported one that is generic is passed over, so another import can fill it.
@@ -190,8 +190,8 @@ These are rarer:
 - In a closure's clause, `Self` is the closure's own type, `x` can be a shadowed variable that a macro captures, and `x.now` can be the captured reference's and not a field of that name.
 - A type has more values in a clause than in a program. A `u8` field may be any number, so `(s : types.S) → s.a < 256` is false, and an enum with no variants has one value, so `types.Void → ⊥` is too. Either makes a claim empty as its premise. A struct's values also ignore its invariant.
 - A file of `specs/` can give a library's name to its own child module or import. Its `from std.Path use ◌≡◌` then needn't bring AnTT's equality.
-- An import's name can look like another, such as `result`, by a letter from another alphabet.
-- An `impl Model` or `impl Owns` applies to every instance of its type, whatever bounds it adds.
+- An import's name can look like another, such as `result`, by a letter from another alphabet. Only those are refused that most fonts draw as a Latin one, such as the Cyrillic `е`. So `resυlt` with a Greek `υ` isn't.
+- An `impl Model` or `impl Owns` applies to every instance of its type. A bound that the type lacks is refused, but not a lifetime's, such as `T: 'static`, or one whose trait only shares its name with the type's.
 - A name that the compiler makes, such as a thread local's `types.POOL-stage`, hides a constant that would have that name. A static's `types.X-id` is the exception: it means the constant `X::id`, if there is one.
 - Nothing checks the order of fields if a clause's constructor is a macro's `$name`, or of parameters in a triple that an import in `ghost { .. };` renames.
 - Text that looks like an AnTT comment can be code, and hide what follows, even `main`. A `--` starts no comment after a tab or a no-break space, in a macro's arguments, or in a rule, outside a clause.
@@ -338,12 +338,10 @@ Such a program can get a verdict, which is about the code that runs.
 - An imported named impl can be passed over for the default one: inside a default impl, even a derived one, for a type with the same outermost constructor, as `W<u8>` has with `W<u16>`; for `as_ref` from a `String` to `&str`; and for `==` between two different types of text or of sequences, as in `String == &str`. Call it by its name. Conversely, an imported impl that compares a `&str`, a `&[T]` or a `&Path` with its own type also runs for their other forms, as in `string == "a"`.
 - A `.rs` file that was written for an older edition gets [most of the newest one's rules](../tests/dialect/README.md#older-editions), such as what a closure captures, what an array's `into_iter()` gives and what an `$e:expr` matches, and those for when temporaries are dropped unless the build names its edition. A macro's temporaries follow its caller's edition.
 - A closure that is passed inside `Some(..)`, `Box::new(..)`, an array or a struct is only `FnOnce` if the callee's bound, or a supertrait of it, says so. If the callee gives it back, calling it drops its captures early.
-- A borrowed `const` block may compute the size of an `async` block without the function's type parameters, if only a variable that is never assigned names them.
 - A derive macro can miss its type's own doc, so another of its rules can match.
 - An ambiguous call of a macro, after a `#[macro_use] mod` that redefines it in one expansion, can run the older macro.
 - In a `.rs` file, `r#gen` matches a macro rule's `gen`, and a `$t:ty` takes `gen`, so another rule can run.
 - A `where` clause can decide a number differently: one about a type with no parameter, as `P: Into<u64>`, is taken as a hint, and one about `<W<T> as A>::Out` isn't, if an impl gave a callee's result that type. Write the number's type.
-- Only the library should implement `DerefMove`, but an impl for a `&dyn A` or a `&mut dyn A` of your own trait is accepted. Calls of its `deref` and `deref_mut` are then left out after a move out of such a pointer, and where a pattern such as `_` reads nothing.
 
 The library has a few more. Some collections drop in an unusual order, forgetting a `drain` also loses the items before its range, and `zip` may take an extra item. An impossible atomic ordering from a variable doesn't panic. An exit can lose an unfinished line that another thread is slow to write out.
 
@@ -356,9 +354,6 @@ No case that we tried gets a verdict, but some stop only because proofs don't su
 - A signature can lose a lifetime in an associated type whose value goes through another impl.
 - A reference to a closure, an async block, a returned `impl Trait` or its associated type is taken to be no longer than its function's lifetimes, though such a type can outlive them. So a closure or an impl that takes one at every lifetime can make any borrow `'static`.
 - An impl can meet a bound on an associated type by way of itself. So any type can pass as `Copy` or `Send`, and calling that bound's method traps.
-- A lifetime that is only in a named impl, as in `S<N<'a>>`, can decide an impl's associated type or a function's result, though nothing checks it. That can make any borrow `'static`.
-- A borrowed constant whose type names an `async` block is laid out without the function's type parameters, if only a variable that is never assigned names them. Safe code can then read past it.
-- A `const` block whose type names a closure is checked as if its function's type parameters had no size. So repeating a crafted one can give two `Vec`s one buffer.
 - The dialect lends `&mut` to an unmarked field of a pinned value, so safe code can move a field that unsafe code pinned by hand. It also pins a variable or a field for a method that takes `Pin<&mut Self>`, and safe code can still change its parts afterward.
 
 We know no way to misuse the other programs that it wrongly accepts. Those have an unchecked bound or lifetime. They can get a verdict.
