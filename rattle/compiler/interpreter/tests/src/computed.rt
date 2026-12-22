@@ -18,8 +18,8 @@ use crate::generics::declare_impl;
 use interpreter::{Fault, Options, Outcome, Program};
 use limits::Limit;
 use mir::{
-    Constant, ConstantBuf, Constants, Declaration, List, PackedDeclaration, Rvalue, Static, Term,
-    TermIndex, Ty,
+    Constant, ConstantBuf, Constants, Declaration, IntTy, List, PackedDeclaration, Rvalue, Static,
+    Term, TermIndex, Ty,
 };
 
 /// Its `Of<T>` is the last of these terms, and `T` comes after the impl's own parameters.
@@ -112,19 +112,32 @@ fn a_type_of_exponentially_many_parts_is_not_followed_to_its_end() {
 
 /// Reading a real static element in compute, not eager whole-program initialization.
 fn lazy_byte_array(bytes: &[u8], index: u64, options: &Options) -> Result<PackedDeclaration, Outcome> {
-    let mut f = Code::new("main", U8);
-    let array = f.ty(Term::FixedArray(U8, bytes.len() as u64));
+    let own = (U8, bytes.len() as u64);
+    lazy_array(own, own, bytes, index, options)
+}
+
+/// Reads an element of a static of the array type `own`. Its initial value is `bytes`, and says that
+/// it has the array type `written`.
+fn lazy_array(
+    own: (Ty, u64),
+    written: (Ty, u64),
+    bytes: &[u8],
+    index: u64,
+    options: &Options,
+) -> Result<PackedDeclaration, Outcome> {
+    let mut f = Code::new("main", own.0);
+    let array = f.ty(Term::FixedArray(own.0, own.1));
     let pointer = f.bind(Ty::NonNull, Rvalue::StaticPointer(id("BYTE_ARRAY")));
     let element = f.element(pointer, array, index);
-    let result = f.load(element, U8);
+    let result = f.load(element, own.0);
     f.returns(result);
     let mut program = link(vec![f]);
-    let terms = [Term::FixedArray(U8, bytes.len() as u64)];
+    let terms = [Term::FixedArray(own.0, own.1), Term::FixedArray(written.0, written.1)];
     declare(&mut program, "BYTE_ARRAY", Declaration::Static(Static {
         id: id("BYTE_ARRAY"),
         terms: List::new(&terms),
         ty: Ty::Term(0),
-        initial: Constant::Aggregate(Ty::Term(0), 0, Constants::from_bytes(bytes)),
+        initial: Constant::Aggregate(Ty::Term(1), 0, Constants::from_bytes(bytes)),
         writable: false,
     }));
     program.compute(id("main"), id("VALUE"), false, options).value
@@ -145,10 +158,32 @@ fn packed_bytes_fill_a_lazy_static_without_changing_its_values_or_limit() {
 
     let mut limited = Options::new();
     limited.limits.max_interpreted_elements = 128;
+    assert!(lazy_byte_array(&[7; 128], 127, &limited).is_ok());
     assert!(lazy_byte_array(&[7; 129], 1, &limited).err()
         == Some(Outcome::Reached(Limit::InterpretedElements)));
 }
 
+#[test]
+fn packed_bytes_of_another_type_or_length_fill_no_lazy_static() {
+    let four = (U8, 4);
+    let signed = (Ty::Int(IntTy::I8), 4);
+    let truths = (Ty::Bool, 4);
+    let bytes = [1, 0, 1, 0, 1];
+    assert!(lazy_array(four, four, &bytes[..4], 0, &Options::new()).is_ok());
+    for (own, written, count) in [
+        (four, four, 3),
+        (four, four, 5),
+        (four, (U8, 3), 3),
+        (four, (U8, 5), 5),
+        (signed, signed, 4),
+        (signed, four, 4),
+        (four, signed, 4),
+        (truths, truths, 4),
+    ] {
+        let read = lazy_array(own, written, &bytes[..count], 0, &Options::new());
+        assert!(read.err() == Some(Outcome::Faulted(Fault::WrongType)));
+    }
+}
 
 /// Read a byte before any attempted store, so the static has already been filled.
 fn repeated_static_reader(name: &str, write: bool) -> Code {
@@ -162,6 +197,14 @@ fn repeated_static_reader(name: &str, write: bool) -> Code {
     }
     code.returns(read);
     code
+}
+
+/// Nothing can write to the static, and it keeps its value for the next read.
+fn check_read_only(program: &mut Program) {
+    check_repeated_byte(program);
+    let write = program.compute(id("write_after_read"), id("AFTER_WRITE"), false, &Options::new());
+    assert!(write.value.err() == Some(Outcome::Faulted(Fault::ReadOnly)));
+    check_repeated_byte(program);
 }
 
 fn check_repeated_byte(program: &mut Program) {
@@ -204,9 +247,22 @@ fn repeated_bytes_fall_through_and_fill_a_read_only_lazy_static() {
     // Aggregate shortcut, even though its element type is u8.
     assert!(is_repeat(&declaration));
     program.add_declaration(id("REPEATED_BYTES"), declaration);
+    check_read_only(&mut program);
+}
 
-    check_repeated_byte(&mut program);
-    let write = program.compute(id("write_after_read"), id("AFTER_WRITE"), false, &Options::new());
-    assert!(write.value.err() == Some(Outcome::Faulted(Fault::ReadOnly)));
-    check_repeated_byte(&mut program);
+#[test]
+fn packed_bytes_fill_a_read_only_lazy_static() {
+    let mut program = link(vec![
+        repeated_static_reader("read", false),
+        repeated_static_reader("write_after_read", true),
+    ]);
+    let terms = [Term::FixedArray(U8, 5)];
+    declare(&mut program, "REPEATED_BYTES", Declaration::Static(Static {
+        id: id("REPEATED_BYTES"),
+        terms: List::new(&terms),
+        ty: Ty::Term(0),
+        initial: Constant::Aggregate(Ty::Term(0), 0, Constants::from_bytes(&[231; 5])),
+        writable: false,
+    }));
+    check_read_only(&mut program);
 }
