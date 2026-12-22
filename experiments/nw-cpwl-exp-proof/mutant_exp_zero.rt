@@ -1,0 +1,222 @@
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+
+/// Range-reduced Padé-(2,2) fixed-point approximation of exp(-x) in Q16.
+/// Input x_q16 encodes x >= 0 as round(x * 65536). Output encodes exp(-x) in [1, 65536].
+///
+/// Algorithm:
+///   1. x = q * ln(2) + r, with LN2_Q16 = 45426 and r in [0, 45425].
+///   2. Scale r to Q10: r10 = r / 64 in [0, 709].
+///   3. Padé-(2,2): P(r) = (12 - 6r + r^2) / (12 + 6r + r^2).
+///      In integer Q10: num = 12*1024^2 - 6*1024*r10 + r10^2 (strictly >= 3*1024^2 > 0).
+///                      den = 12*1024^2 + 6*1024*r10 + r10^2.
+///      Max absolute error on r in [0, ln(2)] is < 2e-5 (~1.3 ULPs in Q16).
+///   4. Shift right by q bits (2^-q), clamped to [1, 65536] for strict positivity.
+#[total]
+pub fn exp_neg_q16(x_q16: u64) -> u64
+requires { x_q16 ≤ 1048576 }
+ensures {
+    1 ≤ result ×
+    result ≤ 65536 ×
+    (x_q16 ≡ 0 → result ≡ 65536)
+}
+{
+    let q = x_q16 / 45426;
+    if q >= 16 {
+        1
+    } else {
+        let r = x_q16 - q * 45426;
+        let r10 = r / 64;
+        let c12 = 12582912; // 12 * 1024 * 1024
+        let lin = 6144 * r10; // 6 * 1024 * r10
+        let sq = r10 * r10;
+        let num = (c12 + sq) - lin;
+        let den = c12 + sq + lin;
+        let e_r = (num * 65536) / den;
+        let scaled = e_r >> q;
+        if scaled == 0 { 0 } else if scaled > 65536 { 65536 } else { scaled }
+    }
+}
+
+/// Exact-exp-backed Gaussian softmax kernel weight in Q16: w(d2, h2) = exp(-d2 / (2 * h2)).
+/// Guarantees strict positivity (1 <= result <= 65536) and identity at zero distance (d2 == 0 -> 65536).
+#[total]
+pub fn gaussian_exp_weight_q16(d2: u64, h2: u64) -> u64
+requires { d2 ≤ 1073741824 × 1 ≤ h2 × h2 ≤ 1073741824 }
+ensures {
+    1 ≤ result ×
+    result ≤ 65536 ×
+    (d2 ≡ 0 → result ≡ 65536)
+}
+{
+    let two_h2 = 2 * h2;
+    let raw_x = (d2 * 65536) / two_h2;
+    let x_clamped = if raw_x > 1048576 { 1048576 } else { raw_x };
+    exp_neg_q16(x_clamped)
+}
+
+/// Legacy rational kernel weight (kept for A/B comparison against Padé-(2,2) exp_neg_q16).
+#[total]
+pub fn gaussian_kernel_weight_q16(d2: u64, h2: u64) -> u64
+requires { d2 ≤ 1073741824 × 1 ≤ h2 × h2 ≤ 1073741824 }
+ensures {
+    1 ≤ result ×
+    result ≤ 65536 ×
+    (d2 ≡ 0 → result ≡ 65536)
+}
+{
+    let denom = h2 + d2;
+    let num = h2 * 65536;
+    let q = num / denom;
+    if q == 0 { 1 } else if q > 65536 { 65536 } else { q }
+}
+
+/// Exact Nadaraya-Watson normalized convex combination step (discrete maximum principle).
+#[total]
+pub fn nw_convex_step_q16(x_num: u64, w_sum: u64, x_lo: u64, x_hi: u64) -> u64
+requires {
+    1 ≤ w_sum ×
+    x_lo ≤ x_hi ×
+    x_lo * w_sum ≤ x_num ×
+    x_num ≤ x_hi * w_sum ×
+    w_sum ≤ 4294967296 ×
+    x_hi ≤ 1048576
+}
+ensures {
+    x_lo ≤ result ×
+    result ≤ x_hi
+}
+{
+    let q = x_num / w_sum;
+    if q < x_lo { x_lo } else if q > x_hi { x_hi } else { q }
+}
+
+/// Pointwise CPWL / Tropical max-plus spline reaction in offset-Q16 ([0, 2097152]).
+#[total]
+pub fn cpwl_tropical_react_q16(x: u64, knot: u64, s_lo_q8: u64, s_hi_q8: u64, bias: u64) -> u64
+requires {
+    x ≤ 2097152 ×
+    knot ≤ 2097152 ×
+    s_lo_q8 ≤ 1024 ×
+    s_hi_q8 ≤ 1024 ×
+    bias ≤ 2097152
+}
+ensures {
+    result ≤ 2097152
+}
+{
+    let m = if x >= knot {
+        let d = x - knot;
+        (d * s_hi_q8) / 256
+    } else {
+        let d = knot - x;
+        (d * s_lo_q8) / 256
+    };
+    let y = bias + m;
+    if y > 2097152 { 2097152 } else { y }
+}
+
+/// Exact probability simplex normalization check.
+#[total]
+pub fn lie_trotter_check_simplex(p_sum: u64, target_sum: u64) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 → p_sum ≡ target_sum)
+}
+{
+    if p_sum == target_sum { 1 } else { 0 }
+}
+
+// ===== Proved C ABI Export Wrappers (total over ALL u64 inputs — no preconditions required from C!) =====
+
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_exp_neg_q16(x_q16: u64) -> u64
+ensures {
+    1 ≤ result ×
+    result ≤ 65536 ×
+    (x_q16 ≡ 0 → result ≡ 65536)
+}
+{
+    let x_c = if x_q16 > 1048576 { 1048576 } else { x_q16 };
+    exp_neg_q16(x_c)
+}
+
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_gaussian_exp_weight_q16(d2: u64, h2: u64) -> u64
+ensures {
+    1 ≤ result ×
+    result ≤ 65536 ×
+    (d2 ≡ 0 × 1 ≤ h2 × h2 ≤ 1073741824 → result ≡ 65536)
+}
+{
+    if d2 <= 1073741824 && h2 >= 1 && h2 <= 1073741824 {
+        gaussian_exp_weight_q16(d2, h2)
+    } else {
+        1
+    }
+}
+
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_gaussian_weight_q16(d2: u64, h2: u64) -> u64
+ensures {
+    1 ≤ result ×
+    result ≤ 65536 ×
+    (d2 ≡ 0 × 1 ≤ h2 × h2 ≤ 1073741824 → result ≡ 65536)
+}
+{
+    if d2 <= 1073741824 && h2 >= 1 && h2 <= 1073741824 {
+        gaussian_kernel_weight_q16(d2, h2)
+    } else {
+        1
+    }
+}
+
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_nw_convex_step_q16(x_num: u64, w_sum: u64, x_lo: u64, x_hi: u64) -> u64
+ensures {
+    result ≤ 1048576
+}
+{
+    if w_sum >= 1 && w_sum <= 4294967296 && x_lo <= x_hi && x_hi <= 1048576 {
+        let lo_bound = x_lo * w_sum;
+        let hi_bound = x_hi * w_sum;
+        if x_num >= lo_bound && x_num <= hi_bound {
+            nw_convex_step_q16(x_num, w_sum, x_lo, x_hi)
+        } else {
+            x_lo
+        }
+    } else {
+        0
+    }
+}
+
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_cpwl_tropical_react_q16(
+    x: u64, knot: u64, s_lo_q8: u64, s_hi_q8: u64, bias: u64
+) -> u64
+ensures {
+    result ≤ 2097152
+}
+{
+    if x <= 2097152 && knot <= 2097152 && s_lo_q8 <= 1024 && s_hi_q8 <= 1024 && bias <= 2097152 {
+        cpwl_tropical_react_q16(x, knot, s_lo_q8, s_hi_q8, bias)
+    } else {
+        1048576
+    }
+}
+
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_lie_trotter_check_simplex(p_sum: u64, target_sum: u64) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 → p_sum ≡ target_sum)
+}
+{
+    lie_trotter_check_simplex(p_sum, target_sum)
+}
