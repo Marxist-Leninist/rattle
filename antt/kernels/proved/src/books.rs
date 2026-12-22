@@ -23,7 +23,7 @@ pub fn key_of(p: &Part) -> u64 {
 }
 
 /// A definition's rank, the data declarations that a part's texts eliminate or have literals of, and what a symbol's bound entails.
-pub struct Notes(Option<u128>, Vec<u64>, Option<advice::cof::Rows>);
+pub struct Notes(Res<Option<u128>>, Vec<u64>, Option<advice::cof::Rows>);
 
 pub fn notes(a: &mut Advice, items: &Items, p: &Part, row: T, frame: &[u8]) -> Notes {
     let used = |n: &wire::Node| {
@@ -70,20 +70,23 @@ pub fn join(a: &mut Advice, t: &Table) -> Items {
     t.items.share()
 }
 
-fn rank(p: &Part, frame: &[u8]) -> Option<u128> {
+fn rank(p: &Part, frame: &[u8]) -> Res<Option<u128>> {
     let Body::Def(at, kind, ..) = p.body else {
-        return None;
+        return Ok(None);
     };
-    let bytes = &frame[at..=at + frame[at..].iter().position(|&b| b < 128)?];
+    let bytes = &frame[at..];
+    let last = bytes.iter().position(|&b| b < 128).ok_or(NO_FRAME)?;
+    // (a nineteenth byte holds the two highest bits alone; antt-judge refuses a higher number too)
+    want(last < 18 || last == 18 && bytes[last] < 4, NO_FRAME)?;
     // (a seal that is open is looked through first)
-    Some(if kind == 2 {
+    Ok(Some(if kind == 2 {
         u128::MAX
     } else {
-        bytes
+        bytes[..=last]
             .iter()
             .rev()
             .fold(0, |n, &b| n << 7 | u128::from(b & 127))
-    })
+    }))
 }
 
 /// The table and id of each item that the nodes name.
@@ -145,6 +148,7 @@ pub fn heights(t: &Table, p: &Part, named: &[T]) -> Res<Vec<u64>> {
 }
 
 pub fn enter(t: &mut Table, p: &Part, Notes(rank, used, below): Notes) -> Result<(), Said> {
+    let rank = rank?;
     if let Body::Def(_, 3, ..) = p.body {
         advice::cof::install(&mut t.m.adv, p.id, below.ok_or(INVALID_SEAL)?);
     }
@@ -350,4 +354,27 @@ fn term<'a>(
     }
     nodes.push(node);
     nodes.len() as u64 - 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rank_past_u128_max_is_no_frame() {
+        let part = Part {
+            trusted: false,
+            id: 0,
+            nodes: Vec::new(),
+            arity: 0,
+            body: Body::Def(1, 0, 0, 0),
+        };
+        // (behind eighteen bytes that are full, with a byte before the rank and two after it)
+        let ends = |with: &[u8]| rank(&part, &[&[9][..], &[0xff; 18], with, &[0, 0]].concat());
+        assert_eq!(ends(&[0]), Ok(Some((1 << 126) - 1)));
+        assert_eq!(ends(&[3]), Ok(Some(u128::MAX)));
+        // (each was read as 2^126 - 1)
+        assert_eq!(ends(&[4]), Err(NO_FRAME));
+        assert_eq!(ends(&[0x80, 1]), Err(NO_FRAME));
+    }
 }
