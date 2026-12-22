@@ -576,6 +576,34 @@ fn counts_on_through_a_lambda_that_is_a_whole_body() {
     }
 }
 
+#[test]
+fn counts_on_under_a_let_and_in_each_case() {
+    let is_misplaced = |text| antt_facade::binds_elsewhere(text, "x", 2);
+
+    for text in [
+        "λ a b. let c = a in λ x. x",
+        "λ a. (let (c , d) = a in λ b. unfold f in λ x. x)",
+        "λ a b. do let c = a ; let d = c ; λ x. x",
+        "λ a b. elim a [ c ↦ λ x. x | d ↦ f ]",
+        "λ a. elim [ c ↦ λ x. x | d ↦ f ]",
+    ] {
+        assert!(!is_misplaced(text), "{text}");
+    }
+    for text in [
+        "λ a. let c = a in λ b d x. x",
+        "λ a. elim a [ c ↦ f | d ↦ λ b e x. x ]",
+        // Neither a `let`'s value nor an `elim` that is given more is a whole body.
+        "λ a b. let c = λ x. x in c",
+        "λ a b. elim a [ c ↦ λ x. x ] b",
+        // Each of these blocks passes its last line on in a function.
+        "λ a b. do let c = a ; d ← f c ; λ x. x",
+        "λ a b. do f a ; λ x. x",
+        "λ a b. do let c = f (← a) ; λ x. x",
+    ] {
+        assert!(is_misplaced(text), "{text}");
+    }
+}
+
 fn strings(names: antt_facade::Names) -> Vec<String> {
     Vec::from_iter((0..names.count()).map(|index| names.get(index).trim().to_string()))
 }

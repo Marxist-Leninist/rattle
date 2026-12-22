@@ -8,8 +8,10 @@ use std::ops::Range;
 use antt_elab::cst::Cst;
 use antt_elab::cst::Decl;
 use antt_elab::cst::Expr;
+use antt_elab::cst::ExprId;
 use antt_elab::cst::Item;
 use antt_elab::cst::LamBinder;
+use antt_elab::cst::Stmt;
 use antt_elab::layout::layout;
 use antt_elab::parse::parse;
 use antt_elab::token::ESCAPE_OPEN;
@@ -80,9 +82,10 @@ impl Product {
 }
 
 /// Whether some λ in a term has this name at any other position among its binders. A λ that is the
-/// whole body of another goes on from its positions, since `λ a. λ b. t` is `λ a b. t`. It skips
-/// tuple, record and implicit binders. It reads the text as a snippet at column 0, and finds no
-/// binders if that doesn't parse.
+/// whole body of another goes on from its positions, since `λ a. λ b. t` is `λ a b. t`. So does one
+/// under a `let`, also in a `do` block that has only those, or in a case there. It skips tuple,
+/// record and implicit binders. It reads the text as a snippet at column 0, and finds no binders if
+/// that doesn't parse.
 pub fn binds_elsewhere(text: &str, name: &str, position: usize) -> bool {
     // This only saves parsing. A pattern counts as `_`.
     if name != "_" && !may_spell(text, name) {
@@ -127,11 +130,33 @@ fn lambda_binders(file: &str, stack: StackBudget) -> Option<Vec<(usize, String)>
                 );
                 offsets[body.0 as usize] = offset + (found.len() - start);
             }
-            Expr::Seq(items) => {
-                if let [Item::Paren { inner, .. } | Item::Tail(inner)] = items.as_slice() {
-                    offsets[inner.0 as usize] = offset;
+            // Its body takes the arguments that the whole is given.
+            Expr::Let { body, .. } | Expr::Unfold { body, .. } => {
+                offsets[body.0 as usize] = offset;
+            }
+            // A `do` block of `let`s is a chain of them. After any other line, and if there is a nested
+            // action, the last line is in a function that the block passes on.
+            Expr::Do(block) => {
+                if let [before @ .., Stmt::Expr(last)] = block.items.as_slice()
+                    && before.iter().all(|line| matches!(line, Stmt::Let { .. }))
+                    && !tree.holds_an_action(ExprId(index as u32))
+                {
+                    offsets[last.0 as usize] = offset;
                 }
             }
+            Expr::Seq(items) => match items.as_slice() {
+                [Item::Paren { inner, .. } | Item::Tail(inner)] => {
+                    offsets[inner.0 as usize] = offset;
+                }
+                // So does each case. If nothing is written to match on, that is the first argument.
+                [Item::Elim { scrut, cases, .. }] => {
+                    let next = offset + usize::from(scrut.is_none());
+                    for case in &cases.cases {
+                        offsets[case.body.0 as usize] = next;
+                    }
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
