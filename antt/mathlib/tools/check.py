@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
+# Modified in this fork: pass library names to multiprocessing workers.
 
 """Lays the translator's drafts out as an AnTT library, has antt check it, and prints the verdict.
 
@@ -54,6 +55,18 @@ except ValueError:
 STEPS = ["--step-limit", os.environ.get("STEPS", "500000000")]
 LIMITS = ["-j", str(JOBS), "--memory-limit", os.environ.get("TASK_MEMORY", "8GiB")]
 START = time.time()
+
+
+def init_worker(lib, base):
+    """Pool helpers need the parent's library names, not the worker's argv."""
+    global LIB, BASE
+    LIB, BASE = lib, base
+
+
+def worker_pool(mp_context=None):
+    return ProcessPoolExecutor(
+        JOBS, mp_context=mp_context, initializer=init_worker, initargs=(LIB, BASE)
+    )
 
 
 def say(text):
@@ -525,7 +538,7 @@ def main(args):
     held = (work / "held.txt").read_text("utf-8") if OVER and whole else ""
     clear(work / "statements")
     (work / "left-out.tsv").unlink(missing_ok=True)
-    with ProcessPoolExecutor(JOBS) as pool:
+    with worker_pool() as pool:
         run = Run(work, antt, pool)
         run.load([] if ALONE else sorted((work / "out/draft").glob("*.jsonl")))
         if not (run.name or ALONE):
