@@ -5,7 +5,7 @@
 //! to its low 32 bits: a sort of 2^32 must not read as sort 0. A fixity is what `Fixity::json`
 //! writes — `null`, or one of `left`, `right`, `non` and a level.
 
-use antt_formats::rows::{Assoc, Declared, Derived, Fixity, Global, Interface};
+use antt_formats::rows::{Assoc, Declared, Derived, Fixity, Global, Interface, Rows};
 use serde_json::{Value, json};
 
 /// The least number past `u32::MAX`.
@@ -97,17 +97,24 @@ fn derived_constructor_numbers_past_u32_are_refused() {
     assert!(Derived::of_json(&derived(0, json!([[0, "c"]]), json!([[0, []]]))).is_ok());
 }
 
+/// Both readers of an interface object refuse it, the one that a load goes by too, and so they do a value that is no number.
 #[test]
 fn interface_takes_past_u32_is_refused() {
-    let iface = json!({
-        "globals": [],
-        "exports": [],
-        "uses": [],
-        "modules": [],
-        "derived": [],
-        "takes": PAST,
-    });
-    assert!(Interface::of_json(&iface).is_err());
+    let taking = |takes: Value| {
+        let iface = json!({
+            "globals": [],
+            "exports": [],
+            "uses": [],
+            "modules": [],
+            "derived": [],
+            "takes": takes,
+        });
+        let whole = Interface::of_json(&iface).map(|it| it.takes);
+        (whole.ok(), Rows::from(&iface).takes.ok())
+    };
+    assert_eq!(taking(json!(u32::MAX)), (Some(u32::MAX), Some(u32::MAX)));
+    assert_eq!(taking(json!(PAST)), (None, None));
+    assert_eq!(taking(json!("two")), (None, None));
 }
 
 #[test]
@@ -121,5 +128,6 @@ fn an_ordinary_interface_still_reads() {
     });
     let read = Interface::of_json(&iface).unwrap();
     assert_eq!(read.takes, 0);
+    assert_eq!(Rows::from(&iface).takes, Ok(0));
     assert_eq!(read.derived.len(), 1);
 }

@@ -814,11 +814,9 @@ impl<'v> Object<'v> {
         passes(self.0[TAKEN_AT].get(spelling))
     }
 
+    /// How many level parameters the module takes: none if the object does not say.
     pub fn takes(self) -> Result<u32, String> {
-        match self.0[TAKES].as_u64() {
-            None => Ok(0),
-            Some(n) => u32::try_from(n).map_err(|_| format!("takes {n} is past u32::MAX")),
-        }
+        (self.0.get(TAKES)).map_or(Ok(0), |n| numbered(n, TAKES))
     }
 
     /// Each after those to which it has rows.
