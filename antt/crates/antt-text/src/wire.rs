@@ -100,18 +100,18 @@ impl Out {
         self.one_deeper(|to| list.iter().try_for_each(|item| item.put(to)))
     }
 
-    /// A value that several holders share is written once, and is shared again where it is read.
+    /// A value that several holders share is written once, and is shared again where it is read. `address` is that of its first holder.
     fn shared<T: ?Sized + 'static>(
         &mut self,
         address: usize,
-        keep: Box<dyn std::any::Any>,
+        value: &Arc<T>,
         put: impl FnOnce(&mut Out) -> Option<()>,
     ) -> Option<()> {
         let address = (address, std::any::TypeId::of::<T>());
         if let Some(&number) = self.shared.get(&address) {
             return number.put(self);
         }
-        self.kept.push(keep);
+        self.kept.push(Box::new(Arc::clone(value)));
         0u64.put(self)?;
         put(self)?;
         self.shared.insert(address, self.shared.len() as u64 + 1);
@@ -240,7 +240,7 @@ impl Wire for Arc<str> {
     fn put(&self, to: &mut Out) -> Option<()> {
         let address = Arc::as_ptr(self).cast::<u8>().addr();
         let first = *to.texts.entry(Arc::clone(self)).or_insert(address);
-        to.shared::<str>(first, Box::new(Arc::clone(self)), |to| to.text(self))
+        to.shared::<str>(first, self, |to| to.text(self))
     }
 
     fn take(from: &mut In<'_>) -> Option<Arc<str>> {
@@ -260,11 +260,9 @@ impl Wire for antt_bytes::reads::ReadKind {
 
 impl<T: Wire + 'static> Wire for Arc<[T]> {
     fn put(&self, to: &mut Out) -> Option<()> {
-        to.shared::<[T]>(
-            Arc::as_ptr(self).cast::<u8>().addr(),
-            Box::new(Arc::clone(self)),
-            |to| to.list(self),
-        )
+        to.shared::<[T]>(Arc::as_ptr(self).cast::<u8>().addr(), self, |to| {
+            to.list(self)
+        })
     }
 
     fn take(from: &mut In<'_>) -> Option<Arc<[T]>> {
@@ -274,7 +272,7 @@ impl<T: Wire + 'static> Wire for Arc<[T]> {
 
 impl<T: Wire + 'static> Wire for Arc<T> {
     fn put(&self, to: &mut Out) -> Option<()> {
-        to.shared::<T>(Arc::as_ptr(self).addr(), Box::new(Arc::clone(self)), |to| {
+        to.shared::<T>(Arc::as_ptr(self).addr(), self, |to| {
             to.one_deeper(|to| T::put(self, to))
         })
     }
@@ -517,6 +515,19 @@ mod tests {
         // (a list that claims more than the bytes hold takes no more room than they could fill)
         assert!(value_of::<Vec<u64>>(&bytes_of(&(u64::MAX >> 1)).expect("a number")).is_none());
     }
+
+    /// While a shared value is held, nothing else can lie at its address.
+    #[test]
+    fn a_shared_value_is_held_until_the_writing_is_done() {
+        let (list, one): (Arc<[u64]>, _) = ([1, 2].into(), Arc::new(3u64));
+        let held = (Arc::downgrade(&list), Arc::downgrade(&one));
+        let mut to = Out::default();
+        (list, one).put(&mut to).expect("carried");
+        assert!(held.0.upgrade().is_some() && held.1.upgrade().is_some());
+        drop(to);
+        assert!(held.0.upgrade().is_none() && held.1.upgrade().is_none());
+    }
+
     #[test]
     fn a_freed_temporary_does_not_alias_the_next_shared_value() {
         // Each temporary is dropped as soon as it is written. The second may

@@ -952,8 +952,8 @@ impl PartialEq for Ways {
 
 impl Eq for Ways {}
 
-/// Writes `starts` and `taken` alone, so it serves the ways of [`Term::as_it_is_carried`] only. The lists are not shared by address: they are freed
-/// while the rest is written, and the address may be another's then.
+/// Writes `starts` and `taken` alone, so it serves the ways of [`Term::as_it_is_carried`] only. The lists are written as plain ones: they are made
+/// anew each time that a term is written, so no two terms share one.
 impl crate::wire::Wire for Ways {
     fn put(&self, to: &mut crate::wire::Out) -> Option<()> {
         self.starts.to_vec().put(to)?;
