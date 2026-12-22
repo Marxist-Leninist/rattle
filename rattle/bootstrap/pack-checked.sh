@@ -13,8 +13,15 @@ cd "$(dirname "$0")/.."
 rm -f build/checked.tar.gz
 bazel clean
 
-crates=(library/*/BUILD.bazel)
-crates=("${crates[@]%/*}")
+# An unproved crate, such as one with foreign functions, has no results.
+crates=()
+for file in library/*/BUILD.bazel; do
+  if grep -Eq '^[[:space:]]*proved[[:space:]]*=[[:space:]]*False[[:space:]]*(,|#|$)' "$file"; then
+    echo "${file%/*} says that it isn't proved, so it isn't packed" >&2
+  else
+    crates+=("${file%/*}")
+  fi
+done
 ${BAZEL_TEST:-bazel test --//bazel:rattle=//:bootstrapped} --disk_cache= --remote_cache= --define checked=record \
   "${crates[@]/#///}" //tests/programs/cat:cat_test
 
