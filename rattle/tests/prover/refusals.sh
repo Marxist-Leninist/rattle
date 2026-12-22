@@ -109,10 +109,10 @@ not_given 'types.E (types.V 1 2)' 'enum E { V { a: u8, b: u8 } } fn f() requires
 not_given '(types.S → ℕ) (λ s. s.t.0)' 'struct S { t: ((u8, u8),) } fn f(s: S) -> S requires { it s ≡ 1 } { s }' 'tuple of one'
 
 # A clause can't cite a constant by a name that leaves out a sign of its impl's header.
-# Takes the type of the impl, the name that a clause cites, and the error's words, if there is to be one.
+# Takes that header, the name that a clause cites, and the error's words, if there is to be one.
 cites() {
-  echo "struct S; struct W<const N: i8>; trait T { const K: u8; } impl T for $1 { const K: u8 = 7; } const SEVEN: u8 = 7;
-    fn f() requires { types.$2 ≡ 7 } {} fn main() {}" > "$work/main.rt"
+  echo "struct S; struct W<const N: i8>; trait T { const K: u8; } trait _T { const K: u8; } trait Of<const N: i8> { const K: u8; }
+    impl $1 { const K: u8 = 7; } const SEVEN: u8 = 7; fn f() requires { types.$2 ≡ 7 } {} fn main() {}" > "$work/main.rt"
   if [ -z "${3:-}" ]; then
     step theorem
   elif ! fails step theorem || ! grep -qF "$3" "$work/errors"; then
@@ -121,13 +121,14 @@ cites() {
     exit 1
   fi
 }
-for type in '&S' '[S; 2]' 'W<-1>'; do
-  name=$(echo "$type" | grep -oE '[A-Za-z0-9]+' | paste -sd-)
-  cites "$type" "impl-T-for-$name-K" "leaves out a sign of its impl's header"
-  cites "$type" SEVEN
+for header in 'T for &S' 'T for [S; 2]' 'T for W<-1>' '_T for S' 'Of<-1> for S'; do
+  name=$(echo "$header" | grep -oE '[A-Za-z0-9]+' | paste -sd-)
+  cites "$header" "impl-$name-K" "leaves out a sign of its impl's header"
+  cites "$header" SEVEN
 done
-cites S impl-T-for-S-K
-cites 'W<1>' impl-T-for-W-1-K
+cites 'T for S' impl-T-for-S-K
+cites 'T for W<1>' impl-T-for-W-1-K
+cites 'Of<1> for S' impl-Of-1-for-S-K
 
 # A raw name hides an import of its bare form.
 printf 'from Prim.Native.Nat use ℕ\nabbrev pub move : ℕ\nmove = 7\n' > "$work/Specs.antt"

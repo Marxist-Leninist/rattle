@@ -22,7 +22,8 @@ use quote::{cite, quote_wide};
 use statements::{Library, list, logic, name_of, part_name};
 use std::collections::{BTreeMap, BTreeSet};
 use types::{
-    Head, Initializer, IntTy, Item, ItemKind, LangItem, Owner, Parameter, ProofView, Scalar, Table, Ty,
+    Head, Initializer, IntTy, Item, ItemKind, LangItem, Owner, Parameter, ProofView, Scalar, Table,
+    Ty,
 };
 
 const HIDDEN: &str =
@@ -346,14 +347,21 @@ fn has_a_sign(item: &Item, ty: Ty, headers: &Headers) -> bool {
     is_a_sign(table.head_at(ty), headers) || has_a_negative(table, ty, headers)
 }
 
-/// Whether a type's own arguments have a negative number, as in `W<-1>`.
+/// Whether the own arguments of a type or a trait have a negative number, as in `W<-1>`.
 #[never_panics]
 fn has_a_negative(table: &Table, ty: Ty, headers: &Headers) -> bool {
     if !table.has(ty) {
         return false;
     }
-    let Head::Named(id) = table.head_at(ty) else {
-        return false;
+    let (id, skipped) = match table.head_at(ty) {
+        Head::Named(id) => (id, 0),
+        // A `dyn`'s bound has no `Self`, which is the trait's first parameter.
+        Head::Bound {
+            has_self,
+            trait_id,
+            ..
+        } => (trait_id, usize::from(!has_self)),
+        _ => return false,
     };
     let Some(named) = headers.definitions.items().find(id) else {
         return false;
@@ -361,7 +369,7 @@ fn has_a_negative(table: &Table, ty: Ty, headers: &Headers) -> bool {
     for (index, &argument) in table.children_at(ty).iter().enumerate() {
         if table.has(argument)
             && let Head::Number(bits) = table.head_at(argument)
-            && let Scalar::Int(int) = named.generics().const_type(index)
+            && let Scalar::Int(int) = named.generics().const_type(index.saturating_add(skipped))
             && int.is_signed()
             && int.mask().checked_sub(bits as u128).is_some_and(|it| it < bits as u128)
         {
@@ -373,6 +381,7 @@ fn has_a_negative(table: &Table, ty: Ty, headers: &Headers) -> bool {
 
 #[never_panics]
 fn is_a_sign(head: Head, headers: &Headers) -> bool {
+    let items = headers.definitions.items();
     match head {
         Head::Reference(_)
         | Head::Pointer { .. }
@@ -380,7 +389,7 @@ fn is_a_sign(head: Head, headers: &Headers) -> bool {
         | Head::Array
         | Head::Tuple
         | Head::Never => true,
-        Head::Named(id) => match headers.definitions.items().find(id) {
+        Head::Named(id) | Head::Bound { trait_id: id, .. } => match items.find(id) {
             Some(it) =>
                 it.name().starts_with("_")
                     || matches!(
