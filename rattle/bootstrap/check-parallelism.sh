@@ -62,7 +62,8 @@ crates() { for ((i = 0; i < 9; i++)); do echo "test/$i"; done; }
 source_step() { python3 "$2/../task.py" "$2" "${3##*/}" "$4"; }
 optimize_crate() { python3 "$2/../task.py" "$2" "${3##*/}" optimized; }
 if [ "${FIT:-}" ]; then jobs_that_fit() { echo "$FIT"; }; fi
-"$3" unused "$2" compiler/cli/rattle
+# `optimize` takes no crate, only an option.
+if [ "$3" = compile ]; then compile unused "$2" compiler/cli/rattle; else optimize unused "$2"; fi
 SH
 
 # steps COMMAND...: runs a function of steps.sh, on what looks like a machine with four cores.
@@ -111,10 +112,12 @@ for code in 7 127; do
     set +e
     mode=compile
     [[ $step != *:optimized ]] || mode=optimize
-    FAIL_CODE=$code FAIL_STEP=$step JOBS=3 bash "$work/driver.sh" "$repo" "$state" "$mode" > /dev/null
+    FAIL_CODE=$code FAIL_STEP=$step JOBS=3 bash "$work/driver.sh" "$repo" "$state" "$mode" > /dev/null 2> "$state/error"
     status=$?
     set -e
-    [ "$status" = "$code" ] || { echo "failure status was lost: $step ($status)" >&2; exit 1; }
+    [ "$status" = "$code" ] || { cat "$state/error" >&2; echo "failure status was lost: $step ($status)" >&2; exit 1; }
+    grep -q "^error: .* test/${step%:*}\( ${step#*:}\)\? ended with status $code\$" "$state/error" ||
+      { cat "$state/error" >&2; echo "nothing says that $step failed" >&2; exit 1; }
     python3 - "$state/state.json" <<'PY'
 import json
 import sys
@@ -122,6 +125,27 @@ assert json.load(open(sys.argv[1]))["active"] == 0
 PY
   done
 done
+
+# If only the script's shell is killed, its stage starts no other job. The stage's output ends with its last process.
+state=$work/killed
+mkdir "$state"
+exec 3< <(exec env JOBS=1 bash "$work/driver.sh" "$repo" "$state" compile 2> "$state/error")
+script=$!
+until [ -s "$state/state.json" ]; do
+  kill -0 "$script" 2> /dev/null || { cat "$state/error" >&2; echo "the stage didn't start" >&2; exit 1; }
+  sleep 0.01
+done
+kill -KILL "$script"
+cat <&3 > /dev/null
+exec 3<&-
+python3 - "$state/state.json" <<'PY'
+import json
+import sys
+
+state = json.load(open(sys.argv[1]))
+assert state["active"] == 0, state
+assert len(state["completed"]) < 27, "the stage went on without its script"
+PY
 
 for limit in 0 -1 invalid 2147483648 9223372036854775808 18446744073709551616; do
   state=$work/invalid-$limit

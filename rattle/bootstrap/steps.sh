@@ -192,8 +192,9 @@ bootstrap_reap() {
   return "$status"
 }
 
+# bootstrap_start FUNCTION ARGUMENT..: runs it in the background, as soon as the pool has room.
 bootstrap_start() {
-  local status
+  local status bootstrap_job="${*:1:5}"
   bootstrap_reap || return
   while ((${#bootstrap_pids[@]} >= bootstrap_limit)); do
     if wait -n; then :; else
@@ -204,7 +205,13 @@ bootstrap_start() {
     fi
     bootstrap_reap || return
   done
-  "$@" &
+  # A stage runs in a shell of its own, which must not go on if only the script's shell was killed.
+  kill -0 $$ 2> /dev/null || return
+  (
+    # Several jobs run at once, and one that is killed, as for its memory, can't say which it was.
+    trap 'status=$?; [ $status = 0 ] || echo "error: $bootstrap_job ended with status $status" >&2' EXIT
+    "$@"
+  ) &
   bootstrap_pids+=("$!")
 }
 
