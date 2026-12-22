@@ -12,9 +12,13 @@ def verify():
     rng = random.Random(1639)
     cases = [b"", b"\x00", b"\xff", bytes(range(256)), bytes(range(255,-1,-1)),
              bytes(range(256)) * 256]
-    cases.extend(rng.randbytes(n) for n in [3,7,31,127,4095,4096,4097,65535])
+    cases.extend(rng.randbytes(n) for n in [3,7,31,127,2047,2048,2049,4095,4096,4097,65535])
     for raw in cases:
-        assert scale_bytes(raw, WORKER) == struct.pack("<" + "H"*len(raw), *(4*x for x in raw))
+        packed = struct.pack("<" + "H"*len(raw), *(4*x for x in raw))
+        assert scale_bytes(raw, WORKER) == packed
+        native = subprocess.run([str(WORKER)], input=raw, capture_output=True,
+                                timeout=5, check=True)
+        assert native.stdout == packed and native.stderr == b""
     for raw in [b"x"*(MAX_INPUT_BYTES+1), b"y"*(MAX_INPUT_BYTES*2)]:
         r = subprocess.run([str(WORKER)], input=raw, capture_output=True, timeout=5)
         assert r.returncode == 2 and r.stdout == b""

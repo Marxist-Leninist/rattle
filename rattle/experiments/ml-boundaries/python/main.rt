@@ -1,18 +1,28 @@
-#![dialect(Rust)]
+#![dialect(Rattle)]
 use std::io::{self,Read,Write};
+
 const LIMIT: u64 = 65536;
+
 fn run() -> io::Result<()> {
     let mut input = Vec::new();
     let mut reader = io::stdin().take(LIMIT + 1);
     reader.read_to_end(&mut input)?;
-    if input.len() as u64 > LIMIT {
+    if q8::wire_size(input.len() as u64) == 18446744073709551615 {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
-    let mut out = Vec::with_capacity(input.len() * 2);
-    for b in input {
-        let value = q8::scale_byte(b);
-        out.extend_from_slice(&value.to_le_bytes());
+    // The input is fully validated before any output is sent.
+    let mut output = io::stdout().lock();
+    let mut scratch = [0u8; 4096];
+    for chunk in input.chunks(2048) {
+        for (lane, &b) in chunk.iter().enumerate() {
+            let i = q8::chunk_slot(lane as u64) as usize;
+            scratch[i] = q8::wire_low(b);
+            scratch[i + 1] = q8::wire_high(b);
+        }
+        let n = q8::wire_size(chunk.len() as u64) as usize;
+        output.write_all(&scratch[..n])?;
     }
-    io::stdout().write_all(&out)
+    output.flush()
 }
+
 fn main() { if run().is_err() { std::process::exit(2); } }
