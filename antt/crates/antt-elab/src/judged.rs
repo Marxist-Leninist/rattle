@@ -518,7 +518,7 @@ impl Record {
         let (mut lines, mut edges) = (Vec::with_capacity(m), Vec::new());
         let mut line_of = vec![NONE; n];
         for k in 0..m {
-            let name = r.uint().ok()? as u32;
+            let name = u32::try_from(r.uint().ok()?).ok()?;
             // (at most one line for a name: a second makes the record unreadable)
             if std::mem::replace(line_of.get_mut(name as usize)?, k as u32) != NONE {
                 return None;
@@ -527,7 +527,7 @@ impl Record {
             r.take(HASHES).ok()?;
             let from = edges.len() as u32;
             for _ in 0..r.uint().ok()? {
-                let edge = r.uint().ok()? as u32;
+                let edge = u32::try_from(r.uint().ok()?).ok()?;
                 if (edge / 8) as usize >= n {
                     return None;
                 }
@@ -545,7 +545,7 @@ impl Record {
             let flags = r.uint().ok()?;
             r.take(if flags & UNDER == 0 { 0 } else { 32 }).ok()?;
             let texts = u64::from((flags & (BELOW | UNREAD | SUM)).count_ones());
-            for _ in 0..r.uint().ok()? + texts {
+            for _ in 0..r.uint().ok()?.checked_add(texts)? {
                 r.str().ok()?;
             }
             lines.push(At {
@@ -1228,6 +1228,36 @@ mod tests {
             assert_eq!(Record::parse(bytes, Of::Plain).is_some(), holds, "{row:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The number of a line's name or of an edge is not cut to 32 bits, which would make it another's; and a count of texts near 2^64 is one that the file does not hold, not an overflow. Such a record is read as none.
+    #[test]
+    fn a_record_with_too_large_a_number_is_none() {
+        let mut named = Named::default();
+        let dir = folder("large");
+        // (26: the line says nothing, and has the one text that a flag announces, [`Line::below`])
+        let lines = vec![line(&mut named, "p.A", 26, &[("p.B", Edge::Import)])];
+        Record::default().write(&dir, &named, lines, &[]);
+        let r = Record::read(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        let (at, body) = (r.lines[0], r.bytes.len() - 8);
+        let [hashes, end] = [at.hashes, at.end].map(|it| it as usize);
+        // (each takes one byte: the number of its name; its edge, behind the count of its edges; and how many texts it says, before the announced one, which takes two)
+        for (place, was, over) in [
+            (hashes - 1, 0, 1 << 32),
+            (hashes + HASHES + 1, 8, (1 << 32) + 8),
+            (end - 3, 0, u64::MAX),
+        ] {
+            let holds = |number: u64| {
+                let mut bytes = r.bytes[..place].to_vec();
+                put_uint(&mut bytes, number);
+                bytes.extend_from_slice(&r.bytes[place + 1..body]);
+                bytes.extend_from_slice(&sum(&bytes).to_le_bytes());
+                Record::parse(bytes, Of::Plain).is_some()
+            };
+            assert_eq!(u64::from(r.bytes[place]), was);
+            assert_eq!([holds(was), holds(over)], [true, false], "{place}");
+        }
     }
 
     /// The deep mark goes by each thing that it is said to go by, and by the order of the edges.
