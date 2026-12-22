@@ -29,3 +29,7 @@ For a compatible existing compiler, checked core, source tree and proof helper, 
 ## Independent numeric checks
 
 Run `node test.mjs`. The independent test evaluated 20,750 bounded rational weighted-mean cases (including convex bounds and 20,000 scaling invariance checks) and 1,000 floating-point weighted-sum-versus-softmax-sum cases; maximum absolute numerical discrepancy 1.6653345369377348e-16. These are arithmetic reference tests, not tests of a Rattle-built binary or a training/inference performance benchmark.
+
+### Extended machine-checked constant reproduction
+
+The subsequently checked source includes `constant_numerator`, whose ensures clause proves w0*v + w1*v = (w0 + w1)*v with the same overflow bound. Together with the positive denominator proof, this implies that the exact rational estimator reproduces a constant value for two equal-valued keys. This is finite bounded arithmetic; real uniform universality remains a separate mathematical argument. Combined theorem SHA256 f8429f68923b1f9723b5cf89b7967102a8ce68b9c5ce20556269f1d28c8e2327; typing SHA256 c9ab20e85918132b0d0fc40acb2f65f02dc62c55611aa3ce5443a67d891a3107. The earlier hashes above refer to the initial two-function revision.
