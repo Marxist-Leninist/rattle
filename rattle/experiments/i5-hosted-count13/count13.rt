@@ -1,0 +1,142 @@
+#![targets("x86_64-linux")]
+mod count_guards;
+
+// CNTIDX01 can begin at an unaligned byte offset in the compressed file.
+fn le32(b: &[u8], i: usize) -> u32 {
+    (b[i] as u32) | ((b[i+1] as u32) << 8) | ((b[i+2] as u32) << 16) | ((b[i+3] as u32) << 24)
+}
+
+// Compare (order, first context) with a most-recent-first query.
+fn block_cmp(ix: &[u8], i: usize, q: &[u32]) -> u32 {
+    let p = i * 64;
+    let d = le32(ix, p + 24) as usize;
+    if d < q.len() { return 0; }
+    if d > q.len() { return 2; }
+    let mut j: usize = 0;
+    while j < d {
+        let a = le32(ix, p + 28 + 4*j);
+        if a < q[j] { return 0; }
+        if a > q[j] { return 2; }
+        j += 1;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_blocks(ix: &[u8], q: &[u32], out: &mut [u64]) -> u64 {
+    if ix.len() % 64 != 0 || ix.len() / 64 > 100000000 || q.len() > 8 || out.len() != 2 { return 1; }
+    let n = ix.len()/64;
+    let mut lo: usize = 0;
+    let mut hi = n;
+    while lo < hi {
+        let mid = count_guards::pivot(lo as u64, hi as u64) as usize;
+        if block_cmp(ix, mid, q) < 1 { lo = mid + 1; } else { hi = mid; }
+    }
+    let mut start = lo;
+    if start > 0 {
+        let prior = count_guards::before(start as u64) as usize;
+        if (le32(ix, prior*64+24) as usize) == q.len() { start = prior; }
+    }
+    // Usually no first key matches. Avoid a second binary search in that case.
+    if lo < n && block_cmp(ix,lo,q) == 1 {
+        lo += 1;
+        hi = n;
+        while lo < hi {
+            let mid = count_guards::pivot(lo as u64, hi as u64) as usize;
+            if block_cmp(ix,mid,q) <= 1 { lo = mid + 1; } else { hi = mid; }
+        }
+    }
+    out[0] = start as u64;
+    out[1] = lo as u64;
+    0
+}
+
+fn cmp(rows: &[u32], base: usize, q: &[u32]) -> u32 {
+    let mut j: usize = 0;
+    while j < q.len() {
+        let a = rows[base+j];
+        if a < q[j] { return 0; }
+        if a > q[j] { return 2; }
+        j += 1;
+    }
+    1
+}
+
+fn better(x: f64, id: u32, y: f64, other: u32) -> bool {
+    x > y || (x == y && count_guards::tie_first(id as u64, other as u64))
+}
+
+fn push(scores: &mut [f64], ids: &mut [u32], value: f64, id: u32) {
+    let mut i = ids.len() - 1;
+    if !better(value,id,scores[i],ids[i]) { return; }
+    while i > 0 {
+        let j = count_guards::before(i as u64) as usize;
+        if !better(value,id,scores[j],ids[j]) { break; }
+        scores[i] = scores[j];
+        ids[i] = ids[j];
+        i = j;
+    }
+    scores[i] = value;
+    ids[i] = id;
+}
+
+// Only unigrams in the prior top k need to compete with observed continuations.
+// Any other unseen ID has at least k competitors of equal or higher priority.
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_rank(rows: &[u32], q: &[u32], uni: &[u32], prior: &[u32], ids: &mut [u32], scores: &mut [f64], meta: &mut [u64]) -> u64 {
+    if q.len() > 8 || uni.len() != 201000 || prior.len() < ids.len() || ids.len() < 1 || ids.len() > 64 || scores.len() != ids.len() || meta.len() != 2 { return 1; }
+    let d = q.len();
+    let stride = count_guards::width(d as u64) as usize;
+    if rows.len() % stride != 0 || rows.len() > 4000000 || (d == 0 && rows.len() > 0) { return 2; }
+    let n = rows.len()/stride;
+    let mut lo: usize = 0;
+    let mut hi = n;
+    while lo < hi {
+        let m = count_guards::pivot(lo as u64, hi as u64) as usize;
+        if cmp(rows,m*stride,q) == 0 { lo = m + 1; } else { hi = m; }
+    }
+    let first = lo;
+    let mut total: u64 = 0;
+    while lo < n && cmp(rows,lo*stride,q) == 1 {
+        let p = lo*stride + d;
+        let id = rows[p] as usize;
+        let f = rows[p+1] as u64;
+        if id >= uni.len() || f == 0 || f > 13000000000 - total { return 3; }
+        if lo > first && rows[p-stride] >= rows[p] { return 4; }
+        total = count_guards::next_mass(total,f);
+        lo += 1;
+    }
+    let stop = lo;
+    meta[0] = total;
+    meta[1] = (stop-first) as u64;
+    if d > 0 && total == 0 { return 0; }
+    let mut i: usize = 0;
+    while i < ids.len() { ids[i] = 0; scores[i] = 0.0; i += 1; }
+    i = first;
+    while i < stop {
+        let p = i*stride + d;
+        let id = rows[p];
+        let marginal = ((uni[id as usize] as f64) + 0.1) / 13000020100.0;
+        let s = 0.65 * (rows[p+1] as f64) / (total as f64) + 0.35 * marginal;
+        push(scores,ids,s,id);
+        i += 1;
+    }
+    i = 0;
+    while i < ids.len() {
+        let id = prior[i];
+        if (id as usize) >= uni.len() { return 5; }
+        lo = first;
+        hi = stop;
+        while lo < hi {
+            let m = count_guards::pivot(lo as u64, hi as u64) as usize;
+            if rows[m*stride+d] < id { lo = m + 1; } else { hi = m; }
+        }
+        if lo == stop || rows[lo*stride+d] != id {
+            let base = ((uni[id as usize] as f64) + 0.1) / 13000020100.0;
+            let score = if d == 0 { base } else { 0.35 * base };
+            push(scores,ids,score,id);
+        }
+        i += 1;
+    }
+    0
+}
