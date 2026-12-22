@@ -25,3 +25,9 @@ The smoke runner starts a disposable notes server on an ephemeral loopback port,
 - Pinned compatible compiler SHA-256: `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0`.
 - Actual optimized iteration build (upstream `scripts/build --no-tests`, **unproved**): SHA-256 `25fd74fd330b3d70a0903e360435feb07efe0697e43b90944592fc6753c44a3e`. **7/7 loopback checks passed.**
 - [Upstream documents the separate proof verdict](https://github.com/omnet-systems/rattle-http/tree/baa3b0deabeaec67ee591c0b686e5522994a7165#proofs) for absence of undefined behavior and no panics along specified request paths under Rattle’s model. We did not re-run the verdict or the benchmark. It is not a proof of HTTP specification compliance, service availability, or all security properties.
+
+## Gateway rollout gate (opt-in)
+
+`gateway_readiness.py PORT` talks only to `127.0.0.1`. Set `RATTLE_PARITY_TEST_TOKEN` to a disposable token from a dedicated staging gateway. Its fixture tool, `parity_probe`, must return the request nonce in structured content and emit an SSE progress event before the result. This gate checks OAuth metadata and challenge, MCP initialization and tool listing, and progress/result ordering. It is **not** a browser OAuth round trip, a test of real production credentials, or a latency measurement. A nonzero exit blocks rollout.
+
+Run `python3 test_gateway_readiness.py` for the synthetic healthy fixture and controls that remove OAuth discovery, MCP initialization, or streaming. The pinned rattle-http example does **not** supply these capabilities; in the loopback gateway probe its health route answered 200 but its OAuth discovery and MCP endpoints answered 404. Keep it opt-in and do not route live SG traffic to it.
