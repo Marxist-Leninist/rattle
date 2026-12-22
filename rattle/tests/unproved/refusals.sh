@@ -96,11 +96,20 @@ refuses 'would overwrite' object -O3 --profile core.rtc --output core.rtc app.rt
 cmp core.rtc core.codegen-interface
 
 # The AnTT and logic inputs count too, even when their paths have no `.antt` to give them away.
-refuses 'would overwrite' theorem --spec app=specfile --output specfile app.rt
-refuses 'would overwrite' theorem --antt app=proofsfile --output proofsfile app.rt
+echo kept > proofs
+for option in '--spec app=proofs' '--antt app=proofs' '--spec proofs' '--antt proofs'; do
+    refuses 'would overwrite' theorem $option --output proofs app.rt
+done
+grep -qx kept proofs
 refuses 'would overwrite' logic --logic-hashes hashes --logic app=logdir --output logdir
 refuses 'would overwrite' theorem --checked-logic checkeddir --output checkeddir app.rt
-refuses 'would overwrite' verdict --image app.image --axiom axiomfile --output axiomfile app.rt
+
+# An axiom names foreign code and not a file, and the logic step takes no checked logic. So neither is
+# an input, whatever else is wrong with these commands.
+for step in 'verdict --image app.image --axiom app' 'logic --checked-logic app'; do
+    ! step ${step%% *} app ${step#* } --output app app.rt 2> errors
+    if grep -F 'would overwrite' errors; then exit 1; fi
+done
 
 # The first crate with an error is the one that is reported, on any number of threads.
 echo 'pub fn f() -> u8 { in_a_body }' > a.rt

@@ -513,11 +513,15 @@ impl<'a> Arguments<'a> {
             || has_value_of(&self.spec_files, path)
             || has_value_of(&self.antt_files, path)
             || has_value_of(&self.logic, path)
-            || has_name(&self.axioms, path)
-            || matches!(self.checked_logic, Some(it) if it == path)
+            || self.reads_checked_logic(path)
             || matches!(self.image, Some(it) if it == path)
             || matches!(self.logic_hashes, Some(it) if it == path)
             || matches!(self.profile, Some(it) if it == path)
+    }
+
+    /// The logic step takes no `--checked-logic`, and says so itself.
+    fn reads_checked_logic(&self, path: &str) -> bool {
+        !matches!(self.step, Step::Logic) && matches!(self.checked_logic, Some(it) if it == path)
     }
 
     pub fn level(&self) -> Level {
@@ -755,10 +759,15 @@ pub fn has_name(names: &[&str], name: &str) -> bool {
     false
 }
 
-/// Whether `path` is the file of a `NAME=PATH` word, as `--spec`, `--antt` and `--logic` take.
-fn has_value_of(names: &[&str], path: &str) -> bool {
-    for &word in names {
-        if matches!(word.split_once('='), Some((_, value)) if value == path) {
+/// Whether `path` is the file of a `NAME=PATH` word, as `--spec`, `--antt` and `--logic` take. A word
+/// with no name is refused only after an old output is gone, so it counts as a path.
+fn has_value_of(words: &[&str], path: &str) -> bool {
+    for &word in words {
+        let value = match word.split_once('=') {
+            Some((_, value)) => value,
+            None => word,
+        };
+        if value == path {
             return true;
         }
     }
