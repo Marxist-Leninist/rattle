@@ -27,3 +27,11 @@ and protects a pilot, not arbitrary model-weight files.
 The next verified step is to model sealed-file operations in Rattle and
 connect that model to a reviewed Linux execution boundary. The C shims,
 kernel, and native artifact have no proof verdict.
+
+## Exact windows in larger files
+
+The optional C entry point `rt_snapshot_open_region` selects an exact byte offset
+and count. The 16 MiB limit applies to the selected region. A request beyond the
+end of a regular file fails with ERANGE. A zero-length request can start at EOF.
+The existing whole-file function retains its original cap. The
+[Python integration](../bridge/README.md) exercises this separate entry point.

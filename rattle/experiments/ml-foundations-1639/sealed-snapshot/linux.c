@@ -13,13 +13,13 @@ enum { MAX_BYTES = 16 * 1024 * 1024, MAX_PATH = 4096 };
 static const int seals = F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
 struct snapshot { int fd; const uint8_t *map; size_t len; };
 
-static int copy_snapshot(int src, int dst, size_t size) {
+static int copy_snapshot(int src, int dst, size_t origin, size_t size) {
     uint8_t buffer[16384];
     size_t at = 0;
     while (at < size) {
         const size_t limit = size - at < sizeof buffer ? size - at : sizeof buffer;
         ssize_t rd;
-        do { rd = pread(src, buffer, limit, (off_t)at); } while (rd < 0 && errno == EINTR);
+        do { rd = pread(src, buffer, limit, (off_t)(origin + at)); } while (rd < 0 && errno == EINTR);
         if (rd < 0) return errno;
         if (rd == 0) return ESTALE;
         for (size_t done = 0; done < (size_t)rd;) {
@@ -41,8 +41,8 @@ static int same_observation(const struct stat *a, const struct stat *b) {
         a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
 }
 
-int32_t rt_snapshot_open(const uint8_t *path, size_t n, size_t cap,
-                         uintptr_t *handle, size_t *len) {
+static int32_t open_impl(const uint8_t *path, size_t n, size_t cap, int region,
+                         size_t origin, uintptr_t *handle, size_t *len) {
     *handle = 0;
     *len = 0;
     if (n < 2 || n > MAX_PATH || path[0] != '/' || path[n-1] ||
@@ -55,11 +55,16 @@ int32_t rt_snapshot_open(const uint8_t *path, size_t n, size_t cap,
     struct snapshot *snap = NULL;
     if (fstat(src, &before) < 0) { error = errno; goto fail; }
     if (!S_ISREG(before.st_mode)) { error = EINVAL; goto fail; }
-    if (before.st_size < 0 || (uintmax_t)before.st_size > cap) { error = EFBIG; goto fail; }
+    if (before.st_size < 0) { error = EFBIG; goto fail; }
     size = (size_t)before.st_size;
+    if (region) {
+        // Prove the offsets fit before any addition or cast to signed off_t.
+        if (origin > size || cap > size - origin) { error = ERANGE; goto fail; }
+        size = cap;
+    } else if (size > cap) { error = EFBIG; goto fail; }
     dst = memfd_create("rattle-readonly-snapshot", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (dst < 0) { error = errno; goto fail; }
-    error = copy_snapshot(src, dst, size);
+    error = copy_snapshot(src, dst, origin, size);
     if (error) goto fail;
     if (fstat(src, &after) < 0) { error = errno; goto fail; }
     if (!same_observation(&before, &after)) { error = ESTALE; goto fail; }
@@ -85,6 +90,16 @@ fail:
     if (dst >= 0) close(dst);
     close(src);
     return error;
+}
+
+int32_t rt_snapshot_open(const uint8_t *path, size_t n, size_t cap,
+                         uintptr_t *handle, size_t *len) {
+    return open_impl(path, n, cap, 0, 0, handle, len);
+}
+
+int32_t rt_snapshot_open_region(const uint8_t *path, size_t n, size_t offset,
+                                size_t count, uintptr_t *handle, size_t *len) {
+    return open_impl(path, n, count, 1, offset, handle, len);
 }
 
 int32_t rt_snapshot_copy(uintptr_t handle, size_t at, uint8_t *dst, size_t n) {
