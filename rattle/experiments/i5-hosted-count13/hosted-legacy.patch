@@ -1,0 +1,105 @@
+--- a/rattle/compiler/cli/src/arguments.rt
++++ b/rattle/compiler/cli/src/arguments.rt
+@@ -360,10 +360,10 @@
+         if arguments.legacy_memory
+             && (!matches!(arguments.step, Step::Build | Step::Link | Step::Object)
+             || !matches!(arguments.level(), Level::Baseline) || arguments.is_incremental
+-            || arguments.image.is_some())
++            || (arguments.image.is_some() && !matches!(arguments.step, Step::Link)))
+         {
+             return Err(String::from(
+-                "error: experimental legacy memory requires a standalone baseline build, object or link",
++                "error: experimental legacy memory requires a baseline build, object or link (hosted link only)",
+             ));
+         }
+         arguments.check_mir()?;
+--- a/rattle/compiler/cli/src/steps.rt
++++ b/rattle/compiler/cli/src/steps.rt
+@@ -259,13 +259,14 @@
+         Some(arguments.crate_name)
+     };
+     let (limits, config) = (arguments.limits, arguments.runtime());
+-    let program = codegen::link_hosted(
++    let program = codegen::link_hosted_with_legacy_memory(
+         needed,
+         main_crate,
+         limits,
+         config,
+         arguments.foreign_stack,
+         pool,
++        arguments.legacy_memory,
+     )
+     .map_err(|error| link_error(arguments, &error))?;
+     let executable = image
+--- a/rattle/compiler/backend/codegen/src/lib.rt
++++ b/rattle/compiler/backend/codegen/src/lib.rt
+@@ -56,7 +56,7 @@
+ pub use locals::check_locals;
+ pub use output::{define_body, define_pointee, define_thunk};
+ pub use piece::{check_compiled, compile_piece, compile_piece_with, draft_piece};
+-pub use program::{Program, Seen, link_hosted, link_program, link_program_with_legacy_memory, runtime_config};
++pub use program::{Program, Seen, link_hosted, link_hosted_with_legacy_memory, link_program, link_program_with_legacy_memory, runtime_config};
+ pub use recipe::{define_recipe, define_tables, is_scope};
+ pub use separate::{Context, Definitions, Series, compile, declare, own_declarations};
+ pub use unit::{Named, Part, Unit, without_body};
+--- a/rattle/compiler/backend/codegen/src/program.rt
++++ b/rattle/compiler/backend/codegen/src/program.rt
+@@ -141,13 +141,42 @@
+     foreign_stack: u64,
+     pool: &Pool,
+ ) -> Result<Rope, BuildError> {
++    link_hosted_with_legacy_memory(objects, main_crate, limits, config, foreign_stack, pool, false)
++}
++
++/// Unproved experimental legacy hosted link; stock link_hosted remains unchanged.
++#[never_panics]
++pub fn link_hosted_with_legacy_memory(
++    objects: Vec<Object>,
++    main_crate: Option<&str>,
++    limits: CompilationConfig,
++    config: RuntimeConfig,
++    foreign_stack: u64,
++    pool: &Pool,
++    legacy_memory: bool,
++) -> Result<Rope, BuildError> {
+     let fills = hosted_fills(objects.as_slice(), main_crate.is_some())?;
+     let main = main_crate.map(|name| declare_main(name));
+-    link_with_libc(objects, main, &fills, limits, config, foreign_stack, pool)
++    link_with_libc_legacy(objects, main, &fills, limits, config, foreign_stack, pool, legacy_memory)
+ }
+ 
+ #[never_panics]
+ pub(crate) fn link_with_libc(
++    objects: Vec<Object>,
++    main: Option<Declaration>,
++    fills: &Fills,
++    limits: CompilationConfig,
++    config: RuntimeConfig,
++    foreign_stack: u64,
++    pool: &Pool,
++) -> Result<Rope, BuildError>
++    requires { AreFew fills.now.ids fills.now.holes }
++{
++    link_with_libc_legacy(objects, main, fills, limits, config, foreign_stack, pool, false)
++}
++
++#[never_panics]
++fn link_with_libc_legacy(
+     mut objects: Vec<Object>,
+     main: Option<Declaration>,
+     fills: &Fills,
+@@ -155,12 +184,13 @@
+     config: RuntimeConfig,
+     foreign_stack: u64,
+     pool: &Pool,
++    legacy_memory: bool,
+ ) -> Result<Rope, BuildError>
+     requires { AreFew fills.now.ids fills.now.holes }
+ {
+     let reserve = hosted_reserve(foreign_stack)?;
+     let (entry, calls) = (hosted::entry(), Calls::all());
+-    let standalone = unproved_runtime(entry, Starter::Libc, &calls, fills, limits, config, reserve, false);
++    let standalone = unproved_runtime(entry, Starter::Libc, &calls, fills, limits, config, reserve, legacy_memory);
+     let mut runtime = match main {
+         Some(main) => hosted::runtime(&standalone, main, reserve as i32),
+         None => hosted::library_runtime(&standalone, config, reserve as i32),
