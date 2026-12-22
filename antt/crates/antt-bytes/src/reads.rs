@@ -178,7 +178,9 @@ pub struct OwnedRead {
 /// tag byte as in the record packs, an index into the names, the 32-byte hash, and its owner: 0 for none, else
 /// one more than an index into the names) — integers in the
 /// packs' varint form ([`crate::bytes`]). The reads are written sorted by
-/// (name, kind), whatever order they come in, so the bytes are a function of the set.
+/// (name, kind). Several of one name and kind, as when two modules are asked for one spelling, are written
+/// in the order in which they come, and whoever gives them gives them in the same order in every run. (A
+/// further order, by their hashes, would move the bytes of files whose modules have not changed.)
 pub fn encode_reads(reads: &[OwnedRead]) -> Vec<u8> {
     use crate::bytes::{put_str, put_uint};
     let mut reads: Vec<&OwnedRead> = reads.iter().collect();
@@ -405,4 +407,26 @@ pub enum Led {
     /// No name led into the module, but it declares an item that a `use` leaf brings or that a path ends in: another module passes the item on by
     /// `pub use`.
     ByAnItem,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two modules that were asked for one spelling: a file has the two reads in the order of the modules, as its writer gives them.
+    #[test]
+    fn reads_of_one_name_and_kind_are_written_as_they_come() {
+        let asked = |module: &str, hash| OwnedRead {
+            read: Read {
+                kind: ReadKind::Named,
+                name: named_read(false, "add").into(),
+                hash: Digest([hash; 32]),
+            },
+            owner: Some(module.into()),
+        };
+        let reads = [asked("lib.Int", 9), asked("lib.Nat", 3)];
+        let blob = encode_reads(&reads);
+        let back = ReadsIn::decode(&blob).expect("it decodes").owned();
+        assert_eq!(back, reads);
+    }
 }
