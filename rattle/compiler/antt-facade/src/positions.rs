@@ -34,10 +34,12 @@ pub fn binders(text: &str) -> Names {
 }
 
 /// For each use of the name `head`, the text of its argument at `index`, which is empty if it has none.
+/// Its arguments end at a symbol that may be an operator, which is any but `⊤`, `⊥` and `[]`.
 /// `a.m.f` counts as a use of `m.f`, but not of `f`. A term that doesn't parse has no uses.
 /// The head `.f` stands for each name whose last part is `f`, wherever it is, and a term that doesn't
 /// parse has one. A use then gives that name first, then `↦` if it ends a case's pattern or an item of
-/// a tuple there. The head `f.` likewise stands for `f` and each name like `f.a` or `f-a`.
+/// a tuple there, with no such symbol after it. The head `f.` likewise stands for `f` and each name
+/// like `f.a` or `f-a`.
 pub fn arguments(text: &str, head: &str, index: usize) -> Names {
     // This only saves parsing.
     if outer_part(head).is_none() && !may_spell(text, head) {
@@ -158,6 +160,10 @@ fn read_arguments(file: &str, head: &str, index: usize, stack: StackBudget) -> O
         _ => None,
     };
 
+    // Both sides of an operator share one sequence, but the application ends there.
+    let is_operator =
+        |atom: &&[Item]| matches!(atom, [item] if may_be_operator(&tokens, file, item));
+
     let (mut found, mut heads) = (Vec::new(), BTreeSet::new());
     for expr in tree.exprs() {
         let Expr::Seq(items) = expr else { continue };
@@ -179,15 +185,15 @@ fn read_arguments(file: &str, head: &str, index: usize, stack: StackBudget) -> O
             {
                 heads.insert(name.0);
                 if part.is_some() {
-                    let mark = if ends_a_pattern(*name, end) { "↦" } else { "" };
+                    // In a pattern, such a symbol may be a variable instead, and so one more argument.
+                    let is_whole = !rest.clone().any(|atom| is_operator(&atom));
+                    let is_last = is_whole && ends_a_pattern(*name, end);
+                    let mark = if is_last { "↦" } else { "" };
                     found.extend([tokens.text(file, *name), mark].map(String::from));
                 }
-                // Both sides of an operator share one sequence, but the application ends there.
                 found.push(
                     rest.clone()
-                        .take_while(|atom| {
-                            !matches!(atom, [item] if may_be_operator(&tokens, file, item))
-                        })
+                        .take_while(|atom| !is_operator(atom))
                         .nth(index)
                         .and_then(text_of)
                         .unwrap_or_default(),

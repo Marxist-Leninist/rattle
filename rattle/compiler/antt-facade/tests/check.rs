@@ -696,6 +696,11 @@ fn marks_a_use_that_ends_a_pattern() {
     assert_eq!(mark("elim x [ ((f a)) c ↦ b ]"), "");
     assert_eq!(mark("elim x [ a ↦ f b ]"), "");
     assert_eq!(mark("elim (f x) [ a ↦ b ]"), "");
+
+    // Only the scope says whether `∷` is an operator here. If it isn't, `f` has it as an argument.
+    assert_eq!(mark("elim x [ f a ∷ c ↦ b ]"), "");
+    assert_eq!(mark("elim x [ g (f ∷) ↦ b ]"), "");
+    assert_eq!(mark("elim x [ a ∷ f c ↦ b ]"), "↦");
 }
 
 #[test]
