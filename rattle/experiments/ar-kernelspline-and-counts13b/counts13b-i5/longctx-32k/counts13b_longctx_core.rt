@@ -1,0 +1,391 @@
+#![dialect(Rattle)]
+
+/// Theorem 1: Long-Context Engine Configuration Bounds.
+/// Guarantees safe capacities up to 32,768 tokens, 256-token suffix matches,
+/// bounded 64-probe hash chains, and 65,536-bucket anchor tables.
+#[total]
+pub fn validate_longctx_config(
+    max_ctx: u64,
+    max_match: u64,
+    max_probes: u64,
+    hash_buckets: u64
+) -> bool
+    requires {
+        max_ctx ≤ 1000000 ×
+        max_match ≤ 100000 ×
+        max_probes ≤ 100000 ×
+        hash_buckets ≤ 1000000
+    }
+    ensures {
+        (result ≡ true) → (
+            16 ≤ max_ctx × max_ctx ≤ 32768 ×
+            2 ≤ max_match × max_match ≤ 256 ×
+            1 ≤ max_probes × max_probes ≤ 64 ×
+            hash_buckets ≡ 65536
+        )
+    }
+{
+    max_ctx >= 16
+        && max_ctx <= 32768
+        && max_match >= 2
+        && max_match <= 256
+        && max_probes >= 1
+        && max_probes <= 64
+        && hash_buckets == 65536
+}
+
+/// Theorem 2: Tail-Window Slice Start Offset Safety.
+/// Keeps the most recent `max_ctx` tokens from an arbitrarily long prompt without underflow.
+#[total]
+pub fn ctx_window_slice_start(total_len: u64, max_ctx: u64) -> u64
+    requires {
+        total_len ≤ 10000000 ×
+        16 ≤ max_ctx × max_ctx ≤ 32768
+    }
+    ensures {
+        result ≤ total_len ×
+        total_len - result ≤ max_ctx ×
+        ((total_len ≤ max_ctx) → result ≡ 0) ×
+        ((max_ctx < total_len) → result + max_ctx ≡ total_len)
+    }
+{
+    if total_len > max_ctx {
+        total_len - max_ctx
+    } else {
+        0
+    }
+}
+
+/// Theorem 3: 2-Gram Anchor Hash Bucket Index Bounds.
+/// Guarantees every 2-token key maps strictly into [0, 65535].
+#[total]
+pub fn hash2_bucket_safe(t0: u64, t1: u64) -> u64
+    requires {
+        t0 < 201000 ×
+        t1 < 201000
+    }
+    ensures {
+        result < 65536
+    }
+{
+    let h = t0 * 2654435761 + t1 * 2246822519 + 1;
+    h % 65536
+}
+
+/// Theorem 4: 4-Gram Anchor Hash Bucket Index Bounds.
+/// Guarantees every 4-token phrase anchor maps strictly into [0, 65535] without u64 overflow.
+#[total]
+pub fn hash4_bucket_safe(t0: u64, t1: u64, t2: u64, t3: u64) -> u64
+    requires {
+        t0 < 201000 ×
+        t1 < 201000 ×
+        t2 < 201000 ×
+        t3 < 201000
+    }
+    ensures {
+        result < 65536
+    }
+{
+    let a = (t0 * 2654435761 + t1 * 2246822519) % 65536;
+    let b = (t2 * 3266489917 + t3 * 668265263) % 65536;
+    (a * 131 + b + 17) % 65536
+}
+
+/// Theorem 5: Hash-Chain Probe Termination & Strict Monotonicity.
+/// Ensures chain traversal visits strictly decreasing historical positions (acyclic)
+/// and halts within `max_probes` steps.
+#[total]
+pub fn probe_step_valid(step: u64, max_probes: u64, prev_pos: u64, cur_pos: u64, ctx_len: u64) -> bool
+    requires {
+        step ≤ 1000 ×
+        1 ≤ max_probes × max_probes ≤ 64 ×
+        prev_pos ≤ 100000 ×
+        cur_pos ≤ 100000 ×
+        ctx_len ≤ 32768
+    }
+    ensures {
+        (result ≡ true) → (
+            step < max_probes ×
+            prev_pos < cur_pos ×
+            cur_pos < ctx_len
+        )
+    }
+{
+    step < max_probes && prev_pos < cur_pos && cur_pos < ctx_len
+}
+
+/// Theorem 6: Non-Overlapping Suffix Match & Continuation Index Safety.
+/// Proves that candidate ending position `cand_pos` has a valid in-history continuation
+/// at `cand_pos + 1 < cur_len` and backward match window `matched <= max_match`
+/// never underflows index 0.
+#[total]
+pub fn match_bounds_safe(
+    cur_len: u64,
+    cand_pos: u64,
+    matched: u64,
+    max_match: u64
+) -> bool
+    requires {
+        cur_len ≤ 32768 ×
+        cand_pos ≤ 32768 ×
+        matched ≤ 1000 ×
+        2 ≤ max_match × max_match ≤ 256
+    }
+    ensures {
+        (result ≡ true) → (
+            2 ≤ cur_len ×
+            cand_pos + 1 < cur_len ×
+            2 ≤ matched ×
+            matched ≤ max_match ×
+            matched ≤ cand_pos + 1 ×
+            matched ≤ cur_len
+        )
+    }
+{
+    cur_len >= 2
+        && cand_pos + 1 < cur_len
+        && matched >= 2
+        && matched <= max_match
+        && matched <= cand_pos + 1
+        && matched <= cur_len
+}
+
+/// Theorem 7: Suffix Match Depth Base Weight.
+/// Strictly bounded in [100, 50400000] across match_len in [2, 256].
+#[total]
+pub fn suffix_depth_base_weight(match_len: u64) -> u64
+    requires {
+        2 ≤ match_len × match_len ≤ 256
+    }
+    ensures {
+        100 ≤ result ×
+        result ≤ 50400000
+    }
+{
+    if match_len == 2 {
+        100
+    } else if match_len == 3 {
+        400
+    } else if match_len == 4 {
+        1600
+    } else if match_len == 5 {
+        6400
+    } else if match_len == 6 {
+        25600
+    } else if match_len == 7 {
+        100000
+    } else if match_len == 8 {
+        400000
+    } else {
+        1000000 + (match_len - 9) * 200000
+    }
+}
+
+/// Theorem 8: Hyperbolic Recency Multiplier (Q8-base in [256, 1024]).
+/// Bounded across 32,768-token context distance; yields 1024 at dist=0 and >=256 at dist=32768.
+#[total]
+pub fn suffix_recency_q10(dist: u64) -> u64
+    requires {
+        dist ≤ 32768
+    }
+    ensures {
+        279 ≤ result ×
+        result ≤ 1024 ×
+        ((dist ≡ 0) → result ≡ 1024) ×
+        ((dist ≡ 32768) → result ≡ 279)
+    }
+{
+    256 + 786432 / (1024 + dist)
+}
+
+/// Theorem 9: Combined Suffix-Match + Recency Kernel Weight.
+/// Strictly bounded in [100, 201600000] with zero u64 overflow across 128 probes.
+#[total]
+pub fn suffix_kernel_weight(match_len: u64, dist: u64) -> u64
+    requires {
+        2 ≤ match_len × match_len ≤ 256 ×
+        dist ≤ 32768
+    }
+    ensures {
+        100 ≤ result ×
+        result ≤ 201600000
+    }
+{
+    let depth_w = suffix_depth_base_weight(match_len);
+    let rec_q10 = suffix_recency_q10(dist);
+    (depth_w * rec_q10) / 256
+}
+
+/// Theorem 10: Recency-Decayed Document Cache Weight (Q10).
+/// Assigns bounded positive recency weight in [64, 1024] for topical tokens in the 32K context.
+#[total]
+pub fn recency_cache_weight(dist: u64) -> u64
+    requires {
+        dist ≤ 32768
+    }
+    ensures {
+        64 ≤ result ×
+        result ≤ 1024
+    }
+{
+    64 + 491520 / (512 + dist)
+}
+
+/// Theorem 11: Depth-Dependent Base Mixture Ceiling (basis points, [0, 9850]).
+/// Piecewise-linear schedule: L=2->2200, L=3->4200, L=4..8->6200+(L-4)*800, L>=9->9850.
+/// Guarantees 0 when best_match_len < 2 and <= 9850 for all match lengths <= 256.
+#[total]
+pub fn depth_base_lambda_bp(best_match_len: u64) -> u64
+    requires {
+        best_match_len ≤ 256
+    }
+    ensures {
+        result ≤ 9850 ×
+        ((best_match_len < 2) → result ≡ 0)
+    }
+{
+    if best_match_len < 2 {
+        0
+    } else if best_match_len <= 4 {
+        2200 + (best_match_len - 2) * 2000
+    } else if best_match_len <= 8 {
+        6200 + (best_match_len - 4) * 800
+    } else {
+        9850
+    }
+}
+
+/// Theorem 12: Consensus Agreement Scaling Factor (Q14, [4096, 16384]).
+/// Smoothly scales mixture strength by consensus top_weight / total_weight using exact
+/// power-of-two Q14 arithmetic (zero non-Ivy-Bridge BMI2 magic divisors).
+#[total]
+pub fn agreement_scale_q14(top_weight: u64, total_weight: u64) -> u64
+    requires {
+        top_weight ≤ total_weight ×
+        1 ≤ total_weight ×
+        total_weight ≤ 40000000000
+    }
+    ensures {
+        4096 ≤ result ×
+        result ≤ 16384
+    }
+{
+    let agree_q14 = (top_weight * 16384) / total_weight;
+    4096 + (agree_q14 * 3) / 4
+}
+
+/// Theorem 13: Adaptive Long-Context Mixture Weight (basis points, [0, 9850]).
+/// Exact 0 fallback when best_match_len < 2 or total_weight == 0; strictly <= 9850 bp always.
+#[total]
+pub fn adaptive_ctx_lambda_bp(
+    best_match_len: u64,
+    top_weight: u64,
+    total_weight: u64
+) -> u64
+    requires {
+        best_match_len ≤ 256 ×
+        top_weight ≤ total_weight ×
+        total_weight ≤ 40000000000
+    }
+    ensures {
+        result ≤ 9850 ×
+        ((best_match_len < 2) → result ≡ 0) ×
+        ((total_weight ≡ 0) → result ≡ 0)
+    }
+{
+    if best_match_len < 2 || total_weight == 0 {
+        0
+    } else {
+        let base_lam = depth_base_lambda_bp(best_match_len);
+        let scale = agreement_scale_q14(top_weight, total_weight);
+        (base_lam * scale) / 16384
+    }
+}
+
+/// Theorem 14: Normalized Continuation Probability in Parts-Per-Billion (PPB).
+/// Converts bounded candidate weight into exact [0, 1000000000] ppb without u64 overflow.
+#[total]
+pub fn norm_prob_ppb(weight: u64, total_weight: u64) -> u64
+    requires {
+        weight ≤ total_weight ×
+        1 ≤ total_weight ×
+        total_weight ≤ 10000000000
+    }
+    ensures {
+        result ≤ 1000000000 ×
+        ((weight ≡ 0) → result ≡ 0) ×
+        ((weight ≡ total_weight) → result ≡ 1000000000)
+    }
+{
+    (weight * 1000000000) / total_weight
+}
+
+/// Theorem 15: Exact Convex Probability Mixture between Long-Context and 13B Backbone.
+/// Guarantees result stays inside [pmin, pmax], preserves exact fallback at lam_bp == 0,
+/// and never overflows u64.
+#[total]
+pub fn convex_blend_ppb(
+    p_ctx_ppb: u64,
+    p_base_ppb: u64,
+    lam_bp: u64,
+    w_base: u64,
+    pmin: u64,
+    pmax: u64
+) -> u64
+    requires {
+        lam_bp ≤ 10000 × w_base ≤ 10000 ×
+        lam_bp + w_base ≡ 10000 ×
+        pmin ≤ p_ctx_ppb × p_ctx_ppb ≤ pmax ×
+        pmin ≤ p_base_ppb × p_base_ppb ≤ pmax ×
+        pmax ≤ 1000000000
+    }
+    ensures {
+        pmin ≤ result ×
+        result ≤ pmax ×
+        ((lam_bp ≡ 0) → result ≡ p_base_ppb) ×
+        ((lam_bp ≡ 10000) → result ≡ p_ctx_ppb)
+    }
+{
+    let num = lam_bp * p_ctx_ppb + w_base * p_base_ppb;
+    let den = lam_bp + w_base;
+    num / den
+}
+
+/// Theorem 16: Deterministic Candidate Ranking Tie-Breaker.
+/// Strictly orders candidates by descending score, then ascending token ID.
+#[total]
+pub fn cand_strictly_better_lc(score_a: u64, tok_a: u64, score_b: u64, tok_b: u64) -> bool
+    requires {
+        score_a ≤ 1000000000000 ×
+        score_b ≤ 1000000000000 ×
+        tok_a < 201000 ×
+        tok_b < 201000
+    }
+    ensures {
+        ((result ≡ true) → score_b ≤ score_a) ×
+        ((result ≡ true × score_a ≡ score_b) → tok_a < tok_b) ×
+        ((score_b < score_a) → result ≡ true) ×
+        ((score_a ≡ score_b × tok_a ≡ tok_b) → result ≡ false)
+    }
+{
+    score_a > score_b || (score_a == score_b && tok_a < tok_b)
+}
+
+/// Theorem 17: Total Context + Generation Budget Clamping.
+/// Ensures generated token count never causes total active context to exceed max_total (<= 32768).
+#[total]
+pub fn context_budget_clamp(prompt_len: u64, req_new: u64, max_total: u64) -> u64
+    requires {
+        prompt_len ≤ max_total ×
+        req_new ≤ 32768 ×
+        16 ≤ max_total × max_total ≤ 32768
+    }
+    ensures {
+        result ≤ req_new ×
+        prompt_len + result ≤ max_total ×
+        ((prompt_len + req_new ≤ max_total) → result ≡ req_new)
+    }
+{
+    let avail = max_total - prompt_len;
+    if req_new <= avail { req_new } else { avail }
+}
