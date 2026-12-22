@@ -1,0 +1,149 @@
+#![dialect(Rattle)]
+
+/// Exact rational share cap: max(1, floor(len * num / den)) without overflow.
+#[total]
+pub fn cap_limit(len: u64, num: u64, den: u64) -> u64
+requires {
+    1 ≤ len × len ≤ 65536 ×
+    1 ≤ num × num ≤ den × den ≤ 1000000
+}
+ensures {
+    1 ≤ result ×
+    result ≤ len ×
+    (len * num / den ≥ 1 → result ≡ len * num / den) ×
+    (len * num / den ≡ 0 → result ≡ 1)
+}
+{
+    let q = (len * num) / den;
+    if q == 0 { 1 } else { q }
+}
+
+/// Matrix geometry, cap bounds, element-index no-overflow, and dtype in {2, 4} admission.
+#[total]
+pub fn matrix_plan_admit(
+    m: u64,
+    n: u64,
+    row_cap: u64,
+    col_cap: u64,
+    dtype_bytes: u64
+) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 →
+        1 ≤ m × m ≤ 65536 ×
+        1 ≤ n × n ≤ 65536 ×
+        m * n ≤ 1073741824 ×
+        row_cap ≤ n ×
+        col_cap ≤ m ×
+        2 ≤ dtype_bytes × dtype_bytes ≤ 4 × dtype_bytes % 2 ≡ 0)
+}
+{
+    if m == 0 || m > 65536 || n == 0 || n > 65536 {
+        0
+    } else if m * n > 1073741824 || row_cap > n || col_cap > m {
+        0
+    } else if dtype_bytes != 2 && dtype_bytes != 4 {
+        0
+    } else {
+        1
+    }
+}
+
+/// Exact candidate conservation on one line (row or column): kept + blocked == total.
+#[total]
+pub fn line_kept(total: u64, cap: u64) -> u64
+requires { total ≤ 65536 × 1 ≤ cap × cap ≤ 65536 }
+ensures {
+    result ≤ total ×
+    result ≤ cap ×
+    (total ≤ cap → result ≡ total) ×
+    (total > cap → result ≡ cap)
+}
+{
+    if total <= cap { total } else { cap }
+}
+
+#[total]
+pub fn line_blocked(total: u64, cap: u64) -> u64
+requires { total ≤ 65536 × 1 ≤ cap × cap ≤ 65536 }
+ensures {
+    result ≤ total ×
+    (total ≤ cap → result ≡ 0) ×
+    (total > cap → cap + result ≡ total × result ≡ total - cap)
+}
+{
+    if total <= cap { 0 } else { total - cap }
+}
+
+/// Exact tie-break room when kth is the cap-th largest candidate: above < cap <= above + ties.
+#[total]
+pub fn tie_room(cap: u64, above: u64, ties: u64) -> u64
+requires {
+    1 ≤ cap × cap ≤ 65536 ×
+    above < cap ×
+    ties ≤ 65536 ×
+    cap ≤ above + ties
+}
+ensures {
+    1 ≤ result ×
+    result ≤ ties ×
+    above + result ≡ cap
+}
+{
+    cap - above
+}
+
+/// Verify 8-bit radix histogram pass schedule fits in 256-bin shared memory and covers key bits.
+#[total]
+pub fn radix_pass_admit(shift: u64, bits: u64, key_bits: u64) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 →
+        15 ≤ key_bits × key_bits ≤ 31 ×
+        1 ≤ bits × bits ≤ 8 ×
+        shift + bits ≤ key_bits)
+}
+{
+    if key_bits != 15 && key_bits != 16 && key_bits != 31 {
+        0
+    } else if bits == 0 || bits > 8 || shift > key_bits || bits > key_bits - shift {
+        0
+    } else {
+        1
+    }
+}
+
+/// Exact CSR bucket span admission for compact over-cap column extraction (no OOB writes).
+#[total]
+pub fn csr_span_admit(offset: u64, count: u64, total_cap: u64) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 → offset ≤ total_cap × count ≤ total_cap - offset × offset + count ≤ total_cap) ×
+    (offset ≤ total_cap × count ≤ total_cap - offset → result ≡ 1)
+}
+{
+    if offset > total_cap || count > total_cap - offset {
+        0
+    } else {
+        1
+    }
+}
+
+/// Bounded GPU scratch admission for Pass 3 over-cap column compaction (8 bytes/candidate + 8 bytes/col).
+#[total]
+pub fn col_scratch_admit(num_cols: u64, total_surv: u64, budget_bytes: u64) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 →
+        1 ≤ num_cols × num_cols ≤ 65536 ×
+        total_surv ≤ 1073741824 ×
+        num_cols * 8 + total_surv * 8 ≤ budget_bytes)
+}
+{
+    if num_cols == 0 || num_cols > 65536 || total_surv > 1073741824 {
+        0
+    } else {
+        let need = num_cols * 8 + total_surv * 8;
+        if need <= budget_bytes { 1 } else { 0 }
+    }
+}

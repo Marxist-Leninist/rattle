@@ -1,0 +1,115 @@
+#![dialect(Rattle)]
+
+/// Matrix & sign-representation admission for fused TernLinear backward + Adafactor.
+/// sign_dtype_bytes: 1 = packed 4-bit uint8 ranks (n even), 2 = fp16 signs, 4 = fp32 signs.
+#[total]
+pub fn adafactor_plan_admit(m: u64, n: u64, sign_dtype_bytes: u64) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 →
+        1 ≤ m × m ≤ 65536 ×
+        1 ≤ n × n ≤ 65536 ×
+        m * n ≤ 1073741824 ×
+        1 ≤ sign_dtype_bytes × sign_dtype_bytes ≤ 4 ×
+        (sign_dtype_bytes > 1 → sign_dtype_bytes % 2 ≡ 0) ×
+        (sign_dtype_bytes ≡ 1 → n % 2 ≡ 0))
+}
+{
+    if m < 1 || m > 65536 || n < 1 || n > 65536 {
+        0
+    } else if m * n > 1073741824 {
+        0
+    } else if sign_dtype_bytes != 1 && sign_dtype_bytes != 2 && sign_dtype_bytes != 4 {
+        0
+    } else if sign_dtype_bytes == 1 && (n % 2) != 0 {
+        0
+    } else {
+        1
+    }
+}
+
+/// Exact tile grid coverage admission (no omitted rows or columns).
+#[total]
+pub fn tile_grid_admit(m: u64, n: u64, tile_r: u64, tile_c: u64, grid_r: u64, grid_c: u64) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 →
+        1 ≤ m × m ≤ 65536 ×
+        1 ≤ n × n ≤ 65536 ×
+        1 ≤ tile_r × tile_r ≤ 1024 ×
+        1 ≤ tile_c × tile_c ≤ 1024 ×
+        1 ≤ grid_r × grid_r ≤ 65536 ×
+        1 ≤ grid_c × grid_c ≤ 65536 ×
+        tile_r * grid_r ≥ m ×
+        tile_c * grid_c ≥ n)
+}
+{
+    if m < 1 || m > 65536 || n < 1 || n > 65536 {
+        0
+    } else if tile_r < 1 || tile_r > 1024 || tile_c < 1 || tile_c > 1024 {
+        0
+    } else if grid_r < 1 || grid_r > 65536 || grid_c < 1 || grid_c > 65536 {
+        0
+    } else if tile_r * grid_r < m || tile_c * grid_c < n {
+        0
+    } else {
+        1
+    }
+}
+
+/// Exact ceiling block count for column reduction across m rows.
+#[total]
+pub fn col_reduce_blocks(m: u64, block_rows: u64) -> u64
+requires { 1 ≤ m × m ≤ 65536 × 1 ≤ block_rows × block_rows ≤ 4096 }
+ensures {
+    1 ≤ result ×
+    result * block_rows ≥ m ×
+    (result - 1) * block_rows < m
+}
+{
+    (m + block_rows - 1) / block_rows
+}
+
+/// Relative R/C floor clamp in basis points (0 = exact live mode; 500 = 0.05 floor).
+#[total]
+pub fn rc_floor_clamp_bp(val_bp: u64, floor_bp: u64) -> u64
+requires { val_bp ≤ 1000000 × floor_bp ≤ 10000 }
+ensures {
+    result ≥ val_bp ×
+    result ≥ floor_bp ×
+    (val_bp ≥ floor_bp → result ≡ val_bp) ×
+    (val_bp < floor_bp → result ≡ floor_bp)
+}
+{
+    val_bp
+}
+
+/// Fail-closed finiteness conjunction across parallel reduction tiles.
+#[total]
+pub fn finite_combine(a: u64, b: u64) -> u64
+requires { a ≤ 1 × b ≤ 1 }
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 → a ≡ 1 × b ≡ 1) ×
+    (a ≡ 1 × b ≡ 1 → result ≡ 1) ×
+    (a ≡ 0 → result ≡ 0) ×
+    (b ≡ 0 → result ≡ 0)
+}
+{
+    if a == 1 && b == 1 { 1 } else { 0 }
+}
+
+/// RMS normalization guard admission.
+#[total]
+pub fn rms_guard_admit(num_elems: u64, sum_sq_nonneg: u64, finite_ok: u64) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 → 1 ≤ num_elems × num_elems ≤ 1073741824 × sum_sq_nonneg ≡ 1 × finite_ok ≡ 1)
+}
+{
+    if num_elems < 1 || num_elems > 1073741824 || sum_sq_nonneg != 1 || finite_ok != 1 {
+        0
+    } else {
+        1
+    }
+}

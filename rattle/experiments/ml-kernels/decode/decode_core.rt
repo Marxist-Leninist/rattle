@@ -1,0 +1,126 @@
+#![dialect(Rattle)]
+
+/// Vocabulary & exit count admission for O(V) nucleus sampler & multi-exit fusion.
+#[total]
+pub fn vocab_plan_admit(vocab: u64, num_exits: u64, hist_bins: u64) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 →
+        1 ≤ vocab × vocab ≤ 1048576 ×
+        1 ≤ num_exits × num_exits ≤ 8 ×
+        hist_bins ≡ 256)
+}
+{
+    if vocab < 1 || vocab > 1048576 || num_exits < 1 || num_exits > 8 || hist_bins != 256 {
+        0
+    } else {
+        1
+    }
+}
+
+/// Exact 4-pass IEEE-754 non-negative float32 radix schedule for O(V) top_p selection.
+#[total]
+pub fn nucleus_pass_admit(pass_idx: u64, shift: u64, bits: u64) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 →
+        pass_idx ≤ 3 ×
+        (pass_idx ≡ 0 → shift ≡ 24 × bits ≡ 7) ×
+        (pass_idx ≡ 1 → shift ≡ 16 × bits ≡ 8) ×
+        (pass_idx ≡ 2 → shift ≡ 8 × bits ≡ 8) ×
+        (pass_idx ≡ 3 → shift ≡ 0 × bits ≡ 8) ×
+        shift + bits ≤ 31)
+}
+{
+    if pass_idx == 0 && shift == 24 && bits == 7 {
+        1
+    } else if pass_idx == 1 && shift == 16 && bits == 8 {
+        1
+    } else if pass_idx == 2 && shift == 8 && bits == 8 {
+        1
+    } else if pass_idx == 3 && shift == 0 && bits == 8 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Nucleus cut admissibility: non-empty support and mass conservation when truncating.
+#[total]
+pub fn nucleus_cut_admit(kept_count: u64, vocab: u64, kept_mass_bp: u64, top_p_bp: u64) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 →
+        1 ≤ vocab × vocab ≤ 1048576 ×
+        1 ≤ kept_count × kept_count ≤ vocab ×
+        top_p_bp ≤ 10000 ×
+        (kept_count < vocab → kept_mass_bp ≥ top_p_bp))
+}
+{
+    if vocab < 1 || vocab > 1048576 || kept_count < 1 || kept_count > vocab || top_p_bp > 10000 {
+        0
+    } else if kept_count < vocab && kept_mass_bp < top_p_bp {
+        0
+    } else {
+        1
+    }
+}
+
+/// Adaptive plausibility constraint head admissibility (argmax always survives).
+#[total]
+pub fn plausibility_head_admit(head_count: u64, vocab: u64, alpha_bp: u64) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 →
+        1 ≤ vocab × vocab ≤ 1048576 ×
+        1 ≤ head_count × head_count ≤ vocab ×
+        alpha_bp ≤ 10000 ×
+        (alpha_bp ≡ 0 → head_count ≡ vocab))
+}
+{
+    if vocab < 1 || vocab > 1048576 || head_count < 1 || head_count > vocab || alpha_bp > 10000 {
+        0
+    } else if alpha_bp == 0 && head_count != vocab {
+        0
+    } else {
+        1
+    }
+}
+
+/// Adaptive entropy-gated convex weight w_exit in basis points [0, max_w_bp] <= 10000.
+/// Increases exit pooling weight when full-depth entropy exceeds exit entropy (h_full > h_exit),
+/// guaranteeing convex simplex conservation (w_full + w_exit == 10000) and zero perturbation at max_w_bp=0.
+#[total]
+pub fn convex_exit_weight_bp(h_full_bp: u64, h_exit_bp: u64, base_w_bp: u64, max_w_bp: u64, gain_bp: u64) -> u64
+requires {
+    h_full_bp ≤ 200000 × h_exit_bp ≤ 200000 ×
+    base_w_bp ≤ max_w_bp × max_w_bp ≤ 10000 × gain_bp ≤ 10000
+}
+ensures {
+    base_w_bp ≤ result × result ≤ max_w_bp × result ≤ 10000 ×
+    (max_w_bp ≡ 0 → result ≡ 0) ×
+    (h_full_bp ≤ h_exit_bp → result ≡ base_w_bp)
+}
+{
+    if max_w_bp == 0 {
+        0
+    } else if h_full_bp <= h_exit_bp {
+        base_w_bp
+    } else {
+        let diff = h_full_bp - h_exit_bp;
+        let extra = (diff * gain_bp) / 10000;
+        let cand = base_w_bp + extra;
+        if cand > max_w_bp { max_w_bp } else { cand }
+    }
+}
+
+/// Full-depth execution invariant (full-depth execution policy): all layers must run.
+#[total]
+pub fn full_depth_enforced(exec_layers: u64, total_layers: u64) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 → 1 ≤ total_layers × exec_layers ≡ total_layers)
+}
+{
+    if total_layers >= 1 && exec_layers == total_layers { 1 } else { 0 }
+}

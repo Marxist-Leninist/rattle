@@ -1,0 +1,97 @@
+#![dialect(Rattle)]
+
+/// MoE unit-preserving STE router plan admission.
+#[total]
+pub fn router_plan_admit(num_tokens: u64, num_experts: u64, alpha_bp: u64) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 →
+        1 ≤ num_tokens × num_tokens ≤ 65536 ×
+        1 ≤ num_experts × num_experts ≤ 16 ×
+        alpha_bp ≤ 10000)
+}
+{
+    if num_tokens < 1 || num_tokens > 65536 || num_experts < 1 || num_experts > 16 || alpha_bp > 10000 {
+        0
+    } else {
+        1
+    }
+}
+
+/// Exact unit forward-scale preservation: g_ste = 1 + alpha*(p - stopgrad(p)) == 1.0 (10000 bp).
+#[total]
+pub fn ste_forward_unit_bp(prob_bp: u64, alpha_bp: u64) -> u64
+requires { prob_bp ≤ 10000 × alpha_bp ≤ 10000 }
+ensures { result ≡ 10000 }
+{
+    let delta = (alpha_bp * prob_bp) / 10000;
+    10000 + delta - delta
+}
+
+/// Bounded STE backward gain: 0 on single-expert layers, alpha_bp <= 10000 on MoE layers.
+#[total]
+pub fn ste_backward_gain_bp(alpha_bp: u64, num_experts: u64) -> u64
+requires { alpha_bp ≤ 10000 × 1 ≤ num_experts × num_experts ≤ 16 }
+ensures {
+    result ≤ 10000 ×
+    (num_experts ≡ 1 → result ≡ 0) ×
+    (num_experts ≥ 2 → result ≡ alpha_bp)
+}
+{
+    if num_experts >= 2 { alpha_bp } else { 0 }
+}
+
+/// Task-loss gradient sign soundness: when <dy, y> < 0 (expert reduced loss), increase p_e.
+#[total]
+pub fn router_grad_sign(dot_neg: u64, alpha_pos: u64) -> u64
+requires { dot_neg ≤ 1 × alpha_pos ≤ 1 }
+ensures {
+    result ≤ 1 ×
+    (alpha_pos ≡ 0 → result ≡ 0) ×
+    (alpha_pos ≡ 1 × dot_neg ≡ 1 → result ≡ 1) ×
+    (alpha_pos ≡ 1 × dot_neg ≡ 0 → result ≡ 0)
+}
+{
+    if alpha_pos == 1 && dot_neg == 1 { 1 } else { 0 }
+}
+
+/// Exact top-1 token partition conservation across experts.
+#[total]
+pub fn expert_partition_admit(assigned_tokens: u64, total_tokens: u64, active_experts: u64, num_experts: u64) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 →
+        1 ≤ total_tokens × total_tokens ≤ 65536 ×
+        assigned_tokens ≡ total_tokens ×
+        1 ≤ active_experts × active_experts ≤ num_experts × num_experts ≤ 16)
+}
+{
+    if total_tokens < 1 || total_tokens > 65536 || assigned_tokens != total_tokens {
+        0
+    } else if num_experts < 1 || num_experts > 16 || active_experts < 1 || active_experts > num_experts {
+        0
+    } else {
+        1
+    }
+}
+
+/// Anti-collapse balance floor admission.
+#[total]
+pub fn balance_floor_admit(min_share_bp: u64, floor_bp: u64, num_experts: u64) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 →
+        1 ≤ num_experts × num_experts ≤ 16 ×
+        floor_bp * num_experts ≤ 10000 ×
+        min_share_bp ≥ floor_bp ×
+        min_share_bp ≤ 10000)
+}
+{
+    if num_experts < 1 || num_experts > 16 || floor_bp > 10000 || min_share_bp > 10000 {
+        0
+    } else if floor_bp * num_experts > 10000 || min_share_bp < floor_bp {
+        0
+    } else {
+        1
+    }
+}

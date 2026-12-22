@@ -1,0 +1,102 @@
+#![dialect(Rattle)]
+
+/// Exact packed-rank buffer geometry and no-overflow admission (even num_elems, dtype in {2, 4}).
+#[total]
+pub fn packed_plan_admit(num_elems: u64, num_bytes: u64, dtype_bytes: u64) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 →
+        2 ≤ num_elems × num_elems ≤ 1073741824 ×
+        num_elems % 2 ≡ 0 ×
+        num_bytes * 2 ≡ num_elems ×
+        2 ≤ dtype_bytes × dtype_bytes ≤ 4 × dtype_bytes % 2 ≡ 0)
+}
+{
+    if num_elems < 2 || num_elems > 1073741824 || (num_elems % 2) != 0 {
+        0
+    } else if num_bytes != num_elems / 2 {
+        0
+    } else if dtype_bytes != 2 && dtype_bytes != 4 {
+        0
+    } else {
+        1
+    }
+}
+
+/// Lossless nibble unpack/pack bijection for 2x 4-bit ranks per byte (even low, odd high).
+#[total]
+pub fn pack_pair(lo: u64, hi: u64) -> u64
+requires { lo ≤ 15 × hi ≤ 15 }
+ensures {
+    result ≤ 255 ×
+    result % 16 ≡ lo ×
+    result / 16 ≡ hi
+}
+{
+    hi * 16 + lo
+}
+
+#[total]
+pub fn unpack_lo(b: u64) -> u64
+requires { b ≤ 255 }
+ensures { result ≤ 15 × result ≡ b % 16 }
+{
+    b % 16
+}
+
+#[total]
+pub fn unpack_hi(b: u64) -> u64
+requires { b ≤ 255 }
+ensures { result ≤ 15 × result ≡ b / 16 }
+{
+    b / 16
+}
+
+/// Exact clamped 1-level rank update in [0, 15] matching reference packed threshold().
+#[total]
+pub fn rank_step(q: u64, do_move: u64, is_neg: u64) -> u64
+requires { q ≤ 15 × do_move ≤ 1 × is_neg ≤ 1 }
+ensures {
+    result ≤ 15 ×
+    (do_move ≡ 0 → result ≡ q) ×
+    (do_move ≡ 1 × is_neg ≡ 1 × q < 15 → result ≡ q + 1) ×
+    (do_move ≡ 1 × is_neg ≡ 1 × q ≡ 15 → result ≡ 15) ×
+    (do_move ≡ 1 × is_neg ≡ 0 × q > 0 → result ≡ q - 1) ×
+    (do_move ≡ 1 × is_neg ≡ 0 × q ≡ 0 → result ≡ 0)
+}
+{
+    if do_move == 0 {
+        q
+    } else if is_neg == 1 {
+        if q < 15 { q + 1 } else { 15 }
+    } else {
+        if q > 0 { q - 1 } else { 0 }
+    }
+}
+
+/// Exact sign decode from 4-bit SYMLOG4 rank: +1 (1) iff rank >= 8 else -1 (0).
+#[total]
+pub fn sign_from_rank(q: u64) -> u64
+requires { q ≤ 15 }
+ensures {
+    result ≤ 1 ×
+    (q ≥ 8 → result ≡ 1) ×
+    (q < 8 → result ≡ 0)
+}
+{
+    if q > 8 { 1 } else { 0 }
+}
+
+/// Exact endpoint probability-reduction class: 1 iff q == 0 or q == 15 (0.25x move prob).
+#[total]
+pub fn edge_prob_class(q: u64) -> u64
+requires { q ≤ 15 }
+ensures {
+    result ≤ 1 ×
+    (q ≡ 0 → result ≡ 1) ×
+    (q ≡ 15 → result ≡ 1) ×
+    (1 ≤ q × q ≤ 14 → result ≡ 0)
+}
+{
+    if q == 0 || q == 15 { 1 } else { 0 }
+}
