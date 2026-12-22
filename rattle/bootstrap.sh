@@ -12,7 +12,8 @@
 #   Stage 5 is that again, which stage 4 builds. The two have to be equal, byte for byte.
 #
 # Given a compiler, as in `./bootstrap.sh build/rattle`, it has that build stage 1, which is much faster.
-# That compiler is then trusted, and no stage has a theorem.
+# That compiler is then trusted, and no stage has a theorem. It can also be one that a failed run left in a stage's
+# folder. The old build/rattle stays until there is a new one. $JOBS limits how many jobs run at once.
 
 set -euo pipefail
 
@@ -40,7 +41,15 @@ fi
 
 cd "$(dirname "$0")"
 source bootstrap/steps.sh
+# This refuses a bad $JOBS before anything is deleted.
+bootstrap_job_limit > /dev/null
 
+# The stages' folders are emptied next, so a compiler from one of them moves out first.
+if [[ $given = "$(realpath -m build)"/stage[1-5]/* ]]; then
+  mv --no-target-directory "$given" build/given
+  given=$PWD/build/given
+  echo "The given compiler is now build/given."
+fi
 rm -rf build/stage{1..5}
 mkdir -p build/stage{1..5}
 
@@ -77,6 +86,8 @@ for stage in 4 5; do
 done
 
 diff --recursive --brief build/stage4 build/stage5
-install build/stage5/rattle build/rattle
+# The old compiler is lost only once the new one is whole, even if the disk is full.
+install build/stage5/rattle build/rattle.new
+mv --no-target-directory build/rattle.new build/rattle
 echo "Stages 4 and 5 are equal. The compiler is build/rattle, and no theorem covers it."
 sha256sum build/rattle
