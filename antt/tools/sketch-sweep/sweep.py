@@ -47,7 +47,7 @@ FIXTURES = "fixtures/surface/accept"
 # A whole sweep that makes fewer sketches than this did not see the fixtures: COULD NOT RUN.
 FLOOR = 6000
 # A sketch counts as dearer (or cheaper) if its steps are a tenth more (or less) and differ by at least SMALL.
-TENTH, SMALL = 1.1, 1000
+STEP_RATIO_NUM, STEP_RATIO_DEN, SMALL = 11, 10, 1000
 # The last line names at most this many sketches in one list. DIR/out/rows.tsv has them all.
 NAMED = 12
 SCRATCH_PROJECT = '{"name": "scratch", "src": "."}\n'
@@ -409,10 +409,10 @@ class Score:
             b, h = base.elaboration + base.kernel, head.elaboration + head.kernel
             self.base_steps, self.head_steps = self.base_steps + b, self.head_steps + h
             self.compared += 1
-            if h - b >= SMALL and h >= TENTH * b:
+            if h - b >= SMALL and STEP_RATIO_DEN * h >= STEP_RATIO_NUM * b:
                 self.dearer.append((h / max(b, 1), name, b, h))
                 classes = classes + [DEARER]
-            self.cheaper += b - h >= SMALL and b >= TENTH * h
+            self.cheaper += b - h >= SMALL and STEP_RATIO_DEN * b >= STEP_RATIO_NUM * h
         self.alike += not classes
         return classes
 
@@ -456,7 +456,7 @@ class Score:
             self.base_steps,
             self.head_steps,
             self.head_steps / self.base_steps if self.base_steps else 1.0,
-            TENTH,
+            STEP_RATIO_NUM / STEP_RATIO_DEN,
             len(self.dearer),
             "x%.2f (%s)" % worst[:2] if worst else "none",
             self.cheaper,
@@ -942,6 +942,30 @@ def cases():
         and score.compared == 6
         and score.base_steps == 5 * 5010 + 30
         and score.alike == 5,
+    )
+    # GitHub issue 142: 1.1 * 11000 rounds above 12100 on binary floats.
+    def step_case(before, after):
+        comparison = Score()
+        comparison.add(
+            "threshold",
+            fake(f=("has-holes", ["T"], [], [], before - 10)),
+            fake(f=("has-holes", ["T"], [], [], after - 10)),
+            [],
+        )
+        return comparison.word(), comparison.cheaper
+
+    expect(
+        "exact ten-percent boundary, both directions",
+        step_case(11000, 12099) == (("SAME", 0), 0)
+        and step_case(11000, 12100) == (("DIFFERS", 1), 0)
+        and step_case(11000, 12101) == (("DIFFERS", 1), 0)
+        and step_case(12100, 11000) == (("SAME", 0), 1)
+        and step_case(12099, 11000) == (("SAME", 0), 0),
+    )
+    expect(
+        "exact ratio still requires the absolute step floor",
+        step_case(9990, 10989) == (("SAME", 0), 0)
+        and step_case(10000, 11000) == (("DIFFERS", 1), 0),
     )
     expect(
         "the line",
