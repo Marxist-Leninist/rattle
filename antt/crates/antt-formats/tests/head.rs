@@ -135,6 +135,28 @@ fn a_second_interface_line_is_refused() {
     );
 }
 
+/// A run reads the head of a file by itself, and later goes on from behind it. It refuses then what the reader of a whole
+/// file refuses: a second `digest` line, also where the first stands in the head.
+#[test]
+fn a_file_that_is_read_in_two_steps_is_held_to_the_same_rule() {
+    let in_two_steps = |file: &str| {
+        let ends = file.find("--@ interface ").expect("an interface line");
+        let head = &file.as_bytes()[..ends];
+        let head = Stated::default().parsed_on(None, head, 0, (true, true), &mut ())?;
+        let format = Some(FORMAT.to_string());
+        head.parsed_on(format, file.as_bytes(), ends, (false, true), &mut ())
+    };
+    let head = header();
+    assert!(in_two_steps(&head).is_ok());
+    let (head_line, digest) = (line("head"), line("digest"));
+    let early = head.replacen(&head_line, &format!("{digest}{head_line}"), 1);
+    for file in [early, twice(&head, "digest")] {
+        let whole = Stated::parse(file.as_bytes()).unwrap_err();
+        assert_eq!(whole, "two digest lines");
+        assert_eq!(in_two_steps(&file).unwrap_err(), whole);
+    }
+}
+
 #[test]
 fn a_second_antt_source_only_line_is_refused() {
     let one = line("antt-source-only");

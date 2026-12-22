@@ -137,8 +137,12 @@ const REPEATED: [&str; 9] = [
 /// `own`, to judge). A header states such a key once, and `antt-core`'s reader refuses a second
 /// line of it too, so a repeat is a damaged, hand-edited or foreign file.
 fn stands_once(key: &str) -> Option<u64> {
-    let at = LINE_KEYS.iter().position(|&(it, _)| it == key)?;
-    (!REPEATED.contains(&key)).then(|| 1u64 << at)
+    // (asked first: a long head has hundreds of these lines, and few others)
+    if REPEATED.contains(&key) {
+        return None;
+    }
+    let at = LINE_KEYS.iter().position(|it| it.0 == key)?;
+    Some(1 << at)
 }
 
 // (a bit for each key of LINE_KEYS: a table longer than a u64 would shift one out)
@@ -166,7 +170,9 @@ impl Stated {
     ) -> Result<Stated, String> {
         let mut h = self;
         let mut body_len: Option<usize> = None;
-        let mut stood_once: u64 = 0;
+        // (a `digest` line is the only one that can stand on both sides of the `head` line)
+        let before = h.digest.as_ref().and_then(|_| stands_once("digest"));
+        let mut stood_once = before.unwrap_or(0);
         while pos < bytes.len() && bytes[pos..].starts_with(b"--@ ") {
             let end = line_end(bytes, pos);
             // (by far the longest line: kept as it is, and read when somebody asks: [`Stated::interface`])
