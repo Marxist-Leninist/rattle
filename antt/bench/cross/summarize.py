@@ -13,7 +13,9 @@ start-up, library loading and prelude checking cancel. run.sh names that case "b
 run_negpath.sh names it "<system>_base" and its cases "<system>_<form>_<n>", and each case is
 matched to the base of its own kind, so the two runners' files may be summarized together. A row
 where every repetition failed says why instead of giving a number; a row where some failed gives
-the median of the rest and counts the failures. Output: a markdown table per quantity on stdout.
+the median of the rest and counts the failures. Baseline rows show their raw median; a successful
+non-baseline case without a successful matching baseline reports n/a rather than a raw time as a
+subtracted time. The raw case range and run count are retained. Output: markdown tables on stdout.
 """
 
 import csv
@@ -89,7 +91,7 @@ def main():
         return "/".join(sorted(kinds))
 
     print(
-        "### Wall time per test definition, seconds: median(case) − median(base); [min–max of case] over n runs\n"
+        "### Wall time per test definition, seconds: median(case) − median(base) (baseline rows: raw median); [min–max of case] over n runs\n"
     )
     print("| case | " + " | ".join(systems) + " |")
     print("|---|" + "---|" * len(systems))
@@ -113,10 +115,15 @@ def main():
             else:
                 bs = base_of(s, c)
                 is_base = c == "base" or c.endswith("_base")
-                b = bs["med"] if (bs and bs["med"] is not None and not is_base) else 0.0
-                cell = (
-                    f"{st['med'] - b:.3f} [{st['lo']:.2f}–{st['hi']:.2f}] n={st['n']}"
-                )
+                if is_base:
+                    lead = f"{st['med']:.3f}"
+                elif bs is None:
+                    lead = "n/a (baseline missing)"
+                elif bs["med"] is None:
+                    lead = f"n/a (baseline failed: {fail_text(bs)})"
+                else:
+                    lead = f"{st['med'] - bs['med']:.3f}"
+                cell = f"{lead} [{st['lo']:.2f}–{st['hi']:.2f}] n={st['n']}"
                 if st["bad"]:
                     cell += f" ({len(st['bad'])}× {fail_text(st)})"
                 cells.append(cell)
