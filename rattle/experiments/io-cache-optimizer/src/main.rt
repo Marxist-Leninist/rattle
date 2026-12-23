@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure-Rattle CPU runner demonstrating exact before/after metrics on live 906B
+//! training (`vast:58892275`) and inference (`vast:63403177`) bottlenecks.
+#![dialect(Rattle)]
+
+use io_cache_optimizer_verify::{
+    cache_access_conserved, cache_admit_slot, cache_budget_ok, can_evict_slot,
+    coalesce_wal_files, dynamic_ram_budget_monotone, dynamic_ram_examples_witness,
+    dynamic_ram_offload_budget, hit_rate_bps, infer_63403177_live_witness,
+    pcie_savings_bytes, pcie_upload_bounded, ram_pin_admitted,
+    train_906b_live_witness, wal_files_bounded, wal_files_monotone_slab,
+    wal_io_guard_admitted, wal_shard_merge_bytes,
+    can_apply_midstep_reload, midstep_progress_preserved,
+    midstep_reload_next_phase, midstep_reload_active_budget,
+    can_unload_old_handle, hotload_active_handle, midstep_hotload_witness,
+};
+
+fn main() -> u8 {
+    // ------------------------------------------------------------------------
+    // 1. Live Training (compact-symlog4-906b on vast:58892275, step 10308)
+    // ------------------------------------------------------------------------
+    let body_bytes: u64 = 452313743360;
+    let ram_budget: u64 = 8589934592;       // 8 GiB
+    let slab_4g: u64 = 4294967296;          // 4 GiB
+    let slab_1g: u64 = 1073741824;          // 1 GiB
+    let write_bytes: u64 = 1085525000000;   // 1085.525 GB
+    let read_bytes: u64 = 7870730000000;    // 7870.73 GB
+
+    // Shard byte conservation check
+    if wal_shard_merge_bytes(400000000000, 50000000000, 2313743360) != body_bytes {
+        return 1;
+    }
+    // Live fragmented WAL (avg 275,583,904 bytes -> 3939 files) rejected under max=256 / amp=4
+    if wal_io_guard_admitted(body_bytes, 275583904, 256, ram_budget, ram_budget, read_bytes, write_bytes, 4) {
+        return 2;
+    }
+    // Coalescing write_bytes: 3939 -> 1011 (1 GiB) -> 253 (4 GiB) -> 127 (8 GiB)
+    let w1g = coalesce_wal_files(write_bytes, slab_1g);
+    let w4g = coalesce_wal_files(write_bytes, slab_4g);
+    let w8g = coalesce_wal_files(write_bytes, ram_budget);
+    if w1g != 1011 || w4g != 253 || w8g != 127 {
+        return 3;
+    }
+    // Coalescing body_bytes: 422 (1 GiB) -> 106 (4 GiB) -> 53 (8 GiB)
+    let b1g = coalesce_wal_files(body_bytes, slab_1g);
+    let b4g = coalesce_wal_files(body_bytes, slab_4g);
+    let b8g = coalesce_wal_files(body_bytes, ram_budget);
+    if b1g != 422 || b4g != 106 || b8g != 53 {
+        return 4;
+    }
+    if !wal_files_bounded(write_bytes, slab_4g, 256)
+        || !wal_files_monotone_slab(write_bytes, slab_1g, slab_4g)
+        || !wal_files_monotone_slab(write_bytes, slab_4g, ram_budget)
+        || !ram_pin_admitted(slab_4g, ram_budget)
+        || ram_pin_admitted(ram_budget + 1, ram_budget)
+        || !wal_io_guard_admitted(body_bytes, slab_4g, 256, slab_4g, ram_budget, body_bytes * 2, body_bytes * 2, 2)
+        || !train_906b_live_witness()
+    {
+        return 5;
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Live Inference (vast:63403177, RTX 2080 Ti)
+    // ------------------------------------------------------------------------
+    let packed_total: u64 = 113892092928;
+    let cache_budget: u64 = 8412528640;
+    let resident: u64 = 206466048;
+    let hits: u64 = 943;
+    let misses: u64 = 4010;
+    let total_accesses: u64 = 4953;
+    let uploaded: u64 = 106178150400;
+
+    if !cache_budget_ok(resident, 0, cache_budget)
+        || !cache_access_conserved(hits, misses, total_accesses)
+        || cache_access_conserved(hits, misses, total_accesses + 1)
+        || hit_rate_bps(hits, misses) != 1903
+        || hit_rate_bps(0, 0) != 0
+    {
+        return 6;
+    }
+    // Eviction safety & hot-vs-cold priority checks
+    if can_evict_slot(true, false, 1, 100)
+        || can_evict_slot(false, true, 1, 100)
+        || can_evict_slot(false, false, 80, 50)
+        || can_evict_slot(false, false, 50, 50)
+        || !can_evict_slot(false, false, 1, 50)
+    {
+        return 7;
+    }
+    // Admission & PCIe upload bounds
+    if !cache_admit_slot(resident, 0, 443060, cache_budget)
+        || cache_admit_slot(resident, 0, cache_budget, cache_budget)
+        || !pcie_upload_bounded(uploaded, 0, packed_total)
+        || pcie_upload_bounded(uploaded, cache_budget, packed_total)
+    {
+        return 8;
+    }
+    // PCIe savings witness: raising hit rate from 19% -> 80% avoids ~79.96 GB of uploads
+    let optimized_upload: u64 = 26214400000;
+    if pcie_savings_bytes(uploaded, optimized_upload) != 79963750400
+        || !infer_63403177_live_witness()
+    {
+        return 9;
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. Dynamic RAM-Offload Sizing (16 / 32 / 64 / 128 GiB vs old 8 GiB cap)
+    // ------------------------------------------------------------------------
+    let gib: u64 = 1073741824;
+    let os_reserve: u64 = 8 * gib;
+    let b16 = dynamic_ram_offload_budget(16 * gib, 16 * gib, os_reserve, 0, body_bytes);
+    let b32 = dynamic_ram_offload_budget(32 * gib, 32 * gib, os_reserve, 0, body_bytes);
+    let b64 = dynamic_ram_offload_budget(64 * gib, 64 * gib, os_reserve, 0, body_bytes);
+    let b128 = dynamic_ram_offload_budget(128 * gib, 128 * gib, os_reserve, 0, body_bytes);
+    let b_cap = dynamic_ram_offload_budget(128 * gib, 128 * gib, os_reserve, 32 * gib, body_bytes);
+    if b16 != 8 * gib
+        || b32 != 24 * gib
+        || b64 != 56 * gib
+        || b128 != 120 * gib
+        || b_cap != 32 * gib
+        || !dynamic_ram_budget_monotone(128 * gib, 32 * gib, 128 * gib, os_reserve, 0, body_bytes)
+        || !dynamic_ram_examples_witness()
+    {
+        return 10;
+    }
+
+
+    // ------------------------------------------------------------------------
+    // 4. Mid-Step Safe-Point, Live Config Hot-Reload & Artifact Hotloading
+    // ------------------------------------------------------------------------
+    let avail_64g: u64 = 64 * gib;
+    let old_8g: u64 = 8 * gib;
+    let upgrade_56g: u64 = 56 * gib;
+    let bad_60g: u64 = 60 * gib;
+
+    // Upgrade 8 GiB -> 56 GiB at SAFE_POINT (4)
+    if midstep_reload_next_phase(4, upgrade_56g, os_reserve, avail_64g, body_bytes) != 6
+        || midstep_reload_active_budget(4, old_8g, upgrade_56g, os_reserve, avail_64g, body_bytes) != upgrade_56g
+    {
+        return 11;
+    }
+    // Block mid-mutation reloads during WAL_COMMIT (3) and OPTIMIZER_STEP (5)
+    if can_apply_midstep_reload(3)
+        || can_apply_midstep_reload(5)
+        || midstep_reload_next_phase(3, upgrade_56g, os_reserve, avail_64g, body_bytes) != 3
+        || midstep_reload_active_budget(3, old_8g, upgrade_56g, os_reserve, avail_64g, body_bytes) != old_8g
+    {
+        return 12;
+    }
+    // Reject bad 60 GiB reload (violates 8 GiB OS reserve) -> ROLLED_BACK (7), keep 8 GiB & progress
+    if midstep_reload_next_phase(4, bad_60g, os_reserve, avail_64g, body_bytes) != 7
+        || midstep_reload_active_budget(4, old_8g, bad_60g, os_reserve, avail_64g, body_bytes) != old_8g
+        || !midstep_progress_preserved(42, 42, 128, 128)
+        || midstep_progress_preserved(42, 41, 128, 128)
+    {
+        return 13;
+    }
+    // Live artifact hotload: gate on SAFE_POINT + ABI match + verified + smoke_ok; unload only when refcount == 0
+    if hotload_active_handle(4, 1, 2, 1, 1, 1, 1) != 2
+        || hotload_active_handle(4, 1, 2, 1, 2, 1, 1) != 1
+        || hotload_active_handle(4, 1, 2, 1, 1, 0, 1) != 1
+        || hotload_active_handle(4, 1, 2, 1, 1, 1, 0) != 1
+        || can_unload_old_handle(4, 1, 1)
+        || !can_unload_old_handle(4, 0, 1)
+        || !midstep_hotload_witness()
+    {
+        return 14;
+    }
+
+    // All proved invariants & live 906B training + inference + dynamic RAM + hotload witnesses passed.
+    0
+}

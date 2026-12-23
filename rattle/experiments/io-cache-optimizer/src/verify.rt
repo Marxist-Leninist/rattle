@@ -1,0 +1,775 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure-Rattle training I/O (WAL coalescing) & inference cache-optimization guard
+//! with AnTT-checked invariants.
+#![dialect(Rattle)]
+
+// ============================================================================
+// Part 1: Training WAL-Coalescing & Checkpoint I/O Budget Guard (906B)
+// ============================================================================
+
+/// Exact byte conservation across merging two WAL shards and a trailing remainder.
+#[total]
+pub fn wal_shard_merge_bytes(shard_a: u64, shard_b: u64, tail: u64) -> u64
+    requires {
+        (shard_a ≤ 10000000000000)
+        × (shard_b ≤ 10000000000000)
+        × (tail ≤ 10000000000000)
+    }
+    ensures exact_conservation { result ≡ shard_a + shard_b + tail }
+    ensures non_decreasing_a { shard_a ≤ result }
+    ensures non_decreasing_b { shard_b ≤ result }
+{
+    shard_a + shard_b + tail
+}
+
+/// Computes the exact sequential WAL slab count `ceil(total_bytes / slab_bytes)`.
+/// Guarantees no bytes are dropped (`total_bytes <= result * slab_bytes`) and
+/// minimality (`(result - 1) * slab_bytes < total_bytes` when `total_bytes > 0`).
+#[total]
+pub fn coalesce_wal_files(total_bytes: u64, slab_bytes: u64) -> u64
+    requires {
+        (total_bytes ≤ 10000000000000)
+        × (1 ≤ slab_bytes)
+        × (slab_bytes ≤ 1000000000000)
+    }
+    ensures zero_when_empty { total_bytes ≡ 0 → result ≡ 0 }
+    ensures no_dropped_bytes { total_bytes ≤ result * slab_bytes }
+    ensures minimal_slabs { 1 ≤ total_bytes → (result - 1) * slab_bytes < total_bytes }
+    ensures positive_when_nonempty { 1 ≤ total_bytes → 1 ≤ result }
+{
+    if total_bytes == 0 {
+        0
+    } else {
+        ((total_bytes - 1) / slab_bytes) + 1
+    }
+}
+
+/// Checks whether the coalesced WAL slab count stays within `max_wal_files`.
+#[total]
+pub fn wal_files_bounded(total_bytes: u64, slab_bytes: u64, max_wal_files: u64) -> bool
+    requires {
+        (total_bytes ≤ 10000000000000)
+        × (1 ≤ slab_bytes)
+        × (slab_bytes ≤ 1000000000000)
+        × (max_wal_files ≤ 100000000)
+    }
+    ensures accepted_bounded { result ≡ true → total_bytes ≤ max_wal_files * slab_bytes }
+    ensures rejected_over { result ≡ false → max_wal_files * slab_bytes < total_bytes }
+{
+    coalesce_wal_files(total_bytes, slab_bytes) <= max_wal_files
+}
+
+/// Monotonicity theorem: enlarging the sequential slab size never increases WAL file count.
+#[total]
+pub fn wal_files_monotone_slab(total_bytes: u64, slab_lo: u64, slab_hi: u64) -> bool
+    requires {
+        (total_bytes ≤ 10000000000000)
+        × (1 ≤ slab_lo)
+        × (slab_lo ≤ slab_hi)
+        × (slab_hi ≤ 1000000000000)
+    }
+    ensures monotone { result ≡ true }
+{
+    let count_lo = coalesce_wal_files(total_bytes, slab_lo);
+    let count_hi = coalesce_wal_files(total_bytes, slab_hi);
+    count_hi <= count_lo
+}
+
+/// Strict RAM-pinning admission guard (`pinned_bytes <= ram_budget_bytes`).
+#[total]
+pub fn ram_pin_admitted(pinned_bytes: u64, ram_budget_bytes: u64) -> bool
+    requires {
+        (pinned_bytes ≤ 1000000000000)
+        × (ram_budget_bytes ≤ 1000000000000)
+    }
+    ensures accepted_safe { result ≡ true → pinned_bytes ≤ ram_budget_bytes }
+    ensures rejected_over { result ≡ false → ram_budget_bytes < pinned_bytes }
+{
+    pinned_bytes <= ram_budget_bytes
+}
+
+/// Hard checkpoint/WAL I/O admission guard enforcing:
+/// - `pinned_bytes <= ram_budget_bytes`
+/// - `coalesce_wal_files(total_bytes, slab_bytes) <= max_wal_files`
+/// - `read_bytes <= max_amp_factor * total_bytes`
+/// - `write_bytes <= max_amp_factor * total_bytes`
+#[total]
+pub fn wal_io_guard_admitted(
+    total_bytes: u64,
+    slab_bytes: u64,
+    max_wal_files: u64,
+    pinned_bytes: u64,
+    ram_budget_bytes: u64,
+    read_bytes: u64,
+    write_bytes: u64,
+    max_amp_factor: u64,
+) -> bool
+    requires {
+        (total_bytes ≤ 10000000000000)
+        × (1 ≤ slab_bytes)
+        × (slab_bytes ≤ 1000000000000)
+        × (max_wal_files ≤ 100000000)
+        × (pinned_bytes ≤ 1000000000000)
+        × (ram_budget_bytes ≤ 1000000000000)
+        × (read_bytes ≤ 100000000000000)
+        × (write_bytes ≤ 100000000000000)
+        × (1 ≤ max_amp_factor)
+        × (max_amp_factor ≤ 64)
+    }
+    ensures ram_safe { result ≡ true → pinned_bytes ≤ ram_budget_bytes }
+    ensures files_bounded { result ≡ true → total_bytes ≤ max_wal_files * slab_bytes }
+    ensures read_amp_bounded { result ≡ true → read_bytes ≤ max_amp_factor * total_bytes }
+    ensures write_amp_bounded { result ≡ true → write_bytes ≤ max_amp_factor * total_bytes }
+    ensures complete_accept {
+        (pinned_bytes ≤ ram_budget_bytes)
+        × (total_bytes ≤ max_wal_files * slab_bytes)
+        × (read_bytes ≤ max_amp_factor * total_bytes)
+        × (write_bytes ≤ max_amp_factor * total_bytes)
+        → result ≡ true
+    }
+{
+    let max_io = max_amp_factor * total_bytes;
+    ram_pin_admitted(pinned_bytes, ram_budget_bytes)
+        && wal_files_bounded(total_bytes, slab_bytes, max_wal_files)
+        && read_bytes <= max_io
+        && write_bytes <= max_io
+}
+
+/// Concrete theorem witness for the live `compact-symlog4-906b` training step 10308
+/// on `vast:58892275` (`body_bytes=452,313,743,360`, `ram_budget_bytes=8,589,934,592`,
+/// `read_gb=7870.73`, `write_gb=1085.525`, `wal_files=3939`).
+#[total]
+pub fn train_906b_live_witness() -> bool
+    ensures verified { result ≡ true }
+{
+    let body_bytes: u64 = 452313743360;
+    let ram_budget: u64 = 8589934592;
+    let slab_4g: u64 = 4294967296;
+    let slab_1g: u64 = 1073741824;
+    let write_bytes: u64 = 1085525000000;
+    let read_bytes: u64 = 7870730000000;
+
+    // Fragmented live 3939-file write (~275.6 MB avg shard) & 17.4x read amp are rejected.
+    let live_rejected = !wal_io_guard_admitted(
+        body_bytes, 275583904, 256, ram_budget, ram_budget, read_bytes, write_bytes, 4
+    );
+    // Coalescing write_bytes into 4 GiB slabs -> 253 files; 8 GiB slabs -> 127 files.
+    let write_slabs_4g = coalesce_wal_files(write_bytes, slab_4g);
+    let write_slabs_8g = coalesce_wal_files(write_bytes, ram_budget);
+    let body_slabs_4g = coalesce_wal_files(body_bytes, slab_4g);
+    let body_slabs_8g = coalesce_wal_files(body_bytes, ram_budget);
+    let mono = wal_files_monotone_slab(write_bytes, slab_1g, slab_4g)
+        && wal_files_monotone_slab(write_bytes, slab_4g, ram_budget);
+    // Coalesced 4 GiB staging plan with bounded 2x I/O amp is admitted.
+    let coalesced_admitted = wal_io_guard_admitted(
+        body_bytes, slab_4g, 256, slab_4g, ram_budget, body_bytes * 2, body_bytes * 2, 2
+    );
+    live_rejected
+        && write_slabs_4g == 253
+        && write_slabs_8g == 127
+        && body_slabs_4g == 106
+        && body_slabs_8g == 53
+        && mono
+        && coalesced_admitted
+}
+
+// ============================================================================
+// Part 2: Inference Hot-Expert Cache Pinning & Admission Scheduler (63403177)
+// ============================================================================
+
+/// Strict VRAM cache budget invariant (`resident_bytes + pinned_bytes <= cache_budget_bytes`).
+#[total]
+pub fn cache_budget_ok(resident_bytes: u64, pinned_bytes: u64, cache_budget_bytes: u64) -> bool
+    requires {
+        (resident_bytes ≤ 1000000000000)
+        × (pinned_bytes ≤ 1000000000000)
+        × (cache_budget_bytes ≤ 1000000000000)
+    }
+    ensures accepted_safe { result ≡ true → resident_bytes + pinned_bytes ≤ cache_budget_bytes }
+    ensures rejected_over { result ≡ false → cache_budget_bytes < resident_bytes + pinned_bytes }
+{
+    resident_bytes + pinned_bytes <= cache_budget_bytes
+}
+
+/// Checks whether a new matrix slot fits inside the remaining cache budget.
+#[total]
+pub fn cache_admit_slot(
+    resident_bytes: u64,
+    pinned_bytes: u64,
+    slot_bytes: u64,
+    cache_budget_bytes: u64,
+) -> bool
+    requires {
+        (resident_bytes ≤ 1000000000000)
+        × (pinned_bytes ≤ 1000000000000)
+        × (slot_bytes ≤ 1000000000000)
+        × (cache_budget_bytes ≤ 1000000000000)
+    }
+    ensures accepted_safe {
+        result ≡ true → resident_bytes + pinned_bytes + slot_bytes ≤ cache_budget_bytes
+    }
+    ensures rejected_over {
+        result ≡ false → cache_budget_bytes < resident_bytes + pinned_bytes + slot_bytes
+    }
+{
+    resident_bytes + pinned_bytes + slot_bytes <= cache_budget_bytes
+}
+
+/// Eviction safety & hot-vs-cold priority soundness guard:
+/// never evict a pinned matrix or currently active step matrix, and only evict
+/// a strictly colder/lower-score slot (`victim_score < incoming_score`).
+#[total]
+pub fn can_evict_slot(
+    is_pinned: bool,
+    is_active: bool,
+    victim_score: u64,
+    incoming_score: u64,
+) -> bool
+    ensures not_pinned { result ≡ true → is_pinned ≡ false }
+    ensures not_active { result ≡ true → is_active ≡ false }
+    ensures strictly_colder { result ≡ true → victim_score < incoming_score }
+    ensures complete_accept {
+        (is_pinned ≡ false) × (is_active ≡ false) × (victim_score < incoming_score)
+        → result ≡ true
+    }
+{
+    !is_pinned && !is_active && victim_score < incoming_score
+}
+
+/// Exact hit/miss accounting invariant (`hits + misses == total_accesses`).
+#[total]
+pub fn cache_access_conserved(hits: u64, misses: u64, total_accesses: u64) -> bool
+    requires {
+        (hits ≤ 1000000000000)
+        × (misses ≤ 1000000000000)
+        × (total_accesses ≤ 1000000000000)
+    }
+    ensures exact { result ≡ true → hits + misses ≡ total_accesses }
+    ensures reject_mismatch { result ≡ false → hits + misses ≢ total_accesses }
+{
+    hits + misses == total_accesses
+}
+
+/// Integer hit rate in basis points (`0..=10000`); returns `0` when no accesses occurred.
+#[total]
+pub fn hit_rate_bps(hits: u64, misses: u64) -> u64
+    requires {
+        (hits ≤ 1000000000)
+        × (misses ≤ 1000000000)
+    }
+    ensures bounded { result ≤ 10000 }
+    ensures zero_when_empty { hits + misses ≡ 0 → result ≡ 0 }
+    ensures exact_when_nonempty { 1 ≤ hits + misses → result * (hits + misses) ≤ hits * 10000 }
+    ensures maximal_when_nonempty { 1 ≤ hits + misses → hits * 10000 < (result + 1) * (hits + misses) }
+{
+    let total = hits + misses;
+    if total == 0 {
+        0
+    } else {
+        (hits * 10000) / total
+    }
+}
+
+/// Bounded PCIe upload byte accounting after handling a cache miss.
+#[total]
+pub fn pcie_upload_bounded(uploaded_bytes: u64, matrix_bytes: u64, max_upload_bytes: u64) -> bool
+    requires {
+        (uploaded_bytes ≤ 10000000000000)
+        × (matrix_bytes ≤ 1000000000000)
+        × (max_upload_bytes ≤ 10000000000000)
+    }
+    ensures accepted_bounded { result ≡ true → uploaded_bytes + matrix_bytes ≤ max_upload_bytes }
+    ensures rejected_over { result ≡ false → max_upload_bytes < uploaded_bytes + matrix_bytes }
+{
+    uploaded_bytes + matrix_bytes <= max_upload_bytes
+}
+
+/// Exact PCIe byte savings computation (`result + optimized_bytes == baseline_bytes`).
+#[total]
+pub fn pcie_savings_bytes(baseline_bytes: u64, optimized_bytes: u64) -> u64
+    requires {
+        (baseline_bytes ≤ 10000000000000)
+        × (optimized_bytes ≤ 10000000000000)
+    }
+    ensures exact_when_lower { optimized_bytes ≤ baseline_bytes → result + optimized_bytes ≡ baseline_bytes }
+    ensures zero_when_higher { baseline_bytes < optimized_bytes → result ≡ 0 }
+{
+    if optimized_bytes <= baseline_bytes {
+        baseline_bytes - optimized_bytes
+    } else {
+        0
+    }
+}
+
+/// Concrete theorem witness for the live RTX 2080 Ti serving host `vast:63403177`.
+#[total]
+pub fn infer_63403177_live_witness() -> bool
+    ensures verified { result ≡ true }
+{
+    let cache_budget: u64 = 8412528640;
+    let resident: u64 = 206466048;
+    let hits: u64 = 943;
+    let misses: u64 = 4010;
+    let total: u64 = 4953;
+    let uploaded: u64 = 106178150400;
+
+    let budget_ok = cache_budget_ok(resident, 0, cache_budget);
+    let conserved = cache_access_conserved(hits, misses, total);
+    let bps = hit_rate_bps(hits, misses);
+
+    // Eviction safety: pinned, active, and equal/hotter slots must never be evicted.
+    let block_pinned = !can_evict_slot(true, false, 1, 100);
+    let block_active = !can_evict_slot(false, true, 1, 100);
+    let block_hotter = !can_evict_slot(false, false, 80, 50);
+    let block_equal = !can_evict_slot(false, false, 50, 50);
+    let allow_colder = can_evict_slot(false, false, 1, 50);
+
+    // Hot-expert budget headroom allows admitting another 443 KiB average matrix.
+    let admit_avg = cache_admit_slot(resident, 0, 443060, cache_budget);
+    // Reject admitting a matrix that exceeds the 8.41 GB cache budget.
+    let reject_oversize = !cache_admit_slot(resident, 0, cache_budget, cache_budget);
+    // Verify PCIe upload bound check on live total.
+    let upload_ok = pcie_upload_bounded(uploaded, 0, 113892092928);
+
+    budget_ok
+        && conserved
+        && bps == 1903
+        && block_pinned
+        && block_active
+        && block_hotter
+        && block_equal
+        && allow_colder
+        && admit_avg
+        && reject_oversize
+        && upload_ok
+}
+
+// ============================================================================
+// Part 3: Dynamic RAM-Offload Budget Sizing (No Hardcoded 8 GiB Cap)
+// ============================================================================
+
+/// Computes the safe RAM-offload budget from live host RAM without hardcoding
+/// an artificial 8 GiB cap:
+///   usable = if available_ram_bytes <= os_reserve_bytes { 0 } else { available - os_reserve }
+///   capped = if configured_cap_bytes > 0 { min(usable, configured_cap_bytes) } else { usable }
+///   result = min(capped, body_bytes)
+#[total]
+pub fn dynamic_ram_offload_budget(
+    total_ram_bytes: u64,
+    available_ram_bytes: u64,
+    os_reserve_bytes: u64,
+    configured_cap_bytes: u64,
+    body_bytes: u64,
+) -> u64
+    requires {
+        (available_ram_bytes ≤ total_ram_bytes)
+        × (total_ram_bytes ≤ 10000000000000)
+        × (os_reserve_bytes ≤ 10000000000000)
+        × (configured_cap_bytes ≤ 10000000000000)
+        × (body_bytes ≤ 10000000000000)
+    }
+    ensures zero_when_tight { available_ram_bytes ≤ os_reserve_bytes → result ≡ 0 }
+    ensures os_reserve_safe {
+        os_reserve_bytes < available_ram_bytes → result + os_reserve_bytes ≤ available_ram_bytes
+    }
+    ensures bounded_by_body { result ≤ body_bytes }
+    ensures respects_explicit_cap { 1 ≤ configured_cap_bytes → result ≤ configured_cap_bytes }
+    ensures uncapped_uses_full_usable {
+        (os_reserve_bytes < available_ram_bytes)
+        × (configured_cap_bytes ≡ 0)
+        × (available_ram_bytes - os_reserve_bytes ≤ body_bytes)
+        → result ≡ available_ram_bytes - os_reserve_bytes
+    }
+    ensures exact_when_uncapped_min_body {
+        (os_reserve_bytes < available_ram_bytes)
+        × (configured_cap_bytes ≡ 0)
+        × (body_bytes ≤ available_ram_bytes - os_reserve_bytes)
+        → result ≡ body_bytes
+    }
+    ensures exact_when_capped_min_cap {
+        (os_reserve_bytes < available_ram_bytes)
+        × (1 ≤ configured_cap_bytes)
+        × (configured_cap_bytes ≤ available_ram_bytes - os_reserve_bytes)
+        × (configured_cap_bytes ≤ body_bytes)
+        → result ≡ configured_cap_bytes
+    }
+    ensures exact_when_capped_min_usable {
+        (os_reserve_bytes < available_ram_bytes)
+        × (1 ≤ configured_cap_bytes)
+        × (available_ram_bytes - os_reserve_bytes ≤ configured_cap_bytes)
+        × (available_ram_bytes - os_reserve_bytes ≤ body_bytes)
+        → result ≡ available_ram_bytes - os_reserve_bytes
+    }
+    ensures exact_when_capped_min_body {
+        (os_reserve_bytes < available_ram_bytes)
+        × (1 ≤ configured_cap_bytes)
+        × (body_bytes ≤ configured_cap_bytes)
+        × (body_bytes ≤ available_ram_bytes - os_reserve_bytes)
+        → result ≡ body_bytes
+    }
+{
+    if available_ram_bytes <= os_reserve_bytes {
+        return 0;
+    }
+    let usable = available_ram_bytes - os_reserve_bytes;
+    let capped = if configured_cap_bytes > 0 && configured_cap_bytes < usable {
+        configured_cap_bytes
+    } else {
+        usable
+    };
+    if capped < body_bytes {
+        capped
+    } else {
+        body_bytes
+    }
+}
+
+/// Monotonicity theorem: more available host RAM never shrinks the offload budget.
+#[total]
+pub fn dynamic_ram_budget_monotone(
+    total_ram_bytes: u64,
+    avail_lo: u64,
+    avail_hi: u64,
+    os_reserve_bytes: u64,
+    configured_cap_bytes: u64,
+    body_bytes: u64,
+) -> bool
+    requires {
+        (avail_lo ≤ avail_hi)
+        × (avail_hi ≤ total_ram_bytes)
+        × (total_ram_bytes ≤ 10000000000000)
+        × (os_reserve_bytes ≤ 10000000000000)
+        × (configured_cap_bytes ≤ 10000000000000)
+        × (body_bytes ≤ 10000000000000)
+    }
+    ensures monotone { result ≡ true }
+{
+    let lo = dynamic_ram_offload_budget(
+        total_ram_bytes, avail_lo, os_reserve_bytes, configured_cap_bytes, body_bytes
+    );
+    let hi = dynamic_ram_offload_budget(
+        total_ram_bytes, avail_hi, os_reserve_bytes, configured_cap_bytes, body_bytes
+    );
+    lo <= hi
+}
+
+/// Concrete theorem witness for 16 / 32 / 64 / 128 GiB host RAM with 8 GiB OS reserve
+/// and `body_bytes=452,313,743,360` (~421 GiB), vs the old hardcoded 8 GiB cap.
+#[total]
+pub fn dynamic_ram_examples_witness() -> bool
+    ensures verified { result ≡ true }
+{
+    let body_bytes: u64 = 452313743360;
+    let gib: u64 = 1073741824;
+    let os_reserve: u64 = 8 * gib;      // 8 GiB safe OS/SSH/supervisor floor
+    let r16 = dynamic_ram_offload_budget(16 * gib, 16 * gib, os_reserve, 0, body_bytes);
+    let r32 = dynamic_ram_offload_budget(32 * gib, 32 * gib, os_reserve, 0, body_bytes);
+    let r64 = dynamic_ram_offload_budget(64 * gib, 64 * gib, os_reserve, 0, body_bytes);
+    let r128 = dynamic_ram_offload_budget(128 * gib, 128 * gib, os_reserve, 0, body_bytes);
+    let r_tight_cap = dynamic_ram_offload_budget(128 * gib, 128 * gib, os_reserve, 32 * gib, body_bytes);
+    let r_tight_ram = dynamic_ram_offload_budget(16 * gib, os_reserve, os_reserve, 0, body_bytes);
+
+    r16 == 8 * gib
+        && r32 == 24 * gib
+        && r64 == 56 * gib
+        && r128 == 120 * gib
+        && r_tight_cap == 32 * gib
+        && r_tight_ram == 0
+}
+
+// ============================================================================
+// Part 4: Mid-Step Safe-Point, Live Config Hot-Reload & Artifact Hotloading
+// ============================================================================
+// Phases encoded as u64:
+//   0 = FORWARD
+//   1 = BACKWARD_LAYER
+//   2 = WAL_STAGE
+//   3 = WAL_COMMIT
+//   4 = SAFE_POINT
+//   5 = OPTIMIZER_STEP
+//   6 = RELOADED
+//   7 = ROLLED_BACK
+
+/// Valid mid-step phase code (0..=7).
+#[total]
+pub fn is_valid_phase(phase: u64) -> bool
+    ensures true_means_valid { (result ≡ true) → (phase ≤ 7) }
+    ensures valid_means_true { (phase ≤ 7) → (result ≡ true) }
+{
+    phase <= 7
+}
+
+/// Live config swaps are ONLY admitted at a verified `SAFE_POINT` (phase 4) —
+/// never mid-mutation during FORWARD (0), BACKWARD_LAYER (1), WAL_STAGE (2),
+/// WAL_COMMIT (3), or OPTIMIZER_STEP (5).
+#[total]
+pub fn can_apply_midstep_reload(phase: u64) -> bool
+    requires { phase ≤ 7 }
+    ensures true_only_at_safe_point { (result ≡ true) → (phase ≡ 4) }
+    ensures safe_point_admits { (phase ≡ 4) → (result ≡ true) }
+    ensures blocks_wal_commit { (phase ≡ 3) → (result ≡ false) }
+    ensures blocks_optimizer_step { (phase ≡ 5) → (result ≡ false) }
+{
+    phase == 4
+}
+
+/// Progress monotonicity invariant across any mid-step reload or rollback:
+/// neither `completed_layers` nor `committed_wal_segments` may ever regress.
+#[total]
+pub fn midstep_progress_preserved(
+    prev_layers: u64,
+    next_layers: u64,
+    prev_wal_segments: u64,
+    next_wal_segments: u64,
+) -> bool
+    requires {
+        (prev_layers ≤ 1000000)
+        × (next_layers ≤ 1000000)
+        × (prev_wal_segments ≤ 1000000000)
+        × (next_wal_segments ≤ 1000000000)
+    }
+    ensures true_means_monotone {
+        (result ≡ true) → ((prev_layers ≤ next_layers) × (prev_wal_segments ≤ next_wal_segments))
+    }
+    ensures monotone_means_true {
+        ((prev_layers ≤ next_layers) × (prev_wal_segments ≤ next_wal_segments)) → (result ≡ true)
+    }
+{
+    prev_layers <= next_layers && prev_wal_segments <= next_wal_segments
+}
+
+/// Mid-step RAM-budget reload validation: the requested budget must satisfy
+/// both the dynamic host-RAM OS-reserve floor and the model `body_bytes` cap.
+#[total]
+pub fn midstep_ram_reload_valid(
+    new_budget: u64,
+    os_reserve_bytes: u64,
+    available_ram_bytes: u64,
+    body_bytes: u64,
+) -> bool
+    requires {
+        (new_budget ≤ 10000000000000)
+        × (os_reserve_bytes ≤ 10000000000000)
+        × (available_ram_bytes ≤ 10000000000000)
+        × (body_bytes ≤ 10000000000000)
+    }
+    ensures true_respects_reserve_and_body {
+        (result ≡ true) → ((new_budget + os_reserve_bytes ≤ available_ram_bytes) × (new_budget ≤ body_bytes))
+    }
+    ensures valid_means_true {
+        ((new_budget + os_reserve_bytes ≤ available_ram_bytes) × (new_budget ≤ body_bytes)) → (result ≡ true)
+    }
+{
+    new_budget + os_reserve_bytes <= available_ram_bytes && new_budget <= body_bytes
+}
+
+/// Atomic mid-step config reload transition.
+/// Returns `RELOADED` (6) only when at `SAFE_POINT` (4) and validation passes;
+/// otherwise returns `ROLLED_BACK` (7) when a reload was attempted at a safe point
+/// with an invalid config, or keeps `phase` unchanged when not at a safe point.
+#[total]
+pub fn midstep_reload_next_phase(
+    phase: u64,
+    new_budget: u64,
+    os_reserve_bytes: u64,
+    available_ram_bytes: u64,
+    body_bytes: u64,
+) -> u64
+    requires {
+        (phase ≤ 7)
+        × (new_budget ≤ 10000000000000)
+        × (os_reserve_bytes ≤ 10000000000000)
+        × (available_ram_bytes ≤ 10000000000000)
+        × (body_bytes ≤ 10000000000000)
+    }
+    ensures valid_phase_out { result ≤ 7 }
+    ensures reloaded_implies_safe_and_valid {
+        (¬(phase ≡ 6) × (result ≡ 6)) → ((phase ≡ 4) × (new_budget + os_reserve_bytes ≤ available_ram_bytes) × (new_budget ≤ body_bytes))
+    }
+    ensures valid_at_safe_point_reloads {
+        ((phase ≡ 4) × (new_budget + os_reserve_bytes ≤ available_ram_bytes) × (new_budget ≤ body_bytes)) → result ≡ 6
+    }
+    ensures invalid_at_safe_point_rolls_back {
+        ((phase ≡ 4) × ¬((new_budget + os_reserve_bytes ≤ available_ram_bytes) × (new_budget ≤ body_bytes))) → result ≡ 7
+    }
+    ensures non_safe_point_unchanged {
+        ¬(phase ≡ 4) → result ≡ phase
+    }
+{
+    if phase != 4 {
+        return phase;
+    }
+    if new_budget + os_reserve_bytes <= available_ram_bytes && new_budget <= body_bytes {
+        6
+    } else {
+        7
+    }
+}
+
+/// Selects the active RAM budget after a mid-step reload attempt, atomically
+/// preserving `prev_budget` on any rejection or non-safe-point phase.
+#[total]
+pub fn midstep_reload_active_budget(
+    phase: u64,
+    prev_budget: u64,
+    new_budget: u64,
+    os_reserve_bytes: u64,
+    available_ram_bytes: u64,
+    body_bytes: u64,
+) -> u64
+    requires {
+        (phase ≤ 7)
+        × (prev_budget ≤ 10000000000000)
+        × (new_budget ≤ 10000000000000)
+        × (os_reserve_bytes ≤ 10000000000000)
+        × (available_ram_bytes ≤ 10000000000000)
+        × (body_bytes ≤ 10000000000000)
+    }
+    ensures keeps_prev_on_non_safe_point {
+        ¬(phase ≡ 4) → result ≡ prev_budget
+    }
+    ensures keeps_prev_on_invalid {
+        ¬((new_budget + os_reserve_bytes ≤ available_ram_bytes) × (new_budget ≤ body_bytes)) → result ≡ prev_budget
+    }
+    ensures applies_new_on_valid_safe_point {
+        ((phase ≡ 4) × (new_budget + os_reserve_bytes ≤ available_ram_bytes) × (new_budget ≤ body_bytes)) → result ≡ new_budget
+    }
+{
+    if phase == 4 && new_budget + os_reserve_bytes <= available_ram_bytes && new_budget <= body_bytes {
+        new_budget
+    } else {
+        prev_budget
+    }
+}
+
+/// Live artifact hotloading admission check: requires `SAFE_POINT` (4),
+/// exact ABI/schema version match, content hash verification (`verified == 1`),
+/// and passing smoke check (`smoke_ok == 1`).
+#[total]
+pub fn can_hotload_artifact(
+    phase: u64,
+    active_abi: u64,
+    candidate_abi: u64,
+    verified: u64,
+    smoke_ok: u64,
+) -> bool
+    requires {
+        (phase ≤ 7)
+        × (active_abi ≤ 1000000)
+        × (candidate_abi ≤ 1000000)
+        × (verified ≤ 1)
+        × (smoke_ok ≤ 1)
+    }
+    ensures true_implies_gated {
+        (result ≡ true) → ((phase ≡ 4) × (candidate_abi ≡ active_abi) × (verified ≡ 1) × (smoke_ok ≡ 1))
+    }
+    ensures gated_implies_true {
+        ((phase ≡ 4) × (candidate_abi ≡ active_abi) × (verified ≡ 1) × (smoke_ok ≡ 1)) → (result ≡ true)
+    }
+{
+    phase == 4 && candidate_abi == active_abi && verified == 1 && smoke_ok == 1
+}
+
+/// Old in-flight artifact handle may only be reclaimed/unloaded after a swap
+/// is committed at a `SAFE_POINT` (4) AND drain completes (`active_refcount == 0`).
+#[total]
+pub fn can_unload_old_handle(
+    phase: u64,
+    active_refcount: u64,
+    swap_committed: u64,
+) -> bool
+    requires {
+        (phase ≤ 7)
+        × (active_refcount ≤ 1000000)
+        × (swap_committed ≤ 1)
+    }
+    ensures true_implies_drained {
+        (result ≡ true) → ((phase ≡ 4) × (active_refcount ≡ 0) × (swap_committed ≡ 1))
+    }
+    ensures drained_implies_true {
+        ((phase ≡ 4) × (active_refcount ≡ 0) × (swap_committed ≡ 1)) → (result ≡ true)
+    }
+{
+    phase == 4 && active_refcount == 0 && swap_committed == 1
+}
+
+/// Atomic handle selector for live hotloading: swaps to `candidate_handle` only
+/// when `can_hotload_artifact` holds; otherwise preserves `active_handle`.
+#[total]
+pub fn hotload_active_handle(
+    phase: u64,
+    active_handle: u64,
+    candidate_handle: u64,
+    active_abi: u64,
+    candidate_abi: u64,
+    verified: u64,
+    smoke_ok: u64,
+) -> u64
+    requires {
+        (phase ≤ 7)
+        × (active_handle ≤ 1000000)
+        × (candidate_handle ≤ 1000000)
+        × (active_abi ≤ 1000000)
+        × (candidate_abi ≤ 1000000)
+        × (verified ≤ 1)
+        × (smoke_ok ≤ 1)
+    }
+    ensures swaps_only_when_gated {
+        ((phase ≡ 4) × (candidate_abi ≡ active_abi) × (verified ≡ 1) × (smoke_ok ≡ 1)) → result ≡ candidate_handle
+    }
+    ensures atomic_rollback_preserves_old {
+        ¬((phase ≡ 4) × (candidate_abi ≡ active_abi) × (verified ≡ 1) × (smoke_ok ≡ 1)) → result ≡ active_handle
+    }
+{
+    if phase == 4 && candidate_abi == active_abi && verified == 1 && smoke_ok == 1 {
+        candidate_handle
+    } else {
+        active_handle
+    }
+}
+
+/// Concrete theorem witness covering:
+///   - mid-step config upgrade 8 GiB -> 56 GiB on a 64 GiB host at SAFE_POINT (4)
+///   - blocked reload during WAL_COMMIT (3) and OPTIMIZER_STEP (5)
+///   - rejected bad reload (60 GiB violates 8 GiB OS reserve) -> ROLLED_BACK (7), 8 GiB kept
+///   - live artifact hotload (handle 1 -> 2, ABI=1, verified=1, smoke_ok=1)
+///   - blocked unload while active_refcount > 0, permitted when drained (0)
+///   - atomic rollback preserving handle 1, layer 42, and 128 WAL segments on ABI/hash failure
+#[total]
+pub fn midstep_hotload_witness() -> bool
+    ensures verified { result ≡ true }
+{
+    let gib: u64 = 1073741824;
+    let body_bytes: u64 = 452313743360;
+    let os_reserve: u64 = 8 * gib;
+    let avail_64g: u64 = 64 * gib;
+    let old_8g: u64 = 8 * gib;
+    let target_56g: u64 = 56 * gib;
+    let bad_60g: u64 = 60 * gib;
+
+    let next_phase_ok = midstep_reload_next_phase(4, target_56g, os_reserve, avail_64g, body_bytes);
+    let next_budget_ok = midstep_reload_active_budget(4, old_8g, target_56g, os_reserve, avail_64g, body_bytes);
+    let blocked_wal = !can_apply_midstep_reload(3);
+    let blocked_opt = !can_apply_midstep_reload(5);
+    let next_phase_bad = midstep_reload_next_phase(4, bad_60g, os_reserve, avail_64g, body_bytes);
+    let next_budget_bad = midstep_reload_active_budget(4, old_8g, bad_60g, os_reserve, avail_64g, body_bytes);
+    let progress_ok = midstep_progress_preserved(42, 42, 128, 128);
+    let h_ok = hotload_active_handle(4, 1, 2, 1, 1, 1, 1);
+    let h_bad_abi = hotload_active_handle(4, 1, 2, 1, 2, 1, 1);
+    let h_bad_verify = hotload_active_handle(4, 1, 2, 1, 1, 0, 1);
+    let unload_blocked = !can_unload_old_handle(4, 2, 1);
+    let unload_allowed = can_unload_old_handle(4, 0, 1);
+
+    next_phase_ok == 6
+        && next_budget_ok == target_56g
+        && blocked_wal
+        && blocked_opt
+        && next_phase_bad == 7
+        && next_budget_bad == old_8g
+        && progress_ok
+        && h_ok == 2
+        && h_bad_abi == 1
+        && h_bad_verify == 1
+        && unload_blocked
+        && unload_allowed
+}
