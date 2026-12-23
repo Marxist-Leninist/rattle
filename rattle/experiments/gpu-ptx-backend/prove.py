@@ -69,7 +69,9 @@ mutants = [
     ("tq1_0_byte_offset_qs_hi", "32 + ((r - 160) % 16)", "32 + ((r - 160) % 32)"),
     ("tq1_0_trit_u8_shift", "\n    (q * 3) / 256", "\n    (q * 3) / 128"),
     ("tq1_0_lane_b3_qh_base", "48 + ((lane - 16) % 4)", "47 + ((lane - 16) % 4)"),
-    ("hadamard_block_zero", "block_size >= 1 && block_size <= 65536", "block_size <= 65536"),
+    ("hadamard_block_zero", "\n    block_size == 1 ||", "\n    block_size == 0 || block_size == 1 ||"),
+    ("hadamard_block_six", "\n    block_size == 1 ||", "\n    block_size == 6 || block_size == 1 ||"),
+    ("gpu_width_512", "\n    // Same finite predicate as the uniform early-return launch guard in the emitter.\n    block_size == 1 ||", "\n    block_size == 512 || block_size == 1 ||"),
     ("warp_shfl_delta_wide", "delta == 16", "delta == 16 || delta == 32"),
 ]
 

@@ -204,6 +204,8 @@ pub fn fwht_inplace_f32(buf: &mut [f32]) {
 /// where H is normalized Sylvester Walsh-Hadamard and D = diag(signs).
 pub fn explicit_post_rotate_f32(x: &[f32], signs: &[f32], out: &mut [f32]) {
     let n = x.len();
+    assert!(verify::hadamard_block_valid(n as u64));
+    assert!(signs.len() == n && out.len() == n);
     let mut i = 0usize;
     while i < n {
         out[i] = x[i];
@@ -220,6 +222,23 @@ pub fn explicit_post_rotate_f32(x: &[f32], signs: &[f32], out: &mut [f32]) {
 /// Run the full pure-Rattle CPU verification suite. Returns true iff every check passes.
 pub fn run_cpu_verify() -> bool {
     let mut ok = true;
+
+    // Independent bitwise oracle: all bounded CPU widths plus the first invalid boundary.
+    let mut width = 0u64;
+    while width <= 65537 {
+        let oracle = width > 0 && width <= 65536 && (width & (width.wrapping_sub(1))) == 0;
+        let gpu_oracle = oracle && width <= 256;
+        if verify::hadamard_block_valid(width) != oracle || verify::gpu_hadamard_width_valid(width) != gpu_oracle {
+            eprintln!("FAIL width validator at {}", width);
+            ok = false;
+        }
+        width += 1;
+    }
+    if verify::hadamard_block_valid(u64::MAX) || verify::gpu_hadamard_width_valid(u64::MAX) {
+        eprintln!("FAIL width validator at u64::MAX");
+        ok = false;
+    }
+    if ok { println!("WIDTH VERIFY PASS: 65539 inputs per predicate"); }
 
     // 1. Pack/unpack exactness + tq1_0_get vs tq1_0_lane_get equivalence over all 256 elements
     let mut trits = vec![0i32; QK_K];
