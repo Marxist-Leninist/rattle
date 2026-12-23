@@ -1,0 +1,139 @@
+--- a/activation_offload.py
++++ b/activation_offload.py
+@@ -56,10 +56,17 @@
+     # Hybrid offload keeps <= 8 GiB in RAM and spills the remainder bit-identically
+     # to transient disk with POSIX_FADV_DONTNEED (cleaned immediately after backward).
+     max_disk_spill = max(0, inputs - MIN_RAM_BUDGET)
++    ram_cap = min(inputs, DEFAULT_RAM_CAP)
++    if os.environ.get('SG_FAA364_DYNAMIC_RAM', '').strip() == '1':
++        import faa364_midstep_hotload as _msh
++        ram_cap = _msh.compute_dynamic_ram_budget(
++            host_available(), inputs, extra_bytes=0, min_ram_budget=MIN_RAM_BUDGET
++        )
++    max_disk_spill = max(0, inputs - ram_cap) if os.environ.get('SG_FAA364_DYNAMIC_RAM', '').strip() == '1' else max_disk_spill
+     return dict(
+         schema=SCHEMA,
+         checkpoint_input_bytes=inputs,
+-        ram_cap_bytes=min(inputs, DEFAULT_RAM_CAP),
++        ram_cap_bytes=ram_cap,
+         max_disk_spill_bytes=max_disk_spill,
+         minimum_available_host_bytes=DEFAULT_RAM_RESERVE,
+         minimum_free_disk_for_spill_bytes=max_disk_spill + (4 << 30),
+@@ -133,7 +140,13 @@
+ 
+     if ram_budget_bytes is None:
+         avail = host_available()
+-        ram_budget_bytes = max(MIN_RAM_BUDGET, min(DEFAULT_RAM_CAP, avail - DEFAULT_RAM_RESERVE))
++        if os.environ.get('SG_FAA364_DYNAMIC_RAM', '').strip() == '1':
++            import faa364_midstep_hotload as _msh
++            ram_budget_bytes = _msh.compute_dynamic_ram_budget(
++                avail, max(avail, DEFAULT_RAM_CAP), extra_bytes=0, min_ram_budget=MIN_RAM_BUDGET
++            )
++        else:
++            ram_budget_bytes = max(MIN_RAM_BUDGET, min(DEFAULT_RAM_CAP, avail - DEFAULT_RAM_RESERVE))
+ 
+     base = Path(spill_root) if spill_root is not None else Path('/workspace/agillm906b-symlog4-10272/.act-offload')
+     base.mkdir(mode=0o700, parents=True, exist_ok=True)
+--- a/faa364_windows.py
++++ b/faa364_windows.py
+@@ -132,6 +132,22 @@
+     def path(self, k):
+         return self.folder / ('segment-%04d.bin' % k)
+ 
++    def shrink_to_budget(self):
++        """Evict coldest (lowest-index) in-RAM segments bit-identically to disk until ram_bytes <= ram."""
++        evicted = 0
++        while self.ram_bytes > self.ram and self.kept:
++            k = min(self.kept)
++            t = self.kept.pop(k)
++            n = t.numel() * t.element_size()
++            self.ram_bytes = max(0, self.ram_bytes - n)
++            while len(self.writing) >= BEHIND:
++                self.writing.popleft().result()
++            self.files.add(k)
++            self.disk_bytes += n
++            self.writing.append(self.thread.submit(self.save, k, t))
++            evicted += 1
++        return evicted
++
+     def put(self, k, x):
+         n = x.numel() * x.element_size()
+         if self.ram_bytes + n <= self.ram:
+@@ -154,7 +170,9 @@
+ 
+     def get(self, k):
+         if k in self.kept:
+-            return self.kept.pop(k)
++            t = self.kept.pop(k)
++            self.ram_bytes = max(0, self.ram_bytes - t.numel() * t.element_size())
++            return t
+         self.ahead(k)
+         t = self.reading.pop(k).result()
+         self.files.discard(k)
+@@ -214,6 +232,7 @@
+         self.layers, self.ram, self.base = room['segment_layers'], room['ram_cap_bytes'], base
+         self.spill = self.early = self.early_grad = self.pipeline = None
+         self.opened = False
++        self.midstep = getattr(owner, 'midstep', None)
+         self.chosen, self.used = {}, {}
+         self.seconds = collections.Counter()
+ 
+@@ -439,6 +458,8 @@
+         begin, balances = time.monotonic(), []
+         x = x.clone()
+         for k, (a, b) in enumerate(self.segments):
++            if self.midstep is not None:
++                self.midstep.safe_point(spill=self.spill, completed_layers=a, on_pause_flush=self.o.flush)
+             if a == self.early_at:
+                 self.early = self.o.buffers.copy(x)
+             self.spill.put(k, x)
+@@ -473,6 +494,9 @@
+             if k:
+                 self.spill.ahead(k - 1)
+             self.segment_backward(a, b, kept, g, gains)
++            if self.midstep is not None:
++                done_layers = self.model.c['L'] + (self.model.c['L'] - a)
++                self.midstep.safe_point(spill=self.spill, completed_layers=done_layers, on_pause_flush=self.o.flush)
+         table.pending = (self.up(h), *rest)
+         return g
+ 
+@@ -513,6 +537,10 @@
+         self.d, self.off, self.attention, self.chunk = d, off, attention, chunk
+         self.buffers = Buffers(d.torch, str(d.DEV).startswith('cuda'))
+         self.picked = self.active = self.last = None
++        self.midstep = None
++        if os.environ.get('SG_FAA364_RATTLE_MIDSTEP', '').strip() == '1':
++            import faa364_midstep_hotload as _msh
++            self.midstep = _msh.MidStepController(avail_fn=off.host_available)
+         # With expandable segments the allocator gives unused blocks back by itself when it needs room. Without them the
+         # differently sized buffers of the two half layers would leave the card full of blocks that fit nothing.
+         split = str(d.DEV).startswith('cuda') and 'expandable_segments:True' not in os.environ.get('PYTORCH_CUDA_ALLOC_CONF', '')
+@@ -551,16 +579,26 @@
+             # Host copies at the highest point: 2 S inner inputs, one segment input ahead, two of the side path, the
+             # selected hidden states of the readout, one spare; and the matrices of the longest segment.
+             extra = (2 * layers + 5) * boundary + max(0, max(sum(layer[a:b]) for a, b in parts) - cache)
+-            ram = min(inputs, max(off.MIN_RAM_BUDGET, min(off.DEFAULT_RAM_CAP, available - off.DEFAULT_RAM_RESERVE - extra)))
++            if os.environ.get('SG_FAA364_DYNAMIC_RAM', '').strip() == '1':
++                import faa364_midstep_hotload as _msh
++                ram = _msh.compute_dynamic_ram_budget(
++                    available, inputs, extra_bytes=extra, os_reserve_bytes=off.DEFAULT_RAM_RESERVE, min_ram_budget=off.MIN_RAM_BUDGET
++                )
++            else:
++                ram = min(inputs, max(off.MIN_RAM_BUDGET, min(off.DEFAULT_RAM_CAP, available - off.DEFAULT_RAM_RESERVE - extra)))
+             return dict(schema=SCHEMA, checkpoint_input_bytes=inputs, ram_cap_bytes=ram, max_disk_spill_bytes=inputs - ram,
+                         minimum_available_host_bytes=off.DEFAULT_RAM_RESERVE + extra + off.MIN_RAM_BUDGET,
+                         minimum_free_disk_for_spill_bytes=inputs - ram + DISK_KEEP,
+                         windows=count, segment_layers=layers, segments=len(parts), expected_host_bytes=HOST_TODAY + extra)
+ 
+         room = plan(first)
++        host_lim = HOST_LIMIT
++        if os.environ.get('SG_FAA364_DYNAMIC_RAM', '').strip() == '1':
++            import faa364_midstep_hotload as _msh
++            host_lim = _msh.dynamic_host_limit(default_limit=HOST_LIMIT, os_reserve_bytes=off.DEFAULT_RAM_RESERVE)
+         if not fixed and spare_disk < room['minimum_free_disk_for_spill_bytes']:
+             longer = plan(2 * first)
+-            if longer['expected_host_bytes'] <= HOST_LIMIT:
++            if longer['expected_host_bytes'] <= host_lim:
+                 return longer
+         return room
+ 

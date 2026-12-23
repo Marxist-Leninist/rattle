@@ -106,3 +106,16 @@ python3 prove.py
 bash build.sh
 ./out/io-cache-optimizer
 ```
+
+## 5. Native C-ABI Shared Library & Trainer Mid-Step Hotload Integration
+
+- `src/export.rt` — thin `extern "C"` exports for 14 proved functions from `src/verify.rt` (enforcing `requires` bounds before delegating).
+- `build_shared.py` — compiles `librattle_io_cache.so` via Rattle (`bodies -> object -O3 -> imports -> image.so -> link`), runs 22 C-ABI smoke checks, and emits `out/shared/shared_receipt.json` pinning `verify.rt`, `export.rt`, and `librattle_io_cache.so` SHA-256 hashes.
+- `runtime/faa364_midstep_hotload.py` — verified `ctypes` runtime bridge (`RattleIOCacheGate`), cgroup-aware dynamic host-RAM offload sizing (removing hardcoded 8 GiB offload and 45 GB host limits), `ArtifactSlot` live `.so` hotloading (ABI + SHA-256 + smoke check + refcount-gated unload + atomic rollback), and `MidStepController` for O(1)-idle segment-boundary safe points (`set_ram_budget`, `recompute_ram_budget`, `pause`/`resume`, `hotload_artifact`).
+- `runtime/faa364_production.patch` — opt-in patch (`SG_FAA364_DYNAMIC_RAM=1`, `SG_FAA364_RATTLE_MIDSTEP=1`) adding dynamic RAM sizing, coldest-first bit-exact `Spill.shrink_to_budget()`, and segment safe-point hooks to `activation_offload.py` and `faa364_windows.py`.
+- `runtime/test_midstep_hotload.py` — end-to-end verification suite (receipt tamper rejection, dynamic host-RAM sizing, mid-step resize + coldest-first eviction + pause/resume + v1→v2→v3 `.so` hotload + bad-SHA/bad-ABI rollback + WAL/OPT phase blocking + refcount-gated unload, plus optional bit-exact PyTorch multi-segment forward/backward parity check via `FAA364_ISOLATED_DIR`).
+
+```bash
+python3 build_shared.py
+python3 runtime/test_midstep_hotload.py
+```
