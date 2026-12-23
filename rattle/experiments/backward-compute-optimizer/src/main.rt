@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure-Rattle CPU verification runner for 906B backward-compute optimization
+//! (calibrated to live step-10308 RTX 2060 SUPER telemetry).
+#![dialect(Rattle)]
+
+use backward_compute_optimizer_verify::{
+    accum_rmw_bytes, accum_rmw_conservation_theorem, accum_rmw_savings_bytes,
+    backward_composite_gate_admit, backward_pair_conservation_theorem,
+    backward_pair_pcie_savings, backward_pair_upload_bytes,
+    checkpoint_boundaries_count, checkpoint_ram_boundaries, checkpoint_storage_admit,
+    dw_gemm_flops, dw_matrix_bytes, dw_split_mode_select, dw_unscale_exp_finite,
+    dw_workspace_admit, expert_chunk_admit, expert_chunk_passes,
+    expert_chunk_passes_monotone, fp16_exp_shift_compute, fp16_scaled_exp_safe,
+    gpu_packed_cache_admit, lctx_attn_backward_admit, lctx_bias_rank2_ratio_check,
+    lctx_head_groups_exact, lctx_mask_allocs_eliminated,
+    second_forward_attn_recomputes, second_forward_expert_recomputes,
+    step10308_live_witness, total_906b_pcie_savings,
+};
+
+fn main() -> u8 {
+    let mib: u64 = 1048576;
+    let gib: u64 = 1073741824;
+
+    // ------------------------------------------------------------------------
+    // 1. Live step-10308 proof witness
+    // ------------------------------------------------------------------------
+    if !step10308_live_witness() {
+        return 1;
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Pillar 1: Exponent-scaled Tensor-Core dW = dy^T @ x
+    //    Shapes: qkv [24576, 8192], o [8192, 8192], up [32768, 8192], down [8192, 32768]
+    // ------------------------------------------------------------------------
+    if dw_matrix_bytes(32768, 8192, 4) != gib || dw_matrix_bytes(24576, 8192, 4) != 768 * mib {
+        return 2;
+    }
+    if dw_gemm_flops(32768, 8192, 512) != 274877906944 {
+        return 3;
+    }
+    // loss_scale = 262144 -> FP32 biased exponent 145 (> 142 FP16 max)
+    if fp16_scaled_exp_safe(145, 0, 142) {
+        return 4;
+    }
+    let shift = fp16_exp_shift_compute(145, 138);
+    if shift != 7 || !fp16_scaled_exp_safe(145, shift, 142) || !dw_unscale_exp_finite(shift, 0) {
+        return 5;
+    }
+    // Extreme overflow rejection (shift_a + shift_b > 126)
+    if dw_unscale_exp_finite(100, 30) {
+        return 6;
+    }
+    // Mode selection: Turing RTX sm_75 (has_tc=1) accepts 1-slice & 2-slice;
+    // fails closed on non-TC TU116 (has_tc=0), non-finite, disabled, or pre-Turing.
+    if dw_split_mode_select(7, 5, 1, 1, 1, 1) != 1
+        || dw_split_mode_select(7, 5, 1, 1, 2, 1) != 2
+        || dw_split_mode_select(7, 5, 0, 1, 2, 1) != 0
+        || dw_split_mode_select(7, 5, 1, 1, 2, 0) != 0
+        || dw_split_mode_select(7, 5, 1, 0, 2, 1) != 0
+        || dw_split_mode_select(7, 0, 1, 1, 2, 1) != 0
+    {
+        return 7;
+    }
+    // Workspace admission: [32768, 8192] x k=2048 2-slice with existing accum fits in 2400 MiB headroom
+    if !dw_workspace_admit(32768, 8192, 2048, 2, 1, 2400 * mib, 512 * mib) {
+        return 8;
+    }
+    // Reject unaligned k=513 or insufficient VRAM
+    if dw_workspace_admit(32768, 8192, 513, 1, 1, 2400 * mib, 512 * mib)
+        || dw_workspace_admit(32768, 8192, 2048, 2, 0, 1000 * mib, 512 * mib)
+    {
+        return 9;
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. Pillar 2: Adaptive expert token_chunk & m.total RMW traffic reduction
+    // ------------------------------------------------------------------------
+    let p512 = expert_chunk_passes(8192, 512);
+    let p1536 = expert_chunk_passes(8192, 1536);
+    let p2048 = expert_chunk_passes(8192, 2048);
+    if p512 != 16 || p1536 != 6 || p2048 != 4 {
+        return 10;
+    }
+    if !expert_chunk_passes_monotone(8192, 512, 1536)
+        || !expert_chunk_passes_monotone(8192, 1536, 2048)
+    {
+        return 11;
+    }
+    // 1 GiB m.total: 16 passes = 31 GiB, 6 passes = 11 GiB (saves 20 GiB), 4 passes = 7 GiB (saves 24 GiB)
+    if accum_rmw_bytes(p512, gib) != 31 * gib
+        || accum_rmw_bytes(p1536, gib) != 11 * gib
+        || accum_rmw_bytes(p2048, gib) != 7 * gib
+        || accum_rmw_savings_bytes(p512, p2048, gib) != 24 * gib
+        || !accum_rmw_conservation_theorem(p512, p2048, gib)
+    {
+        return 12;
+    }
+    // RTX 2060S (7786 MiB usable, ~3800 MiB fixed live, 512 MiB reserve): chunk=2048 admitted, 8192 rejected
+    if !expert_chunk_admit(2048, 32768, 8192, 3800 * mib, 7786 * mib, 512 * mib)
+        || expert_chunk_admit(8192, 32768, 8192, 3800 * mib, 7786 * mib, 512 * mib)
+    {
+        return 13;
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. Pillar 3: Multi-slot GPU packed-weight cache (eliminates 228.125 GiB H2D/step)
+    // ------------------------------------------------------------------------
+    if !gpu_packed_cache_admit(2, 128 * mib, 2000 * mib, 512 * mib)
+        || gpu_packed_cache_admit(0, 128 * mib, 2000 * mib, 512 * mib)
+        || gpu_packed_cache_admit(9, 128 * mib, 2000 * mib, 512 * mib)
+    {
+        return 14;
+    }
+    let exp_up_1 = backward_pair_upload_bytes(1405, 128 * mib, 128 * mib, 1);
+    let exp_up_2 = backward_pair_upload_bytes(1405, 128 * mib, 128 * mib, 2);
+    let exp_save = backward_pair_pcie_savings(1405, 128 * mib, 128 * mib, 2);
+    if exp_up_2 + exp_save != exp_up_1
+        || !backward_pair_conservation_theorem(1405, 128 * mib, 128 * mib, 2)
+        || total_906b_pcie_savings(560, 96 * mib, 1405, 128 * mib, 2) != 233600 * mib
+    {
+        return 15;
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. Pillar 4: Dynamic host-RAM & checkpoint recompute scheduler
+    // ------------------------------------------------------------------------
+    if checkpoint_boundaries_count(560, 2, 0) != 280
+        || checkpoint_boundaries_count(560, 1, 0) != 560
+        || second_forward_expert_recomputes(560, 2) != 280
+        || second_forward_expert_recomputes(560, 1) != 0
+        || second_forward_attn_recomputes(560, 560) != 0
+    {
+        return 16;
+    }
+    let ram_s2 = checkpoint_ram_boundaries(280, 256 * mib, 161 * gib, 32 * gib);
+    let ram_s1 = checkpoint_ram_boundaries(560, 256 * mib, 161 * gib, 32 * gib);
+    if ram_s2 != 280
+        || ram_s1 != 516
+        || !checkpoint_storage_admit(280, ram_s2, 256 * mib, 161 * gib, 32 * gib, 113 * gib, 5 * gib)
+        || !checkpoint_storage_admit(560, ram_s1, 256 * mib, 161 * gib, 32 * gib, 113 * gib, 5 * gib)
+        || checkpoint_storage_admit(560, 560, 256 * mib, 161 * gib, 32 * gib, 113 * gib, 5 * gib)
+    {
+        return 17;
+    }
+
+    // ------------------------------------------------------------------------
+    // 6. Pillar 5: LCTX attention backward & composite fail-closed gate
+    // ------------------------------------------------------------------------
+    if lctx_head_groups_exact(64, 8) != 8
+        || !lctx_bias_rank2_ratio_check(8, 2048)
+        || lctx_mask_allocs_eliminated(560, 4, 3, 1) != 6719
+        || !lctx_attn_backward_admit(2048, 64, 8, 128, 2, 2000 * mib, 512 * mib)
+        || !backward_composite_gate_admit(true, true, true, true, true, true)
+        || backward_composite_gate_admit(true, true, true, true, true, false)
+    {
+        return 18;
+    }
+
+    0
+}

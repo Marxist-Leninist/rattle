@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Thin C-ABI exports for `backward_compute_optimizer_verify`.
+//! Precondition checks enforce the exact `requires` clauses of `verify.rt` before delegating.
+#![targets("x86_64-linux")]
+mod verify;
+
+const MAX_DIM: u64 = 65536;
+const MAX_K: u64 = 16384;
+const MAX_BYTES_1T: u64 = 1000000000000;
+const MAX_BYTES_2T: u64 = 2000000000000;
+const MAX_BYTES_10T: u64 = 10000000000000;
+const MAX_BYTES_100G: u64 = 100000000000;
+const MAX_4G: u64 = 4294967296;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_bwd_abi_version_v1() -> u64 {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_bwd_fp16_exp_shift_v1(
+    max_exp_biased: u64,
+    target_exp_biased: u64,
+) -> u64 {
+    if max_exp_biased >= 1
+        && max_exp_biased <= 254
+        && target_exp_biased >= 127
+        && target_exp_biased <= 140
+    {
+        verify::fp16_exp_shift_compute(max_exp_biased, target_exp_biased)
+    } else {
+        255
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_bwd_fp16_scaled_safe_v1(
+    max_exp_biased: u64,
+    shift: u64,
+    fp16_max_biased: u64,
+) -> u8 {
+    if max_exp_biased >= 1
+        && max_exp_biased <= 254
+        && shift <= 127
+        && fp16_max_biased >= 127
+        && fp16_max_biased <= 142
+        && verify::fp16_scaled_exp_safe(max_exp_biased, shift, fp16_max_biased)
+    {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_bwd_unscale_finite_v1(shift_a: u64, shift_b: u64) -> u8 {
+    if shift_a <= 127 && shift_b <= 127 && verify::dw_unscale_exp_finite(shift_a, shift_b) {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_bwd_dw_mode_select_v1(
+    sm_major: u64,
+    sm_minor: u64,
+    has_tensor_cores: u64,
+    tc_enabled: u64,
+    precision_tier: u64,
+    finite_ok: u64,
+) -> u64 {
+    if sm_major <= 15
+        && sm_minor <= 15
+        && has_tensor_cores <= 1
+        && tc_enabled <= 1
+        && precision_tier <= 2
+        && finite_ok <= 1
+    {
+        verify::dw_split_mode_select(
+            sm_major, sm_minor, has_tensor_cores, tc_enabled, precision_tier, finite_ok,
+        )
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_bwd_dw_workspace_admit_v1(
+    m: u64,
+    n: u64,
+    k: u64,
+    slices: u64,
+    accum_existing: u64,
+    vram_free_bytes: u64,
+    reserve_bytes: u64,
+) -> u8 {
+    if m <= MAX_DIM
+        && n <= MAX_DIM
+        && k <= MAX_K
+        && slices <= 4
+        && accum_existing <= 1
+        && vram_free_bytes <= MAX_BYTES_1T
+        && reserve_bytes <= MAX_BYTES_1T
+        && verify::dw_workspace_admit(
+            m, n, k, slices, accum_existing, vram_free_bytes, reserve_bytes,
+        )
+    {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_bwd_expert_chunk_passes_v1(total_tokens: u64, chunk: u64) -> u64 {
+    if total_tokens <= 1048576 && chunk >= 1 && chunk <= MAX_DIM {
+        verify::expert_chunk_passes(total_tokens, chunk)
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_bwd_accum_rmw_bytes_v1(passes: u64, accum_bytes: u64) -> u64 {
+    if passes <= 1024 && accum_bytes <= MAX_4G {
+        verify::accum_rmw_bytes(passes, accum_bytes)
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_bwd_expert_chunk_admit_v1(
+    chunk: u64,
+    ff_dim: u64,
+    d_dim: u64,
+    fixed_vram_bytes: u64,
+    vram_budget_bytes: u64,
+    reserve_bytes: u64,
+) -> u8 {
+    if chunk <= MAX_K
+        && ff_dim <= MAX_DIM
+        && d_dim <= 32768
+        && fixed_vram_bytes <= MAX_BYTES_100G
+        && vram_budget_bytes <= MAX_BYTES_100G
+        && reserve_bytes <= MAX_BYTES_100G
+        && verify::expert_chunk_admit(
+            chunk, ff_dim, d_dim, fixed_vram_bytes, vram_budget_bytes, reserve_bytes,
+        )
+    {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_bwd_gpu_cache_admit_v1(
+    slots: u64,
+    max_packed_bytes: u64,
+    vram_headroom_bytes: u64,
+    reserve_bytes: u64,
+) -> u8 {
+    if slots <= 16
+        && max_packed_bytes <= MAX_4G
+        && vram_headroom_bytes <= MAX_BYTES_100G
+        && reserve_bytes <= MAX_BYTES_100G
+        && verify::gpu_packed_cache_admit(
+            slots, max_packed_bytes, vram_headroom_bytes, reserve_bytes,
+        )
+    {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_bwd_pcie_savings_v1(
+    attn_layers: u64,
+    qkv_bytes: u64,
+    expert_count: u64,
+    up_bytes: u64,
+    cache_slots: u64,
+) -> u64 {
+    if attn_layers <= 2048
+        && qkv_bytes <= MAX_4G
+        && expert_count <= 10000
+        && up_bytes <= MAX_4G
+        && cache_slots >= 1
+        && cache_slots <= 8
+    {
+        verify::total_906b_pcie_savings(attn_layers, qkv_bytes, expert_count, up_bytes, cache_slots)
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_bwd_ckpt_ram_boundaries_v1(
+    total_boundaries: u64,
+    boundary_bytes: u64,
+    avail_ram_bytes: u64,
+    ram_reserve_bytes: u64,
+) -> u64 {
+    if total_boundaries <= 8192
+        && boundary_bytes >= 1
+        && boundary_bytes <= MAX_4G
+        && avail_ram_bytes <= MAX_BYTES_2T
+        && ram_reserve_bytes <= MAX_BYTES_2T
+    {
+        verify::checkpoint_ram_boundaries(
+            total_boundaries, boundary_bytes, avail_ram_bytes, ram_reserve_bytes,
+        )
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_bwd_ckpt_storage_admit_v1(
+    total_boundaries: u64,
+    ram_boundaries: u64,
+    boundary_bytes: u64,
+    avail_ram_bytes: u64,
+    ram_reserve_bytes: u64,
+    spare_disk_bytes: u64,
+    disk_floor_bytes: u64,
+) -> u8 {
+    if total_boundaries <= 8192
+        && ram_boundaries <= 8192
+        && boundary_bytes >= 1
+        && boundary_bytes <= MAX_4G
+        && avail_ram_bytes <= MAX_BYTES_2T
+        && ram_reserve_bytes <= MAX_BYTES_2T
+        && spare_disk_bytes <= MAX_BYTES_10T
+        && disk_floor_bytes <= MAX_BYTES_10T
+        && verify::checkpoint_storage_admit(
+            total_boundaries,
+            ram_boundaries,
+            boundary_bytes,
+            avail_ram_bytes,
+            ram_reserve_bytes,
+            spare_disk_bytes,
+            disk_floor_bytes,
+        )
+    {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_bwd_lctx_attn_admit_v1(
+    seq_len: u64,
+    heads: u64,
+    head_group: u64,
+    head_dim: u64,
+    qkv_bytes: u64,
+    vram_free_bytes: u64,
+    reserve_bytes: u64,
+) -> u8 {
+    if seq_len <= MAX_K
+        && heads <= 256
+        && head_group <= 64
+        && head_dim <= 512
+        && qkv_bytes <= 4
+        && vram_free_bytes <= MAX_BYTES_100G
+        && reserve_bytes <= MAX_BYTES_100G
+        && verify::lctx_attn_backward_admit(
+            seq_len, heads, head_group, head_dim, qkv_bytes, vram_free_bytes, reserve_bytes,
+        )
+    {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_bwd_composite_gate_v1(
+    dw_ok: u8,
+    chunk_ok: u8,
+    cache_ok: u8,
+    ckpt_ok: u8,
+    attn_ok: u8,
+    finite_ok: u8,
+) -> u8 {
+    if verify::backward_composite_gate_admit(
+        dw_ok != 0,
+        chunk_ok != 0,
+        cache_ok != 0,
+        ckpt_ok != 0,
+        attn_ok != 0,
+        finite_ok != 0,
+    ) {
+        1
+    } else {
+        0
+    }
+}

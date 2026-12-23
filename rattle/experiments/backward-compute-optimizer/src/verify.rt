@@ -1,0 +1,798 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure-Rattle backward-compute optimizer & formal safety contracts for 906B
+//! compact symlog4 training (`faa364_windows.py` / `agillm_lor.py`).
+//!
+//! Covers all five measured step-10308 backward bottlenecks on sm_75 (RTX 2060S):
+//!   1. Exponent-scaled Tensor-Core dW = dy^T @ x admission & overflow-free scaling
+//!      (1-slice and 2-slice residual splitting; fail-closed on NaN/Inf).
+//!   2. Adaptive expert token_chunk sizing & m.total RMW VRAM-traffic minimization.
+//!   3. Multi-slot GPU packed-weight cache (eliminating redundant backward H2D uploads).
+//!   4. Dynamic host-RAM & segment/half-layer checkpoint recomputation scheduler.
+//!   5. Rank-2 LCTX attention backward contract, mask-alloc elimination, and
+//!      composite fail-closed admission gate.
+#![dialect(Rattle)]
+
+// ============================================================================
+// Part 1: Exponent-Scaled Tensor-Core dW = dy^T @ x Contracts
+// ============================================================================
+
+/// Exact dense matrix byte footprint `m * n * elem_bytes` with overflow safety.
+#[total]
+pub fn dw_matrix_bytes(m: u64, n: u64, elem_bytes: u64) -> u64
+    requires {
+        (m ≤ 65536)
+        × (n ≤ 65536)
+        × (1 ≤ elem_bytes)
+        × (elem_bytes ≤ 4)
+        × (1 < elem_bytes → elem_bytes % 2 ≡ 0)
+    }
+    ensures exact_bytes { result ≡ m * n * elem_bytes }
+    ensures bounded_u36 { result ≤ 17179869184 }
+    ensures positive_when_nonempty { (1 ≤ m × 1 ≤ n) → 1 ≤ result }
+{
+    m * n * elem_bytes
+}
+
+/// Exact GEMM FLOPs `2 * m * n * k` for a single weight-gradient matmul.
+#[total]
+pub fn dw_gemm_flops(m: u64, n: u64, k: u64) -> u64
+    requires {
+        (m ≤ 65536)
+        × (n ≤ 65536)
+        × (k ≤ 16384)
+    }
+    ensures exact_flops { result ≡ 2 * m * n * k }
+    ensures even_flops { result % 2 ≡ 0 }
+    ensures positive_when_nonempty { (1 ≤ m × 1 ≤ n × 1 ≤ k) → 2 ≤ result }
+{
+    2 * m * n * k
+}
+
+/// Computes the exact nonnegative power-of-two IEEE-754 biased exponent right-shift
+/// so that scaling by `2^(-shift)` maps `max_exp_biased` into `<= target_exp_biased`
+/// with zero mantissa rounding error.
+#[total]
+pub fn fp16_exp_shift_compute(max_exp_biased: u64, target_exp_biased: u64) -> u64
+    requires {
+        (1 ≤ max_exp_biased)
+        × (max_exp_biased ≤ 254)
+        × (127 ≤ target_exp_biased)
+        × (target_exp_biased ≤ 140)
+    }
+    ensures prevents_overflow { max_exp_biased ≤ target_exp_biased + result }
+    ensures zero_when_in_range { max_exp_biased ≤ target_exp_biased → result ≡ 0 }
+    ensures exact_when_above {
+        target_exp_biased < max_exp_biased → max_exp_biased - result ≡ target_exp_biased
+    }
+    ensures bounded_shift { result ≤ 127 }
+{
+    if max_exp_biased <= target_exp_biased {
+        0
+    } else {
+        max_exp_biased - target_exp_biased
+    }
+}
+
+/// Verifies that shifting a biased FP32 exponent down by `shift` keeps the value
+/// strictly within finite FP16 normal range (`<= fp16_max_biased`, typically 142 = 2^15).
+#[total]
+pub fn fp16_scaled_exp_safe(max_exp_biased: u64, shift: u64, fp16_max_biased: u64) -> bool
+    requires {
+        (1 ≤ max_exp_biased)
+        × (max_exp_biased ≤ 254)
+        × (shift ≤ 127)
+        × (127 ≤ fp16_max_biased)
+        × (fp16_max_biased ≤ 142)
+    }
+    ensures safe_implies_no_overflow { result ≡ true → max_exp_biased ≤ shift + fp16_max_biased }
+    ensures unsafe_implies_overflow { result ≡ false → shift + fp16_max_biased < max_exp_biased }
+{
+    max_exp_biased <= shift + fp16_max_biased
+}
+
+/// Verifies that combining power-of-two unscale shifts `shift_a + shift_b` stays
+/// strictly inside finite normal IEEE-754 FP32 exponent headroom (`<= 126`, i.e., `2^126`).
+#[total]
+pub fn dw_unscale_exp_finite(shift_a: u64, shift_b: u64) -> bool
+    requires {
+        (shift_a ≤ 127)
+        × (shift_b ≤ 127)
+    }
+    ensures finite_sum { result ≡ true → shift_a + shift_b ≤ 126 }
+    ensures overflow_rejected { result ≡ false → 126 < shift_a + shift_b }
+{
+    shift_a + shift_b <= 126
+}
+
+/// Selects the verified `dW` execution mode:
+///   0 = FP32_EXACT_FALLBACK (fail-closed)
+///   1 = TC_SCALED_1SLICE    (1x exponent-scaled FP16->FP32 Tensor Core GEMM)
+///   2 = TC_RESIDUAL_2SLICE  (3x residual-split FP16->FP32 Tensor Core GEMM, ~22-bit mantissa)
+/// Explicitly requires `has_tensor_cores == 1` so non-TC sm_75 silicon (e.g., TU116 GTX 1660S,
+/// where cuBLAS FP16 drops to 0.60 TFLOPS vs 4.70 TFLOPS SGEMM) fails closed to FP32.
+#[total]
+pub fn dw_split_mode_select(
+    sm_major: u64,
+    sm_minor: u64,
+    has_tensor_cores: u64,
+    tc_enabled: u64,
+    precision_tier: u64,
+    finite_ok: u64,
+) -> u64
+    requires {
+        (sm_major ≤ 15)
+        × (sm_minor ≤ 15)
+        × (has_tensor_cores ≤ 1)
+        × (tc_enabled ≤ 1)
+        × (precision_tier ≤ 2)
+        × (finite_ok ≤ 1)
+    }
+    ensures valid_mode { result ≤ 2 }
+    ensures fail_closed_nonfinite { finite_ok ≡ 0 → result ≡ 0 }
+    ensures fail_closed_disabled { tc_enabled ≡ 0 → result ≡ 0 }
+    ensures requires_tensor_cores { has_tensor_cores ≡ 0 → result ≡ 0 }
+    ensures requires_sm75 { (sm_major < 7) → result ≡ 0 }
+    ensures requires_turing_minor { (sm_major ≡ 7 × sm_minor < 5) → result ≡ 0 }
+    ensures two_slice_selected {
+        (finite_ok ≡ 1 × tc_enabled ≡ 1 × has_tensor_cores ≡ 1 × precision_tier ≡ 2 × 8 ≤ sm_major) → result ≡ 2
+    }
+{
+    if finite_ok == 0 || tc_enabled == 0 || has_tensor_cores == 0 {
+        0
+    } else if sm_major < 7 || (sm_major == 7 && sm_minor < 5) {
+        0
+    } else if precision_tier == 2 {
+        2
+    } else if precision_tier == 1 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Admits a Tensor-Core `dW` workspace plan iff dimensions are positive and 8-aligned
+/// (matching Turing `hmma.1688.f32.f16`), slice count is 1 or 2, and FP16 staging +
+/// optional new FP32 accumulator + reserve strictly fit inside `vram_free_bytes`.
+#[total]
+pub fn dw_workspace_admit(
+    m: u64,
+    n: u64,
+    k: u64,
+    slices: u64,
+    accum_existing: u64,
+    vram_free_bytes: u64,
+    reserve_bytes: u64,
+) -> bool
+    requires {
+        (m ≤ 65536)
+        × (n ≤ 65536)
+        × (k ≤ 16384)
+        × (slices ≤ 4)
+        × (accum_existing ≤ 1)
+        × (vram_free_bytes ≤ 1000000000000)
+        × (reserve_bytes ≤ 1000000000000)
+    }
+    ensures admitted_aligned {
+        result ≡ true → (1 ≤ m × 1 ≤ n × 1 ≤ k × m % 8 ≡ 0 × n % 8 ≡ 0 × k % 8 ≡ 0)
+    }
+    ensures admitted_slices {
+        result ≡ true → (1 ≤ slices × slices ≤ 2)
+    }
+    ensures admitted_vram_safe_existing {
+        (result ≡ true × accum_existing ≡ 1) →
+            (m * k + k * n) * 2 * slices + reserve_bytes ≤ vram_free_bytes
+    }
+    ensures admitted_vram_safe_new {
+        (result ≡ true × accum_existing ≡ 0) →
+            (m * k + k * n) * 2 * slices + m * n * 4 + reserve_bytes ≤ vram_free_bytes
+    }
+{
+    if m == 0 || n == 0 || k == 0 {
+        false
+    } else if (m % 8) != 0 || (n % 8) != 0 || (k % 8) != 0 {
+        false
+    } else if slices < 1 || slices > 2 {
+        false
+    } else {
+        let stage_bytes = (m * k + k * n) * 2 * slices;
+        let accum_bytes = if accum_existing == 1 { 0 } else { m * n * 4 };
+        stage_bytes + accum_bytes + reserve_bytes <= vram_free_bytes
+    }
+}
+
+// ============================================================================
+// Part 2: Adaptive Expert `token_chunk` Sizer & `m.total` RMW Minimizer
+// ============================================================================
+
+/// Exact chunk pass count `ceil(total_tokens / chunk)` for one routed expert.
+#[total]
+pub fn expert_chunk_passes(total_tokens: u64, chunk: u64) -> u64
+    requires {
+        (total_tokens ≤ 1048576)
+        × (1 ≤ chunk)
+        × (chunk ≤ 65536)
+    }
+    ensures zero_when_empty { total_tokens ≡ 0 → result ≡ 0 }
+    ensures covers_all_tokens { total_tokens ≤ result * chunk }
+    ensures minimal_passes { 1 ≤ total_tokens → (result - 1) * chunk < total_tokens }
+    ensures positive_when_nonempty { 1 ≤ total_tokens → 1 ≤ result }
+{
+    if total_tokens == 0 {
+        0
+    } else {
+        ((total_tokens - 1) / chunk) + 1
+    }
+}
+
+/// Monotonicity theorem: enlarging `token_chunk` never increases expert pass count.
+#[total]
+pub fn expert_chunk_passes_monotone(total_tokens: u64, chunk_lo: u64, chunk_hi: u64) -> bool
+    requires {
+        (total_tokens ≤ 1048576)
+        × (1 ≤ chunk_lo)
+        × (chunk_lo ≤ chunk_hi)
+        × (chunk_hi ≤ 65536)
+    }
+    ensures monotone { result ≡ true }
+{
+    expert_chunk_passes(total_tokens, chunk_hi) <= expert_chunk_passes(total_tokens, chunk_lo)
+}
+
+/// Exact VRAM bytes read/written touching `m.total` across `passes` chunks:
+/// pass 0 writes `accum_bytes` once; passes 1..passes-1 each read + write (`2 * accum_bytes`).
+#[total]
+pub fn accum_rmw_bytes(passes: u64, accum_bytes: u64) -> u64
+    requires {
+        (passes ≤ 1024)
+        × (accum_bytes ≤ 4294967296)
+    }
+    ensures zero_passes { passes ≡ 0 → result ≡ 0 }
+    ensures exact_rmw { 1 ≤ passes → result ≡ (2 * passes - 1) * accum_bytes }
+    ensures lower_bound { 1 ≤ passes → accum_bytes ≤ result }
+{
+    if passes == 0 {
+        0
+    } else {
+        (2 * passes - 1) * accum_bytes
+    }
+}
+
+/// Exact `m.total` VRAM RMW traffic saved when reducing passes from `passes_old` to `passes_new`.
+#[total]
+pub fn accum_rmw_savings_bytes(passes_old: u64, passes_new: u64, accum_bytes: u64) -> u64
+    requires {
+        (1 ≤ passes_new)
+        × (passes_new ≤ passes_old)
+        × (passes_old ≤ 1024)
+        × (accum_bytes ≤ 4294967296)
+    }
+    ensures exact_savings {
+        result ≡ (2 * passes_old - 1) * accum_bytes - (2 * passes_new - 1) * accum_bytes
+    }
+    ensures conserved_traffic {
+        (2 * passes_new - 1) * accum_bytes + result ≡ (2 * passes_old - 1) * accum_bytes
+    }
+    ensures zero_when_equal { passes_old ≡ passes_new → result ≡ 0 }
+{
+    let old_rw = (2 * passes_old - 1) * accum_bytes;
+    let new_rw = (2 * passes_new - 1) * accum_bytes;
+    old_rw - new_rw
+}
+
+/// Inter-function conservation theorem linking `accum_rmw_bytes` and `accum_rmw_savings_bytes`.
+#[total]
+pub fn accum_rmw_conservation_theorem(
+    passes_old: u64,
+    passes_new: u64,
+    accum_bytes: u64,
+) -> bool
+    requires {
+        (1 ≤ passes_new)
+        × (passes_new ≤ passes_old)
+        × (passes_old ≤ 1024)
+        × (accum_bytes ≤ 4294967296)
+    }
+    ensures conserved { result ≡ true }
+{
+    accum_rmw_bytes(passes_new, accum_bytes)
+        + accum_rmw_savings_bytes(passes_old, passes_new, accum_bytes)
+        == accum_rmw_bytes(passes_old, accum_bytes)
+}
+
+/// Admits an expert `token_chunk` iff it is 128-aligned (`>= 128`) and its activation
+/// working set (`chunk * (ff_dim * 12 + d_dim * 16)`) plus fixed live VRAM and reserve
+/// strictly fit inside `vram_budget_bytes`.
+#[total]
+pub fn expert_chunk_admit(
+    chunk: u64,
+    ff_dim: u64,
+    d_dim: u64,
+    fixed_vram_bytes: u64,
+    vram_budget_bytes: u64,
+    reserve_bytes: u64,
+) -> bool
+    requires {
+        (chunk ≤ 16384)
+        × (ff_dim ≤ 65536)
+        × (d_dim ≤ 32768)
+        × (fixed_vram_bytes ≤ 100000000000)
+        × (vram_budget_bytes ≤ 100000000000)
+        × (reserve_bytes ≤ 100000000000)
+    }
+    ensures chunk_aligned { result ≡ true → (128 ≤ chunk × chunk % 128 ≡ 0) }
+    ensures vram_safe {
+        result ≡ true →
+            fixed_vram_bytes + chunk * (ff_dim * 12 + d_dim * 16) + reserve_bytes
+                ≤ vram_budget_bytes
+    }
+{
+    if chunk < 128 || (chunk % 128) != 0 {
+        false
+    } else {
+        let act_bytes = chunk * (ff_dim * 12 + d_dim * 16);
+        fixed_vram_bytes + act_bytes + reserve_bytes <= vram_budget_bytes
+    }
+}
+
+// ============================================================================
+// Part 3: Multi-Slot GPU Packed-Weight Cache (`_on_gpu` LRU >= 2)
+// ============================================================================
+
+/// Admits a GPU packed-weight cache with `slots` entries (`1 <= slots <= 8`) iff
+/// `slots * max_packed_bytes + reserve_bytes <= vram_headroom_bytes`.
+#[total]
+pub fn gpu_packed_cache_admit(
+    slots: u64,
+    max_packed_bytes: u64,
+    vram_headroom_bytes: u64,
+    reserve_bytes: u64,
+) -> bool
+    requires {
+        (slots ≤ 16)
+        × (max_packed_bytes ≤ 4294967296)
+        × (vram_headroom_bytes ≤ 100000000000)
+        × (reserve_bytes ≤ 100000000000)
+    }
+    ensures valid_slots { result ≡ true → (1 ≤ slots × slots ≤ 8) }
+    ensures headroom_safe {
+        result ≡ true → slots * max_packed_bytes + reserve_bytes ≤ vram_headroom_bytes
+    }
+{
+    if slots < 1 || slots > 8 {
+        false
+    } else {
+        slots * max_packed_bytes + reserve_bytes <= vram_headroom_bytes
+    }
+}
+
+/// Exact backward PCIe H2D upload bytes for `num_pairs` matrix pairs `(A, B)` under
+/// `with holding(A, B): ... update(B); update(A)`.
+/// With `cache_slots == 1`, `B` evicts `A`, forcing a redundant re-upload of `A`.
+/// With `cache_slots >= 2`, both stay resident and each is uploaded exactly once.
+#[total]
+pub fn backward_pair_upload_bytes(
+    num_pairs: u64,
+    first_bytes: u64,
+    second_bytes: u64,
+    cache_slots: u64,
+) -> u64
+    requires {
+        (num_pairs ≤ 10000)
+        × (first_bytes ≤ 4294967296)
+        × (second_bytes ≤ 4294967296)
+        × (1 ≤ cache_slots)
+        × (cache_slots ≤ 8)
+    }
+    ensures single_slot_reuploads {
+        cache_slots ≡ 1 → result ≡ num_pairs * (2 * first_bytes + second_bytes)
+    }
+    ensures multi_slot_single_upload {
+        2 ≤ cache_slots → result ≡ num_pairs * (first_bytes + second_bytes)
+    }
+{
+    if cache_slots == 1 {
+        num_pairs * (2 * first_bytes + second_bytes)
+    } else {
+        num_pairs * (first_bytes + second_bytes)
+    }
+}
+
+/// Exact PCIe H2D bytes saved by expanding `_on_gpu` from 1 slot to `cache_slots`.
+#[total]
+pub fn backward_pair_pcie_savings(
+    num_pairs: u64,
+    first_bytes: u64,
+    second_bytes: u64,
+    cache_slots: u64,
+) -> u64
+    requires {
+        (num_pairs ≤ 10000)
+        × (first_bytes ≤ 4294967296)
+        × (second_bytes ≤ 4294967296)
+        × (1 ≤ cache_slots)
+        × (cache_slots ≤ 8)
+    }
+    ensures zero_on_single_slot { cache_slots ≡ 1 → result ≡ 0 }
+    ensures exact_multi_slot_savings { 2 ≤ cache_slots → result ≡ num_pairs * first_bytes }
+    ensures traffic_conserved_single {
+        cache_slots ≡ 1 →
+            num_pairs * (2 * first_bytes + second_bytes) + result
+                ≡ num_pairs * (2 * first_bytes + second_bytes)
+    }
+    ensures traffic_conserved_multi {
+        2 ≤ cache_slots →
+            num_pairs * (first_bytes + second_bytes) + result
+                ≡ num_pairs * (2 * first_bytes + second_bytes)
+    }
+{
+    if cache_slots == 1 {
+        0
+    } else {
+        num_pairs * first_bytes
+    }
+}
+
+/// Inter-function conservation theorem linking `backward_pair_upload_bytes` and `backward_pair_pcie_savings`.
+#[total]
+pub fn backward_pair_conservation_theorem(
+    num_pairs: u64,
+    first_bytes: u64,
+    second_bytes: u64,
+    cache_slots: u64,
+) -> bool
+    requires {
+        (num_pairs ≤ 10000)
+        × (first_bytes ≤ 4294967296)
+        × (second_bytes ≤ 4294967296)
+        × (1 ≤ cache_slots)
+        × (cache_slots ≤ 8)
+    }
+    ensures conserved { result ≡ true }
+{
+    backward_pair_upload_bytes(num_pairs, first_bytes, second_bytes, cache_slots)
+        + backward_pair_pcie_savings(num_pairs, first_bytes, second_bytes, cache_slots)
+        == backward_pair_upload_bytes(num_pairs, first_bytes, second_bytes, 1)
+}
+
+/// Total backward PCIe upload bytes saved across all 906B attention pairs `(qkv, o)`
+/// and routed expert pairs `(up, down)`.
+#[total]
+pub fn total_906b_pcie_savings(
+    attn_layers: u64,
+    qkv_bytes: u64,
+    expert_count: u64,
+    up_bytes: u64,
+    cache_slots: u64,
+) -> u64
+    requires {
+        (attn_layers ≤ 2048)
+        × (qkv_bytes ≤ 4294967296)
+        × (expert_count ≤ 10000)
+        × (up_bytes ≤ 4294967296)
+        × (1 ≤ cache_slots)
+        × (cache_slots ≤ 8)
+    }
+    ensures zero_when_single { cache_slots ≡ 1 → result ≡ 0 }
+    ensures exact_combined {
+        2 ≤ cache_slots → result ≡ attn_layers * qkv_bytes + expert_count * up_bytes
+    }
+{
+    if cache_slots == 1 {
+        0
+    } else {
+        attn_layers * qkv_bytes + expert_count * up_bytes
+    }
+}
+
+// ============================================================================
+// Part 4: Dynamic Host-RAM & Checkpoint Recomputation Scheduler
+// ============================================================================
+
+/// Exact stored activation boundary count = `ceil(layers / seg_layers) + half_layer_saves`.
+#[total]
+pub fn checkpoint_boundaries_count(
+    layers: u64,
+    seg_layers: u64,
+    half_layer_saves: u64,
+) -> u64
+    requires {
+        (1 ≤ layers)
+        × (layers ≤ 4096)
+        × (1 ≤ seg_layers)
+        × (seg_layers ≤ layers)
+        × (half_layer_saves ≤ layers)
+    }
+    ensures covers_segments { layers ≤ (result - half_layer_saves) * seg_layers }
+    ensures at_least_one { 1 ≤ result }
+    ensures bounded_by_2L { result ≤ 2 * layers }
+{
+    let segs = ((layers - 1) / seg_layers) + 1;
+    segs + half_layer_saves
+}
+
+/// Computes the exact number of activation boundaries kept in host RAM (with ZERO
+/// hardcoded 8 GiB cap), strictly respecting `ram_reserve_bytes`.
+#[total]
+pub fn checkpoint_ram_boundaries(
+    total_boundaries: u64,
+    boundary_bytes: u64,
+    avail_ram_bytes: u64,
+    ram_reserve_bytes: u64,
+) -> u64
+    requires {
+        (total_boundaries ≤ 8192)
+        × (1 ≤ boundary_bytes)
+        × (boundary_bytes ≤ 4294967296)
+        × (avail_ram_bytes ≤ 2000000000000)
+        × (ram_reserve_bytes ≤ 2000000000000)
+    }
+    ensures bounded_by_total { result ≤ total_boundaries }
+    ensures zero_when_tight { avail_ram_bytes < ram_reserve_bytes + boundary_bytes → result ≡ 0 }
+    ensures ram_reserve_safe {
+        ram_reserve_bytes ≤ avail_ram_bytes →
+            result * boundary_bytes + ram_reserve_bytes ≤ avail_ram_bytes
+    }
+    ensures maximal_ram_fit {
+        (ram_reserve_bytes ≤ avail_ram_bytes × result < total_boundaries) →
+            avail_ram_bytes < (result + 1) * boundary_bytes + ram_reserve_bytes
+    }
+{
+    if avail_ram_bytes <= ram_reserve_bytes {
+        0
+    } else {
+        let usable = avail_ram_bytes - ram_reserve_bytes;
+        let fit = usable / boundary_bytes;
+        if fit <= total_boundaries { fit } else { total_boundaries }
+    }
+}
+
+/// Admits a checkpoint RAM/disk split iff `ram_boundaries <= total_boundaries`,
+/// host RAM keeps `ram_reserve_bytes` free, and disk spill keeps `disk_floor_bytes` free.
+#[total]
+pub fn checkpoint_storage_admit(
+    total_boundaries: u64,
+    ram_boundaries: u64,
+    boundary_bytes: u64,
+    avail_ram_bytes: u64,
+    ram_reserve_bytes: u64,
+    spare_disk_bytes: u64,
+    disk_floor_bytes: u64,
+) -> bool
+    requires {
+        (total_boundaries ≤ 8192)
+        × (ram_boundaries ≤ 8192)
+        × (1 ≤ boundary_bytes)
+        × (boundary_bytes ≤ 4294967296)
+        × (avail_ram_bytes ≤ 2000000000000)
+        × (ram_reserve_bytes ≤ 2000000000000)
+        × (spare_disk_bytes ≤ 10000000000000)
+        × (disk_floor_bytes ≤ 10000000000000)
+    }
+    ensures valid_split { result ≡ true → ram_boundaries ≤ total_boundaries }
+    ensures ram_safe {
+        result ≡ true → ram_boundaries * boundary_bytes + ram_reserve_bytes ≤ avail_ram_bytes
+    }
+    ensures disk_safe {
+        result ≡ true →
+            (total_boundaries - ram_boundaries) * boundary_bytes + disk_floor_bytes
+                ≤ spare_disk_bytes
+    }
+{
+    if ram_boundaries > total_boundaries {
+        false
+    } else {
+        let disk_boundaries = total_boundaries - ram_boundaries;
+        let ram_ok = ram_boundaries * boundary_bytes + ram_reserve_bytes <= avail_ram_bytes;
+        let disk_ok = disk_boundaries * boundary_bytes + disk_floor_bytes <= spare_disk_bytes;
+        ram_ok && disk_ok
+    }
+}
+
+/// Exact number of `experts_forward` recomputations during `second_forward`:
+/// the last layer of every segment skips `experts_forward` (`if i < b - 1`), so
+/// exactly `layers - ceil(layers / seg_layers)` layers recompute experts.
+#[total]
+pub fn second_forward_expert_recomputes(layers: u64, seg_layers: u64) -> u64
+    requires {
+        (1 ≤ layers)
+        × (layers ≤ 4096)
+        × (1 ≤ seg_layers)
+        × (seg_layers ≤ layers)
+    }
+    ensures zero_when_seg1 { seg_layers ≡ 1 → result ≡ 0 }
+    ensures strictly_fewer_than_layers { result < layers }
+    ensures conserved_layers {
+        result + (((layers - 1) / seg_layers) + 1) ≡ layers
+    }
+{
+    let segs = ((layers - 1) / seg_layers) + 1;
+    layers - segs
+}
+
+/// Exact number of redundant `attention_forward` calls during `second_forward`
+/// when `half_layer_saves` post-attention boundaries are saved directly.
+#[total]
+pub fn second_forward_attn_recomputes(layers: u64, half_layer_saves: u64) -> u64
+    requires {
+        (1 ≤ layers)
+        × (layers ≤ 4096)
+        × (half_layer_saves ≤ layers)
+    }
+    ensures zero_when_all_saved { half_layer_saves ≡ layers → result ≡ 0 }
+    ensures exact_conservation { result + half_layer_saves ≡ layers }
+{
+    layers - half_layer_saves
+}
+
+// ============================================================================
+// Part 5: Rank-2 LCTX Attention Backward & Composite Fail-Closed Gate
+// ============================================================================
+
+/// Proves exact head-group partitioning (`heads % head_group == 0`) with zero omitted heads.
+#[total]
+pub fn lctx_head_groups_exact(heads: u64, head_group: u64) -> u64
+    requires {
+        (1 ≤ heads)
+        × (heads ≤ 256)
+        × (1 ≤ head_group)
+        × (head_group ≤ heads)
+        × (heads % head_group ≡ 0)
+    }
+    ensures exact_coverage { result * head_group ≡ heads }
+    ensures at_least_one { 1 ≤ result }
+{
+    heads / head_group
+}
+
+/// Proves exact `seq_len`-fold memory compression between dense additive LCTX bias
+/// (`head_group * seq_len * seq_len * 4` bytes) and rank-2 offset storage
+/// (`head_group * seq_len * 4` bytes).
+#[total]
+pub fn lctx_bias_rank2_ratio_check(head_group: u64, seq_len: u64) -> bool
+    requires {
+        (1 ≤ head_group)
+        × (head_group ≤ 64)
+        × (1 ≤ seq_len)
+        × (seq_len ≤ 16384)
+    }
+    ensures exact_ratio { result ≡ true }
+{
+    let dense_bytes = head_group * seq_len * seq_len * 4;
+    let rank2_bytes = head_group * seq_len * 4;
+    rank2_bytes * seq_len == dense_bytes
+}
+
+/// Exact count of redundant causal `visible` mask allocations eliminated by caching
+/// across `passes_per_step * layers * windows` calls to `_lor_attention`.
+#[total]
+pub fn lctx_mask_allocs_eliminated(
+    layers: u64,
+    windows: u64,
+    passes_per_step: u64,
+    cache_enabled: u64,
+) -> u64
+    requires {
+        (1 ≤ layers)
+        × (layers ≤ 4096)
+        × (1 ≤ windows)
+        × (windows ≤ 32)
+        × (1 ≤ passes_per_step)
+        × (passes_per_step ≤ 4)
+        × (cache_enabled ≤ 1)
+    }
+    ensures zero_when_disabled { cache_enabled ≡ 0 → result ≡ 0 }
+    ensures exact_saved {
+        cache_enabled ≡ 1 → result + 1 ≡ layers * windows * passes_per_step
+    }
+{
+    if cache_enabled == 0 {
+        0
+    } else {
+        layers * windows * passes_per_step - 1
+    }
+}
+
+/// Admits FP16 or FP32 LCTX attention backward working set (`q,k,v,o` + `dq,dk,dv,do`
+/// for one head group + dense bias + causal mask + reserve) inside `vram_free_bytes`.
+#[total]
+pub fn lctx_attn_backward_admit(
+    seq_len: u64,
+    heads: u64,
+    head_group: u64,
+    head_dim: u64,
+    qkv_bytes: u64,
+    vram_free_bytes: u64,
+    reserve_bytes: u64,
+) -> bool
+    requires {
+        (seq_len ≤ 16384)
+        × (heads ≤ 256)
+        × (head_group ≤ 64)
+        × (head_dim ≤ 512)
+        × (qkv_bytes ≤ 4)
+        × (vram_free_bytes ≤ 100000000000)
+        × (reserve_bytes ≤ 100000000000)
+    }
+    ensures valid_partition {
+        result ≡ true → (1 ≤ seq_len × 1 ≤ heads × 1 ≤ head_group × head_group ≤ heads × heads % head_group ≡ 0)
+    }
+    ensures valid_dtype {
+        result ≡ true → (2 ≤ qkv_bytes × qkv_bytes ≤ 4 × qkv_bytes % 2 ≡ 0)
+    }
+    ensures vram_safe {
+        result ≡ true →
+            (8 * head_group * seq_len * head_dim * qkv_bytes
+                + 2 * head_group * seq_len * seq_len * 4
+                + seq_len * seq_len
+                + reserve_bytes)
+                ≤ vram_free_bytes
+    }
+{
+    if seq_len == 0 || heads == 0 || head_group == 0 || head_group > heads || (heads % head_group) != 0 {
+        false
+    } else if head_dim == 0 || (qkv_bytes != 2 && qkv_bytes != 4) {
+        false
+    } else {
+        let qkvo_bytes = 8 * head_group * seq_len * head_dim * qkv_bytes;
+        let bias_and_grad_bytes = 2 * head_group * seq_len * seq_len * 4;
+        let mask_bytes = seq_len * seq_len;
+        qkvo_bytes + bias_and_grad_bytes + mask_bytes + reserve_bytes <= vram_free_bytes
+    }
+}
+
+/// Composite fail-closed safety gate for the entire backward-compute optimizer.
+/// Any single violated invariant forces an atomic fallback to baseline execution.
+#[total]
+pub fn backward_composite_gate_admit(
+    dw_ok: bool,
+    chunk_ok: bool,
+    cache_ok: bool,
+    ckpt_ok: bool,
+    attn_ok: bool,
+    finite_ok: bool,
+) -> bool
+    ensures all_required {
+        result ≡ true →
+            (dw_ok ≡ true × chunk_ok ≡ true × cache_ok ≡ true × ckpt_ok ≡ true × attn_ok ≡ true × finite_ok ≡ true)
+    }
+    ensures fail_closed_finite { finite_ok ≡ false → result ≡ false }
+    ensures fail_closed_dw { dw_ok ≡ false → result ≡ false }
+{
+    dw_ok && chunk_ok && cache_ok && ckpt_ok && attn_ok && finite_ok
+}
+
+/// Executable live proof witness over step-10308 906B measurements on RTX 2060S
+/// (`L=560`, `d=8192`, `ff=32768`, `K=4`, `ctx=2048`, `1405` experts, `loss_scale=262144`,
+/// `161 GiB` available RAM, `7786 MiB` usable VRAM).
+#[total]
+pub fn step10308_live_witness() -> bool
+    ensures witness_valid { result ≡ true }
+{
+    // 1. loss_scale=262144 -> biased FP32 exp=145 (> 142 FP16 max)
+    let naive_overflows = !fp16_scaled_exp_safe(145, 0, 142);
+    let shift = fp16_exp_shift_compute(145, 138);
+    let scaled_safe = shift == 7
+        && fp16_scaled_exp_safe(145, shift, 142)
+        && dw_unscale_exp_finite(shift, 0);
+    // 2. Expert chunk=512 (16 passes, 31 GiB RMW) -> chunk=2048 (4 passes, 7 GiB RMW, saves 24 GiB/expert)
+    let gib: u64 = 1073741824;
+    let p_old = expert_chunk_passes(8192, 512);
+    let p_new = expert_chunk_passes(8192, 2048);
+    let rmw_saved = accum_rmw_savings_bytes(p_old, p_new, gib);
+    let chunk_ok = p_old == 16 && p_new == 4 && rmw_saved == 24 * gib;
+    // 3. 2-slot GPU packed cache saves 560 * 96 MiB + 1405 * 128 MiB = 233,600 MiB (244,947,353,600 B)
+    let mib: u64 = 1048576;
+    let pcie_saved = total_906b_pcie_savings(560, 96 * mib, 1405, 128 * mib, 2);
+    let cache_ok = pcie_saved == 233600 * mib;
+    // 4. Dynamic RAM (161 GiB avail, 32 GiB reserve -> 129 GiB usable = 516 x 256 MiB boundaries)
+    //    S=2 (280 boundaries) -> 280 in RAM, 0 disk spill; S=1 (560 boundaries) -> 0 expert recomputes
+    let ram_s2 = checkpoint_ram_boundaries(280, 256 * mib, 161 * gib, 32 * gib);
+    let ram_s1 = checkpoint_ram_boundaries(560, 256 * mib, 161 * gib, 32 * gib);
+    let exp_recomp_s2 = second_forward_expert_recomputes(560, 2);
+    let exp_recomp_s1 = second_forward_expert_recomputes(560, 1);
+    let ckpt_ok = ram_s2 == 280 && ram_s1 == 516 && exp_recomp_s2 == 280 && exp_recomp_s1 == 0;
+    // 5. Rank-2 LCTX bias ratio & cached mask allocations (560 * 4 * 3 - 1 = 6719 eliminated)
+    let attn_ok = lctx_bias_rank2_ratio_check(8, 2048)
+        && lctx_mask_allocs_eliminated(560, 4, 3, 1) == 6719;
+    naive_overflows && scaled_safe && chunk_ok && cache_ok && ckpt_ok && attn_ok
+}
