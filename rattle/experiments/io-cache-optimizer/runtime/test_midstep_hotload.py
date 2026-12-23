@@ -82,7 +82,7 @@ def test_dynamic_ram_sizing(gate):
     )
     assert tight == 0
 
-    hlim = msh.dynamic_host_limit(default_limit=45_000_000_000, os_reserve_bytes=reserve, total_ram_bytes=total_120g)
+    hlim = msh.dynamic_host_limit(default_limit=45_000_000_000, os_reserve_bytes=reserve, total_ram_bytes=total_120g, gate=gate)
     assert hlim == total_120g - reserve and hlim > 116_000_000_000
     print(f"[PASS] 2. Dynamic host RAM sizing (8.00 GiB -> {dyn/GIB:.2f} GiB; HOST_LIMIT {hlim/1e9:.1f} GB)")
 
@@ -121,7 +121,8 @@ def test_standalone_hotload_and_controller(gate):
                 self.settled = 0
             def settle(self):
                 self.settled += 1
-            def shrink_to_budget(self):
+            def shrink_to_budget(self, budget):
+                self.ram = budget
                 return 0
 
         sp = DummySpill(8 * GIB)
@@ -150,6 +151,56 @@ def test_standalone_hotload_and_controller(gate):
     print("[PASS] 3. Standalone mid-step controller, phase guards, ABI/SHA rollback & refcount drain")
 
 
+def test_patched_spill_enospc(torch, ao, fw, gate):
+    """Exercise the patched production Spill's real writer on a partial failure."""
+    import errno
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as td:
+        shape = (1, 2, 16)
+        segment = torch.arange(32, dtype=torch.float32).reshape(shape)
+        n = segment.numel() * segment.element_size()
+        bufs = fw.Buffers(torch, False)
+        bufs.fit(shape, torch.float32)
+        spill = fw.Spill(ao, td, 3*n, bufs)
+        try:
+            for k in range(3):
+                spill.put(k, segment+k)
+            old = dict(spill.kept)
+            ctrl = msh.MidStepController(gate=gate, avail_fn=lambda: 64*GIB,
+                                         total_fn=lambda: 64*GIB, os_reserve_bytes=8*GIB)
+            e1 = ctrl.begin_window()
+            ctrl.safe_point(spill=spill, completed_layers=1120, window_epoch=e1)
+            e2 = ctrl.begin_window()
+            orig_write = ao._write_exact
+            count = 0
+            def fail_second(fd, data):
+                nonlocal count
+                count += 1
+                assert all(spill.kept[k] is old[k] for k in old)
+                if count == 2:
+                    orig_write(fd, data[:3])
+                    raise OSError(errno.ENOSPC, "injected partial spill")
+                return orig_write(fd, data)
+            cmd = {"seq": 1, "action": "set_ram_budget", "budget_bytes": n}
+            with patch.object(ao, "_write_exact", side_effect=fail_second):
+                result = ctrl.apply_command(cmd, spill=spill, completed_layers=0, window_epoch=e2)
+            assert count == 2, (count, result)
+            assert not result["applied"] and result["reason"] == "spill_io_error:28", result
+            assert spill.ram == spill.ram_bytes == 3*n and spill.disk_bytes == 0 and not spill.files
+            assert not list(spill.folder.iterdir()) and all(spill.kept[k] is old[k] for k in old)
+            cmd["seq"] = 2
+            result = ctrl.apply_command(cmd, spill=spill, completed_layers=1, window_epoch=e2)
+            assert result["applied"] and result["evicted_segments"] == 2
+            for k in (2, 1, 0):
+                actual = spill.get(k)
+                assert torch.equal(actual, segment+k)
+                bufs.give(actual)
+        finally:
+            spill.close()
+    print("[PASS] Patched production Spill preserved and reloaded exact tensors after injected ENOSPC")
+
+
 def test_isolated_faa364_bit_exact(gate):
     iso_env = os.environ.get("FAA364_ISOLATED_DIR", "").strip()
     if not iso_env:
@@ -162,6 +213,11 @@ def test_isolated_faa364_bit_exact(gate):
     fw_orig = load_mod(iso_root / "orig" / "faa364_windows.py", "fw_orig")
     ao_pat = load_mod(iso_root / "patched" / "activation_offload.py", "ao_pat")
     fw_pat = load_mod(iso_root / "patched" / "faa364_windows.py", "fw_pat")
+
+    # These tiny disposable fixtures test I/O behavior, not the production
+    # disk reserve; permit writes even on a small isolated filesystem.
+    fw_orig.DISK_FLOOR = fw_pat.DISK_FLOOR = 0
+    test_patched_spill_enospc(torch, ao_pat, fw_pat, gate)
 
     cfg = {"L": 560, "d": 8192}
     os.environ["SG_FAA364_DYNAMIC_RAM"] = "0"
@@ -272,5 +328,7 @@ if __name__ == "__main__":
     g = test_receipt_and_tamper()
     test_dynamic_ram_sizing(g)
     test_standalone_hotload_and_controller(g)
+    import test_hotload_regressions as regress
+    regress.run_wrapper_tests(g)
     test_isolated_faa364_bit_exact(g)
     print("ALL_TESTS_PASSED")

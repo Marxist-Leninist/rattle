@@ -7,10 +7,13 @@ is delegated to the natively compiled, AnTT-proved shared library `librattle_io_
 """
 from contextlib import contextmanager
 import ctypes
+import contextlib
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import tempfile
 import time
 
 PHASE_FORWARD = 0
@@ -224,14 +227,77 @@ def compute_dynamic_ram_budget(
     return budget
 
 
-def dynamic_host_limit(default_limit=45_000_000_000, os_reserve_bytes=None, total_ram_bytes=None):
-    """Scale HOST_LIMIT safely from actual host/cgroup total RAM when > 57 GB."""
+def dynamic_host_limit(default_limit=45_000_000_000, os_reserve_bytes=None, total_ram_bytes=None, gate=None):
+    """Rattle-gated total less reserve; default_limit remains for API compatibility only."""
     total = host_total_limit() if total_ram_bytes is None else int(total_ram_bytes)
     if os_reserve_bytes is None:
         env_res = os.environ.get("SG_FAA364_RAM_RESERVE_BYTES", "").strip()
         os_reserve_bytes = int(env_res) if env_res else DEFAULT_RESERVE_BYTES
-    scaled = max(0, total - int(os_reserve_bytes))
-    return max(int(default_limit), scaled)
+    return (gate or get_gate()).dynamic_ram_budget(total, total, os_reserve_bytes, 0, total)
+
+
+def transactional_spill_resize(spill, budget):
+    """Synchronous two-phase shrink at a single trainer-thread safe point.
+
+    Existing pending saves must complete, and all new activations must be
+    written and published before any RAM buffer or accounting entry changes.
+    This is process-level I/O rollback, not checkpoint or power-loss recovery.
+    """
+    budget = int(budget)
+    if budget < 0:
+        raise ValueError("negative spill budget")
+    remaining = spill.ram_bytes
+    if remaining <= budget:
+        spill.ram = budget
+        return 0
+
+    victims = []
+    for k in sorted(spill.kept):
+        t = spill.kept[k]
+        n = t.numel() * t.element_size()
+        victims.append((k, t, n))
+        remaining -= n
+        if remaining <= budget:
+            break
+    if remaining < 0 or remaining > budget:
+        raise RuntimeError("inconsistent spill RAM accounting")
+
+    # Do not irrevocably discard a prior failed future. That is an existing
+    # trainer error, not a successfully committed spill.
+    for future in spill.writing:
+        future.result()
+    spill.writing.clear()
+
+    linked = []
+    try:
+        with tempfile.TemporaryDirectory(prefix=".resize-", dir=spill.folder) as folder:
+            stages = []
+            for k, tensor, _ in victims:
+                final = spill.path(k)
+                if k in spill.files or k in spill.reading:
+                    raise OSError(errno.EEXIST, "activation already indexed")
+                stage = Path(folder) / final.name
+                spill._write_activation(stage, tensor, sync=True)
+                stages.append((stage, final))
+            for stage, final in stages:
+                # Same filesystem, no overwrite of existing activation data.
+                os.link(stage, final)
+                linked.append(final)
+    except BaseException:
+        # No RAM was released or bookkeeping changed. If cleanup fails later
+        # writes fail closed rather than overwriting an unindexed file.
+        for final in reversed(linked):
+            with contextlib.suppress(OSError):
+                final.unlink()
+        raise
+
+    for k, _, n in victims:
+        del spill.kept[k]
+        spill.files.add(k)
+        spill.disk_bytes += n
+    spill.ram_bytes = remaining
+    spill.ram = budget
+    return len(victims)
 
 
 class ArtifactHandle:
@@ -367,23 +433,39 @@ class MidStepController:
         self.os_reserve_bytes = DEFAULT_RESERVE_BYTES if os_reserve_bytes is None else int(os_reserve_bytes)
         self.body_bytes = int(body_bytes)
         self.poll_interval_s = float(poll_interval_s)
-        self._last_stat = None
+        # Do not replay a pre-restart control file (especially a pause).
+        # Operators publish a new control file after this controller starts.
+        self._last_stat = self._control_signature()
         self._last_seq = -1
+        self.window_epoch = 0
         self.completed_layers = 0
         self.committed_wal_segments = 0
         self.slots = {}
         self.history = []
 
+    def begin_window(self):
+        """Start a progress epoch without resetting command sequence or slots."""
+        self.window_epoch += 1
+        self.completed_layers = 0
+        self.committed_wal_segments = 0
+        return self.window_epoch
+
     def register_slot(self, slot):
         self.slots[slot.name] = slot
 
     def _emit_status(self, payload):
+        payload = dict(payload, window_epoch=self.window_epoch)
         self.history.append(payload)
         if self.status_path is not None:
-            _atomic_write_json(self.status_path, payload)
+            try:
+                _atomic_write_json(self.status_path, payload)
+            except OSError as exc:
+                payload["status_write_error"] = exc.errno or "io_error"
         return payload
 
-    def apply_command(self, cmd, spill=None, phase=PHASE_SAFE_POINT, completed_layers=None, committed_wal_segments=None, body_bytes=None):
+    def _observe_progress(self, completed_layers, committed_wal_segments, window_epoch):
+        if window_epoch is not None and window_epoch != self.window_epoch:
+            raise RuntimeError("Safe point belongs to an inactive window epoch")
         next_layers = self.completed_layers if completed_layers is None else int(completed_layers)
         next_wal = self.committed_wal_segments if committed_wal_segments is None else int(committed_wal_segments)
         if not self.gate.midstep_progress_preserved(self.completed_layers, next_layers, self.committed_wal_segments, next_wal):
@@ -393,6 +475,8 @@ class MidStepController:
         self.completed_layers = next_layers
         self.committed_wal_segments = next_wal
 
+    def apply_command(self, cmd, spill=None, phase=PHASE_SAFE_POINT, completed_layers=None, committed_wal_segments=None, body_bytes=None, window_epoch=None):
+        self._observe_progress(completed_layers, committed_wal_segments, window_epoch)
         action = str(cmd.get("action", "")).strip()
         seq = int(cmd.get("seq", self._last_seq + 1))
 
@@ -406,8 +490,8 @@ class MidStepController:
             ))
 
         b_bytes = self.body_bytes if body_bytes is None else int(body_bytes)
-        avail = int(self.avail_fn()) if self.avail_fn is not None else 0
-        total = int(self.total_fn())
+        total = max(0, int(self.total_fn()))
+        avail = min(total, max(0, int(self.avail_fn()))) if self.avail_fn is not None else 0
         reserve = int(cmd.get("os_reserve_bytes", self.os_reserve_bytes))
 
         if action in ("set_ram_budget", "recompute_ram_budget"):
@@ -422,12 +506,21 @@ class MidStepController:
             active_budget = self.gate.midstep_reload_active_budget(phase, prev_budget, target, reserve, avail, b_bytes)
             applied = (next_phase == PHASE_RELOADED)
             evicted = 0
-            if applied and spill is not None:
-                spill.ram = active_budget
-                if hasattr(spill, "shrink_to_budget"):
-                    evicted = int(spill.shrink_to_budget())
+            reason = None
+            if applied:
+                resize = getattr(spill, "shrink_to_budget", None)
+                if not callable(resize):
+                    reason = "transactional_spill_unavailable"
+                else:
+                    try:
+                        evicted = int(resize(active_budget))
+                    except OSError as exc:
+                        reason = f"spill_io_error:{exc.errno}" if exc.errno else "spill_io_error"
+                if reason is not None:
+                    applied, next_phase, active_budget = False, PHASE_ROLLED_BACK, prev_budget
             return self._emit_status(dict(
                 seq=seq, action=action, phase=phase, next_phase=next_phase, applied=applied,
+                reason=reason,
                 prev_ram_budget=prev_budget, requested_ram_budget=target, active_ram_budget=active_budget,
                 evicted_segments=evicted, available_ram_bytes=avail, os_reserve_bytes=reserve,
                 completed_layers=self.completed_layers, committed_wal_segments=self.committed_wal_segments,
@@ -463,28 +556,36 @@ class MidStepController:
             completed_layers=self.completed_layers, committed_wal_segments=self.committed_wal_segments,
         ))
 
-    def _read_control_if_changed(self):
+    def _control_signature(self):
         if self.control_path is None:
             return None
         try:
             st = os.stat(self.control_path)
         except FileNotFoundError:
             return None
-        sig = (st.st_mtime_ns, st.st_size)
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def _read_control_if_changed(self):
+        sig = self._control_signature()
+        if sig is None:
+            return None
         if sig == self._last_stat:
             return None
         self._last_stat = sig
         try:
             data = json.loads(self.control_path.read_text(encoding="utf-8"))
-        except Exception:
+            if not isinstance(data, dict):
+                return None
+            seq = int(data["seq"])
+        except (OSError, ValueError, TypeError, KeyError):
             return None
-        seq = int(data.get("seq", 0))
         if seq <= self._last_seq:
             return None
         return data
 
-    def safe_point(self, spill=None, completed_layers=None, committed_wal_segments=None, body_bytes=None, on_pause_flush=None, should_stop=None):
-        """Invoke at verified segment boundaries (SAFE_POINT=4). Zero work when idle."""
+    def safe_point(self, spill=None, completed_layers=None, committed_wal_segments=None, body_bytes=None, on_pause_flush=None, should_stop=None, window_epoch=None):
+        """Observe progress at each segment boundary; poll at most one control file."""
+        self._observe_progress(completed_layers, committed_wal_segments, window_epoch)
         # Always attempt deferred unload drain of retired handles at safe points
         for slot in self.slots.values():
             if slot._drain_queue:

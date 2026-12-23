@@ -36,30 +36,18 @@
      base.mkdir(mode=0o700, parents=True, exist_ok=True)
 --- a/faa364_windows.py
 +++ b/faa364_windows.py
-@@ -132,6 +132,22 @@
+@@ -132,6 +132,10 @@
      def path(self, k):
          return self.folder / ('segment-%04d.bin' % k)
  
-+    def shrink_to_budget(self):
-+        """Evict coldest (lowest-index) in-RAM segments bit-identically to disk until ram_bytes <= ram."""
-+        evicted = 0
-+        while self.ram_bytes > self.ram and self.kept:
-+            k = min(self.kept)
-+            t = self.kept.pop(k)
-+            n = t.numel() * t.element_size()
-+            self.ram_bytes = max(0, self.ram_bytes - n)
-+            while len(self.writing) >= BEHIND:
-+                self.writing.popleft().result()
-+            self.files.add(k)
-+            self.disk_bytes += n
-+            self.writing.append(self.thread.submit(self.save, k, t))
-+            evicted += 1
-+        return evicted
++    def shrink_to_budget(self, budget):
++        import faa364_midstep_hotload as _msh
++        return _msh.transactional_spill_resize(self, budget)
 +
      def put(self, k, x):
          n = x.numel() * x.element_size()
          if self.ram_bytes + n <= self.ram:
-@@ -154,7 +170,9 @@
+@@ -154,7 +158,9 @@
  
      def get(self, k):
          if k in self.kept:
@@ -70,7 +58,29 @@
          self.ahead(k)
          t = self.reading.pop(k).result()
          self.files.discard(k)
-@@ -214,6 +232,7 @@
+@@ -163,14 +169,19 @@
+     def save(self, k, t):
++        self._write_activation(self.path(k), t)
++        self.buffers.give(t)
++
++    def _write_activation(self, path, t, sync=False):
+         raw = memoryview(t.numpy()).cast('B')
+         if shutil.disk_usage(self.folder).free < DISK_FLOOR + len(raw):
+             raise OSError('windows per step: disk reserve reached while saving segment inputs')
+-        fd = os.open(self.path(k), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
++        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+         try:
+             self.off._write_exact(fd, raw)
++            if sync:
++                os.fsync(fd)
+             self.off._fadvise_dontneed(fd, len(raw))
+         finally:
+             os.close(fd)
+-        self.buffers.give(t)
+ 
+     def load(self, k):
+         t = self.buffers.take()
+@@ -214,6 +225,7 @@
          self.layers, self.ram, self.base = room['segment_layers'], room['ram_cap_bytes'], base
          self.spill = self.early = self.early_grad = self.pipeline = None
          self.opened = False
@@ -78,26 +88,28 @@
          self.chosen, self.used = {}, {}
          self.seconds = collections.Counter()
  
-@@ -439,6 +458,8 @@
+@@ -439,6 +451,10 @@
          begin, balances = time.monotonic(), []
          x = x.clone()
++        if self.midstep is not None:
++            self.midstep_epoch = self.midstep.begin_window()
          for k, (a, b) in enumerate(self.segments):
 +            if self.midstep is not None:
-+                self.midstep.safe_point(spill=self.spill, completed_layers=a, on_pause_flush=self.o.flush)
++                self.midstep.safe_point(spill=self.spill, completed_layers=a, window_epoch=self.midstep_epoch)
              if a == self.early_at:
                  self.early = self.o.buffers.copy(x)
              self.spill.put(k, x)
-@@ -473,6 +494,9 @@
+@@ -473,6 +489,9 @@
              if k:
                  self.spill.ahead(k - 1)
              self.segment_backward(a, b, kept, g, gains)
 +            if self.midstep is not None:
 +                done_layers = self.model.c['L'] + (self.model.c['L'] - a)
-+                self.midstep.safe_point(spill=self.spill, completed_layers=done_layers, on_pause_flush=self.o.flush)
++                self.midstep.safe_point(spill=self.spill, completed_layers=done_layers, window_epoch=self.midstep_epoch)
          table.pending = (self.up(h), *rest)
          return g
  
-@@ -513,6 +537,10 @@
+@@ -513,6 +532,10 @@
          self.d, self.off, self.attention, self.chunk = d, off, attention, chunk
          self.buffers = Buffers(d.torch, str(d.DEV).startswith('cuda'))
          self.picked = self.active = self.last = None
@@ -108,7 +120,7 @@
          # With expandable segments the allocator gives unused blocks back by itself when it needs room. Without them the
          # differently sized buffers of the two half layers would leave the card full of blocks that fit nothing.
          split = str(d.DEV).startswith('cuda') and 'expandable_segments:True' not in os.environ.get('PYTORCH_CUDA_ALLOC_CONF', '')
-@@ -551,16 +579,26 @@
+@@ -551,15 +574,25 @@
              # Host copies at the highest point: 2 S inner inputs, one segment input ahead, two of the side path, the
              # selected hidden states of the readout, one spare; and the matrices of the longest segment.
              extra = (2 * layers + 5) * boundary + max(0, max(sum(layer[a:b]) for a, b in parts) - cache)
@@ -136,4 +148,3 @@
 +            if longer['expected_host_bytes'] <= host_lim:
                  return longer
          return room
- 

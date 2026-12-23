@@ -112,10 +112,44 @@ bash build.sh
 - `src/export.rt` — thin `extern "C"` exports for 14 proved functions from `src/verify.rt` (enforcing `requires` bounds before delegating).
 - `build_shared.py` — compiles `librattle_io_cache.so` via Rattle (`bodies -> object -O3 -> imports -> image.so -> link`), runs 22 C-ABI smoke checks, and emits `out/shared/shared_receipt.json` pinning `verify.rt`, `export.rt`, and `librattle_io_cache.so` SHA-256 hashes.
 - `runtime/faa364_midstep_hotload.py` — verified `ctypes` runtime bridge (`RattleIOCacheGate`), cgroup-aware dynamic host-RAM offload sizing (removing hardcoded 8 GiB offload and 45 GB host limits), `ArtifactSlot` live `.so` hotloading (ABI + SHA-256 + smoke check + refcount-gated unload + atomic rollback), and `MidStepController` for O(1)-idle segment-boundary safe points (`set_ram_budget`, `recompute_ram_budget`, `pause`/`resume`, `hotload_artifact`).
-- `runtime/faa364_production.patch` — opt-in patch (`SG_FAA364_DYNAMIC_RAM=1`, `SG_FAA364_RATTLE_MIDSTEP=1`) adding dynamic RAM sizing, coldest-first bit-exact `Spill.shrink_to_budget()`, and segment safe-point hooks to `activation_offload.py` and `faa364_windows.py`.
+- `runtime/faa364_production.patch` — opt-in patch (`SG_FAA364_DYNAMIC_RAM=1`, `SG_FAA364_RATTLE_MIDSTEP=1`) adding dynamic RAM sizing, transactional coldest-first `Spill.shrink_to_budget(budget)`, and segment safe-point hooks to `activation_offload.py` and `faa364_windows.py`.
 - `runtime/test_midstep_hotload.py` — end-to-end verification suite (receipt tamper rejection, dynamic host-RAM sizing, mid-step resize + coldest-first eviction + pause/resume + v1→v2→v3 `.so` hotload + bad-SHA/bad-ABI rollback + WAL/OPT phase blocking + refcount-gated unload, plus optional bit-exact PyTorch multi-segment forward/backward parity check via `FAA364_ISOLATED_DIR`).
 
 ```bash
 python3 build_shared.py
 python3 runtime/test_midstep_hotload.py
+```
+
+### Window epochs and I/O failure behavior
+
+The dynamic host limit uses the existing Rattle budget gate with effective
+total RAM as the planning ceiling. The legacy 45 GB limit is not a floor in
+dynamic mode; reload commands also cap reported availability at effective total.
+A step opens an explicit progress epoch before its first forward segment. The
+controller retains control sequence and registered slots across steps, but layer
+and WAL progress are monotonic only within that step's epoch. Publish control
+files after initialization: a file already present at startup is ignored, so a
+leftover pause is not replayed. This is not a durable command journal.
+
+A shrink waits for pending saves, writes and fsyncs the selected activations
+without releasing their RAM buffers, and links all staged files into place
+without replacing existing files. Only then does it update indexing, free the
+references, and change the budget. A recoverable I/O failure leaves the old
+budget and original RAM activations intact; it removes files it published if
+the filesystem still permits cleanup. A failure to write status does not undo
+an already-applied command. No continuous or crash-safe trainer recovery is
+established: activations are transient, and abandoned staging files may need
+ordinary operator cleanup after a process or machine failure.
+
+The patched trainer creates the controller but does **not** register a native
+artifact consumer. Library swapping is tested in the standalone harness, not
+enabled in the production patch. This patch does not introduce a new proof
+claim: Rattle supplies the existing numeric and within-epoch progress gates;
+Python and filesystem behavior are tested separately.
+
+```sh
+python3 runtime/test_hotload_regressions.py   # contract double; no native theorem claim
+python3 runtime/test_midstep_hotload.py       # requires existing verified shared library
+# Set FAA364_ISOLATED_DIR to a directory with orig/ and patched/ trainer modules
+# to exercise the actual patched Spill writer, ENOSPC rollback, and tensor parity.
 ```
