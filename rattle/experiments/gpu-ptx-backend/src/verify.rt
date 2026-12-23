@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Formally verified GPU launch-geometry, shared-memory bounds, and warp-shuffle invariants.
+#![dialect(Rattle)]
+
+/// Overflow-free ceiling division for 1D CUDA grid launch sizing: ceil(n / block_dim).
+#[total]
+pub fn grid_blocks(n: u64, block_dim: u64) -> u64
+    requires { (1 ≤ block_dim) × (block_dim ≤ 1024) × (n ≤ 4294967295) }
+    ensures zero { n ≡ 0 → result ≡ 0 }
+    ensures covers { n ≤ result * block_dim }
+    ensures tight { 1 ≤ n → (result - 1) * block_dim < n }
+{
+    if n == 0 {
+        return 0;
+    }
+    ((n - 1) / block_dim) + 1
+}
+
+/// Overflow-safe 1D global thread index bounds check: ctaid * ntid + tid < n.
+#[total]
+pub fn global_tid_in_bounds(ctaid: u64, ntid: u64, tid: u64, n: u64) -> bool
+    requires { (ctaid ≤ 65535) × (1 ≤ ntid) × (ntid ≤ 1024) × (tid < ntid) × (n ≤ 4294967295) }
+    ensures yes { result ≡ true → ctaid * ntid + tid < n }
+    ensures no { result ≡ false → n ≤ ctaid * ntid + tid }
+{
+    ctaid * ntid + tid < n
+}
+
+/// Checked byte offset into a .shared memory buffer.
+/// Returns index * elem_bytes when [off, off + elem_bytes) lies within shared_bytes,
+/// or shared_bytes as an out-of-bounds sentinel otherwise.
+#[total]
+pub fn shared_byte_offset(index: u64, elem_bytes: u64, shared_bytes: u64) -> u64
+    requires {
+        (1 ≤ elem_bytes) × (elem_bytes ≤ 16)
+        × (shared_bytes ≤ 49152)
+        × (index ≤ 49152)
+    }
+    ensures in_bounds { index * elem_bytes + elem_bytes ≤ shared_bytes → result ≡ index * elem_bytes }
+    ensures oob { shared_bytes < index * elem_bytes + elem_bytes → result ≡ shared_bytes }
+    ensures never_past_end { result ≤ shared_bytes }
+{
+    let off = index * elem_bytes;
+    if off + elem_bytes <= shared_bytes {
+        off
+    } else {
+        shared_bytes
+    }
+}
+
+/// Validates a power-of-two warp-reduction stride (< 32) for shfl.sync.down.b32.
+#[total]
+pub fn warp_shfl_delta_valid(delta: u64) -> bool
+    ensures positive { result ≡ true → 1 ≤ delta }
+    ensures in_warp { result ≡ true → delta ≤ 16 }
+    ensures rejects_zero { delta ≡ 0 → result ≡ false }
+    ensures rejects_wide { 32 ≤ delta → result ≡ false }
+{
+    delta == 1 || delta == 2 || delta == 4 || delta == 8 || delta == 16
+}
+
+/// Exact byte size of one square FP32 shared-memory tile (tile_dim * tile_dim * 4 <= 16384 <= 48 KiB).
+#[total]
+pub fn tile_shared_bytes(tile_dim: u64) -> u64
+    requires { (1 ≤ tile_dim) × (tile_dim ≤ 64) }
+    ensures exact { result ≡ tile_dim * tile_dim * 4 }
+    ensures fits_16k { result ≤ 16384 }
+{
+    tile_dim * tile_dim * 4
+}

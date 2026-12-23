@@ -1,0 +1,592 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Rattle-native GPU IR and PTX 7.5+ codegen prototype.
+//!
+//! Pure arithmetic/bounds invariants live in `pub mod verify` (`#![dialect(Rattle)]`,
+//! checked by `rattle theorem` + `rattle typing`). The IR and PTX emitter below are
+//! written in Rattle (`#![dialect(Rust)]`) and compiled natively by the Rattle compiler;
+//! PTX lowering itself is hardware-tested rather than backed by an AnTT PTX semantics.
+#![dialect(Rust)]
+
+pub mod verify;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SmTarget {
+    Sm70,
+    Sm75,
+    Sm80,
+    Sm86,
+    Sm89,
+    Sm90,
+}
+
+impl SmTarget {
+    pub fn as_str(&self) -> &'static str {
+        match *self {
+            SmTarget::Sm70 => "sm_70",
+            SmTarget::Sm75 => "sm_75",
+            SmTarget::Sm80 => "sm_80",
+            SmTarget::Sm86 => "sm_86",
+            SmTarget::Sm89 => "sm_89",
+            SmTarget::Sm90 => "sm_90",
+        }
+    }
+
+    pub fn ptx_version(&self) -> &'static str {
+        match *self {
+            SmTarget::Sm70 | SmTarget::Sm75 => "7.5",
+            SmTarget::Sm80 | SmTarget::Sm86 => "7.5",
+            SmTarget::Sm89 => "7.8",
+            SmTarget::Sm90 => "8.0",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<SmTarget> {
+        match s {
+            "sm_70" => Some(SmTarget::Sm70),
+            "sm_75" => Some(SmTarget::Sm75),
+            "sm_80" => Some(SmTarget::Sm80),
+            "sm_86" => Some(SmTarget::Sm86),
+            "sm_89" => Some(SmTarget::Sm89),
+            "sm_90" => Some(SmTarget::Sm90),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum PtxTy {
+    Pred,
+    B32,
+    U32,
+    U64,
+    F32,
+    F64,
+}
+
+impl PtxTy {
+    pub fn as_str(&self) -> &'static str {
+        match *self {
+            PtxTy::Pred => ".pred",
+            PtxTy::B32 => ".b32",
+            PtxTy::U32 => ".u32",
+            PtxTy::U64 => ".u64",
+            PtxTy::F32 => ".f32",
+            PtxTy::F64 => ".f64",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum AddrSpace {
+    Global,
+    Shared,
+    Local,
+    Const,
+}
+
+impl AddrSpace {
+    pub fn as_str(&self) -> &'static str {
+        match *self {
+            AddrSpace::Global => ".global",
+            AddrSpace::Shared => ".shared",
+            AddrSpace::Local => ".local",
+            AddrSpace::Const => ".const",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum SpecialReg {
+    TidX,
+    TidY,
+    CtaidX,
+    CtaidY,
+    NtidX,
+    NtidY,
+    LaneId,
+}
+
+impl SpecialReg {
+    pub fn as_str(&self) -> &'static str {
+        match *self {
+            SpecialReg::TidX => "%tid.x",
+            SpecialReg::TidY => "%tid.y",
+            SpecialReg::CtaidX => "%ctaid.x",
+            SpecialReg::CtaidY => "%ctaid.y",
+            SpecialReg::NtidX => "%ntid.x",
+            SpecialReg::NtidY => "%ntid.y",
+            SpecialReg::LaneId => "%laneid",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Ge,
+}
+
+impl CmpOp {
+    pub fn as_str(&self) -> &'static str {
+        match *self {
+            CmpOp::Eq => "eq",
+            CmpOp::Ne => "ne",
+            CmpOp::Lt => "lt",
+            CmpOp::Le => "le",
+            CmpOp::Ge => "ge",
+        }
+    }
+}
+
+pub struct ParamDecl {
+    pub name: &'static str,
+    pub ty: PtxTy,
+}
+
+pub struct SharedDecl {
+    pub name: &'static str,
+    pub align: u32,
+    pub bytes: u64,
+}
+
+pub struct RegDecl {
+    pub ty: PtxTy,
+    pub prefix: &'static str,
+    pub count: u32,
+}
+
+pub enum Inst {
+    Label(&'static str),
+    LdParam(PtxTy, &'static str, &'static str),
+    MovSpecial(&'static str, SpecialReg),
+    MovImmU32(&'static str, u32),
+    MovImmF32(&'static str, &'static str),
+    MovSymU64(&'static str, &'static str),
+    Add(PtxTy, &'static str, &'static str, &'static str),
+    AddImm(PtxTy, &'static str, &'static str, u32),
+    MulLoU32(&'static str, &'static str, &'static str),
+    MulWideU32Imm(&'static str, &'static str, u32),
+    MadLoU32(&'static str, &'static str, &'static str, &'static str),
+    MadLoU32Imm(&'static str, &'static str, u32, &'static str),
+    ShrU32Imm(&'static str, &'static str, u32),
+    ShlU32Imm(&'static str, &'static str, u32),
+    AndB32Imm(&'static str, &'static str, u32),
+    FmaRnF32(&'static str, &'static str, &'static str, &'static str),
+    Ld(AddrSpace, PtxTy, &'static str, &'static str),
+    LdSharedSymOff(PtxTy, &'static str, &'static str, u64),
+    St(AddrSpace, PtxTy, &'static str, &'static str),
+    Setp(CmpOp, PtxTy, &'static str, &'static str, &'static str),
+    SetpImmU32(CmpOp, &'static str, &'static str, u32),
+    AndPred(&'static str, &'static str, &'static str),
+    BraIf(&'static str, bool, &'static str),
+    Bra(&'static str),
+    BarSync(u32),
+    ShflSyncDownB32(&'static str, &'static str, u64),
+    AtomGlobalAddU32(&'static str, &'static str, &'static str),
+    SelpU32Imm(&'static str, &'static str, u32, &'static str),
+    SelpF32Imm(&'static str, &'static str, &'static str, &'static str),
+    Ret,
+}
+
+pub struct Kernel {
+    pub name: &'static str,
+    pub params: Vec<ParamDecl>,
+    pub reqntid: Option<(u32, u32, u32)>,
+    pub shared: Vec<SharedDecl>,
+    pub regs: Vec<RegDecl>,
+    pub body: Vec<Inst>,
+}
+
+pub struct Module {
+    pub target: SmTarget,
+    pub kernels: Vec<Kernel>,
+}
+
+fn push_line(out: &mut String, line: &str) {
+    out.push_str(line);
+    out.push('\n');
+}
+
+pub fn emit_module(module: &Module) -> String {
+    let mut out = String::new();
+    push_line(&mut out, &format!(".version {}", module.target.ptx_version()));
+    push_line(&mut out, &format!(".target {}", module.target.as_str()));
+    push_line(&mut out, ".address_size 64");
+    out.push('\n');
+    for k in &module.kernels {
+        emit_kernel(&mut out, k);
+        out.push('\n');
+    }
+    out
+}
+
+fn emit_kernel(out: &mut String, k: &Kernel) {
+    out.push_str(&format!(".visible .entry {}(\n", k.name));
+    let mut idx = 0usize;
+    while idx < k.params.len() {
+        let p = &k.params[idx];
+        let comma = if idx + 1 < k.params.len() { "," } else { "" };
+        out.push_str(&format!("    .param {} {}{}\n", p.ty.as_str(), p.name, comma));
+        idx += 1;
+    }
+    out.push_str(")\n");
+    if let Some((nx, ny, nz)) = k.reqntid {
+        out.push_str(&format!(".reqntid {}, {}, {}\n", nx, ny, nz));
+    }
+    out.push_str("{\n");
+    for s in &k.shared {
+        out.push_str(&format!("    .shared .align {} .b8 {}[{}];\n", s.align, s.name, s.bytes));
+    }
+    for r in &k.regs {
+        out.push_str(&format!("    .reg {} {}<{}>;\n", r.ty.as_str(), r.prefix, r.count));
+    }
+    for inst in &k.body {
+        emit_inst(out, inst);
+    }
+    out.push_str("}\n");
+}
+
+fn emit_inst(out: &mut String, inst: &Inst) {
+    match inst {
+        Inst::Label(name) => out.push_str(&format!("{}:\n", name)),
+        Inst::LdParam(ty, dst, param) => {
+            out.push_str(&format!("    ld.param{} {}, [{}];\n", ty.as_str(), dst, param));
+        }
+        Inst::MovSpecial(dst, sr) => {
+            out.push_str(&format!("    mov.u32 {}, {};\n", dst, sr.as_str()));
+        }
+        Inst::MovImmU32(dst, v) => {
+            out.push_str(&format!("    mov.u32 {}, {};\n", dst, v));
+        }
+        Inst::MovImmF32(dst, lit) => {
+            out.push_str(&format!("    mov.f32 {}, {};\n", dst, lit));
+        }
+        Inst::MovSymU64(dst, sym) => {
+            out.push_str(&format!("    mov.u64 {}, {};\n", dst, sym));
+        }
+        Inst::Add(ty, dst, a, b) => {
+            out.push_str(&format!("    add{} {}, {}, {};\n", ty.as_str(), dst, a, b));
+        }
+        Inst::AddImm(ty, dst, a, imm) => {
+            out.push_str(&format!("    add{} {}, {}, {};\n", ty.as_str(), dst, a, imm));
+        }
+        Inst::MulLoU32(dst, a, b) => {
+            out.push_str(&format!("    mul.lo.u32 {}, {}, {};\n", dst, a, b));
+        }
+        Inst::MulWideU32Imm(dst, a, imm) => {
+            out.push_str(&format!("    mul.wide.u32 {}, {}, {};\n", dst, a, imm));
+        }
+        Inst::MadLoU32(dst, a, b, c) => {
+            out.push_str(&format!("    mad.lo.u32 {}, {}, {}, {};\n", dst, a, b, c));
+        }
+        Inst::MadLoU32Imm(dst, a, imm, c) => {
+            out.push_str(&format!("    mad.lo.u32 {}, {}, {}, {};\n", dst, a, imm, c));
+        }
+        Inst::ShrU32Imm(dst, a, imm) => {
+            out.push_str(&format!("    shr.u32 {}, {}, {};\n", dst, a, imm));
+        }
+        Inst::ShlU32Imm(dst, a, imm) => {
+            out.push_str(&format!("    shl.b32 {}, {}, {};\n", dst, a, imm));
+        }
+        Inst::AndB32Imm(dst, a, imm) => {
+            out.push_str(&format!("    and.b32 {}, {}, {};\n", dst, a, imm));
+        }
+        Inst::FmaRnF32(dst, a, b, c) => {
+            out.push_str(&format!("    fma.rn.f32 {}, {}, {}, {};\n", dst, a, b, c));
+        }
+        Inst::Ld(space, ty, dst, addr) => {
+            out.push_str(&format!("    ld{}{} {}, [{}];\n", space.as_str(), ty.as_str(), dst, addr));
+        }
+        Inst::LdSharedSymOff(ty, dst, sym, off) => {
+            out.push_str(&format!("    ld.shared{} {}, [{}+{}];\n", ty.as_str(), dst, sym, off));
+        }
+        Inst::St(space, ty, addr, val) => {
+            out.push_str(&format!("    st{}{} [{}], {};\n", space.as_str(), ty.as_str(), addr, val));
+        }
+        Inst::Setp(cmp, ty, dst, a, b) => {
+            out.push_str(&format!("    setp.{}{} {}, {}, {};\n", cmp.as_str(), ty.as_str(), dst, a, b));
+        }
+        Inst::SetpImmU32(cmp, dst, a, imm) => {
+            out.push_str(&format!("    setp.{}.u32 {}, {}, {};\n", cmp.as_str(), dst, a, imm));
+        }
+        Inst::AndPred(dst, a, b) => {
+            out.push_str(&format!("    and.pred {}, {}, {};\n", dst, a, b));
+        }
+        Inst::BraIf(pred, positive, label) => {
+            if *positive {
+                out.push_str(&format!("    @{} bra {};\n", pred, label));
+            } else {
+                out.push_str(&format!("    @!{} bra {};\n", pred, label));
+            }
+        }
+        Inst::Bra(label) => {
+            out.push_str(&format!("    bra {};\n", label));
+        }
+        Inst::BarSync(id) => {
+            out.push_str(&format!("    bar.sync {};\n", id));
+        }
+        Inst::ShflSyncDownB32(dst, src, delta) => {
+            assert!(verify::warp_shfl_delta_valid(*delta), "invalid warp shuffle delta");
+            out.push_str(&format!("    shfl.sync.down.b32 {}, {}, {}, 31, 0xffffffff;\n", dst, src, delta));
+        }
+        Inst::AtomGlobalAddU32(dst, addr, val) => {
+            out.push_str(&format!("    atom.global.add.u32 {}, [{}], {};\n", dst, addr, val));
+        }
+        Inst::SelpU32Imm(dst, a, imm, pred) => {
+            out.push_str(&format!("    selp.u32 {}, {}, {}, {};\n", dst, a, imm, pred));
+        }
+        Inst::SelpF32Imm(dst, a, lit, pred) => {
+            out.push_str(&format!("    selp.f32 {}, {}, {}, {};\n", dst, a, lit, pred));
+        }
+        Inst::Ret => {
+            out.push_str("    ret;\n");
+        }
+    }
+}
+
+/// Kernel 1: SAXPY with hardware IEEE-754 single-precision FMA (`fma.rn.f32`).
+pub fn build_saxpy_fma() -> Kernel {
+    Kernel {
+        name: "saxpy_fma",
+        params: vec![
+            ParamDecl { name: "x_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "y_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "alpha", ty: PtxTy::F32 },
+            ParamDecl { name: "n", ty: PtxTy::U32 },
+        ],
+        reqntid: None,
+        shared: vec![],
+        regs: vec![
+            RegDecl { ty: PtxTy::Pred, prefix: "%p", count: 2 },
+            RegDecl { ty: PtxTy::U32, prefix: "%r", count: 5 },
+            RegDecl { ty: PtxTy::U64, prefix: "%rd", count: 6 },
+            RegDecl { ty: PtxTy::F32, prefix: "%f", count: 4 },
+        ],
+        body: vec![
+            Inst::MovSpecial("%r0", SpecialReg::TidX),
+            Inst::MovSpecial("%r1", SpecialReg::CtaidX),
+            Inst::MovSpecial("%r2", SpecialReg::NtidX),
+            Inst::MadLoU32("%r3", "%r1", "%r2", "%r0"),
+            Inst::LdParam(PtxTy::U32, "%r4", "n"),
+            Inst::Setp(CmpOp::Ge, PtxTy::U32, "%p0", "%r3", "%r4"),
+            Inst::BraIf("%p0", true, "SAXPY_EXIT"),
+            Inst::LdParam(PtxTy::U64, "%rd0", "x_ptr"),
+            Inst::LdParam(PtxTy::U64, "%rd1", "y_ptr"),
+            Inst::LdParam(PtxTy::F32, "%f0", "alpha"),
+            Inst::MulWideU32Imm("%rd2", "%r3", 4),
+            Inst::Add(PtxTy::U64, "%rd3", "%rd0", "%rd2"),
+            Inst::Add(PtxTy::U64, "%rd4", "%rd1", "%rd2"),
+            Inst::Ld(AddrSpace::Global, PtxTy::F32, "%f1", "%rd3"),
+            Inst::Ld(AddrSpace::Global, PtxTy::F32, "%f2", "%rd4"),
+            Inst::FmaRnF32("%f3", "%f0", "%f1", "%f2"),
+            Inst::St(AddrSpace::Global, PtxTy::F32, "%rd4", "%f3"),
+            Inst::Label("SAXPY_EXIT"),
+            Inst::Ret,
+        ],
+    }
+}
+
+/// Kernel 2: Multi-block u32 reduction using warp shuffles (`shfl.sync.down.b32`),
+/// shared memory (`.shared`), convergent barrier (`bar.sync 0`), and `atom.global.add.u32`.
+pub fn build_warp_block_reduce_u32() -> Kernel {
+    let shared_bytes: u64 = 16; // 4 warps * 4 bytes
+    let off0 = verify::shared_byte_offset(0, 4, shared_bytes);
+    let off1 = verify::shared_byte_offset(1, 4, shared_bytes);
+    let off2 = verify::shared_byte_offset(2, 4, shared_bytes);
+    let off3 = verify::shared_byte_offset(3, 4, shared_bytes);
+    assert!(off3 < shared_bytes);
+
+    let mut body = vec![
+        Inst::MovSpecial("%r0", SpecialReg::TidX),
+        Inst::MovSpecial("%r1", SpecialReg::CtaidX),
+        Inst::MadLoU32Imm("%r2", "%r1", 128, "%r0"), // gid = ctaid.x * 128 + tid.x
+        Inst::LdParam(PtxTy::U32, "%r3", "n"),
+        Inst::Setp(CmpOp::Lt, PtxTy::U32, "%p0", "%r2", "%r3"),
+        Inst::MovImmU32("%r4", 0), // val = 0
+        Inst::BraIf("%p0", false, "RED_SHFL"),
+        Inst::LdParam(PtxTy::U64, "%rd0", "inp_ptr"),
+        Inst::MulWideU32Imm("%rd1", "%r2", 4),
+        Inst::Add(PtxTy::U64, "%rd2", "%rd0", "%rd1"),
+        Inst::Ld(AddrSpace::Global, PtxTy::U32, "%r4", "%rd2"),
+        Inst::Label("RED_SHFL"),
+    ];
+
+    // 5-stage convergent warp butterfly reduction (all 32 lanes execute unconditionally)
+    for delta in [16u64, 8, 4, 2, 1] {
+        body.push(Inst::ShflSyncDownB32("%r5", "%r4", delta));
+        body.push(Inst::Add(PtxTy::U32, "%r4", "%r4", "%r5"));
+    }
+
+    body.push(Inst::AndB32Imm("%r6", "%r0", 31)); // lane = tid & 31
+    body.push(Inst::SetpImmU32(CmpOp::Eq, "%p1", "%r6", 0));
+    body.push(Inst::BraIf("%p1", false, "RED_BARRIER"));
+    body.push(Inst::ShrU32Imm("%r7", "%r0", 5)); // warp = tid >> 5
+    body.push(Inst::MulWideU32Imm("%rd3", "%r7", 4));
+    body.push(Inst::MovSymU64("%rd4", "warp_sums"));
+    body.push(Inst::Add(PtxTy::U64, "%rd5", "%rd4", "%rd3"));
+    body.push(Inst::St(AddrSpace::Shared, PtxTy::U32, "%rd5", "%r4"));
+    body.push(Inst::Label("RED_BARRIER"));
+    body.push(Inst::BarSync(0));
+    body.push(Inst::SetpImmU32(CmpOp::Eq, "%p2", "%r0", 0));
+    body.push(Inst::BraIf("%p2", false, "RED_EXIT"));
+    body.push(Inst::LdSharedSymOff(PtxTy::U32, "%r8", "warp_sums", off0));
+    body.push(Inst::LdSharedSymOff(PtxTy::U32, "%r9", "warp_sums", off1));
+    body.push(Inst::LdSharedSymOff(PtxTy::U32, "%r10", "warp_sums", off2));
+    body.push(Inst::LdSharedSymOff(PtxTy::U32, "%r11", "warp_sums", off3));
+    body.push(Inst::Add(PtxTy::U32, "%r8", "%r8", "%r9"));
+    body.push(Inst::Add(PtxTy::U32, "%r10", "%r10", "%r11"));
+    body.push(Inst::Add(PtxTy::U32, "%r8", "%r8", "%r10"));
+    body.push(Inst::LdParam(PtxTy::U64, "%rd6", "out_ptr"));
+    body.push(Inst::AtomGlobalAddU32("%r12", "%rd6", "%r8"));
+    body.push(Inst::Label("RED_EXIT"));
+    body.push(Inst::Ret);
+
+    Kernel {
+        name: "block_warp_reduce_sum_u32",
+        params: vec![
+            ParamDecl { name: "inp_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "out_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "n", ty: PtxTy::U32 },
+        ],
+        reqntid: Some((128, 1, 1)),
+        shared: vec![SharedDecl { name: "warp_sums", align: 4, bytes: shared_bytes }],
+        regs: vec![
+            RegDecl { ty: PtxTy::Pred, prefix: "%p", count: 3 },
+            RegDecl { ty: PtxTy::U32, prefix: "%r", count: 13 },
+            RegDecl { ty: PtxTy::U64, prefix: "%rd", count: 7 },
+        ],
+        body,
+    }
+}
+
+/// Kernel 3: 16x16 shared-memory tiled FP32 GEMM (`C = A * B`) using two `bar.sync 0`
+/// barriers per K-tile iteration and hardware `fma.rn.f32`.
+pub fn build_matmul_tiled_f32() -> Kernel {
+    let tile_bytes = verify::tile_shared_bytes(16); // proved == 1024 <= 16384
+    Kernel {
+        name: "matmul_tiled_f32",
+        params: vec![
+            ParamDecl { name: "a_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "b_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "c_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "dim_m", ty: PtxTy::U32 },
+            ParamDecl { name: "dim_n", ty: PtxTy::U32 },
+            ParamDecl { name: "dim_k", ty: PtxTy::U32 },
+        ],
+        reqntid: Some((16, 16, 1)),
+        shared: vec![
+            SharedDecl { name: "tile_a", align: 4, bytes: tile_bytes },
+            SharedDecl { name: "tile_b", align: 4, bytes: tile_bytes },
+        ],
+        regs: vec![
+            RegDecl { ty: PtxTy::Pred, prefix: "%p", count: 8 },
+            RegDecl { ty: PtxTy::U32, prefix: "%r", count: 22 },
+            RegDecl { ty: PtxTy::U64, prefix: "%rd", count: 14 },
+            RegDecl { ty: PtxTy::F32, prefix: "%f", count: 6 },
+        ],
+        body: vec![
+            // tx=%r0, ty=%r1, bx=%r2, by=%r3, col=%r4, row=%r5
+            Inst::MovSpecial("%r0", SpecialReg::TidX),
+            Inst::MovSpecial("%r1", SpecialReg::TidY),
+            Inst::MovSpecial("%r2", SpecialReg::CtaidX),
+            Inst::MovSpecial("%r3", SpecialReg::CtaidY),
+            Inst::MadLoU32Imm("%r4", "%r2", 16, "%r0"),
+            Inst::MadLoU32Imm("%r5", "%r3", 16, "%r1"),
+            // dim_m=%r6, dim_n=%r7, dim_k=%r8
+            Inst::LdParam(PtxTy::U32, "%r6", "dim_m"),
+            Inst::LdParam(PtxTy::U32, "%r7", "dim_n"),
+            Inst::LdParam(PtxTy::U32, "%r8", "dim_k"),
+            Inst::LdParam(PtxTy::U64, "%rd0", "a_ptr"),
+            Inst::LdParam(PtxTy::U64, "%rd1", "b_ptr"),
+            Inst::LdParam(PtxTy::U64, "%rd2", "c_ptr"),
+            // Precompute shared destination offset for (ty * 16 + tx) * 4
+            Inst::MadLoU32Imm("%r9", "%r1", 16, "%r0"),
+            Inst::MulWideU32Imm("%rd3", "%r9", 4),
+            Inst::MovSymU64("%rd4", "tile_a"),
+            Inst::MovSymU64("%rd5", "tile_b"),
+            Inst::Add(PtxTy::U64, "%rd6", "%rd4", "%rd3"), // &tile_a[ty, tx]
+            Inst::Add(PtxTy::U64, "%rd7", "%rd5", "%rd3"), // &tile_b[ty, tx]
+            // acc = 0.0f, t = 0
+            Inst::MovImmF32("%f0", "0f00000000"),
+            Inst::MovImmU32("%r10", 0), // t
+            Inst::Label("MM_TILE_LOOP"),
+            Inst::Setp(CmpOp::Ge, PtxTy::U32, "%p0", "%r10", "%r8"),
+            Inst::BraIf("%p0", true, "MM_STORE"),
+            // Load tile_a[ty, tx] = (row < M && t+tx < K) ? A[row*K + (t+tx)] : 0.0
+            Inst::Add(PtxTy::U32, "%r11", "%r10", "%r0"), // a_col = t + tx
+            Inst::Setp(CmpOp::Lt, PtxTy::U32, "%p1", "%r5", "%r6"),
+            Inst::Setp(CmpOp::Lt, PtxTy::U32, "%p2", "%r11", "%r8"),
+            Inst::AndPred("%p3", "%p1", "%p2"),
+            Inst::MovImmF32("%f1", "0f00000000"),
+            Inst::BraIf("%p3", false, "MM_ST_A"),
+            Inst::MadLoU32("%r12", "%r5", "%r8", "%r11"),
+            Inst::MulWideU32Imm("%rd8", "%r12", 4),
+            Inst::Add(PtxTy::U64, "%rd9", "%rd0", "%rd8"),
+            Inst::Ld(AddrSpace::Global, PtxTy::F32, "%f1", "%rd9"),
+            Inst::Label("MM_ST_A"),
+            Inst::St(AddrSpace::Shared, PtxTy::F32, "%rd6", "%f1"),
+            // Load tile_b[ty, tx] = (t+ty < K && col < N) ? B[(t+ty)*N + col] : 0.0
+            Inst::Add(PtxTy::U32, "%r13", "%r10", "%r1"), // b_row = t + ty
+            Inst::Setp(CmpOp::Lt, PtxTy::U32, "%p4", "%r13", "%r8"),
+            Inst::Setp(CmpOp::Lt, PtxTy::U32, "%p5", "%r4", "%r7"),
+            Inst::AndPred("%p6", "%p4", "%p5"),
+            Inst::MovImmF32("%f2", "0f00000000"),
+            Inst::BraIf("%p6", false, "MM_ST_B"),
+            Inst::MadLoU32("%r14", "%r13", "%r7", "%r4"),
+            Inst::MulWideU32Imm("%rd10", "%r14", 4),
+            Inst::Add(PtxTy::U64, "%rd11", "%rd1", "%rd10"),
+            Inst::Ld(AddrSpace::Global, PtxTy::F32, "%f2", "%rd11"),
+            Inst::Label("MM_ST_B"),
+            Inst::St(AddrSpace::Shared, PtxTy::F32, "%rd7", "%f2"),
+            Inst::BarSync(0),
+            // Inner dot product loop k = 0..16
+            Inst::MovImmU32("%r15", 0), // k
+            Inst::Label("MM_K_LOOP"),
+            Inst::SetpImmU32(CmpOp::Ge, "%p7", "%r15", 16),
+            Inst::BraIf("%p7", true, "MM_K_DONE"),
+            // tile_a[ty * 16 + k]
+            Inst::MadLoU32Imm("%r16", "%r1", 16, "%r15"),
+            Inst::MulWideU32Imm("%rd12", "%r16", 4),
+            Inst::Add(PtxTy::U64, "%rd12", "%rd4", "%rd12"),
+            Inst::Ld(AddrSpace::Shared, PtxTy::F32, "%f3", "%rd12"),
+            // tile_b[k * 16 + tx]
+            Inst::MadLoU32Imm("%r17", "%r15", 16, "%r0"),
+            Inst::MulWideU32Imm("%rd13", "%r17", 4),
+            Inst::Add(PtxTy::U64, "%rd13", "%rd5", "%rd13"),
+            Inst::Ld(AddrSpace::Shared, PtxTy::F32, "%f4", "%rd13"),
+            Inst::FmaRnF32("%f0", "%f3", "%f4", "%f0"),
+            Inst::AddImm(PtxTy::U32, "%r15", "%r15", 1),
+            Inst::Bra("MM_K_LOOP"),
+            Inst::Label("MM_K_DONE"),
+            Inst::BarSync(0),
+            Inst::AddImm(PtxTy::U32, "%r10", "%r10", 16),
+            Inst::Bra("MM_TILE_LOOP"),
+            // Store C[row * N + col] if row < M && col < N
+            Inst::Label("MM_STORE"),
+            Inst::Setp(CmpOp::Lt, PtxTy::U32, "%p1", "%r5", "%r6"),
+            Inst::Setp(CmpOp::Lt, PtxTy::U32, "%p2", "%r4", "%r7"),
+            Inst::AndPred("%p3", "%p1", "%p2"),
+            Inst::BraIf("%p3", false, "MM_EXIT"),
+            Inst::MadLoU32("%r18", "%r5", "%r7", "%r4"),
+            Inst::MulWideU32Imm("%rd8", "%r18", 4),
+            Inst::Add(PtxTy::U64, "%rd9", "%rd2", "%rd8"),
+            Inst::St(AddrSpace::Global, PtxTy::F32, "%rd9", "%f0"),
+            Inst::Label("MM_EXIT"),
+            Inst::Ret,
+        ],
+    }
+}
+
+pub fn build_demo_module(target: SmTarget) -> Module {
+    Module {
+        target,
+        kernels: vec![
+            build_saxpy_fma(),
+            build_warp_block_reduce_u32(),
+            build_matmul_tiled_f32(),
+        ],
+    }
+}
