@@ -8,6 +8,7 @@
 #![dialect(Rust)]
 
 pub mod verify;
+pub mod cpu;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SmTarget {
@@ -56,8 +57,11 @@ impl SmTarget {
 #[derive(Clone, Copy)]
 pub enum PtxTy {
     Pred,
+    B16,
     B32,
+    U8,
     U32,
+    S32,
     U64,
     F32,
     F64,
@@ -67,8 +71,11 @@ impl PtxTy {
     pub fn as_str(&self) -> &'static str {
         match *self {
             PtxTy::Pred => ".pred",
+            PtxTy::B16 => ".b16",
             PtxTy::B32 => ".b32",
+            PtxTy::U8 => ".u8",
             PtxTy::U32 => ".u32",
+            PtxTy::S32 => ".s32",
             PtxTy::U64 => ".u64",
             PtxTy::F32 => ".f32",
             PtxTy::F64 => ".f64",
@@ -185,9 +192,26 @@ pub enum Inst {
     Bra(&'static str),
     BarSync(u32),
     ShflSyncDownB32(&'static str, &'static str, u64),
+    ShflSyncXorB32(&'static str, &'static str, u64),
+    SubU32(&'static str, &'static str, &'static str),
+    SubU32Imm(&'static str, &'static str, u32),
+    SubF32(&'static str, &'static str, &'static str),
+    AddF32(&'static str, &'static str, &'static str),
+    MulF32(&'static str, &'static str, &'static str),
+    MulLoU32Imm(&'static str, &'static str, u32),
+    DivU32Imm(&'static str, &'static str, u32),
+    RemU32Imm(&'static str, &'static str, u32),
+    XorB32(&'static str, &'static str, &'static str),
+    CvtF32S32(&'static str, &'static str),
+    CvtF32F16(&'static str, &'static str),
+    CvtU64U32(&'static str, &'static str),
+    LdGlobalU8(&'static str, &'static str),
+    LdGlobalB16(&'static str, &'static str),
     AtomGlobalAddU32(&'static str, &'static str, &'static str),
     SelpU32Imm(&'static str, &'static str, u32, &'static str),
+    SelpU32Regs(&'static str, &'static str, &'static str, &'static str),
     SelpF32Imm(&'static str, &'static str, &'static str, &'static str),
+    Raw(&'static str),
     Ret,
 }
 
@@ -331,6 +355,58 @@ fn emit_inst(out: &mut String, inst: &Inst) {
         Inst::ShflSyncDownB32(dst, src, delta) => {
             assert!(verify::warp_shfl_delta_valid(*delta), "invalid warp shuffle delta");
             out.push_str(&format!("    shfl.sync.down.b32 {}, {}, {}, 31, 0xffffffff;\n", dst, src, delta));
+        }
+        Inst::ShflSyncXorB32(dst, src, delta) => {
+            assert!(verify::warp_shfl_delta_valid(*delta), "invalid warp shuffle xor delta");
+            out.push_str(&format!("    shfl.sync.bfly.b32 {}, {}, {}, 31, 0xffffffff;\n", dst, src, delta));
+        }
+        Inst::SubU32(dst, a, b) => {
+            out.push_str(&format!("    sub.u32 {}, {}, {};\n", dst, a, b));
+        }
+        Inst::SubU32Imm(dst, a, imm) => {
+            out.push_str(&format!("    sub.u32 {}, {}, {};\n", dst, a, imm));
+        }
+        Inst::SubF32(dst, a, b) => {
+            out.push_str(&format!("    sub.f32 {}, {}, {};\n", dst, a, b));
+        }
+        Inst::AddF32(dst, a, b) => {
+            out.push_str(&format!("    add.f32 {}, {}, {};\n", dst, a, b));
+        }
+        Inst::MulF32(dst, a, b) => {
+            out.push_str(&format!("    mul.f32 {}, {}, {};\n", dst, a, b));
+        }
+        Inst::MulLoU32Imm(dst, a, imm) => {
+            out.push_str(&format!("    mul.lo.u32 {}, {}, {};\n", dst, a, imm));
+        }
+        Inst::DivU32Imm(dst, a, imm) => {
+            out.push_str(&format!("    div.u32 {}, {}, {};\n", dst, a, imm));
+        }
+        Inst::RemU32Imm(dst, a, imm) => {
+            out.push_str(&format!("    rem.u32 {}, {}, {};\n", dst, a, imm));
+        }
+        Inst::XorB32(dst, a, b) => {
+            out.push_str(&format!("    xor.b32 {}, {}, {};\n", dst, a, b));
+        }
+        Inst::CvtF32S32(dst, src) => {
+            out.push_str(&format!("    cvt.rn.f32.s32 {}, {};\n", dst, src));
+        }
+        Inst::CvtF32F16(dst, src) => {
+            out.push_str(&format!("    cvt.f32.f16 {}, {};\n", dst, src));
+        }
+        Inst::CvtU64U32(dst, src) => {
+            out.push_str(&format!("    cvt.u64.u32 {}, {};\n", dst, src));
+        }
+        Inst::LdGlobalU8(dst, addr) => {
+            out.push_str(&format!("    ld.global.u8 {}, [{}];\n", dst, addr));
+        }
+        Inst::LdGlobalB16(dst, addr) => {
+            out.push_str(&format!("    ld.global.b16 {}, [{}];\n", dst, addr));
+        }
+        Inst::SelpU32Regs(dst, a, b, pred) => {
+            out.push_str(&format!("    selp.u32 {}, {}, {}, {};\n", dst, a, b, pred));
+        }
+        Inst::Raw(line) => {
+            out.push_str(&format!("    {}\n", line));
         }
         Inst::AtomGlobalAddU32(dst, addr, val) => {
             out.push_str(&format!("    atom.global.add.u32 {}, [{}], {};\n", dst, addr, val));
@@ -587,6 +663,336 @@ pub fn build_demo_module(target: SmTarget) -> Module {
             build_saxpy_fma(),
             build_warp_block_reduce_u32(),
             build_matmul_tiled_f32(),
+            build_dequantize_block_tq1_0(),
+            build_mul_mat_vec_tq1_0_f32(),
+            build_hadamard_explicit_post_f32(),
+        ],
+    }
+}
+
+/// Kernel 4: TQ1_0 block dequantization (QK_K = 256 threads/block, 54 bytes/block).
+/// Matches LoyalAI/loyal-6gb `llama-cpp-explicit-post.patch` `dequantize_block_tq1_0`.
+pub fn build_dequantize_block_tq1_0() -> Kernel {
+    Kernel {
+        name: "dequantize_block_tq1_0",
+        params: vec![
+            ParamDecl { name: "vx_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "yy_ptr", ty: PtxTy::U64 },
+        ],
+        reqntid: Some((256, 1, 1)),
+        shared: vec![],
+        regs: vec![
+            RegDecl { ty: PtxTy::Pred, prefix: "%p", count: 6 },
+            RegDecl { ty: PtxTy::B16, prefix: "%h", count: 2 },
+            RegDecl { ty: PtxTy::U32, prefix: "%r", count: 16 },
+            RegDecl { ty: PtxTy::U64, prefix: "%rd", count: 8 },
+            RegDecl { ty: PtxTy::F32, prefix: "%f", count: 4 },
+        ],
+        body: vec![
+            Inst::LdParam(PtxTy::U64, "%rd0", "vx_ptr"),
+            Inst::LdParam(PtxTy::U64, "%rd1", "yy_ptr"),
+            Inst::MovSpecial("%r0", SpecialReg::CtaidX), // block index i
+            Inst::MovSpecial("%r1", SpecialReg::TidX),   // element r in 0..255
+            // block_ptr = vx_ptr + i * 54
+            Inst::MulWideU32Imm("%rd2", "%r0", 54),
+            Inst::Add(PtxTy::U64, "%rd2", "%rd0", "%rd2"),
+            // Map element r -> (byte_off, trit_n) matching verify::tq1_0_byte_offset / tq1_0_trit_index
+            Inst::SetpImmU32(CmpOp::Lt, "%p0", "%r1", 160),
+            Inst::BraIf("%p0", false, "TQ1_CHECK_240"),
+            Inst::RemU32Imm("%r2", "%r1", 32), // byte_off = r % 32
+            Inst::DivU32Imm("%r3", "%r1", 32), // n = r / 32
+            Inst::Bra("TQ1_LOAD_BYTE"),
+            Inst::Label("TQ1_CHECK_240"),
+            Inst::SetpImmU32(CmpOp::Lt, "%p1", "%r1", 240),
+            Inst::BraIf("%p1", false, "TQ1_QH"),
+            Inst::SubU32Imm("%r4", "%r1", 160),
+            Inst::RemU32Imm("%r2", "%r4", 16),
+            Inst::AddImm(PtxTy::U32, "%r2", "%r2", 32),
+            Inst::DivU32Imm("%r3", "%r4", 16),
+            Inst::Bra("TQ1_LOAD_BYTE"),
+            Inst::Label("TQ1_QH"),
+            Inst::SubU32Imm("%r4", "%r1", 240),
+            Inst::RemU32Imm("%r2", "%r4", 4),
+            Inst::AddImm(PtxTy::U32, "%r2", "%r2", 48),
+            Inst::DivU32Imm("%r3", "%r4", 4),
+            Inst::Label("TQ1_LOAD_BYTE"),
+            // Load packed byte b = *(block_ptr + byte_off)
+            Inst::CvtU64U32("%rd3", "%r2"),
+            Inst::Add(PtxTy::U64, "%rd3", "%rd2", "%rd3"),
+            Inst::LdGlobalU8("%r5", "%rd3"),
+            // Compute pow3[n] for n in 0..4 (PTX selp d, a, b, p => p ? a : b)
+            Inst::MovImmU32("%r6", 1),
+            Inst::SetpImmU32(CmpOp::Eq, "%p2", "%r3", 1),
+            Inst::Raw("selp.u32 %r6, 3, %r6, %p2;"),
+            Inst::SetpImmU32(CmpOp::Eq, "%p3", "%r3", 2),
+            Inst::Raw("selp.u32 %r6, 9, %r6, %p3;"),
+            Inst::SetpImmU32(CmpOp::Eq, "%p4", "%r3", 3),
+            Inst::Raw("selp.u32 %r6, 27, %r6, %p4;"),
+            Inst::SetpImmU32(CmpOp::Eq, "%p5", "%r3", 4),
+            Inst::Raw("selp.u32 %r6, 81, %r6, %p5;"),
+            // q = (b * pow3[n]) & 0xff; trit = ((q * 3) >> 8) - 1
+            Inst::MulLoU32("%r7", "%r5", "%r6"),
+            Inst::AndB32Imm("%r7", "%r7", 255),
+            Inst::MulLoU32Imm("%r8", "%r7", 3),
+            Inst::ShrU32Imm("%r8", "%r8", 8),
+            Inst::SubU32Imm("%r8", "%r8", 1), // signed -1, 0, +1 in two's complement
+            Inst::CvtF32S32("%f0", "%r8"),
+            // Load ggml_half scale d at block_ptr + 52
+            Inst::AddImm(PtxTy::U64, "%rd4", "%rd2", 52),
+            Inst::LdGlobalB16("%h0", "%rd4"),
+            Inst::CvtF32F16("%f1", "%h0"),
+            Inst::MulF32("%f2", "%f1", "%f0"),
+            // Store yy[i * 256 + r] = d * trit
+            Inst::MadLoU32Imm("%r9", "%r0", 256, "%r1"),
+            Inst::MulWideU32Imm("%rd5", "%r9", 4),
+            Inst::Add(PtxTy::U64, "%rd5", "%rd1", "%rd5"),
+            Inst::St(AddrSpace::Global, PtxTy::F32, "%rd5", "%f2"),
+            Inst::Ret,
+        ],
+    }
+}
+
+/// Kernel 5: Warp-coalesced TQ1_0 matrix-vector multiply (4 warps/block, 8 elems/lane).
+/// Matches LoyalAI/loyal-6gb `llama-cpp-explicit-post.patch` `mul_mat_vec_tq1_0<1, 1>`.
+pub fn build_mul_mat_vec_tq1_0_f32() -> Kernel {
+    Kernel {
+        name: "mul_mat_vec_tq1_0_f32",
+        params: vec![
+            ParamDecl { name: "vx_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "y_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "dst_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "nblocks", ty: PtxTy::U32 },
+            ParamDecl { name: "nrows", ty: PtxTy::U32 },
+            ParamDecl { name: "row_bytes", ty: PtxTy::U64 },
+        ],
+        reqntid: Some((32, 4, 1)),
+        shared: vec![],
+        regs: vec![
+            RegDecl { ty: PtxTy::Pred, prefix: "%p", count: 8 },
+            RegDecl { ty: PtxTy::B16, prefix: "%h", count: 2 },
+            RegDecl { ty: PtxTy::U32, prefix: "%r", count: 24 },
+            RegDecl { ty: PtxTy::U64, prefix: "%rd", count: 12 },
+            RegDecl { ty: PtxTy::F32, prefix: "%f", count: 16 },
+        ],
+        body: vec![
+            Inst::LdParam(PtxTy::U64, "%rd0", "vx_ptr"),
+            Inst::LdParam(PtxTy::U64, "%rd1", "y_ptr"),
+            Inst::LdParam(PtxTy::U64, "%rd2", "dst_ptr"),
+            Inst::LdParam(PtxTy::U32, "%r1", "nblocks"),
+            Inst::LdParam(PtxTy::U32, "%r2", "nrows"),
+            Inst::LdParam(PtxTy::U64, "%rd3", "row_bytes"),
+            Inst::MovSpecial("%r0", SpecialReg::TidX),   // lane in 0..31
+            Inst::MovSpecial("%r3", SpecialReg::CtaidX),
+            Inst::MovSpecial("%r4", SpecialReg::TidY),   // warp id in 0..3
+            Inst::MadLoU32Imm("%r5", "%r3", 4, "%r4"),   // row = blockIdx.x * 4 + threadIdx.y
+            Inst::Setp(CmpOp::Ge, PtxTy::U32, "%p0", "%r5", "%r2"),
+            Inst::BraIf("%p0", true, "MMV_EXIT"),
+            // Coalesced byte offsets per lane (proved in verify::tq1_0_lane_b1 / tq1_0_lane_b3 / tq1_0_lane_n3)
+            Inst::AndB32Imm("%r6", "%r0", 15),
+            Inst::AddImm(PtxTy::U32, "%r6", "%r6", 32),  // b1 = 32 + (lane & 15)
+            Inst::ShrU32Imm("%r7", "%r0", 4),            // hi_bit = lane >> 4 (0 or 1)
+            Inst::SetpImmU32(CmpOp::Eq, "%p1", "%r7", 0),
+            Inst::SetpImmU32(CmpOp::Ne, "%p2", "%r7", 0),
+            Inst::Raw("selp.u32 %r8, 1, 3, %p1;"),       // m1: n1==0 ? 1 : 3
+            Inst::Raw("selp.u32 %r9, 9, 27, %p1;"),      // m2: n2==2 ? 9 : 27
+            // b3, n3, m3 for element 224 + lane
+            Inst::SubU32Imm("%r10", "%r0", 16),          // lane - 16
+            Inst::AndB32Imm("%r11", "%r10", 3),
+            Inst::AddImm(PtxTy::U32, "%r11", "%r11", 48),// hi b3
+            Inst::AddImm(PtxTy::U32, "%r12", "%r0", 32), // lo b3
+            Inst::SelpU32Regs("%r13", "%r11", "%r12", "%p2"), // b3
+            Inst::ShrU32Imm("%r14", "%r10", 2),          // hi n3 in 0..3
+            Inst::MovImmU32("%r15", 81),                 // lo m3 = 3^4 = 81
+            Inst::MovImmU32("%r16", 1),
+            Inst::SetpImmU32(CmpOp::Eq, "%p4", "%r14", 1),
+            Inst::Raw("selp.u32 %r16, 3, %r16, %p4;"),
+            Inst::SetpImmU32(CmpOp::Eq, "%p5", "%r14", 2),
+            Inst::Raw("selp.u32 %r16, 9, %r16, %p5;"),
+            Inst::SetpImmU32(CmpOp::Eq, "%p6", "%r14", 3),
+            Inst::Raw("selp.u32 %r16, 27, %r16, %p6;"),
+            Inst::SelpU32Regs("%r15", "%r16", "%r15", "%p2"), // m3
+            // row_ptr = vx_ptr + row * row_bytes
+            Inst::CvtU64U32("%rd4", "%r5"),
+            Inst::Raw("mul.lo.u64 %rd4, %rd4, %rd3;"),
+            Inst::Add(PtxTy::U64, "%rd4", "%rd0", "%rd4"),
+            // acc = 0.0f; ib = 0
+            Inst::MovImmF32("%f0", "0f00000000"),
+            Inst::MovImmU32("%r17", 0),
+            Inst::Label("MMV_LOOP"),
+            Inst::Setp(CmpOp::Ge, PtxTy::U32, "%p7", "%r17", "%r1"),
+            Inst::BraIf("%p7", true, "MMV_REDUCE"),
+            // xb = row_ptr + ib * 54; yb = y_ptr + ib * 1024 + lane * 4
+            Inst::MulWideU32Imm("%rd5", "%r17", 54),
+            Inst::Add(PtxTy::U64, "%rd5", "%rd4", "%rd5"),
+            Inst::MulWideU32Imm("%rd6", "%r17", 1024),
+            Inst::Add(PtxTy::U64, "%rd6", "%rd1", "%rd6"),
+            Inst::MulWideU32Imm("%rd7", "%r0", 4),
+            Inst::Add(PtxTy::U64, "%rd6", "%rd6", "%rd7"),
+            // Coalesced loads of q0 = bytes[lane], q1 = bytes[b1], q3 = bytes[b3]
+            Inst::CvtU64U32("%rd8", "%r0"),
+            Inst::Add(PtxTy::U64, "%rd8", "%rd5", "%rd8"),
+            Inst::LdGlobalU8("%r18", "%rd8"), // q0
+            Inst::CvtU64U32("%rd9", "%r6"),
+            Inst::Add(PtxTy::U64, "%rd9", "%rd5", "%rd9"),
+            Inst::LdGlobalU8("%r19", "%rd9"), // q1
+            Inst::CvtU64U32("%rd10", "%r13"),
+            Inst::Add(PtxTy::U64, "%rd10", "%rd5", "%rd10"),
+            Inst::LdGlobalU8("%r20", "%rd10"), // q3
+            // s = 0.0f; accumulate 8 elements handled by this lane
+            Inst::MovImmF32("%f1", "0f00000000"),
+            // n=0 (mul=1), element 0*32+lane
+            Inst::Raw("mul.lo.u32 %r21, %r18, 1; and.b32 %r21, %r21, 255; mul.lo.u32 %r21, %r21, 3; shr.u32 %r21, %r21, 8; sub.u32 %r21, %r21, 1; cvt.rn.f32.s32 %f2, %r21;"),
+            Inst::Ld(AddrSpace::Global, PtxTy::F32, "%f3", "%rd6"),
+            Inst::FmaRnF32("%f1", "%f2", "%f3", "%f1"),
+            // n=1 (mul=3), element 32+lane
+            Inst::Raw("mul.lo.u32 %r21, %r18, 3; and.b32 %r21, %r21, 255; mul.lo.u32 %r21, %r21, 3; shr.u32 %r21, %r21, 8; sub.u32 %r21, %r21, 1; cvt.rn.f32.s32 %f2, %r21;"),
+            Inst::Raw("ld.global.f32 %f3, [%rd6+128];"),
+            Inst::FmaRnF32("%f1", "%f2", "%f3", "%f1"),
+            // n=2 (mul=9), element 64+lane
+            Inst::Raw("mul.lo.u32 %r21, %r18, 9; and.b32 %r21, %r21, 255; mul.lo.u32 %r21, %r21, 3; shr.u32 %r21, %r21, 8; sub.u32 %r21, %r21, 1; cvt.rn.f32.s32 %f2, %r21;"),
+            Inst::Raw("ld.global.f32 %f3, [%rd6+256];"),
+            Inst::FmaRnF32("%f1", "%f2", "%f3", "%f1"),
+            // n=3 (mul=27), element 96+lane
+            Inst::Raw("mul.lo.u32 %r21, %r18, 27; and.b32 %r21, %r21, 255; mul.lo.u32 %r21, %r21, 3; shr.u32 %r21, %r21, 8; sub.u32 %r21, %r21, 1; cvt.rn.f32.s32 %f2, %r21;"),
+            Inst::Raw("ld.global.f32 %f3, [%rd6+384];"),
+            Inst::FmaRnF32("%f1", "%f2", "%f3", "%f1"),
+            // n=4 (mul=81), element 128+lane
+            Inst::Raw("mul.lo.u32 %r21, %r18, 81; and.b32 %r21, %r21, 255; mul.lo.u32 %r21, %r21, 3; shr.u32 %r21, %r21, 8; sub.u32 %r21, %r21, 1; cvt.rn.f32.s32 %f2, %r21;"),
+            Inst::Raw("ld.global.f32 %f3, [%rd6+512];"),
+            Inst::FmaRnF32("%f1", "%f2", "%f3", "%f1"),
+            // element 160+lane (q1, m1)
+            Inst::MulLoU32("%r21", "%r19", "%r8"),
+            Inst::Raw("and.b32 %r21, %r21, 255; mul.lo.u32 %r21, %r21, 3; shr.u32 %r21, %r21, 8; sub.u32 %r21, %r21, 1; cvt.rn.f32.s32 %f2, %r21;"),
+            Inst::Raw("ld.global.f32 %f3, [%rd6+640];"),
+            Inst::FmaRnF32("%f1", "%f2", "%f3", "%f1"),
+            // element 192+lane (q1, m2)
+            Inst::MulLoU32("%r21", "%r19", "%r9"),
+            Inst::Raw("and.b32 %r21, %r21, 255; mul.lo.u32 %r21, %r21, 3; shr.u32 %r21, %r21, 8; sub.u32 %r21, %r21, 1; cvt.rn.f32.s32 %f2, %r21;"),
+            Inst::Raw("ld.global.f32 %f3, [%rd6+768];"),
+            Inst::FmaRnF32("%f1", "%f2", "%f3", "%f1"),
+            // element 224+lane (q3, m3)
+            Inst::MulLoU32("%r21", "%r20", "%r15"),
+            Inst::Raw("and.b32 %r21, %r21, 255; mul.lo.u32 %r21, %r21, 3; shr.u32 %r21, %r21, 8; sub.u32 %r21, %r21, 1; cvt.rn.f32.s32 %f2, %r21;"),
+            Inst::Raw("ld.global.f32 %f3, [%rd6+896];"),
+            Inst::FmaRnF32("%f1", "%f2", "%f3", "%f1"),
+            // Scale d * s and accumulate
+            Inst::AddImm(PtxTy::U64, "%rd11", "%rd5", 52),
+            Inst::LdGlobalB16("%h0", "%rd11"),
+            Inst::CvtF32F16("%f4", "%h0"),
+            Inst::FmaRnF32("%f0", "%f4", "%f1", "%f0"),
+            Inst::AddImm(PtxTy::U32, "%r17", "%r17", 1),
+            Inst::Bra("MMV_LOOP"),
+            // 5-stage warp butterfly reduction via shfl.sync.bfly.b32 (matches __shfl_xor_sync)
+            Inst::Label("MMV_REDUCE"),
+            Inst::ShflSyncXorB32("%f5", "%f0", 16),
+            Inst::AddF32("%f0", "%f0", "%f5"),
+            Inst::ShflSyncXorB32("%f5", "%f0", 8),
+            Inst::AddF32("%f0", "%f0", "%f5"),
+            Inst::ShflSyncXorB32("%f5", "%f0", 4),
+            Inst::AddF32("%f0", "%f0", "%f5"),
+            Inst::ShflSyncXorB32("%f5", "%f0", 2),
+            Inst::AddF32("%f0", "%f0", "%f5"),
+            Inst::ShflSyncXorB32("%f5", "%f0", 1),
+            Inst::AddF32("%f0", "%f0", "%f5"),
+            Inst::SetpImmU32(CmpOp::Eq, "%p0", "%r0", 0),
+            Inst::BraIf("%p0", false, "MMV_EXIT"),
+            Inst::MulWideU32Imm("%rd8", "%r5", 4),
+            Inst::Add(PtxTy::U64, "%rd8", "%rd2", "%rd8"),
+            Inst::St(AddrSpace::Global, PtxTy::F32, "%rd8", "%f0"),
+            Inst::Label("MMV_EXIT"),
+            Inst::Ret,
+        ],
+    }
+}
+
+/// Kernel 6: Loyal 6GB `explicit-post` normalized Sylvester Walsh-Hadamard + sign diagonal:
+///   out = D * (H * x)   (so W_f = W * H * D gives W * x = W_f * out)
+/// One block per row of power-of-two width `block_size <= 256` (256 threads/block).
+pub fn build_hadamard_explicit_post_f32() -> Kernel {
+    let sh_bytes = verify::shared_byte_offset(255, 4, 1024) + 4;
+    assert!(sh_bytes == 1024);
+    Kernel {
+        name: "hadamard_explicit_post_f32",
+        params: vec![
+            ParamDecl { name: "x_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "signs_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "out_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "block_size", ty: PtxTy::U32 },
+            ParamDecl { name: "inv_sqrt_n", ty: PtxTy::F32 },
+        ],
+        reqntid: Some((256, 1, 1)),
+        shared: vec![SharedDecl { name: "smem_h", align: 16, bytes: 1024 }],
+        regs: vec![
+            RegDecl { ty: PtxTy::Pred, prefix: "%p", count: 4 },
+            RegDecl { ty: PtxTy::U32, prefix: "%r", count: 12 },
+            RegDecl { ty: PtxTy::U64, prefix: "%rd", count: 10 },
+            RegDecl { ty: PtxTy::F32, prefix: "%f", count: 6 },
+        ],
+        body: vec![
+            Inst::LdParam(PtxTy::U64, "%rd0", "x_ptr"),
+            Inst::LdParam(PtxTy::U64, "%rd1", "signs_ptr"),
+            Inst::LdParam(PtxTy::U64, "%rd2", "out_ptr"),
+            Inst::LdParam(PtxTy::U32, "%r0", "block_size"),
+            Inst::LdParam(PtxTy::F32, "%f0", "inv_sqrt_n"),
+            Inst::MovSpecial("%r1", SpecialReg::CtaidX),
+            Inst::MovSpecial("%r2", SpecialReg::TidX),
+            Inst::MovSymU64("%rd3", "smem_h"),
+            Inst::Setp(CmpOp::Lt, PtxTy::U32, "%p0", "%r2", "%r0"),
+            Inst::BraIf("%p0", false, "H_LOAD_DONE"),
+            // smem_h[tid] = x[ctaid * block_size + tid]
+            Inst::MadLoU32("%r3", "%r1", "%r0", "%r2"),
+            Inst::MulWideU32Imm("%rd4", "%r3", 4),
+            Inst::Add(PtxTy::U64, "%rd5", "%rd0", "%rd4"),
+            Inst::Ld(AddrSpace::Global, PtxTy::F32, "%f1", "%rd5"),
+            Inst::MulWideU32Imm("%rd6", "%r2", 4),
+            Inst::Add(PtxTy::U64, "%rd6", "%rd3", "%rd6"),
+            Inst::St(AddrSpace::Shared, PtxTy::F32, "%rd6", "%f1"),
+            Inst::Label("H_LOAD_DONE"),
+            Inst::BarSync(0),
+            // Iterative FWHT butterfly stages h = 1, 2, 4, ..., block_size/2
+            Inst::MovImmU32("%r4", 1),
+            Inst::Label("H_STAGE"),
+            Inst::Setp(CmpOp::Ge, PtxTy::U32, "%p1", "%r4", "%r0"),
+            Inst::BraIf("%p1", true, "H_POST_SIGN"),
+            Inst::BraIf("%p0", false, "H_SYNC"),
+            Inst::XorB32("%r5", "%r2", "%r4"), // partner = tid ^ h
+            Inst::MulWideU32Imm("%rd6", "%r2", 4),
+            Inst::Add(PtxTy::U64, "%rd6", "%rd3", "%rd6"),
+            Inst::Ld(AddrSpace::Shared, PtxTy::F32, "%f1", "%rd6"),
+            Inst::MulWideU32Imm("%rd7", "%r5", 4),
+            Inst::Add(PtxTy::U64, "%rd7", "%rd3", "%rd7"),
+            Inst::Ld(AddrSpace::Shared, PtxTy::F32, "%f2", "%rd7"),
+            // If (tid & h) == 0 -> a + b, else -> b - a (since b is partner = lower element)
+            Inst::Raw("and.b32 %r6, %r2, %r4;"),
+            Inst::SetpImmU32(CmpOp::Eq, "%p2", "%r6", 0),
+            Inst::AddF32("%f3", "%f1", "%f2"),
+            Inst::SubF32("%f4", "%f2", "%f1"),
+            Inst::Raw("selp.f32 %f5, %f3, %f4, %p2;"),
+            Inst::Label("H_SYNC"),
+            Inst::BarSync(0),
+            Inst::BraIf("%p0", false, "H_SYNC2"),
+            Inst::St(AddrSpace::Shared, PtxTy::F32, "%rd6", "%f5"),
+            Inst::Label("H_SYNC2"),
+            Inst::BarSync(0),
+            Inst::ShlU32Imm("%r4", "%r4", 1),
+            Inst::Bra("H_STAGE"),
+            // explicit-post: apply 1/sqrt(block_size) and explicit sign diagonal D AFTER H*x
+            Inst::Label("H_POST_SIGN"),
+            Inst::BraIf("%p0", false, "H_EXIT"),
+            Inst::MulWideU32Imm("%rd6", "%r2", 4),
+            Inst::Add(PtxTy::U64, "%rd6", "%rd3", "%rd6"),
+            Inst::Ld(AddrSpace::Shared, PtxTy::F32, "%f1", "%rd6"),
+            Inst::MulF32("%f1", "%f1", "%f0"), // H*x normalized
+            Inst::MulWideU32Imm("%rd8", "%r2", 4),
+            Inst::Add(PtxTy::U64, "%rd8", "%rd1", "%rd8"),
+            Inst::Ld(AddrSpace::Global, PtxTy::F32, "%f2", "%rd8"), // signs[tid]
+            Inst::MulF32("%f3", "%f1", "%f2"), // D * (H * x)
+            Inst::MadLoU32("%r3", "%r1", "%r0", "%r2"),
+            Inst::MulWideU32Imm("%rd9", "%r3", 4),
+            Inst::Add(PtxTy::U64, "%rd9", "%rd2", "%rd9"),
+            Inst::St(AddrSpace::Global, PtxTy::F32, "%rd9", "%f3"),
+            Inst::Label("H_EXIT"),
+            Inst::Ret,
         ],
     }
 }

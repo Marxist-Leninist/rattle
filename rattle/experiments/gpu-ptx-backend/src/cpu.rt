@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure-Rattle CPU reference implementation for Loyal 6GB TQ1_0 ternary decoding
+//! and explicit-post normalized Sylvester Walsh-Hadamard sign rotation:
+//!   W_f = W * H * D,  so  W * x = W_f * (D * (H * x)).
+#![dialect(Rust)]
+
+use crate::verify;
+
+pub const QK_K: usize = 256;
+pub const TQ1_0_BLOCK_BYTES: usize = 54;
+
+/// Exact IEEE-754 binary16 (ggml_half) to binary32 conversion.
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) as u32) << 31;
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let frac = (bits & 0x03ff) as u32;
+    let fbits: u32 = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            // Subnormal binary16 -> normal binary32
+            let mut m = frac;
+            let mut e: i32 = 127 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            sign | ((e as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        // Inf or NaN
+        sign | 0x7f80_0000 | (frac << 13)
+    } else {
+        let e = (exp - 15 + 127) as u32;
+        sign | (e << 23) | (frac << 13)
+    };
+    f32::from_bits(fbits)
+}
+
+/// Exact base-3 ternary trit extraction matching llama-cpp-explicit-post.patch `tq1_0_trit`:
+///   pow3[6] = {1, 3, 9, 27, 81, 243}
+///   q = (uint8_t)(b * pow3[n])
+///   return (((uint16_t)q * 3) >> 8) - 1
+pub fn tq1_0_trit(b: u8, n: usize) -> i32 {
+    let mul = verify::tq1_0_pow3(n as u64) as u8;
+    let q = b.wrapping_mul(mul);
+    (((q as u16) * 3) >> 8) as i32 - 1
+}
+
+/// Decode element r (0..255) from a 54-byte TQ1_0 block.
+pub fn tq1_0_get(block: &[u8], r: usize) -> i32 {
+    let off = verify::tq1_0_byte_offset(r as u64) as usize;
+    let n = verify::tq1_0_trit_index(r as u64) as usize;
+    tq1_0_trit(block[off], n)
+}
+
+/// Decode element using the warp-coalesced lane mapping from `mul_mat_vec_tq1_0`
+/// (lane in 0..31, e in 0..7 representing element e*32 + lane).
+pub fn tq1_0_lane_get(block: &[u8], lane: usize, e: usize) -> i32 {
+    if e < 5 {
+        tq1_0_trit(block[lane], e)
+    } else if e == 5 {
+        let b1 = verify::tq1_0_lane_b1(lane as u64) as usize;
+        let n1 = lane >> 4;
+        tq1_0_trit(block[b1], n1)
+    } else if e == 6 {
+        let b1 = verify::tq1_0_lane_b1(lane as u64) as usize;
+        let n2 = 2 + (lane >> 4);
+        tq1_0_trit(block[b1], n2)
+    } else {
+        let b3 = verify::tq1_0_lane_b3(lane as u64) as usize;
+        let n3 = verify::tq1_0_lane_n3(lane as u64) as usize;
+        tq1_0_trit(block[b3], n3)
+    }
+}
+
+/// Read the ggml_half scale factor d from bytes 52..53 (little-endian).
+pub fn tq1_0_scale(block: &[u8]) -> f32 {
+    let bits = (block[52] as u16) | ((block[53] as u16) << 8);
+    f16_to_f32(bits)
+}
+
+/// Dequantize a single 54-byte TQ1_0 block into 256 f32 values.
+pub fn dequantize_block_tq1_0_cpu(block: &[u8], out: &mut [f32]) {
+    let d = tq1_0_scale(block);
+    let mut r = 0usize;
+    while r < QK_K {
+        out[r] = d * (tq1_0_get(block, r) as f32);
+        r += 1;
+    }
+}
+
+/// Pure-Rattle CPU matrix-vector product for TQ1_0 weights: dst[row] = sum_k W[row, k] * x[k].
+pub fn mul_mat_vec_tq1_0_cpu(
+    weights: &[u8],
+    x: &[f32],
+    dst: &mut [f32],
+    nrows: usize,
+    nblocks: usize,
+) {
+    let row_bytes = verify::tq1_0_row_bytes(nblocks as u64) as usize;
+    let mut row = 0usize;
+    while row < nrows {
+        let mut acc = 0.0f32;
+        let mut ib = 0usize;
+        while ib < nblocks {
+            let blk_off = row * row_bytes + ib * TQ1_0_BLOCK_BYTES;
+            let blk = &weights[blk_off..blk_off + TQ1_0_BLOCK_BYTES];
+            let d = tq1_0_scale(blk);
+            let xb = &x[ib * QK_K..(ib + 1) * QK_K];
+            let mut s = 0.0f32;
+            let mut lane = 0usize;
+            while lane < 32 {
+                let mut e = 0usize;
+                while e < 8 {
+                    let t = tq1_0_lane_get(blk, lane, e) as f32;
+                    s += t * xb[e * 32 + lane];
+                    e += 1;
+                }
+                lane += 1;
+            }
+            acc += d * s;
+            ib += 1;
+        }
+        dst[row] = acc;
+        row += 1;
+    }
+}
+
+/// Pack 256 ternary digits in {-1, 0, +1} into a 54-byte TQ1_0 block with scale `d_bits` (f16).
+/// Uses the exact llama.cpp rounding: q = ((sum * 256 + 242) / 243).
+pub fn pack_tq1_0_block(trits: &[i32], d_bits: u16, out: &mut [u8]) {
+    let mut j = 0usize;
+    while j < 32 {
+        let mut q: u32 = 0;
+        let mut n = 0usize;
+        while n < 5 {
+            let xi = (trits[n * 32 + j] + 1) as u32;
+            q = q * 3 + xi;
+            n += 1;
+        }
+        out[j] = (((q * 256) + 242) / 243) as u8;
+        j += 1;
+    }
+    let mut j2 = 0usize;
+    while j2 < 16 {
+        let mut q: u32 = 0;
+        let mut n = 0usize;
+        while n < 5 {
+            let xi = (trits[160 + n * 16 + j2] + 1) as u32;
+            q = q * 3 + xi;
+            n += 1;
+        }
+        out[32 + j2] = (((q * 256) + 242) / 243) as u8;
+        j2 += 1;
+    }
+    let mut j3 = 0usize;
+    while j3 < 4 {
+        let mut q: u32 = 0;
+        let mut n = 0usize;
+        while n < 4 {
+            let xi = (trits[240 + n * 4 + j3] + 1) as u32;
+            q = q * 3 + xi;
+            n += 1;
+        }
+        // qh stores 4 trits in 81 states -> scale by 3^1 = 3 to occupy 243-state range
+        out[48 + j3] = (((q * 3 * 256) + 242) / 243) as u8;
+        j3 += 1;
+    }
+    out[52] = (d_bits & 0xff) as u8;
+    out[53] = (d_bits >> 8) as u8;
+}
+
+/// In-place normalized Sylvester Walsh-Hadamard transform (length `n` must be a power of two).
+pub fn fwht_inplace_f32(buf: &mut [f32]) {
+    let n = buf.len();
+    assert!(verify::hadamard_block_valid(n as u64));
+    let mut h = 1usize;
+    while h < n {
+        let half = n / 2;
+        let mut p = 0usize;
+        while p < half {
+            let i = verify::fwht_pair_lo(p as u64, h as u64, n as u64) as usize;
+            let j = i + h;
+            let a = buf[i];
+            let b = buf[j];
+            buf[i] = a + b;
+            buf[j] = a - b;
+            p += 1;
+        }
+        h *= 2;
+    }
+    let scale = 1.0f32 / (n as f32).sqrt();
+    let mut k = 0usize;
+    while k < n {
+        buf[k] *= scale;
+        k += 1;
+    }
+}
+
+/// Loyal 6GB `explicit-post` activation transform:
+///   out = D * (H * x)
+/// where H is normalized Sylvester Walsh-Hadamard and D = diag(signs).
+pub fn explicit_post_rotate_f32(x: &[f32], signs: &[f32], out: &mut [f32]) {
+    let n = x.len();
+    let mut i = 0usize;
+    while i < n {
+        out[i] = x[i];
+        i += 1;
+    }
+    fwht_inplace_f32(out);
+    let mut j = 0usize;
+    while j < n {
+        out[j] *= signs[j];
+        j += 1;
+    }
+}
+
+/// Run the full pure-Rattle CPU verification suite. Returns true iff every check passes.
+pub fn run_cpu_verify() -> bool {
+    let mut ok = true;
+
+    // 1. Pack/unpack exactness + tq1_0_get vs tq1_0_lane_get equivalence over all 256 elements
+    let mut trits = vec![0i32; QK_K];
+    let mut idx = 0usize;
+    while idx < QK_K {
+        let m = idx % 3;
+        trits[idx] = if m == 0 { -1 } else if m == 1 { 0 } else { 1 };
+        idx += 1;
+    }
+    let mut blk = vec![0u8; TQ1_0_BLOCK_BYTES];
+    // 0x3c00 = 1.0f16
+    pack_tq1_0_block(&trits, 0x3c00u16, &mut blk);
+
+    let mut r = 0usize;
+    while r < QK_K {
+        let got = tq1_0_get(&blk, r);
+        if got != trits[r] {
+            eprintln!("FAIL tq1_0 roundtrip r={}: got={} expected={}", r, got, trits[r]);
+            ok = false;
+        }
+        r += 1;
+    }
+
+    let mut lane = 0usize;
+    while lane < 32 {
+        let mut e = 0usize;
+        while e < 8 {
+            let r_idx = e * 32 + lane;
+            let a = tq1_0_get(&blk, r_idx);
+            let b = tq1_0_lane_get(&blk, lane, e);
+            if a != b {
+                eprintln!("FAIL lane equivalence lane={} e={} (r={}): {} != {}", lane, e, r_idx, a, b);
+                ok = false;
+            }
+            e += 1;
+        }
+        lane += 1;
+    }
+
+    // 2. Dequantization with scale = 0.5f16 (0x3800)
+    pack_tq1_0_block(&trits, 0x3800u16, &mut blk);
+    let mut dq = vec![0.0f32; QK_K];
+    dequantize_block_tq1_0_cpu(&blk, &mut dq);
+    let mut max_dq_err = 0.0f32;
+    let mut k = 0usize;
+    while k < QK_K {
+        let expected = 0.5f32 * (trits[k] as f32);
+        let err = (dq[k] - expected).abs();
+        if err > max_dq_err {
+            max_dq_err = err;
+        }
+        k += 1;
+    }
+    if max_dq_err > 0.0f32 {
+        eprintln!("FAIL dequantize_block_tq1_0_cpu max_err={}", max_dq_err);
+        ok = false;
+    }
+
+    // 3. Explicit-post Hadamard identity: for W_f = W * H * D, W_f * (D * (H * x)) == W * x
+    //    Use N = 16 for exact closed-form check.
+    let n = 16usize;
+    let mut x = vec![0.0f32; n];
+    let mut w = vec![0.0f32; n];
+    let mut d = vec![0.0f32; n];
+    let mut i = 0usize;
+    while i < n {
+        x[i] = ((i as i32) - 7) as f32 * 0.25f32;
+        w[i] = if (i % 3) == 0 { 1.0f32 } else if (i % 3) == 1 { -1.0f32 } else { 0.5f32 };
+        d[i] = if ((i * 5 + 3) % 2) == 0 { 1.0f32 } else { -1.0f32 };
+        i += 1;
+    }
+    // Direct dot product W * x
+    let mut direct = 0.0f32;
+    let mut j = 0usize;
+    while j < n {
+        direct += w[j] * x[j];
+        j += 1;
+    }
+    // Folded weight row: W_f = (W * H) * D (since H is symmetric, H*w == w*H)
+    let mut wf = vec![0.0f32; n];
+    explicit_post_rotate_f32(&w, &d, &mut wf);
+    // Transformed activation: x_rot = D * (H * x)
+    let mut x_rot = vec![0.0f32; n];
+    explicit_post_rotate_f32(&x, &d, &mut x_rot);
+    // Folded dot product: W_f * x_rot
+    let mut folded = 0.0f32;
+    let mut m = 0usize;
+    while m < n {
+        folded += wf[m] * x_rot[m];
+        m += 1;
+    }
+    let had_err = (folded - direct).abs();
+    if had_err > 1e-4f32 {
+        eprintln!("FAIL explicit-post identity: direct={} folded={} err={}", direct, folded, had_err);
+        ok = false;
+    }
+
+    // 4. FWHT involution: H * (H * x) == x
+    let mut hh = vec![0.0f32; n];
+    let mut idx2 = 0usize;
+    while idx2 < n {
+        hh[idx2] = x[idx2];
+        idx2 += 1;
+    }
+    fwht_inplace_f32(&mut hh);
+    fwht_inplace_f32(&mut hh);
+    let mut max_inv_err = 0.0f32;
+    let mut idx3 = 0usize;
+    while idx3 < n {
+        let e = (hh[idx3] - x[idx3]).abs();
+        if e > max_inv_err {
+            max_inv_err = e;
+        }
+        idx3 += 1;
+    }
+    if max_inv_err > 1e-5f32 {
+        eprintln!("FAIL fwht involution max_err={}", max_inv_err);
+        ok = false;
+    }
+
+    // 5. End-to-end TQ1_0 matvec on 2 rows x 1 block (256 elems)
+    let mut weights = vec![0u8; 2 * TQ1_0_BLOCK_BYTES];
+    pack_tq1_0_block(&trits, 0x3c00u16, &mut weights[0..TQ1_0_BLOCK_BYTES]);
+    let mut trits2 = vec![0i32; QK_K];
+    let mut q = 0usize;
+    while q < QK_K {
+        trits2[q] = -trits[q];
+        q += 1;
+    }
+    pack_tq1_0_block(&trits2, 0x3800u16, &mut weights[TQ1_0_BLOCK_BYTES..2 * TQ1_0_BLOCK_BYTES]);
+    let mut x256 = vec![1.0f32; QK_K];
+    let mut out2 = vec![0.0f32; 2];
+    mul_mat_vec_tq1_0_cpu(&weights, &x256, &mut out2, 2, 1);
+    // 256 = 85*3 + 1 -> 86 of (-1), 85 of 0, 85 of (+1) => sum = -1.0
+    let mmv_err0 = (out2[0] - (-1.0f32)).abs();
+    let mmv_err1 = (out2[1] - 0.5f32).abs();
+    if mmv_err0 > 0.0f32 || mmv_err1 > 0.0f32 {
+        eprintln!("FAIL mul_mat_vec_tq1_0_cpu: got=[{}, {}] expected=[-1.0, 0.5]", out2[0], out2[1]);
+        ok = false;
+    }
+
+    if ok {
+        println!(
+            "CPU VERIFY PASS: tq1_0_roundtrip=256/256 lane_equiv=256/256 dq_max_err={} hadamard_err={} fwht_inv_err={} mmv=[{}, {}]",
+            max_dq_err, had_err, max_inv_err, out2[0], out2[1]
+        );
+    }
+    ok
+}

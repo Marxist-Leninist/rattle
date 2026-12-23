@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Formally verified GPU launch-geometry, shared-memory bounds, and warp-shuffle invariants.
+//! Formally verified GPU launch-geometry, shared-memory bounds, warp-shuffle,
+//! TQ1_0 ternary packing/unpacking, and explicit-post Hadamard invariants.
 #![dialect(Rattle)]
 
 /// Overflow-free ceiling division for 1D CUDA grid launch sizing: ceil(n / block_dim).
@@ -48,7 +49,7 @@ pub fn shared_byte_offset(index: u64, elem_bytes: u64, shared_bytes: u64) -> u64
     }
 }
 
-/// Validates a power-of-two warp-reduction stride (< 32) for shfl.sync.down.b32.
+/// Validates a power-of-two warp-reduction stride (< 32) for shfl.sync.down.b32 / shfl.sync.xor.b32.
 #[total]
 pub fn warp_shfl_delta_valid(delta: u64) -> bool
     ensures positive { result ≡ true → 1 ≤ delta }
@@ -67,4 +68,168 @@ pub fn tile_shared_bytes(tile_dim: u64) -> u64
     ensures fits_16k { result ≤ 16384 }
 {
     tile_dim * tile_dim * 4
+}
+
+// ---- Loyal 6GB / llama.cpp TQ1_0 ternary packing invariants (QK_K = 256, 54 bytes/block) ----
+
+/// Exact byte size of `nblocks` packed TQ1_0 blocks (48B qs + 4B qh + 2B f16 scale = 54B/block).
+#[total]
+pub fn tq1_0_row_bytes(nblocks: u64) -> u64
+    requires { nblocks ≤ 65536 }
+    ensures exact { result ≡ nblocks * 54 }
+    ensures no_overflow { result ≤ 3538944 }
+{
+    nblocks * 54
+}
+
+/// Byte offset inside a 54-byte TQ1_0 block for element r in 0..255.
+/// Matches llama-cpp-explicit-post.patch `tq1_0_get`:
+///   r < 160 -> qs[r % 32] (0..31)
+///   160 <= r < 240 -> qs[32 + (r - 160) % 16] (32..47)
+///   240 <= r < 256 -> qh[(r - 240) % 4] (48..51)
+#[total]
+pub fn tq1_0_byte_offset(r: u64) -> u64
+    requires { r < 256 }
+    ensures in_packed_area { result < 52 }
+    ensures qs_lo { r < 160 → result < 32 }
+    ensures qs_hi { (160 ≤ r) × (r < 240) → (32 ≤ result) × (result < 48) }
+    ensures qh_area { 240 ≤ r → (48 ≤ result) × (result < 52) }
+{
+    if r < 160 {
+        r % 32
+    } else if r < 240 {
+        32 + ((r - 160) % 16)
+    } else {
+        48 + ((r - 240) % 4)
+    }
+}
+
+/// Trit index inside the packed byte for element r in 0..255.
+#[total]
+pub fn tq1_0_trit_index(r: u64) -> u64
+    requires { r < 256 }
+    ensures valid_trit { result < 5 }
+    ensures qh_trit { 240 ≤ r → result < 4 }
+{
+    if r < 160 {
+        r / 32
+    } else if r < 240 {
+        (r - 160) / 16
+    } else {
+        (r - 240) / 4
+    }
+}
+
+/// Base-3 multiplier pow3[n] for n in 0..5.
+#[total]
+pub fn tq1_0_pow3(n: u64) -> u64
+    requires { n ≤ 5 }
+    ensures positive { 1 ≤ result }
+    ensures bounded { result ≤ 243 }
+    ensures n0 { n ≡ 0 → result ≡ 1 }
+    ensures n1 { n ≡ 1 → result ≡ 3 }
+    ensures n2 { n ≡ 2 → result ≡ 9 }
+    ensures n3 { n ≡ 3 → result ≡ 27 }
+    ensures n4 { n ≡ 4 → result ≡ 81 }
+    ensures n5 { n ≡ 5 → result ≡ 243 }
+{
+    if n == 0 {
+        1
+    } else if n == 1 {
+        3
+    } else if n == 2 {
+        9
+    } else if n == 3 {
+        27
+    } else if n == 4 {
+        81
+    } else {
+        243
+    }
+}
+
+/// Unsigned shifted ternary digit extracted from packed byte b at trit index n:
+///   q = (b * 3^n) mod 256
+///   trit_u = (q * 3) / 256  (in {0, 1, 2}; signed trit is trit_u - 1 in {-1, 0, +1}).
+#[total]
+pub fn tq1_0_trit_u8(b: u64, n: u64) -> u64
+    requires { (b < 256) × (n < 5) }
+    ensures ternary_range { result ≤ 2 }
+{
+    let mul = tq1_0_pow3(n);
+    let q = (b * mul) % 256;
+    (q * 3) / 256
+}
+
+/// Warp-coalesced byte offset for element 160 + lane and 192 + lane (`b1 = 32 + (lane % 16)`).
+#[total]
+pub fn tq1_0_lane_b1(lane: u64) -> u64
+    requires { lane < 32 }
+    ensures in_qs_hi { (32 ≤ result) × (result < 48) }
+    ensures lo_exact { lane < 16 → result ≡ 32 + lane }
+    ensures hi_exact { 16 ≤ lane → result ≡ 32 + (lane - 16) }
+{
+    32 + (lane % 16)
+}
+
+/// Warp-coalesced byte offset for element 224 + lane (`b3` from patch `mul_mat_vec_tq1_0`).
+#[total]
+pub fn tq1_0_lane_b3(lane: u64) -> u64
+    requires { lane < 32 }
+    ensures in_packed_area { (32 ≤ result) × (result < 52) }
+    ensures lo_qs_hi { lane < 16 → result ≡ 32 + lane }
+    ensures hi_qh { 16 ≤ lane → (48 ≤ result) × (result < 52) }
+{
+    if lane >= 16 {
+        48 + ((lane - 16) % 4)
+    } else {
+        32 + lane
+    }
+}
+
+/// Warp-coalesced trit index for element 224 + lane (`n3` from patch `mul_mat_vec_tq1_0`).
+#[total]
+pub fn tq1_0_lane_n3(lane: u64) -> u64
+    requires { lane < 32 }
+    ensures valid_trit { result < 5 }
+    ensures lo_trit4 { lane < 16 → result ≡ 4 }
+    ensures hi_trit { 16 ≤ lane → result < 4 }
+{
+    if lane >= 16 {
+        (lane - 16) / 4
+    } else {
+        4
+    }
+}
+
+// ---- Loyal 6GB explicit-post Hadamard rotation invariants ----
+
+/// Checks that a Hadamard block size is strictly positive and at most 65536 (and even when > 1).
+#[total]
+pub fn hadamard_block_valid(block_size: u64) -> bool
+    ensures rejects_zero { block_size ≡ 0 → result ≡ false }
+    ensures positive_if_true { result ≡ true → 1 ≤ block_size }
+    ensures bounded_if_true { result ≡ true → block_size ≤ 65536 }
+{
+    block_size >= 1 && block_size <= 65536 && (block_size == 1 || (block_size % 2) == 0)
+}
+
+/// Maps a butterfly pair index `p` in `0..(n/2 - 1)` with stride `h` to its lower element index.
+#[total]
+pub fn fwht_pair_lo(p: u64, h: u64, n: u64) -> u64
+    requires { (1 ≤ h) × (h ≤ 32768) × (h * 2 ≤ n) × (n ≤ 65536) × (n % (h * 2) ≡ 0) × (p < n / 2) }
+    ensures in_bounds { result + h < n }
+{
+    let group = p / h;
+    let offset = p % h;
+    group * (h * 2) + offset
+}
+
+/// Checks explicit-post sign vector encoding (0 = +1, 1 = -1).
+#[total]
+pub fn sign_code_valid(s: u64) -> bool
+    ensures binary { result ≡ true → s ≤ 1 }
+    ensures rejects_other { 2 ≤ s → result ≡ false }
+{
+    s == 0 || s == 1
 }
