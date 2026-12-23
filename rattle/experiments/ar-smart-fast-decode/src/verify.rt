@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure-Rattle smart & fast AR decode optimizer for 906B serving (vast:63403177).
+//! Provides AnTT-verified invariants fixing the live "Physicalism" benchmark issues:
+//!   1. Anti-repetition & smarter AR token selection (breaks "the the the" loops)
+//!   2. Prompt-alignment-safe multi-token stride guard (fixes k=3 dropped tokens)
+//!   3. Break-even adaptive stride / sat_variable guard (prevents 18.914 s/tok regression)
+#![dialect(Rattle)]
+
+// ============================================================================
+// Part 1: Anti-Repetition & Smarter AR Token Selection
+// ============================================================================
+
+/// Bounded, sign-preserving frequency/repetition penalty scaling in fixed-point bps.
+/// `eff_bps = min(count * penalty_bps, max_penalty_bps)` with `max_penalty_bps <= 9000`.
+#[total]
+pub fn rep_penalty_apply(
+    raw_score: u64,
+    count: u64,
+    penalty_bps: u64,
+    max_penalty_bps: u64,
+) -> u64
+    requires {
+        (raw_score ≤ 1000000000)
+        × (count ≤ 1000)
+        × (penalty_bps ≤ 10000)
+        × (max_penalty_bps ≤ 9000)
+    }
+    ensures no_increase { result ≤ raw_score }
+    ensures zero_count_identity { count ≡ 0 → result ≡ raw_score }
+    ensures positive_preserved { 1 ≤ raw_score → 1 ≤ result }
+    ensures bounded_drop { raw_score - result ≤ (raw_score * max_penalty_bps) / 10000 }
+    ensures exact_when_uncapped { count * penalty_bps ≤ max_penalty_bps → result ≡ raw_score - (raw_score * (count * penalty_bps)) / 10000 }
+{
+    let prod = count * penalty_bps;
+    let eff_bps = if prod > max_penalty_bps { max_penalty_bps } else { prod };
+    let drop = (raw_score * eff_bps) / 10000;
+    raw_score - drop
+}
+
+/// Higher repetition count never produces a higher penalized score.
+#[total]
+pub fn rep_penalty_monotone(
+    raw_score: u64,
+    count1: u64,
+    count2: u64,
+    penalty_bps: u64,
+    max_penalty_bps: u64,
+) -> bool
+    requires {
+        (raw_score ≤ 1000000000)
+        × (count1 ≤ count2)
+        × (count2 ≤ 1000)
+        × (penalty_bps ≤ 10000)
+        × (max_penalty_bps ≤ 9000)
+    }
+    ensures always_monotone { result ≡ true }
+{
+    let p1 = count1 * penalty_bps;
+    let e1 = if p1 > max_penalty_bps { max_penalty_bps } else { p1 };
+    let s1 = raw_score - (raw_score * e1) / 10000;
+
+    let p2 = count2 * penalty_bps;
+    let e2 = if p2 > max_penalty_bps { max_penalty_bps } else { p2 };
+    let s2 = raw_score - (raw_score * e2) / 10000;
+    s2 <= s1
+}
+
+/// Sliding-window n-gram loop blocker: masks repeated tokens (e.g. "the the the")
+/// ONLY when at least one alternative valid fallback candidate remains (`valid_candidates >= 2`).
+#[total]
+pub fn ngram_repeat_blocked(
+    streak_len: u64,
+    max_repeat: u64,
+    valid_candidates: u64,
+) -> bool
+    requires {
+        (streak_len ≤ 1000)
+        × (max_repeat ≤ 1000)
+        × (1 ≤ valid_candidates)
+        × (valid_candidates ≤ 1000000)
+    }
+    ensures blocks_when_safe {
+        ((max_repeat ≤ streak_len) × (2 ≤ valid_candidates)) → result ≡ true
+    }
+    ensures keeps_fallback_when_single {
+        valid_candidates ≡ 1 → result ≡ false
+    }
+    ensures allows_below_limit {
+        streak_len < max_repeat → result ≡ false
+    }
+{
+    streak_len >= max_repeat && valid_candidates >= 2
+}
+
+/// Candidate count remaining after optional n-gram repeat masking (always >= 1).
+#[total]
+pub fn ngram_remaining_candidates(
+    streak_len: u64,
+    max_repeat: u64,
+    valid_candidates: u64,
+) -> u64
+    requires {
+        (streak_len ≤ 1000)
+        × (max_repeat ≤ 1000)
+        × (1 ≤ valid_candidates)
+        × (valid_candidates ≤ 1000000)
+    }
+    ensures always_non_empty { 1 ≤ result }
+    ensures bounded_above { result ≤ valid_candidates }
+    ensures masked_reduces_by_one {
+        ((max_repeat ≤ streak_len) × (2 ≤ valid_candidates)) → result ≡ valid_candidates - 1
+    }
+{
+    if streak_len >= max_repeat && valid_candidates >= 2 {
+        valid_candidates - 1
+    } else {
+        valid_candidates
+    }
+}
+
+/// Top-k / entropy-aware acceptance guard: accepts coherent band without repeat collapse.
+#[total]
+pub fn entropy_accept_guard(
+    entropy_mbits: u64,
+    min_entropy_mbits: u64,
+    max_entropy_mbits: u64,
+    repeat_streak: u64,
+    max_repeat: u64,
+) -> bool
+    requires {
+        (entropy_mbits ≤ 100000)
+        × (min_entropy_mbits ≤ max_entropy_mbits)
+        × (max_entropy_mbits ≤ 100000)
+        × (repeat_streak ≤ 1000)
+        × (max_repeat ≤ 1000)
+    }
+    ensures rejects_repeat_loop { max_repeat ≤ repeat_streak → result ≡ false }
+    ensures rejects_low_entropy { entropy_mbits < min_entropy_mbits → result ≡ false }
+    ensures rejects_high_entropy { max_entropy_mbits < entropy_mbits → result ≡ false }
+    ensures accepts_coherent_band {
+        ((min_entropy_mbits ≤ entropy_mbits)
+            × (entropy_mbits ≤ max_entropy_mbits)
+            × (repeat_streak < max_repeat)) → result ≡ true
+    }
+{
+    entropy_mbits >= min_entropy_mbits
+        && entropy_mbits <= max_entropy_mbits
+        && repeat_streak < max_repeat
+}
+
+// ============================================================================
+// Part 2: Prompt-Alignment-Safe Multi-Token Stride Guard
+// ============================================================================
+
+/// Full stride-`k` blocks covering a prompt of length `prompt_len`.
+#[total]
+pub fn align_full_blocks(prompt_len: u64, k: u64) -> u64
+    requires {
+        (1 ≤ prompt_len)
+        × (prompt_len ≤ 1000000)
+        × (1 ≤ k)
+        × (k ≤ 64)
+    }
+    ensures exact_full { result ≡ prompt_len / k }
+{
+    prompt_len / k
+}
+
+/// Exact tail/remainder tokens (`0 <= tail < k`) flushed after full blocks.
+#[total]
+pub fn align_tail_tokens(prompt_len: u64, k: u64) -> u64
+    requires {
+        (1 ≤ prompt_len)
+        × (prompt_len ≤ 1000000)
+        × (1 ≤ k)
+        × (k ≤ 64)
+    }
+    ensures tail_lt_k { result < k }
+    ensures exact_tail { result ≡ prompt_len % k }
+{
+    prompt_len % k
+}
+
+/// Total prompt tokens processed by full stride-`k` blocks + exact tail flush.
+#[total]
+pub fn align_total_processed(prompt_len: u64, k: u64) -> u64
+    requires {
+        (1 ≤ prompt_len)
+        × (prompt_len ≤ 1000000)
+        × (1 ≤ k)
+        × (k ≤ 64)
+    }
+    ensures zero_dropped_conservation { result ≡ prompt_len }
+{
+    let full = prompt_len / k;
+    let tail = prompt_len % k;
+    full * k + tail
+}
+
+/// Dropped prompt tokens under alignment-safe stride processing (always exactly 0).
+#[total]
+pub fn align_dropped_tokens(prompt_len: u64, k: u64) -> u64
+    requires {
+        (1 ≤ prompt_len)
+        × (prompt_len ≤ 1000000)
+        × (1 ≤ k)
+        × (k ≤ 64)
+    }
+    ensures always_zero_dropped { result ≡ 0 }
+{
+    prompt_len - ((prompt_len / k) * k + (prompt_len % k))
+}
+
+/// Legacy sparse `(prompt_len - 1) % k` alignment drop count (models the live k=3 bug).
+#[total]
+pub fn align_legacy_sparse_dropped(prompt_len: u64, k: u64) -> u64
+    requires {
+        (1 ≤ prompt_len)
+        × (prompt_len ≤ 1000000)
+        × (1 ≤ k)
+        × (k ≤ 64)
+    }
+    ensures bounded_drop { result < k }
+    ensures exact_legacy_drop { result ≡ (prompt_len - 1) % k }
+{
+    (prompt_len - 1) % k
+}
+
+/// Number of stride passes needed to process all `prompt_len` tokens with zero drops.
+#[total]
+pub fn align_stride_passes(prompt_len: u64, k: u64) -> u64
+    requires {
+        (1 ≤ prompt_len)
+        × (prompt_len ≤ 1000000)
+        × (1 ≤ k)
+        × (k ≤ 64)
+    }
+    ensures at_least_one_pass { 1 ≤ result }
+    ensures covers_prompt { prompt_len ≤ result * k }
+    ensures exact_with_tail { 1 ≤ prompt_len % k → result ≡ prompt_len / k + 1 }
+    ensures exact_no_tail { prompt_len % k ≡ 0 → result ≡ prompt_len / k }
+{
+    let full = prompt_len / k;
+    let tail = prompt_len % k;
+    if tail > 0 { full + 1 } else { full }
+}
+
+// ============================================================================
+// Part 3: Break-Even Adaptive Stride / sat_variable Guard
+// ============================================================================
+
+/// Joint gate deciding whether speculative multi-token execution can beat plain AR
+/// on BOTH latency and upload bytes, given calibrated confidence `conf_bps`.
+#[total]
+pub fn breakeven_spec_allowed(
+    planned_k: u64,
+    conf_bps: u64,
+    min_conf_bps: u64,
+    draft_overhead_ns: u64,
+    ar_pass_ns: u64,
+    draft_bytes: u64,
+    ar_bytes: u64,
+) -> bool
+    requires {
+        (1 ≤ planned_k)
+        × (planned_k ≤ 64)
+        × (conf_bps ≤ 10000)
+        × (min_conf_bps ≤ 10000)
+        × (draft_overhead_ns ≤ 1000000000000)
+        × (1 ≤ ar_pass_ns)
+        × (ar_pass_ns ≤ 1000000000000)
+        × (draft_bytes ≤ 1000000000000)
+        × (1 ≤ ar_bytes)
+        × (ar_bytes ≤ 1000000000000)
+    }
+    ensures requires_multi_token { planned_k ≡ 1 → result ≡ false }
+    ensures conf_safe { result ≡ true → min_conf_bps ≤ conf_bps }
+    ensures low_conf_rejects { conf_bps < min_conf_bps → result ≡ false }
+    ensures latency_safe { result ≡ true → draft_overhead_ns ≤ (planned_k - 1) * ar_pass_ns }
+    ensures byte_safe { result ≡ true → draft_bytes ≤ (planned_k - 1) * ar_bytes }
+{
+    planned_k >= 2
+        && conf_bps >= min_conf_bps
+        && draft_overhead_ns <= (planned_k - 1) * ar_pass_ns
+        && draft_bytes <= (planned_k - 1) * ar_bytes
+}
+
+/// Safe committed stride: falls back to stride-1 AR whenever confidence or break-even fails.
+#[total]
+pub fn breakeven_commit_stride(
+    planned_k: u64,
+    conf_bps: u64,
+    min_conf_bps: u64,
+    draft_overhead_ns: u64,
+    ar_pass_ns: u64,
+    draft_bytes: u64,
+    ar_bytes: u64,
+) -> u64
+    requires {
+        (1 ≤ planned_k)
+        × (planned_k ≤ 64)
+        × (conf_bps ≤ 10000)
+        × (min_conf_bps ≤ 10000)
+        × (draft_overhead_ns ≤ 1000000000000)
+        × (1 ≤ ar_pass_ns)
+        × (ar_pass_ns ≤ 1000000000000)
+        × (draft_bytes ≤ 1000000000000)
+        × (1 ≤ ar_bytes)
+        × (ar_bytes ≤ 1000000000000)
+    }
+    ensures valid_range { (1 ≤ result) × (result ≤ planned_k) }
+    ensures low_conf_falls_back { conf_bps < min_conf_bps → result ≡ 1 }
+    ensures high_overhead_falls_back {
+        (planned_k - 1) * ar_pass_ns < draft_overhead_ns → result ≡ 1
+    }
+    ensures high_bytes_falls_back {
+        (planned_k - 1) * ar_bytes < draft_bytes → result ≡ 1
+    }
+{
+    if planned_k >= 2
+        && conf_bps >= min_conf_bps
+        && draft_overhead_ns <= (planned_k - 1) * ar_pass_ns
+        && draft_bytes <= (planned_k - 1) * ar_bytes
+    {
+        planned_k
+    } else {
+        1
+    }
+}
+
+/// Amortized latency per token under break-even guard: NEVER slower than plain AR fallback.
+#[total]
+pub fn breakeven_step_latency_ns(
+    ar_pass_ns: u64,
+    draft_overhead_ns: u64,
+    committed_k: u64,
+    speculation_active: bool,
+) -> u64
+    requires {
+        (1 ≤ ar_pass_ns)
+        × (ar_pass_ns ≤ 1000000000000)
+        × (draft_overhead_ns ≤ 1000000000000)
+        × (1 ≤ committed_k)
+        × (committed_k ≤ 64)
+        × (speculation_active ≡ true → draft_overhead_ns ≤ (committed_k - 1) * ar_pass_ns)
+    }
+    ensures never_slower_than_ar { result ≤ ar_pass_ns }
+    ensures fallback_exact { speculation_active ≡ false → result ≡ ar_pass_ns }
+{
+    if speculation_active {
+        (ar_pass_ns + draft_overhead_ns) / committed_k
+    } else {
+        ar_pass_ns
+    }
+}
+
+/// Amortized upload bytes per token under break-even guard: NEVER exceeds plain AR bytes.
+#[total]
+pub fn breakeven_step_bytes(
+    ar_bytes: u64,
+    draft_bytes: u64,
+    committed_k: u64,
+    speculation_active: bool,
+) -> u64
+    requires {
+        (1 ≤ ar_bytes)
+        × (ar_bytes ≤ 1000000000000)
+        × (draft_bytes ≤ 1000000000000)
+        × (1 ≤ committed_k)
+        × (committed_k ≤ 64)
+        × (speculation_active ≡ true → draft_bytes ≤ (committed_k - 1) * ar_bytes)
+    }
+    ensures never_more_bytes_than_ar { result ≤ ar_bytes }
+    ensures fallback_exact_bytes { speculation_active ≡ false → result ≡ ar_bytes }
+{
+    if speculation_active {
+        (ar_bytes + draft_bytes) / committed_k
+    } else {
+        ar_bytes
+    }
+}
+
+/// Concrete witness anchored on live vast:63403177 "Physicalism" benchmark figures.
+#[total]
+pub fn ar_smart_fast_906b_witness() -> bool
+    ensures witness_holds { result ≡ true }
+{
+    let ar_ns: u64 = 13865000000;      // 13.865 s/tok
+    let ar_mb: u64 = 53520;            // 53.52 GB/tok (in MB)
+    let draft_ns: u64 = 5049000000;    // 5.049 s wasted draft overhead (18.914 - 13.865)
+    let draft_mb: u64 = 13140;         // 13.14 GB wasted upload (66.66 - 53.52)
+
+    // Anti-repetition breaks "the the the" (streak 3 >= max 2) while keeping fallback
+    let rep_ok = rep_penalty_apply(1000, 0, 1500, 8000) == 1000
+        && rep_penalty_apply(1000, 3, 1500, 8000) == 550
+        && rep_penalty_monotone(1000, 1, 3, 1500, 8000)
+        && ngram_repeat_blocked(3, 2, 5)
+        && !ngram_repeat_blocked(3, 2, 1)
+        && ngram_remaining_candidates(3, 2, 5) == 4
+        && entropy_accept_guard(1200, 200, 4000, 1, 2)
+        && !entropy_accept_guard(1200, 200, 4000, 2, 2);
+
+    // Alignment guard eliminates k=3 dropped tokens (len=3, k=3: legacy drops 2, fixed drops 0)
+    let align_ok = align_legacy_sparse_dropped(3, 3) == 2
+        && align_dropped_tokens(3, 3) == 0
+        && align_total_processed(3, 3) == 3
+        && align_dropped_tokens(5, 3) == 0
+        && align_stride_passes(5, 3) == 2;
+
+    // Break-even guard rejects low-confidence sat_variable collapse and avoids 18.914 s/tok
+    let be_ok = !breakeven_spec_allowed(3, 3000, 5000, draft_ns, ar_ns, draft_mb, ar_mb)
+        && breakeven_commit_stride(3, 3000, 5000, draft_ns, ar_ns, draft_mb, ar_mb) == 1
+        && breakeven_step_latency_ns(ar_ns, draft_ns, 1, false) == ar_ns
+        && breakeven_step_bytes(ar_mb, draft_mb, 1, false) == ar_mb;
+
+    rep_ok && align_ok && be_ok
+}

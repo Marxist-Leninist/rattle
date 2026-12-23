@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure-Rattle CPU verification binary for smart & fast AR decode on live vast:63403177
+//! "Physicalism" benchmark numbers (temp 0.0):
+//!   - ar baseline:      13.865 s/tok, 53.52 GB/tok, "the the the the" greedy loop
+//!   - sat_fixed k=2:     8.800 s/tok, 30.98 GB/tok, 0 prompt tokens dropped
+//!   - sat_fixed k=3:     5.774 s/tok, 20.30 GB/tok, 2 of 3 prompt tokens dropped (bug)
+//!   - sat_variable:     18.914 s/tok, 66.66 GB/tok (regression from wasted draft overhead)
+#![dialect(Rattle)]
+
+use ar_smart_fast_decode_verify::{
+    align_dropped_tokens, align_full_blocks, align_legacy_sparse_dropped,
+    align_stride_passes, align_tail_tokens, align_total_processed,
+    ar_smart_fast_906b_witness, breakeven_commit_stride, breakeven_spec_allowed,
+    breakeven_step_bytes, breakeven_step_latency_ns, entropy_accept_guard,
+    ngram_remaining_candidates, ngram_repeat_blocked, rep_penalty_apply,
+    rep_penalty_monotone,
+};
+
+fn main() -> u8 {
+    // 1. Anti-repetition & smarter AR token selection
+    // Repeated token "the" (streak 3, count 3, penalty 1500 bps, cap 8000 bps)
+    if rep_penalty_apply(1000, 0, 1500, 8000) != 1000 { return 1; }
+    if rep_penalty_apply(1000, 1, 1500, 8000) != 850 { return 2; }
+    if rep_penalty_apply(1000, 2, 1500, 8000) != 700 { return 3; }
+    if rep_penalty_apply(1000, 3, 1500, 8000) != 550 { return 4; }
+    if rep_penalty_apply(1000, 10, 1500, 8000) != 200 { return 5; } // capped at 80% drop
+    if rep_penalty_apply(1, 10, 1500, 9000) != 1 { return 6; }      // positive preserved
+    if !rep_penalty_monotone(1000, 0, 3, 1500, 8000) { return 7; }
+    if !rep_penalty_monotone(1000, 3, 10, 1500, 8000) { return 8; }
+
+    // Sliding-window n-gram loop blocker breaks "the the the" while keeping >=1 fallback
+    if !ngram_repeat_blocked(3, 2, 5) { return 9; }
+    if ngram_repeat_blocked(3, 2, 1) { return 10; } // must NOT mask last candidate
+    if ngram_repeat_blocked(1, 2, 5) { return 11; }
+    if ngram_remaining_candidates(3, 2, 5) != 4 { return 12; }
+    if ngram_remaining_candidates(3, 2, 1) != 1 { return 13; }
+
+    // Entropy + repeat-streak guard
+    if !entropy_accept_guard(1200, 200, 4000, 1, 2) { return 14; }
+    if entropy_accept_guard(1200, 200, 4000, 2, 2) { return 15; } // rejects repeat loop
+    if entropy_accept_guard(50, 200, 4000, 0, 2) { return 16; }   // rejects low-entropy collapse
+    if entropy_accept_guard(5000, 200, 4000, 0, 2) { return 17; } // rejects high-entropy spike
+
+    // 2. Prompt-alignment-safe multi-token stride guard
+    // Reproduces live sat_fixed k=3 bug on prompt_len=3: (3-1) % 3 = 2 dropped
+    if align_legacy_sparse_dropped(3, 3) != 2 { return 18; }
+    if align_dropped_tokens(3, 3) != 0 { return 19; }
+    if align_total_processed(3, 3) != 3 { return 20; }
+    if align_full_blocks(3, 3) != 1 || align_tail_tokens(3, 3) != 0 { return 21; }
+    if align_stride_passes(3, 3) != 1 { return 22; }
+
+    // Non-aligned prompt lengths: 1, 2, 4, 5, 7, 10 with k=3 and k=2
+    if align_dropped_tokens(1, 3) != 0 || align_stride_passes(1, 3) != 1 { return 23; }
+    if align_dropped_tokens(2, 3) != 0 || align_stride_passes(2, 3) != 1 { return 24; }
+    if align_dropped_tokens(4, 3) != 0 || align_stride_passes(4, 3) != 2 { return 25; }
+    if align_dropped_tokens(5, 3) != 0 || align_stride_passes(5, 3) != 2 { return 26; }
+    if align_dropped_tokens(7, 3) != 0 || align_stride_passes(7, 3) != 3 { return 27; }
+    if align_dropped_tokens(10, 2) != 0 || align_stride_passes(10, 2) != 5 { return 28; }
+
+    // 3. Break-even adaptive stride / sat_variable guard (live "Physicalism" figures)
+    let ar_ns: u64 = 13865000000;    // 13.865 s/tok
+    let ar_mb: u64 = 53520;          // 53.52 GB/tok
+    let var_waste_ns: u64 = 5049000000; // 18.914 - 13.865 = 5.049 s wasted
+    let var_waste_mb: u64 = 13140;      // 66.66 - 53.52 = 13.14 GB wasted
+
+    // Low-confidence sat_variable step (30% < 50% threshold) -> blocked, fallback stride-1
+    if breakeven_spec_allowed(3, 3000, 5000, var_waste_ns, ar_ns, var_waste_mb, ar_mb) { return 29; }
+    if breakeven_commit_stride(3, 3000, 5000, var_waste_ns, ar_ns, var_waste_mb, ar_mb) != 1 { return 30; }
+    // Fallback pays plain AR cost (13.865 s/tok, 53.52 GB/tok) — avoids 18.914 s/tok / 66.66 GB/tok
+    if breakeven_step_latency_ns(ar_ns, var_waste_ns, 1, false) != ar_ns { return 31; }
+    if breakeven_step_bytes(ar_mb, var_waste_mb, 1, false) != ar_mb { return 32; }
+
+    // High-confidence k=2 pass (live sat_fixed k=2: 8.800 s/tok, 30.98 GB/tok)
+    let k2_draft_ns: u64 = 3735000000; // (13.865 + 3.735) / 2 = 8.800 s/tok
+    let k2_draft_mb: u64 = 8440;       // (53.52 + 8.44) / 2 = 30.98 GB/tok
+    if !breakeven_spec_allowed(2, 7000, 5000, k2_draft_ns, ar_ns, k2_draft_mb, ar_mb) { return 33; }
+    if breakeven_commit_stride(2, 7000, 5000, k2_draft_ns, ar_ns, k2_draft_mb, ar_mb) != 2 { return 34; }
+    if breakeven_step_latency_ns(ar_ns, k2_draft_ns, 2, true) != 8800000000 { return 35; }
+    if breakeven_step_bytes(ar_mb, k2_draft_mb, 2, true) != 30980 { return 36; }
+
+    // High-confidence k=3 pass (live sat_fixed k=3: 5.774 s/tok, 20.30 GB/tok)
+    let k3_draft_ns: u64 = 3457000000; // (13.865 + 3.457) / 3 = 5.774 s/tok
+    let k3_draft_mb: u64 = 7380;       // (53.52 + 7.38) / 3 = 20.30 GB/tok
+    if !breakeven_spec_allowed(3, 8000, 5000, k3_draft_ns, ar_ns, k3_draft_mb, ar_mb) { return 37; }
+    if breakeven_commit_stride(3, 8000, 5000, k3_draft_ns, ar_ns, k3_draft_mb, ar_mb) != 3 { return 38; }
+    if breakeven_step_latency_ns(ar_ns, k3_draft_ns, 3, true) != 5774000000 { return 39; }
+    if breakeven_step_bytes(ar_mb, k3_draft_mb, 3, true) != 20300 { return 40; }
+
+    if !ar_smart_fast_906b_witness() { return 41; }
+    0
+}
