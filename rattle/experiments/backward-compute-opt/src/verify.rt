@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure-Rattle backward-compute optimizer for 906B bin8 top-1 MoE training
+//! (`560 layers`, `d = 8192`, `2-3 experts/layer`, `body_bytes = 452,313,743,360`).
+//! Provides AnTT-verified invariants for:
+//!   1. Selective activation checkpointing / rematerialization planning
+//!   2. Exact sparse MoE backward expert-skip guard (top-1 routing)
+//!   3. Micro-batch & token-accumulation amortization scheduling
+#![dialect(Rattle)]
+
+// ============================================================================
+// Part 1: Selective Activation Checkpointing / Rematerialization Planner
+// ============================================================================
+
+/// Computes usable activation memory budget after reserving `reserve_bytes`.
+#[total]
+pub fn usable_activation_budget(
+    vram_budget: u64,
+    ram_offload_budget: u64,
+    reserve_bytes: u64,
+) -> u64
+    requires {
+        (vram_budget ≤ 10000000000000)
+        × (ram_offload_budget ≤ 10000000000000)
+        × (reserve_bytes ≤ 10000000000000)
+    }
+    ensures reserve_protected {
+        reserve_bytes ≤ vram_budget + ram_offload_budget → result + reserve_bytes ≤ vram_budget + ram_offload_budget
+    }
+    ensures zero_when_under_reserve {
+        vram_budget + ram_offload_budget < reserve_bytes → result ≡ 0
+    }
+    ensures exact_when_sufficient {
+        reserve_bytes ≤ vram_budget + ram_offload_budget → result ≡ (vram_budget + ram_offload_budget) - reserve_bytes
+    }
+{
+    let total = vram_budget + ram_offload_budget;
+    if total >= reserve_bytes {
+        total - reserve_bytes
+    } else {
+        0
+    }
+}
+
+/// Number of layers whose activations can be kept resident in `usable_budget`.
+#[total]
+pub fn stored_layers_count(
+    total_layers: u64,
+    layer_act_bytes: u64,
+    usable_budget: u64,
+) -> u64
+    requires {
+        (total_layers ≤ 100000)
+        × (1 ≤ layer_act_bytes)
+        × (layer_act_bytes ≤ 100000000000)
+        × (usable_budget ≤ 20000000000000)
+    }
+    ensures bounded_by_total { result ≤ total_layers }
+    ensures fits_budget { result * layer_act_bytes ≤ usable_budget }
+    ensures exact_fit { (usable_budget / layer_act_bytes ≤ total_layers) → result ≡ usable_budget / layer_act_bytes }
+    ensures exact_capped { total_layers < (usable_budget / layer_act_bytes) → result ≡ total_layers }
+{
+    let fit = usable_budget / layer_act_bytes;
+    if fit > total_layers {
+        total_layers
+    } else {
+        fit
+    }
+}
+
+/// Number of layers that must be recomputed during backward.
+#[total]
+pub fn recomputed_layers_count(
+    total_layers: u64,
+    layer_act_bytes: u64,
+    usable_budget: u64,
+) -> u64
+    requires {
+        (total_layers ≤ 100000)
+        × (1 ≤ layer_act_bytes)
+        × (layer_act_bytes ≤ 100000000000)
+        × (usable_budget ≤ 20000000000000)
+    }
+    ensures bounded_by_total { result ≤ total_layers }
+    ensures layer_conservation {
+        (total_layers - result) + result ≡ total_layers
+    }
+    ensures exact_recompute {
+        (usable_budget / layer_act_bytes ≤ total_layers) → result ≡ total_layers - (usable_budget / layer_act_bytes)
+    }
+    ensures exact_recompute_capped {
+        total_layers < (usable_budget / layer_act_bytes) → result ≡ 0
+    }
+{
+    let stored = stored_layers_count(total_layers, layer_act_bytes, usable_budget);
+    total_layers - stored
+}
+
+/// Peak activation bytes held by stored layers.
+#[total]
+pub fn checkpoint_peak_bytes(
+    total_layers: u64,
+    layer_act_bytes: u64,
+    usable_budget: u64,
+) -> u64
+    requires {
+        (total_layers ≤ 100000)
+        × (1 ≤ layer_act_bytes)
+        × (layer_act_bytes ≤ 100000000000)
+        × (usable_budget ≤ 20000000000000)
+    }
+    ensures peak_within_usable { result ≤ usable_budget }
+    ensures peak_within_full_model { result ≤ total_layers * layer_act_bytes }
+{
+    stored_layers_count(total_layers, layer_act_bytes, usable_budget) * layer_act_bytes
+}
+
+/// Checks full checkpointing memory safety: `peak_bytes + reserve_bytes <= vram + ram`.
+#[total]
+pub fn checkpoint_memory_safe(
+    total_layers: u64,
+    layer_act_bytes: u64,
+    vram_budget: u64,
+    ram_offload_budget: u64,
+    reserve_bytes: u64,
+) -> bool
+    requires {
+        (total_layers ≤ 100000)
+        × (1 ≤ layer_act_bytes)
+        × (layer_act_bytes ≤ 100000000000)
+        × (vram_budget ≤ 10000000000000)
+        × (ram_offload_budget ≤ 10000000000000)
+        × (reserve_bytes ≤ 10000000000000)
+    }
+    ensures safe_when_reserve_fits {
+        reserve_bytes ≤ vram_budget + ram_offload_budget → result ≡ true
+    }
+{
+    let usable = usable_activation_budget(vram_budget, ram_offload_budget, reserve_bytes);
+    let peak = checkpoint_peak_bytes(total_layers, layer_act_bytes, usable);
+    peak + reserve_bytes <= vram_budget + ram_offload_budget
+}
+
+/// Proves monotonicity: more available memory never forces more recomputation.
+#[total]
+pub fn checkpoint_monotone_recompute(
+    total_layers: u64,
+    layer_act_bytes: u64,
+    budget_lo: u64,
+    budget_hi: u64,
+) -> bool
+    requires {
+        (total_layers ≤ 100000)
+        × (1 ≤ layer_act_bytes)
+        × (layer_act_bytes ≤ 100000000000)
+        × (budget_lo ≤ budget_hi)
+        × (budget_hi ≤ 20000000000000)
+    }
+    ensures monotone_always_true { result ≡ true }
+{
+    let s_lo = stored_layers_count(total_layers, layer_act_bytes, budget_lo);
+    let s_hi = stored_layers_count(total_layers, layer_act_bytes, budget_hi);
+    let r_lo = recomputed_layers_count(total_layers, layer_act_bytes, budget_lo);
+    let r_hi = recomputed_layers_count(total_layers, layer_act_bytes, budget_hi);
+    s_lo <= s_hi && r_hi <= r_lo
+}
+
+// ============================================================================
+// Part 2: Exact Sparse MoE Backward Expert-Skip Guard (top-1 routing)
+// ============================================================================
+
+/// Returns true iff an expert must execute backward (has at least 1 routed token).
+#[total]
+pub fn moe_should_execute_expert(routed_tokens: u64) -> bool
+    requires { routed_tokens ≤ 100000000 }
+    ensures active_must_execute { 1 ≤ routed_tokens → result ≡ true }
+    ensures zero_must_skip { routed_tokens ≡ 0 → result ≡ false }
+{
+    routed_tokens > 0
+}
+
+/// Returns true iff an expert is guaranteed to have exact zero gradient and can be skipped.
+#[total]
+pub fn moe_skip_exact_zero_grad(routed_tokens: u64) -> bool
+    requires { routed_tokens ≤ 100000000 }
+    ensures exact_zero_only_when_empty { result ≡ true → routed_tokens ≡ 0 }
+    ensures empty_always_skipped { routed_tokens ≡ 0 → result ≡ true }
+{
+    routed_tokens == 0
+}
+
+/// Count of executed experts in a 3-expert top-1 MoE layer.
+#[total]
+pub fn moe_executed_3(t0: u64, t1: u64, t2: u64) -> u64
+    requires {
+        (t0 ≤ 100000000) × (t1 ≤ 100000000) × (t2 ≤ 100000000)
+    }
+    ensures bounded_3 { result ≤ 3 }
+    ensures non_empty_has_active { 1 ≤ t0 + t1 + t2 → 1 ≤ result }
+    ensures single_active_0 { (1 ≤ t0) × (t1 ≡ 0) × (t2 ≡ 0) → result ≡ 1 }
+    ensures pair_active_01 { (1 ≤ t0) × (1 ≤ t1) × (t2 ≡ 0) → result ≡ 2 }
+{
+    let e0: u64 = if moe_should_execute_expert(t0) { 1 } else { 0 };
+    let e1: u64 = if moe_should_execute_expert(t1) { 1 } else { 0 };
+    let e2: u64 = if moe_should_execute_expert(t2) { 1 } else { 0 };
+    e0 + e1 + e2
+}
+
+/// Count of skipped experts in a 3-expert top-1 MoE layer.
+#[total]
+pub fn moe_skipped_3(t0: u64, t1: u64, t2: u64) -> u64
+    requires {
+        (t0 ≤ 100000000) × (t1 ≤ 100000000) × (t2 ≤ 100000000)
+    }
+    ensures bounded_3 { result ≤ 3 }
+    ensures all_empty_skips_3 { (t0 ≡ 0) × (t1 ≡ 0) × (t2 ≡ 0) → result ≡ 3 }
+    ensures all_active_skips_0 { (1 ≤ t0) × (1 ≤ t1) × (1 ≤ t2) → result ≡ 0 }
+    ensures single_active_0_skips_2 { (1 ≤ t0) × (t1 ≡ 0) × (t2 ≡ 0) → result ≡ 2 }
+    ensures pair_active_01_skips_1 { (1 ≤ t0) × (1 ≤ t1) × (t2 ≡ 0) → result ≡ 1 }
+{
+    let s0: u64 = if moe_skip_exact_zero_grad(t0) { 1 } else { 0 };
+    let s1: u64 = if moe_skip_exact_zero_grad(t1) { 1 } else { 0 };
+    let s2: u64 = if moe_skip_exact_zero_grad(t2) { 1 } else { 0 };
+    s0 + s1 + s2
+}
+
+/// Exact conservation check for 3-expert top-1 MoE layer.
+#[total]
+pub fn moe_partition_conserved_3(t0: u64, t1: u64, t2: u64) -> bool
+    requires {
+        (t0 ≤ 100000000) × (t1 ≤ 100000000) × (t2 ≤ 100000000)
+    }
+    ensures always_conserved_3 { result ≡ true }
+{
+    let e0: u64 = if moe_should_execute_expert(t0) { 1 } else { 0 };
+    let e1: u64 = if moe_should_execute_expert(t1) { 1 } else { 0 };
+    let e2: u64 = if moe_should_execute_expert(t2) { 1 } else { 0 };
+    let s0: u64 = if moe_skip_exact_zero_grad(t0) { 1 } else { 0 };
+    let s1: u64 = if moe_skip_exact_zero_grad(t1) { 1 } else { 0 };
+    let s2: u64 = if moe_skip_exact_zero_grad(t2) { 1 } else { 0 };
+    (e0 + e1 + e2) + (s0 + s1 + s2) == 3
+}
+
+/// Count of executed experts in a 2-expert top-1 MoE layer.
+#[total]
+pub fn moe_executed_2(t0: u64, t1: u64) -> u64
+    requires { (t0 ≤ 100000000) × (t1 ≤ 100000000) }
+    ensures bounded_2 { result ≤ 2 }
+    ensures non_empty_has_active_2 { 1 ≤ t0 + t1 → 1 ≤ result }
+    ensures single_active_0_2 { (1 ≤ t0) × (t1 ≡ 0) → result ≡ 1 }
+{
+    let e0: u64 = if moe_should_execute_expert(t0) { 1 } else { 0 };
+    let e1: u64 = if moe_should_execute_expert(t1) { 1 } else { 0 };
+    e0 + e1
+}
+
+/// Count of skipped experts in a 2-expert top-1 MoE layer.
+#[total]
+pub fn moe_skipped_2(t0: u64, t1: u64) -> u64
+    requires { (t0 ≤ 100000000) × (t1 ≤ 100000000) }
+    ensures bounded_2 { result ≤ 2 }
+    ensures all_empty_skips_2 { (t0 ≡ 0) × (t1 ≡ 0) → result ≡ 2 }
+    ensures all_active_skips_0_2 { (1 ≤ t0) × (1 ≤ t1) → result ≡ 0 }
+    ensures single_active_0_skips_1_2 { (1 ≤ t0) × (t1 ≡ 0) → result ≡ 1 }
+{
+    let s0: u64 = if moe_skip_exact_zero_grad(t0) { 1 } else { 0 };
+    let s1: u64 = if moe_skip_exact_zero_grad(t1) { 1 } else { 0 };
+    s0 + s1
+}
+
+/// Exact conservation check for 2-expert top-1 MoE layer.
+#[total]
+pub fn moe_partition_conserved_2(t0: u64, t1: u64) -> bool
+    requires { (t0 ≤ 100000000) × (t1 ≤ 100000000) }
+    ensures always_conserved_2 { result ≡ true }
+{
+    let e0: u64 = if moe_should_execute_expert(t0) { 1 } else { 0 };
+    let e1: u64 = if moe_should_execute_expert(t1) { 1 } else { 0 };
+    let s0: u64 = if moe_skip_exact_zero_grad(t0) { 1 } else { 0 };
+    let s1: u64 = if moe_skip_exact_zero_grad(t1) { 1 } else { 0 };
+    (e0 + e1) + (s0 + s1) == 2
+}
+
+/// Exact backward-work bytes saved by skipping zero-token experts in a layer.
+#[total]
+pub fn moe_layer_work_saved_bytes(
+    expert_bytes: u64,
+    total_experts: u64,
+    executed_experts: u64,
+) -> u64
+    requires {
+        (expert_bytes ≤ 100000000000)
+        × (total_experts ≤ 1024)
+        × (executed_experts ≤ total_experts)
+    }
+    ensures work_conservation {
+        executed_experts * expert_bytes + result ≡ total_experts * expert_bytes
+    }
+    ensures bounded_by_total {
+        result ≤ total_experts * expert_bytes
+    }
+{
+    (total_experts - executed_experts) * expert_bytes
+}
+
+// ============================================================================
+// Part 3: Micro-Batch & Token-Accumulation Amortization Scheduler
+// ============================================================================
+
+/// Number of full micro-batches needed for `target_tokens`.
+#[total]
+pub fn microbatch_full_count(target_tokens: u64, micro_tokens: u64) -> u64
+    requires {
+        (target_tokens ≤ 10000000)
+        × (1 ≤ micro_tokens)
+        × (micro_tokens ≤ 1000000)
+    }
+    ensures full_bounded { result * micro_tokens ≤ target_tokens }
+    ensures exact_full { result ≡ target_tokens / micro_tokens }
+{
+    target_tokens / micro_tokens
+}
+
+/// Remainder tokens after full micro-batches.
+#[total]
+pub fn microbatch_remainder(target_tokens: u64, micro_tokens: u64) -> u64
+    requires {
+        (target_tokens ≤ 10000000)
+        × (1 ≤ micro_tokens)
+        × (micro_tokens ≤ 1000000)
+    }
+    ensures rem_lt_micro { result < micro_tokens }
+    ensures exact_token_conservation {
+        (target_tokens / micro_tokens) * micro_tokens + result ≡ target_tokens
+    }
+{
+    target_tokens % micro_tokens
+}
+
+/// Checks exact token conservation: `full_batches * micro_tokens + remainder == target_tokens`.
+#[total]
+pub fn microbatch_tokens_conserved(target_tokens: u64, micro_tokens: u64) -> bool
+    requires {
+        (target_tokens ≤ 10000000)
+        × (1 ≤ micro_tokens)
+        × (micro_tokens ≤ 1000000)
+    }
+    ensures always_conserved { result ≡ true }
+{
+    let full = microbatch_full_count(target_tokens, micro_tokens);
+    let rem = microbatch_remainder(target_tokens, micro_tokens);
+    full * micro_tokens + rem == target_tokens && rem < micro_tokens
+}
+
+/// Exact affine step-time model in nanoseconds: `fixed_ns + tokens * per_tok_ns`.
+/// For 906B measured steps (#10,283 = 2048 tok @ 4212s, #10,308 = 8192 tok @ 4368s):
+///   `fixed_ns = 4,160,000,000,000` (4,160s)
+///   `per_tok_ns = 25,390,625` (25.390625 ms/tok)
+#[total]
+pub fn step_time_ns(fixed_ns: u64, per_tok_ns: u64, tokens: u64) -> u64
+    requires {
+        (fixed_ns ≤ 100000000000000)
+        × (per_tok_ns ≤ 10000000000)
+        × (tokens ≤ 1000000)
+    }
+    ensures fixed_lower_bound { fixed_ns ≤ result }
+    ensures exact_model { result ≡ fixed_ns + tokens * per_tok_ns }
+{
+    fixed_ns + tokens * per_tok_ns
+}
+
+/// Proves strict positive throughput monotonicity when amortizing fixed overhead:
+/// `tokens_hi / T(tokens_hi) > tokens_lo / T(tokens_lo)` via exact cross-multiplication.
+#[total]
+pub fn amortization_throughput_strictly_better(
+    fixed_ns: u64,
+    per_tok_ns: u64,
+    tokens_lo: u64,
+    tokens_hi: u64,
+) -> bool
+    requires {
+        (1 ≤ fixed_ns)
+        × (fixed_ns ≤ 10000000000000)
+        × (per_tok_ns ≤ 1000000000)
+        × (1 ≤ tokens_lo)
+        × (tokens_lo < tokens_hi)
+        × (tokens_hi ≤ 65536)
+    }
+    ensures strictly_better_always { result ≡ true }
+{
+    let t_lo = step_time_ns(fixed_ns, per_tok_ns, tokens_lo);
+    let t_hi = step_time_ns(fixed_ns, per_tok_ns, tokens_hi);
+    tokens_hi * t_lo > tokens_lo * t_hi
+}
+
+/// Checks peak micro-batch memory admission within safe budget.
+#[total]
+pub fn microbatch_memory_admitted(
+    micro_tokens: u64,
+    act_bytes_per_tok: u64,
+    workspace_bytes: u64,
+    reserve_bytes: u64,
+    total_budget: u64,
+) -> bool
+    requires {
+        (micro_tokens ≤ 1000000)
+        × (act_bytes_per_tok ≤ 100000000)
+        × (workspace_bytes ≤ 10000000000000)
+        × (reserve_bytes ≤ 10000000000000)
+        × (total_budget ≤ 20000000000000)
+    }
+    ensures admitted_safe {
+        result ≡ true → micro_tokens * act_bytes_per_tok + workspace_bytes + reserve_bytes ≤ total_budget
+    }
+{
+    micro_tokens * act_bytes_per_tok + workspace_bytes + reserve_bytes <= total_budget
+}
+
+// ============================================================================
+// Part 4: Concrete 906B Witnesses (2026-12-23 measurements)
+// ============================================================================
+
+#[total]
+pub fn backward_opt_906b_witness() -> bool
+    ensures verified { result ≡ true }
+{
+    let gib: u64 = 1073741824;
+    let total_layers: u64 = 560;
+    let layer_act_bytes: u64 = 67108864; // 64 MiB per layer activation (560*64 MiB = 35 GiB)
+    let reserve: u64 = 2 * gib;
+
+    // Checkpointing across 8 GiB VRAM, 8+8=16 GiB, 8+24=32 GiB, 8+56=64 GiB
+    let u8 = usable_activation_budget(8 * gib, 0, reserve);
+    let u16 = usable_activation_budget(8 * gib, 8 * gib, reserve);
+    let u32 = usable_activation_budget(8 * gib, 24 * gib, reserve);
+    let u64b = usable_activation_budget(8 * gib, 56 * gib, reserve);
+
+    let s8 = stored_layers_count(total_layers, layer_act_bytes, u8);
+    let r8 = recomputed_layers_count(total_layers, layer_act_bytes, u8);
+    let s16 = stored_layers_count(total_layers, layer_act_bytes, u16);
+    let r16 = recomputed_layers_count(total_layers, layer_act_bytes, u16);
+    let s32 = stored_layers_count(total_layers, layer_act_bytes, u32);
+    let r32 = recomputed_layers_count(total_layers, layer_act_bytes, u32);
+    let s64 = stored_layers_count(total_layers, layer_act_bytes, u64b);
+    let r64 = recomputed_layers_count(total_layers, layer_act_bytes, u64b);
+
+    // MoE top-1 skip accounting (2- and 3-expert layers)
+    let ex3_sparse = moe_executed_3(2048, 0, 0);
+    let sk3_sparse = moe_skipped_3(2048, 0, 0);
+    let ex3_balanced = moe_executed_3(1000, 1048, 0);
+    let sk3_balanced = moe_skipped_3(1000, 1048, 0);
+    let ex2_sparse = moe_executed_2(8192, 0);
+    let sk2_sparse = moe_skipped_2(8192, 0);
+
+    // Exact 906B measured timing model
+    let fixed_ns: u64 = 4160000000000;
+    let per_tok_ns: u64 = 25390625;
+    let t2048 = step_time_ns(fixed_ns, per_tok_ns, 2048);
+    let t8192 = step_time_ns(fixed_ns, per_tok_ns, 8192);
+    let t16384 = step_time_ns(fixed_ns, per_tok_ns, 16384);
+
+    s8 + r8 == 560 && s16 + r16 == 560 && s32 + r32 == 560 && s64 + r64 == 560
+        && s8 <= s16 && s16 <= s32 && s32 <= s64
+        && r64 <= r32 && r32 <= r16 && r16 <= r8
+        && s64 == 560 && r64 == 0
+        && checkpoint_memory_safe(total_layers, layer_act_bytes, 8 * gib, 0, reserve)
+        && checkpoint_memory_safe(total_layers, layer_act_bytes, 8 * gib, 56 * gib, reserve)
+        && checkpoint_monotone_recompute(total_layers, layer_act_bytes, u8, u64b)
+        && ex3_sparse == 1 && sk3_sparse == 2
+        && ex3_balanced == 2 && sk3_balanced == 1
+        && ex2_sparse == 1 && sk2_sparse == 1
+        && moe_partition_conserved_3(2048, 0, 0)
+        && moe_partition_conserved_2(8192, 0)
+        && t2048 == 4212000000000
+        && t8192 == 4368000000000
+        && t16384 == 4576000000000
+        && amortization_throughput_strictly_better(fixed_ns, per_tok_ns, 2048, 8192)
+        && amortization_throughput_strictly_better(fixed_ns, per_tok_ns, 8192, 16384)
+        && microbatch_tokens_conserved(8192, 2048)
+        && microbatch_tokens_conserved(16384, 2048)
+        && microbatch_tokens_conserved(10000, 2048)
+}

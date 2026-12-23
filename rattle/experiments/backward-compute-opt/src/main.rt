@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure-Rattle CPU binary verifying exact 906B backward-compute optimizer numbers:
+//!   - selective activation checkpointing across VRAM + dynamic RAM offload budgets
+//!   - exact sparse MoE backward expert-skip savings (top-1 routing, 2-3 experts/layer)
+//!   - micro-batch amortization across 2,048 / 8,192 / 16,384 tokens
+#![dialect(Rattle)]
+
+use backward_compute_opt_verify::{
+    amortization_throughput_strictly_better, backward_opt_906b_witness,
+    checkpoint_memory_safe, checkpoint_monotone_recompute, checkpoint_peak_bytes,
+    microbatch_full_count, microbatch_memory_admitted, microbatch_remainder,
+    microbatch_tokens_conserved, moe_executed_2, moe_executed_3,
+    moe_layer_work_saved_bytes, moe_should_execute_expert, moe_skip_exact_zero_grad,
+    moe_skipped_2, moe_skipped_3, recomputed_layers_count, step_time_ns,
+    stored_layers_count, usable_activation_budget,
+};
+
+fn main() -> u8 {
+    let gib: u64 = 1073741824;
+    let total_layers: u64 = 560;
+    let layer_act_bytes: u64 = 67108864; // 64 MiB/layer -> 35 GiB full activation stack
+    let reserve: u64 = 2 * gib;
+
+    // 1. Selective activation checkpointing across budgets
+    let u8 = usable_activation_budget(8 * gib, 0, reserve);
+    let u16 = usable_activation_budget(8 * gib, 8 * gib, reserve);
+    let u32 = usable_activation_budget(8 * gib, 24 * gib, reserve);
+    let u64b = usable_activation_budget(8 * gib, 56 * gib, reserve);
+
+    let s8 = stored_layers_count(total_layers, layer_act_bytes, u8);
+    let r8 = recomputed_layers_count(total_layers, layer_act_bytes, u8);
+    let s16 = stored_layers_count(total_layers, layer_act_bytes, u16);
+    let r16 = recomputed_layers_count(total_layers, layer_act_bytes, u16);
+    let s32 = stored_layers_count(total_layers, layer_act_bytes, u32);
+    let r32 = recomputed_layers_count(total_layers, layer_act_bytes, u32);
+    let s64 = stored_layers_count(total_layers, layer_act_bytes, u64b);
+    let r64 = recomputed_layers_count(total_layers, layer_act_bytes, u64b);
+
+    // 6 GiB usable -> 96 stored / 464 recomputed
+    // 14 GiB usable -> 224 stored / 336 recomputed
+    // 30 GiB usable -> 480 stored / 80 recomputed
+    // 62 GiB usable -> 560 stored / 0 recomputed
+    if s8 != 96 || r8 != 464 { return 1; }
+    if s16 != 224 || r16 != 336 { return 2; }
+    if s32 != 480 || r32 != 80 { return 3; }
+    if s64 != 560 || r64 != 0 { return 4; }
+    if checkpoint_peak_bytes(total_layers, layer_act_bytes, u8) != 6 * gib { return 5; }
+    if checkpoint_peak_bytes(total_layers, layer_act_bytes, u64b) != 35 * gib { return 6; }
+    if !checkpoint_memory_safe(total_layers, layer_act_bytes, 8 * gib, 0, reserve) { return 7; }
+    if !checkpoint_monotone_recompute(total_layers, layer_act_bytes, u8, u16)
+        || !checkpoint_monotone_recompute(total_layers, layer_act_bytes, u16, u32)
+        || !checkpoint_monotone_recompute(total_layers, layer_act_bytes, u32, u64b)
+    {
+        return 8;
+    }
+
+    // 2. Exact sparse MoE backward expert-skip guard
+    if !moe_should_execute_expert(1) || moe_should_execute_expert(0) { return 9; }
+    if !moe_skip_exact_zero_grad(0) || moe_skip_exact_zero_grad(1) { return 10; }
+    if moe_executed_3(2048, 0, 0) != 1 || moe_skipped_3(2048, 0, 0) != 2 { return 11; }
+    if moe_executed_3(512, 1536, 0) != 2 || moe_skipped_3(512, 1536, 0) != 1 { return 12; }
+    if moe_executed_2(8192, 0) != 1 || moe_skipped_2(8192, 0) != 1 { return 13; }
+    let body_bytes: u64 = 452313743360;
+    let avg_expert_bytes: u64 = body_bytes / (total_layers * 3); // ~269,234,371 bytes
+    let saved_1_of_3 = moe_layer_work_saved_bytes(avg_expert_bytes, 3, 1);
+    if saved_1_of_3 != avg_expert_bytes * 2 { return 14; }
+
+    // 3. Micro-batch & token-accumulation amortization scheduler
+    let fixed_ns: u64 = 4160000000000;
+    let per_tok_ns: u64 = 25390625;
+    let t2048 = step_time_ns(fixed_ns, per_tok_ns, 2048);
+    let t8192 = step_time_ns(fixed_ns, per_tok_ns, 8192);
+    let t16384 = step_time_ns(fixed_ns, per_tok_ns, 16384);
+    if t2048 != 4212000000000 || t8192 != 4368000000000 || t16384 != 4576000000000 {
+        return 15;
+    }
+    if !amortization_throughput_strictly_better(fixed_ns, per_tok_ns, 2048, 8192)
+        || !amortization_throughput_strictly_better(fixed_ns, per_tok_ns, 8192, 16384)
+    {
+        return 16;
+    }
+    if microbatch_full_count(8192, 2048) != 4 || microbatch_remainder(8192, 2048) != 0 { return 17; }
+    if microbatch_full_count(16384, 2048) != 8 || microbatch_remainder(16384, 2048) != 0 { return 18; }
+    if microbatch_full_count(10000, 2048) != 4 || microbatch_remainder(10000, 2048) != 1808 { return 19; }
+    if !microbatch_tokens_conserved(8192, 2048) || !microbatch_tokens_conserved(10000, 2048) { return 20; }
+    if !microbatch_memory_admitted(2048, 262144, gib, 2 * gib, 8 * gib) { return 21; }
+    if microbatch_memory_admitted(2048, 4194304, gib, 2 * gib, 8 * gib) { return 22; }
+    if !backward_opt_906b_witness() { return 23; }
+    0
+}
