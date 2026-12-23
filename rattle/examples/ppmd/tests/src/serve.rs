@@ -124,5 +124,6 @@ fn code(error: Error) -> u32 {
         Error::Memory => 11,
         Error::Truncated => 12,
         Error::Corrupt => 13,
+        Error::Room => 14,
     }
 }

@@ -70,14 +70,17 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    /// Whether all of the stream was read, up to where its writer stopped.
+    /// Whether the input ends here, as it does after the last byte or the end mark of a stream.
+    ///
+    /// Without a mark, this can be true some bytes before the end of the data and after it, so it
+    /// doesn't tell how long the data is. With one, `read` stops there.
     pub fn is_finished(&self) -> bool {
         self.code == 0 && self.at == self.input.len()
     }
 
     /// How many bytes of the input were read.
     pub fn position(&self) -> usize {
-        self.at
+        self.at.min(self.input.len())
     }
 
     fn fill(&mut self, out: &mut [u8]) -> usize {
@@ -89,7 +92,8 @@ impl<'a> Decoder<'a> {
         };
         let mut context = self.context;
         let mut written = 0;
-        while written < out.len() {
+        // Past the end of the input there is nothing to find.
+        while written < out.len() && coder.at <= coder.input.len() {
             let symbol = step(self.model, &mut coder, &mut context);
             if symbol > 0xff {
                 self.stopped = Some(if symbol == MARK {

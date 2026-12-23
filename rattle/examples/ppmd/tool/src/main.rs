@@ -7,18 +7,20 @@
 //! ppmd7z unpack ARCHIVE FILE
 //! ```
 //!
-//! It doesn't write over a file. It exits with 0, or with 1 after an error.
+//! It doesn't write over a file. It exits with 0, or with 1 after an error, and then leaves no
+//! file. If a signal ends it, as for Ctrl+C or a limit on the size of files, a part can stay.
 
 mod archive;
 mod crc32;
 
 use archive::Entry;
 use crc32::Crc32;
-use ppmd::Model;
+use ppmd::{Error, MAX_MEMORY, Model};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "ppmd7z pack FILE ARCHIVE [ORDER [MEGABYTES]]
@@ -47,7 +49,8 @@ fn main() -> ExitCode {
     match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
-            eprintln!("{failure}");
+            // `eprintln!` would panic if this can't be written.
+            let _ = writeln!(io::stderr(), "{failure}");
             ExitCode::FAILURE
         }
     }
@@ -87,26 +90,31 @@ fn pack(from: &OsString, to: &OsString, order: u32, megabytes: u32) -> Result<()
     let Some(memory) = megabytes.checked_mul(1 << 20) else {
         return Err(Failure::Usage);
     };
-    let Ok(mut model) = Model::new(order, memory) else {
-        return Err(Failure::Usage);
+    let mut model = match Model::new(order, memory) {
+        Ok(model) => model,
+        Err(Error::Room) => return Err(Failure::Archive(NO_ROOM)),
+        Err(_) => return Err(Failure::Usage),
     };
     let mut input = File::open(from)?;
     let mut output = File::create_new(to)?;
-    let name = from.to_string_lossy();
-    let name = name.rsplit('/').next().unwrap_or("");
-    let done = write_archive(&mut model, &mut input, &mut output, name, order, memory);
-    keep_if(done, to)
+    let name = Path::new(from).file_name().unwrap_or_default();
+    let name = name.to_string_lossy();
+    let done = write_archive(&mut model, &mut input, &mut output, &name, order, memory);
+    keep_if(done, &output, to)
 }
 
 fn unpack(from: &OsString, to: &OsString) -> Result<(), Failure> {
     let mut input = File::open(from)?;
     let entry = archive::read(&mut input)?;
     let mut output = File::create_new(to)?;
-    keep_if(write_data(&mut input, &entry, &mut output), to)
+    let done = write_data(&mut input, &entry, &mut output);
+    keep_if(done, &output, to)
 }
 
 /// Removes a file that wasn't finished.
-fn keep_if(done: Result<(), Failure>, path: &OsString) -> Result<(), Failure> {
+fn keep_if(done: Result<(), Failure>, file: &File, path: &OsString) -> Result<(), Failure> {
+    // A disk on the network may say only now that it is full. Dropping the file would ignore that.
+    let done = done.and_then(|()| file.sync_all().map_err(Failure::Io));
     if done.is_err() {
         let _ = fs::remove_file(path);
     }
@@ -165,10 +173,15 @@ fn write_data(input: &mut File, entry: &Entry, output: &mut File) -> Result<(), 
     if entry.size == 0 {
         return Ok(());
     }
-    let Ok(mut model) = Model::new(entry.order, entry.memory) else {
-        return Err(Failure::Archive(
-            "the archive needs more memory than this program can use",
-        ));
+    let mut model = match Model::new(entry.order, entry.memory) {
+        Ok(model) => model,
+        Err(Error::Room) => return Err(Failure::Archive(NO_ROOM)),
+        Err(Error::Memory) if entry.memory > MAX_MEMORY => {
+            return Err(Failure::Archive(
+                "the archive needs more memory than this program can use",
+            ));
+        }
+        Err(_) => return Err(Failure::Archive(DAMAGED)),
     };
     input.seek(SeekFrom::Start(entry.at))?;
     let packed = archive::take(input, entry.packed)?;
@@ -195,3 +208,4 @@ fn write_data(input: &mut File, entry: &Entry, output: &mut File) -> Result<(), 
 }
 
 const DAMAGED: &str = "the archive is damaged";
+const NO_ROOM: &str = "there isn't enough memory for the model";

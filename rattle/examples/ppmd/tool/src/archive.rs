@@ -3,13 +3,13 @@
 //! As much of the `.7z` format as an archive needs that holds one file, packed with PPMd.
 //!
 //! The format is described in `7zFormat.txt` of the LZMA SDK. An archive is a start of 32 bytes,
-//! the packed data and a header, which has numbers that say what follows. 7-Zip compresses the
-//! header, unless it is told not to with `-mhc=off`, and that isn't read here.
+//! the packed data and a header, which has numbers that say what follows. A header can also be
+//! compressed or encrypted, and that isn't read here. 7-Zip leaves the header of one file plain.
 
 use crate::Failure;
 use crate::crc32::crc32;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 
 /// The one file of an archive.
 pub struct Entry {
@@ -46,6 +46,7 @@ const UNPACKED: u8 = 12;
 const COUNTS: u8 = 13;
 const EMPTY: u8 = 14;
 const EMPTY_FILE: u8 = 15;
+const ANTI: u8 = 16;
 const NAMES: u8 = 17;
 const COMPRESSED: u8 = 23;
 
@@ -125,14 +126,18 @@ const NOT_ONE: Failure =
     Failure::Archive("this isn't an archive of one file that was packed with PPMd");
 const CUT: Failure = Failure::Archive("the archive is cut short or damaged");
 
-/// Reads this many bytes, without asking for memory that they don't fill.
+/// Reads this many bytes, which has to be at most `MOST` or what the file is known to have.
 pub fn take(input: &mut File, count: u64) -> Result<Vec<u8>, Failure> {
     let mut out = Vec::new();
-    input.take(count).read_to_end(&mut out)?;
-    if out.len() as u64 != count {
-        return Err(CUT);
+    let Ok(Ok(())) = usize::try_from(count).map(|count| out.try_reserve_exact(count)) else {
+        return Err(Failure::Archive("there isn't enough memory for the data"));
+    };
+    out.resize(count as usize, 0);
+    match input.read_exact(&mut out) {
+        Ok(()) => Ok(out),
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => Err(CUT),
+        Err(error) => Err(Failure::Io(error)),
     }
-    Ok(out)
 }
 
 /// Finds out what is in an archive.
@@ -159,7 +164,7 @@ pub fn read(input: &mut File) -> Result<Entry, Failure> {
     }
     if header[0] == COMPRESSED {
         return Err(Failure::Archive(
-            "the archive's header is compressed. 7-Zip leaves it plain with -mhc=off",
+            "the archive's header is compressed or encrypted, as it is for more than one file",
         ));
     }
     let entry = Header {
@@ -207,8 +212,9 @@ impl<'a> Header<'a> {
         if next != FILES || self.number()? != 1 {
             return None;
         }
-        // These are names, times and so on, except for one that says that the file has no data.
-        let mut empty = false;
+        // These are names, times and so on. One says that there is no data, and another that this
+        // is then an empty file and not a folder.
+        let (mut empty, mut file) = (false, false);
         loop {
             let kind = self.byte()?;
             if kind == END {
@@ -216,10 +222,17 @@ impl<'a> Header<'a> {
             }
             let length = self.number()?;
             let property = self.bytes(length)?;
-            empty |= kind == EMPTY && property[0] & 0x80 != 0;
+            // 7-Zip fills gaps with a kind that can have no bytes.
+            let set = property.first().is_some_and(|byte| byte & 0x80 != 0);
+            if kind == ANTI && set {
+                // This one says that a file is to be deleted.
+                return None;
+            }
+            empty |= kind == EMPTY && set;
+            file |= kind == EMPTY_FILE && set;
         }
         self.expect(&[END])?;
-        if self.at == self.bytes.len() && empty == (entry.packed == 0) {
+        if self.at == self.bytes.len() && empty == (entry.packed == 0) && (file || !empty) {
             Some(entry)
         } else {
             None
@@ -241,9 +254,15 @@ impl<'a> Header<'a> {
             return None;
         }
         self.expect(&[FOLDERS, FOLDER, 1, 0])?;
-        self.expect(&ONE_CODER)?;
-        entry.order = self.byte()? as u32;
-        entry.memory = u32_at(self.bytes(4)?, 0);
+        // Some programs write more than five bytes of settings.
+        self.expect(&ONE_CODER[..5])?;
+        let count = self.number()?;
+        let settings = self.bytes(count)?;
+        if count < 5 {
+            return None;
+        }
+        entry.order = settings[0] as u32;
+        entry.memory = u32_at(settings, 1);
         self.expect(&[UNPACKED])?;
         entry.size = self.number()?;
         next = self.byte()?;
@@ -291,7 +310,7 @@ impl<'a> Header<'a> {
 
     fn bytes(&mut self, count: u64) -> Option<&'a [u8]> {
         let rest = &self.bytes[self.at..];
-        if count == 0 || count > rest.len() as u64 {
+        if count > rest.len() as u64 {
             return None;
         }
         self.at += count as usize;

@@ -30,6 +30,7 @@
 //! neither.
 
 use crate::{Error, check};
+use std::hint::black_box;
 
 /// A count above this halves all of its context's counts.
 pub(crate) const MOST: u32 = 124;
@@ -167,28 +168,66 @@ pub struct Model {
     touched: u32,
 }
 
+/// Allocators round a large block up, and they may ask the system for much more than a small one
+/// takes: Rattle's asks for 2 MiB or more at a time. This is enough for all three of a model.
+const ROUNDING: usize = 1 << 23;
+
+/// Allocators give a block of this size back to the system. They may keep a smaller one.
+const NOT_KEPT: usize = 1 << 26;
+
+/// Whether there is memory for three blocks of these sizes. `vec!` ends the program if there isn't.
+fn fits(blocks: [usize; 3]) -> bool {
+    let bytes = blocks
+        .iter()
+        .fold(ROUNDING, |sum, &block| sum.saturating_add(block));
+    let mut room = [Vec::<u8>::new(), Vec::new(), Vec::new()];
+    // If a large block were kept, the model would get it, and all of that would have to be cleared.
+    let fits = bytes > 2 * ROUNDING && room[0].try_reserve_exact(bytes.max(NOT_KEPT)).is_ok()
+        || room[0].try_reserve_exact(bytes).is_ok()
+        // Linux may refuse one block that is larger than all of its memory, and still give three.
+        || (0..3).all(|i| {
+            room[i]
+                .try_reserve_exact(blocks[i].saturating_add(ROUNDING))
+                .is_ok()
+        });
+    // A compiler may leave out what isn't used.
+    drop(black_box(room));
+    fits
+}
+
 impl Model {
     /// More memory and a higher order make streams smaller, up to a point: 6 and 16 MiB suit a few
     /// megabytes of text, and 8 and 128 MiB a hundred. A stream can only be read with what it was
     /// written with.
     ///
     /// `memory` is in bytes as the format counts them. The model takes about 1.2 times as much on
-    /// text, as it fills up, and never more than 2.5 times, but for 100 KB.
+    /// text, as it fills up, and never more than 2.5 times, but for 100 KB. A later model in the
+    /// same process, of less than 24 MiB, can take all of that at once.
+    ///
+    /// If there isn't enough memory, this gives `Error::Room`. To find that out, it takes a block of
+    /// at least that size and gives it back. Other threads may find too little memory meanwhile, and
+    /// if they take what it gave back, the program can still end.
     pub fn new(order: u32, memory: u32) -> Result<Model, Error> {
         check(order, memory)?;
         let size = memory;
         let units = size / UNIT;
+        let contexts = (units + SPARE) as usize * 4;
+        let words = (units + 1) as usize * 3;
+        let text = (size - size / 8 / UNIT * 7 * UNIT) as usize;
+        if !fits([contexts.saturating_mul(4), words.saturating_mul(4), text]) {
+            return Err(Error::Room);
+        }
         Ok(Model {
-            contexts: vec![0; (units + SPARE) as usize * 4],
+            contexts: vec![0; contexts],
             places: [0; LONGEST + 1],
             fresh: 0,
-            units: vec![0; (units + 1) as usize * 3],
+            units: vec![0; words],
             start: 0,
             low: 0,
             high: 0,
             free: [0; CLASSES],
             until_join: 0,
-            text: vec![0; (size - size / 8 / UNIT * 7 * UNIT) as usize],
+            text: vec![0; text],
             text_len: 0,
             text_end: 0,
             size,

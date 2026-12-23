@@ -40,6 +40,8 @@ fn known_streams() {
         (50_000, 6, 1 << 24),
         (50_000, 16, 1 << 17),
         (100_000, 3, 1 << 14),
+        (100_000, 16, 1 << 19),
+        (50_000, 11, 1 << 18),
     ] {
         for kind in KINDS {
             let data = make(kind, size);
@@ -136,6 +138,7 @@ fn parts() -> usize {
                 // It stays at the mark.
                 assert!(decoder.read(&mut out) == Ok(0));
             }
+            assert!(model.decompress(&packed, data.len()).unwrap() == data);
         }
     }
     count
@@ -160,18 +163,24 @@ fn settings() -> usize {
     count
 }
 
-/// A stream that was cut anywhere is an error, and so is a size that isn't the data's.
+/// A stream that was cut anywhere is an error, and so are these two sizes. Others that are wrong
+/// may not be.
 fn cut() -> usize {
     let data = make("text", 1_000);
     let mut model = Model::new(6, 1 << 16).unwrap();
     let packed = model.compress(&data);
-    for end in 0..packed.len() {
-        assert!(model.decompress(&packed[..end], data.len()) == Err(Error::Truncated));
+    let mut encoder = model.encoder();
+    encoder.write(&data);
+    let marked = encoder.finish_with_mark();
+    for stream in [&packed, &marked] {
+        for end in 0..stream.len() {
+            assert!(model.decompress(&stream[..end], data.len()) == Err(Error::Truncated));
+        }
     }
     let more = model.decompress(&packed, data.len() + 100_000);
     assert!(more == Err(Error::Truncated) || more == Err(Error::Corrupt));
     assert!(model.decompress(&packed, data.len() - 1) == Err(Error::Corrupt));
-    packed.len()
+    packed.len() + marked.len()
 }
 
 /// Whatever a stream holds, reading it comes to an end without a panic.
