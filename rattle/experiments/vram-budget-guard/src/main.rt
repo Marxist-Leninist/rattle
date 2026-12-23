@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure-Rattle CPU runner for the RTX 2060 / Loyal 6GB VRAM budget guard.
+#![dialect(Rattle)]
+
+use vram_budget_guard_verify::{
+    config_admitted, estimate_used_mib, headroom_ok,
+    rtx2060_failing_config_rejected, rtx2060_reserve384_admitted,
+    rtx2060_safe_config_admitted, safe_gpu_layers, safe_gpu_layers_monotone,
+};
+
+fn main() -> u8 {
+    let total_vram: u64 = 6144;
+    let free_vram: u64 = 5948;
+    let base_mib: u64 = 118;
+    let total_layers: u64 = 32;
+    let layer_mib: u64 = 180;
+    let kv_per_slot_mib: u64 = 11;
+
+    // 1. Failing RTX 2060 config: gpu_layers=32, parallel=4 (leaves ~26-27 MiB free)
+    let fail_used = estimate_used_mib(base_mib, 32, layer_mib, 4, kv_per_slot_mib);
+    let fail_ok_512 = config_admitted(total_vram, free_vram, 512, base_mib, 32, total_layers, layer_mib, 4, kv_per_slot_mib);
+    let fail_ok_384 = config_admitted(total_vram, free_vram, 384, base_mib, 32, total_layers, layer_mib, 4, kv_per_slot_mib);
+    let fail_measured_27 = headroom_ok(free_vram, 5921, 384);
+    if fail_ok_512 || fail_ok_384 || fail_measured_27 || fail_used != 5922 {
+        return 1;
+    }
+
+    // 2. Safe config with 512 MiB reserve and parallel=1
+    let rec_512 = safe_gpu_layers(free_vram, 512, base_mib, total_layers, layer_mib, 1, kv_per_slot_mib);
+    let rec_512_used = estimate_used_mib(base_mib, rec_512, layer_mib, 1, kv_per_slot_mib);
+    let rec_512_ok = config_admitted(total_vram, free_vram, 512, base_mib, rec_512, total_layers, layer_mib, 1, kv_per_slot_mib);
+    if rec_512 != 29 || rec_512_used != 5349 || !rec_512_ok {
+        return 2;
+    }
+
+    // 3. Verify gpu_layers=28, parallel=1, reserve=512 (779 MiB free)
+    let smoke_28_used = estimate_used_mib(base_mib, 28, layer_mib, 1, kv_per_slot_mib);
+    let smoke_28_ok = config_admitted(total_vram, free_vram, 512, base_mib, 28, total_layers, layer_mib, 1, kv_per_slot_mib);
+    if smoke_28_used != 5169 || !smoke_28_ok {
+        return 3;
+    }
+
+    // 4. Safe config with 384 MiB reserve and parallel=1
+    let rec_384 = safe_gpu_layers(free_vram, 384, base_mib, total_layers, layer_mib, 1, kv_per_slot_mib);
+    let rec_384_used = estimate_used_mib(base_mib, rec_384, layer_mib, 1, kv_per_slot_mib);
+    let rec_384_ok = config_admitted(total_vram, free_vram, 384, base_mib, rec_384, total_layers, layer_mib, 1, kv_per_slot_mib);
+    if rec_384 != 30 || rec_384_used != 5529 || !rec_384_ok {
+        return 4;
+    }
+
+    // 5. Monotonicity & concrete theorem witnesses
+    let mono_ok = safe_gpu_layers_monotone(5000, free_vram, 512, base_mib, total_layers, layer_mib, 1, kv_per_slot_mib);
+    if !mono_ok
+        || !rtx2060_failing_config_rejected()
+        || !rtx2060_safe_config_admitted()
+        || !rtx2060_reserve384_admitted()
+    {
+        return 5;
+    }
+
+    // All proved invariants & concrete RTX 2060 checks passed.
+    // Return 0 = PASS (no Rust std macros, pure #![dialect(Rattle)]).
+    0
+}

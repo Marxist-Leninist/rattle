@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure-Rattle VRAM & layer-offload budget guard with AnTT-checked invariants.
+#![dialect(Rattle)]
+
+/// Conservative linear VRAM estimate (MiB):
+/// non-layer fixed base (embeddings + head + runtime) + offloaded layers + KV cache slots.
+#[total]
+pub fn estimate_used_mib(
+    base_mib: u64,
+    gpu_layers: u64,
+    layer_mib: u64,
+    parallel_slots: u64,
+    kv_per_slot_mib: u64,
+) -> u64
+    requires {
+        (base_mib ≤ 4096)
+        × (gpu_layers ≤ 256)
+        × (layer_mib ≤ 2048)
+        × (parallel_slots ≤ 64)
+        × (kv_per_slot_mib ≤ 1024)
+    }
+    ensures exact { result ≡ base_mib + gpu_layers * layer_mib + parallel_slots * kv_per_slot_mib }
+    ensures monotone_layers { base_mib + gpu_layers * layer_mib ≤ result }
+{
+    base_mib + gpu_layers * layer_mib + parallel_slots * kv_per_slot_mib
+}
+
+/// Returns true iff `used_mib + reserve_mib <= free_mib` (no OOM / thin-headroom launch).
+#[total]
+pub fn headroom_ok(free_mib: u64, used_mib: u64, reserve_mib: u64) -> bool
+    requires {
+        (free_mib ≤ 1048576)
+        × (used_mib ≤ 1048576)
+        × (reserve_mib ≤ 1048576)
+    }
+    ensures accepted_safe { result ≡ true → used_mib + reserve_mib ≤ free_mib }
+    ensures rejected_unsafe { result ≡ false → free_mib < used_mib + reserve_mib }
+{
+    used_mib + reserve_mib <= free_mib
+}
+
+/// Hard admission guard enforcing all RTX 2060 / GPU offload safety invariants:
+/// - `free_mib <= total_vram_mib`
+/// - `reserve_mib >= 384` (prevents CUDA running down to ~27 MiB free)
+/// - `gpu_layers <= total_layers`
+/// - `parallel_slots >= 1`
+/// - `estimate_used_mib(...) + reserve_mib <= free_mib`
+#[total]
+pub fn config_admitted(
+    total_vram_mib: u64,
+    free_mib: u64,
+    reserve_mib: u64,
+    base_mib: u64,
+    gpu_layers: u64,
+    total_layers: u64,
+    layer_mib: u64,
+    parallel_slots: u64,
+    kv_per_slot_mib: u64,
+) -> bool
+    requires {
+        (total_vram_mib ≤ 1048576)
+        × (free_mib ≤ 1048576)
+        × (reserve_mib ≤ 1048576)
+        × (base_mib ≤ 4096)
+        × (gpu_layers ≤ 256)
+        × (total_layers ≤ 256)
+        × (layer_mib ≤ 2048)
+        × (parallel_slots ≤ 64)
+        × (kv_per_slot_mib ≤ 1024)
+    }
+    ensures free_within_total { result ≡ true → free_mib ≤ total_vram_mib }
+    ensures min_reserve { result ≡ true → 384 ≤ reserve_mib }
+    ensures layers_bounded { result ≡ true → gpu_layers ≤ total_layers }
+    ensures slots_positive { result ≡ true → 1 ≤ parallel_slots }
+    ensures safe_vram {
+        result ≡ true →
+            base_mib + gpu_layers * layer_mib + parallel_slots * kv_per_slot_mib + reserve_mib ≤ free_mib
+    }
+    ensures complete_accept {
+        (free_mib ≤ total_vram_mib)
+        × (384 ≤ reserve_mib)
+        × (gpu_layers ≤ total_layers)
+        × (1 ≤ parallel_slots)
+        × (base_mib + gpu_layers * layer_mib + parallel_slots * kv_per_slot_mib + reserve_mib ≤ free_mib)
+        → result ≡ true
+    }
+{
+    let used = estimate_used_mib(base_mib, gpu_layers, layer_mib, parallel_slots, kv_per_slot_mib);
+    free_mib <= total_vram_mib
+        && reserve_mib >= 384
+        && gpu_layers <= total_layers
+        && parallel_slots >= 1
+        && headroom_ok(free_mib, used, reserve_mib)
+}
+
+/// Computes the largest safe GPU layer count `L <= total_layers` such that
+/// `base_mib + L * layer_mib + parallel_slots * kv_per_slot_mib + reserve_mib <= free_mib`.
+/// Returns `0` when fixed overhead + KV cache + reserve already exceeds `free_mib`.
+#[total]
+pub fn safe_gpu_layers(
+    free_mib: u64,
+    reserve_mib: u64,
+    base_mib: u64,
+    total_layers: u64,
+    layer_mib: u64,
+    parallel_slots: u64,
+    kv_per_slot_mib: u64,
+) -> u64
+    requires {
+        (free_mib ≤ 1048576)
+        × (reserve_mib ≤ 1048576)
+        × (base_mib ≤ 4096)
+        × (total_layers ≤ 256)
+        × (1 ≤ layer_mib)
+        × (layer_mib ≤ 2048)
+        × (parallel_slots ≤ 64)
+        × (kv_per_slot_mib ≤ 1024)
+    }
+    ensures bounded { result ≤ total_layers }
+    ensures zero_when_tight {
+        free_mib < base_mib + parallel_slots * kv_per_slot_mib + reserve_mib → result ≡ 0
+    }
+    ensures fits_budget {
+        base_mib + parallel_slots * kv_per_slot_mib + reserve_mib ≤ free_mib →
+            base_mib + result * layer_mib + parallel_slots * kv_per_slot_mib + reserve_mib ≤ free_mib
+    }
+    ensures maximal {
+        (base_mib + parallel_slots * kv_per_slot_mib + reserve_mib ≤ free_mib)
+        × (result < total_layers) →
+            free_mib < base_mib + (result + 1) * layer_mib + parallel_slots * kv_per_slot_mib + reserve_mib
+    }
+{
+    let fixed_cost = base_mib + parallel_slots * kv_per_slot_mib + reserve_mib;
+    if free_mib < fixed_cost {
+        return 0;
+    }
+    let avail = free_mib - fixed_cost;
+    let fit = avail / layer_mib;
+    if fit < total_layers {
+        fit
+    } else {
+        total_layers
+    }
+}
+
+/// Monotonicity theorem: more free VRAM never yields fewer offloaded GPU layers.
+#[total]
+pub fn safe_gpu_layers_monotone(
+    free_lo: u64,
+    free_hi: u64,
+    reserve_mib: u64,
+    base_mib: u64,
+    total_layers: u64,
+    layer_mib: u64,
+    parallel_slots: u64,
+    kv_per_slot_mib: u64,
+) -> bool
+    requires {
+        (free_lo ≤ free_hi)
+        × (free_hi ≤ 1048576)
+        × (reserve_mib ≤ 1048576)
+        × (base_mib ≤ 4096)
+        × (total_layers ≤ 256)
+        × (1 ≤ layer_mib)
+        × (layer_mib ≤ 2048)
+        × (parallel_slots ≤ 64)
+        × (kv_per_slot_mib ≤ 1024)
+    }
+    ensures monotone { result ≡ true }
+{
+    let lo = safe_gpu_layers(free_lo, reserve_mib, base_mib, total_layers, layer_mib, parallel_slots, kv_per_slot_mib);
+    let hi = safe_gpu_layers(free_hi, reserve_mib, base_mib, total_layers, layer_mib, parallel_slots, kv_per_slot_mib);
+    lo <= hi
+}
+
+/// Concrete theorem witness for the failing RTX 2060 / Loyal 6GB config:
+/// `total_vram=6144, free_vram=5948, model_mib=5878 (118 + 32*180), parallel=4 (4*11=44 MiB KV)`
+/// leaving only ~26-27 MiB free must be rejected under both 512 MiB and 384 MiB headroom reserves.
+#[total]
+pub fn rtx2060_failing_config_rejected() -> bool
+    ensures rejected { result ≡ true }
+{
+    let fail_512 = config_admitted(6144, 5948, 512, 118, 32, 32, 180, 4, 11);
+    let fail_384 = config_admitted(6144, 5948, 384, 118, 32, 32, 180, 4, 11);
+    let fail_measured_27 = headroom_ok(5948, 5921, 384);
+    !fail_512 && !fail_384 && !fail_measured_27
+}
+
+/// Concrete theorem witness for the safe RTX 2060 / Loyal 6GB recommendations:
+/// `reserve_mib=512, parallel=1` yields `safe_gpu_layers = 29` (599 MiB free) and
+/// also admits `gpu_layers = 28` (779 MiB free).
+#[total]
+pub fn rtx2060_safe_config_admitted() -> bool
+    ensures admitted { result ≡ true }
+{
+    let rec = safe_gpu_layers(5948, 512, 118, 32, 180, 1, 11);
+    let ok_29 = config_admitted(6144, 5948, 512, 118, 29, 32, 180, 1, 11);
+    let ok_28 = config_admitted(6144, 5948, 512, 118, 28, 32, 180, 1, 11);
+    let ok_rec = config_admitted(6144, 5948, 512, 118, rec, 32, 180, 1, 11);
+    rec == 29 && ok_29 && ok_28 && ok_rec
+}
+
+/// Concrete theorem witness for `reserve_mib=384, parallel=1`: yields `30` layers (419 MiB free).
+#[total]
+pub fn rtx2060_reserve384_admitted() -> bool
+    ensures admitted { result ≡ true }
+{
+    let rec = safe_gpu_layers(5948, 384, 118, 32, 180, 1, 11);
+    rec == 30 && config_admitted(6144, 5948, 384, 118, rec, 32, 180, 1, 11)
+}
