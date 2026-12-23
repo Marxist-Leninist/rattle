@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure-Rattle CPU binary verifying exact modeled 906B RTX 2080 Ti streamed-decode numbers:
+//!   - Baseline serial single-token (14.0 s/tok, 113,892,092,928 bytes, 560 layers)
+//!   - Double-buffered DMA/compute overlap (20 ms DMA / 5 ms compute per layer)
+//!   - Router-guided top-1 expert prefetch (2-expert & 3-expert layers)
+//!   - Single-pass speculative draft-and-verify (k=4, k=8, E[accepted]=1,2,3,4,6)
+//!   - Combined pipelined + speculative effective s/token
+#![dialect(Rattle)]
+
+use streamed_decode_opt_verify::{
+    dbl_active_buffer, dbl_buffers_budget_safe, dbl_dma_buffer, dbl_headroom_bytes,
+    dbl_layer_overlap_ns, dbl_other_buffer, dbl_pipeline_total_ns,
+    router_effective_stream_bytes, router_fetched_experts, router_layer_expert_bytes,
+    router_saved_bytes, router_selected_valid, spec_drafter_fits_resident,
+    spec_emitted_tokens, spec_monotone_speedup, spec_non_regressive, spec_ns_per_token,
+    spec_rejected_tokens, spec_verify_pass_time_ns, streamed_decode_906b_witness,
+};
+
+fn main() -> u8 {
+    // Live vast:63403177 RTX 2080 Ti 906B constants
+    let total_layers: u64 = 560;
+    let total_stream_bytes: u64 = 113892092928;
+    let cache_budget_bytes: u64 = 8412528640;
+    let resident_bytes: u64 = 206466048;
+    let baseline_ns: u64 = 14000000000; // 14.0 s/tok
+    let max_layer_bytes: u64 = (total_stream_bytes + total_layers - 1) / total_layers; // 203,378,738 B
+
+    // 1. Double-buffered layer-pipelined DMA/compute scheduler
+    // Baseline serial = 25 ms/layer = 20 ms DMA (80%) + 5 ms compute (20%)
+    let layer_dma_ns: u64 = 20000000;
+    let layer_compute_ns: u64 = 5000000;
+    if !dbl_buffers_budget_safe(max_layer_bytes, resident_bytes, cache_budget_bytes) {
+        return 1;
+    }
+    let headroom = dbl_headroom_bytes(max_layer_bytes, resident_bytes, cache_budget_bytes);
+    if headroom != 7799305116 {
+        return 2;
+    }
+    if dbl_other_buffer(0) != 1 || dbl_other_buffer(1) != 0 {
+        return 3;
+    }
+    if dbl_active_buffer(559) != 1 || dbl_dma_buffer(559) != 0 {
+        return 4;
+    }
+    let step_overlap = dbl_layer_overlap_ns(layer_compute_ns, layer_dma_ns);
+    if step_overlap != 20000000 {
+        return 5;
+    }
+    let pipe_total_ns = dbl_pipeline_total_ns(total_layers, layer_compute_ns, layer_dma_ns);
+    if pipe_total_ns != 11205000000 {
+        return 6;
+    }
+
+    // 2. Router-guided top-1 expert prefetch bound (2-expert & 3-expert layers)
+    if router_fetched_experts(2, 0) != 1 || router_fetched_experts(3, 2) != 1 {
+        return 7;
+    }
+    if !router_selected_valid(2, 1) || router_selected_valid(2, 2) {
+        return 8;
+    }
+    let e2_single: u64 = max_layer_bytes / 2; // 101,689,369 B
+    let e3_single: u64 = max_layer_bytes / 3; // 67,792,912 B
+    if router_layer_expert_bytes(e2_single, 2) != 203378738 {
+        return 9;
+    }
+    if router_saved_bytes(e2_single, 2) != 101689369 {
+        return 10;
+    }
+    if router_saved_bytes(e3_single, 3) != 135585824 {
+        return 11;
+    }
+    if router_effective_stream_bytes(0, e2_single, 2) != 101689369 {
+        return 12;
+    }
+    if router_effective_stream_bytes(0, e3_single, 3) != 67792912 {
+        return 13;
+    }
+    // Overlapped time with router-guided DMA (10 ms/layer for 2-expert, 6,666,667 ns for 3-expert)
+    let r2_pipe_ns = dbl_pipeline_total_ns(total_layers, layer_compute_ns, 10000000);
+    let r3_pipe_ns = dbl_pipeline_total_ns(total_layers, layer_compute_ns, 6666667);
+    if r2_pipe_ns != 5605000000 || r3_pipe_ns != 3738333520 {
+        return 14;
+    }
+
+    // 3. Single-pass speculative draft-and-verify amortizer (16 MiB resident drafter, 50 ms overhead)
+    let drafter_bytes: u64 = 16777216;
+    let draft_overhead_ns: u64 = 50000000;
+    if !spec_drafter_fits_resident(drafter_bytes, resident_bytes) {
+        return 15;
+    }
+    if spec_emitted_tokens(4, 0) != 1 || spec_rejected_tokens(4, 0) != 4 {
+        return 16;
+    }
+    if spec_verify_pass_time_ns(baseline_ns, draft_overhead_ns) != 14050000000 {
+        return 17;
+    }
+    // k=4: E[accepted] = 1, 2, 3, 4 on 14.0 s/tok baseline
+    if spec_ns_per_token(baseline_ns, draft_overhead_ns, 4, 1) != 7025000000 {
+        return 18;
+    }
+    if spec_ns_per_token(baseline_ns, draft_overhead_ns, 4, 2) != 4683333333 {
+        return 19;
+    }
+    if spec_ns_per_token(baseline_ns, draft_overhead_ns, 4, 3) != 3512500000 {
+        return 20;
+    }
+    if spec_ns_per_token(baseline_ns, draft_overhead_ns, 4, 4) != 2810000000 {
+        return 21;
+    }
+    // k=8: E[accepted] = 6 on 14.0 s/tok baseline
+    if spec_ns_per_token(baseline_ns, draft_overhead_ns, 8, 6) != 2007142857 {
+        return 22;
+    }
+    if !spec_non_regressive(baseline_ns, draft_overhead_ns, 4, 1)
+        || !spec_monotone_speedup(baseline_ns, draft_overhead_ns, 1, 4)
+        || !spec_monotone_speedup(baseline_ns, draft_overhead_ns, 4, 6)
+    {
+        return 23;
+    }
+
+    // 4. Combined double-buffered pipeline (11.205 s/pass) + speculative (+50 ms draft overhead)
+    if spec_ns_per_token(pipe_total_ns, draft_overhead_ns, 4, 1) != 5627500000 {
+        return 24;
+    }
+    if spec_ns_per_token(pipe_total_ns, draft_overhead_ns, 4, 2) != 3751666666 {
+        return 25;
+    }
+    if spec_ns_per_token(pipe_total_ns, draft_overhead_ns, 4, 3) != 2813750000 {
+        return 26;
+    }
+    if spec_ns_per_token(pipe_total_ns, draft_overhead_ns, 4, 4) != 2251000000 {
+        return 27;
+    }
+    if spec_ns_per_token(pipe_total_ns, draft_overhead_ns, 8, 6) != 1607857142 {
+        return 28;
+    }
+
+    if !streamed_decode_906b_witness() {
+        return 29;
+    }
+    0
+}

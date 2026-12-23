@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure-Rattle streamed-decode optimizer for 906B bin8 top-1 MoE serving
+//! (`560 layers`, `d = 8192`, `2-3 experts/layer`, `113,892,092,928` streamed bytes,
+//! `8,412,528,640`-byte GPU cache, `206,466,048` resident bytes, `14.0 s/token` baseline).
+//! Provides AnTT-verified invariants for:
+//!   1. Single-pass speculative draft-and-verify amortizer
+//!   2. Double-buffered layer-pipelined DMA/compute scheduler
+//!   3. Router-guided single-expert prefetch bound (top-1 MoE)
+#![dialect(Rattle)]
+
+// ============================================================================
+// Part 1: Single-Pass Speculative Draft-and-Verify Amortizer
+// ============================================================================
+
+/// Total tokens emitted by one speculative verify pass (accepted + 1 bonus/correction token).
+#[total]
+pub fn spec_emitted_tokens(draft_k: u64, accepted: u64) -> u64
+    requires {
+        (draft_k ≤ 1000)
+        × (accepted ≤ draft_k)
+    }
+    ensures bounded_emitted { result ≤ draft_k + 1 }
+    ensures strict_progress { 1 ≤ result }
+    ensures exact_emitted { result ≡ accepted + 1 }
+{
+    accepted + 1
+}
+
+/// Number of drafted tokens rejected during verification.
+#[total]
+pub fn spec_rejected_tokens(draft_k: u64, accepted: u64) -> u64
+    requires {
+        (draft_k ≤ 1000)
+        × (accepted ≤ draft_k)
+    }
+    ensures token_conservation { accepted + result ≡ draft_k }
+    ensures bounded_rejected { result ≤ draft_k }
+{
+    draft_k - accepted
+}
+
+/// Total wall-clock nanoseconds for drafting `k` tokens + verifying all `k` in one pass.
+#[total]
+pub fn spec_verify_pass_time_ns(pass_ns: u64, draft_overhead_ns: u64) -> u64
+    requires {
+        (pass_ns ≤ 1000000000000)
+        × (draft_overhead_ns ≤ 1000000000000)
+    }
+    ensures includes_pass { pass_ns ≤ result }
+    ensures includes_overhead { draft_overhead_ns ≤ result }
+    ensures exact_sum { result ≡ pass_ns + draft_overhead_ns }
+{
+    pass_ns + draft_overhead_ns
+}
+
+/// Amortized nanoseconds per emitted token for one single-pass verify step.
+#[total]
+pub fn spec_ns_per_token(
+    pass_ns: u64,
+    draft_overhead_ns: u64,
+    draft_k: u64,
+    accepted: u64,
+) -> u64
+    requires {
+        (1 ≤ pass_ns)
+        × (pass_ns ≤ 1000000000000)
+        × (draft_overhead_ns ≤ 1000000000000)
+        × (draft_k ≤ 1000)
+        × (accepted ≤ draft_k)
+    }
+    ensures exact_amortized { result ≡ (pass_ns + draft_overhead_ns) / (accepted + 1) }
+    ensures bounded_by_pass_plus_overhead { result ≤ pass_ns + draft_overhead_ns }
+{
+    (pass_ns + draft_overhead_ns) / (accepted + 1)
+}
+
+/// Speculative speedup is non-regressive (>= 1x) when amortized cost <= single-token pass cost.
+#[total]
+pub fn spec_non_regressive(
+    pass_ns: u64,
+    draft_overhead_ns: u64,
+    draft_k: u64,
+    accepted: u64,
+) -> bool
+    requires {
+        (1 ≤ pass_ns)
+        × (pass_ns ≤ 1000000000000)
+        × (draft_overhead_ns ≤ 1000000000000)
+        × (draft_k ≤ 1000)
+        × (accepted ≤ draft_k)
+    }
+    ensures true_implies_non_regressive {
+        result ≡ true → ((pass_ns + draft_overhead_ns) / (accepted + 1)) ≤ pass_ns
+    }
+    ensures non_regressive_implies_true {
+        ((pass_ns + draft_overhead_ns) / (accepted + 1)) ≤ pass_ns → result ≡ true
+    }
+    ensures bounded_overhead_implies_speedup {
+        draft_overhead_ns ≤ accepted * pass_ns → result ≡ true
+    }
+{
+    ((pass_ns + draft_overhead_ns) / (accepted + 1)) <= pass_ns
+}
+
+/// Increasing accepted tokens under fixed pass and draft overhead monotonically lowers ns/token.
+#[total]
+pub fn spec_monotone_speedup(
+    pass_ns: u64,
+    draft_overhead_ns: u64,
+    acc1: u64,
+    acc2: u64,
+) -> bool
+    requires {
+        (1 ≤ pass_ns)
+        × (pass_ns ≤ 1000000000000)
+        × (draft_overhead_ns ≤ 1000000000000)
+        × (acc1 ≤ acc2)
+        × (acc2 ≤ 1000)
+    }
+    ensures always_monotone { result ≡ true }
+{
+    let t1 = (pass_ns + draft_overhead_ns) / (acc1 + 1);
+    let t2 = (pass_ns + draft_overhead_ns) / (acc2 + 1);
+    t2 <= t1
+}
+
+/// Checks whether a tiny resident drafter fits inside the GPU resident weight footprint.
+#[total]
+pub fn spec_drafter_fits_resident(drafter_bytes: u64, resident_bytes: u64) -> bool
+    requires {
+        (drafter_bytes ≤ 100000000000)
+        × (resident_bytes ≤ 100000000000)
+    }
+    ensures over_implies_false { resident_bytes < drafter_bytes → result ≡ false }
+    ensures fits_implies_bounded { result ≡ true → drafter_bytes ≤ resident_bytes }
+    ensures bounded_implies_true { drafter_bytes ≤ resident_bytes → result ≡ true }
+{
+    drafter_bytes <= resident_bytes
+}
+
+// ============================================================================
+// Part 2: Double-Buffered Layer-Pipelined DMA/Compute Scheduler
+// ============================================================================
+
+/// Returns the alternate ping-pong buffer index (`1 - active_buf`).
+#[total]
+pub fn dbl_other_buffer(active_buf: u64) -> u64
+    requires { active_buf ≤ 1 }
+    ensures valid_buf { result ≤ 1 }
+    ensures race_free { ¬ (result ≡ active_buf) }
+    ensures involution { 1 - result ≡ active_buf }
+{
+    1 - active_buf
+}
+
+/// Active compute buffer index for layer `layer_idx`.
+#[total]
+pub fn dbl_active_buffer(layer_idx: u64) -> u64
+    requires { layer_idx ≤ 1000000 }
+    ensures valid_buf { result ≤ 1 }
+    ensures exact_parity { result ≡ layer_idx % 2 }
+{
+    layer_idx % 2
+}
+
+/// DMA prefetch destination buffer index for next layer `layer_idx + 1`.
+#[total]
+pub fn dbl_dma_buffer(layer_idx: u64) -> u64
+    requires { layer_idx ≤ 1000000 }
+    ensures valid_buf { result ≤ 1 }
+    ensures race_free_step { ¬ (result ≡ (layer_idx % 2)) }
+    ensures exact_dma_parity { result ≡ (layer_idx + 1) % 2 }
+{
+    (layer_idx + 1) % 2
+}
+
+/// Strict double-buffer GPU cache budget safety: `2 * max_layer_bytes + resident_bytes <= cache_budget_bytes`.
+#[total]
+pub fn dbl_buffers_budget_safe(
+    max_layer_bytes: u64,
+    resident_bytes: u64,
+    cache_budget_bytes: u64,
+) -> bool
+    requires {
+        (max_layer_bytes ≤ 1000000000000)
+        × (resident_bytes ≤ 1000000000000)
+        × (cache_budget_bytes ≤ 10000000000000)
+    }
+    ensures over_budget_implies_false {
+        cache_budget_bytes < 2 * max_layer_bytes + resident_bytes → result ≡ false
+    }
+    ensures safe_implies_fits {
+        result ≡ true → 2 * max_layer_bytes + resident_bytes ≤ cache_budget_bytes
+    }
+    ensures fits_implies_true {
+        2 * max_layer_bytes + resident_bytes ≤ cache_budget_bytes → result ≡ true
+    }
+{
+    2 * max_layer_bytes + resident_bytes <= cache_budget_bytes
+}
+
+/// Remaining GPU cache bytes available for MRU weights / KV cache under double buffering.
+#[total]
+pub fn dbl_headroom_bytes(
+    max_layer_bytes: u64,
+    resident_bytes: u64,
+    cache_budget_bytes: u64,
+) -> u64
+    requires {
+        (max_layer_bytes ≤ 1000000000000)
+        × (resident_bytes ≤ 1000000000000)
+        × (cache_budget_bytes ≤ 10000000000000)
+    }
+    ensures zero_when_over_budget {
+        cache_budget_bytes < 2 * max_layer_bytes + resident_bytes → result ≡ 0
+    }
+    ensures exact_headroom {
+        2 * max_layer_bytes + resident_bytes ≤ cache_budget_bytes →
+            result + 2 * max_layer_bytes + resident_bytes ≡ cache_budget_bytes
+    }
+{
+    let used = 2 * max_layer_bytes + resident_bytes;
+    if cache_budget_bytes >= used {
+        cache_budget_bytes - used
+    } else {
+        0
+    }
+}
+
+/// Overlapped steady-state latency per layer: `max(compute_ns, dma_ns) <= compute_ns + dma_ns`.
+#[total]
+pub fn dbl_layer_overlap_ns(compute_ns: u64, dma_ns: u64) -> u64
+    requires {
+        (compute_ns ≤ 1000000000000)
+        × (dma_ns ≤ 1000000000000)
+    }
+    ensures covers_compute { compute_ns ≤ result }
+    ensures covers_dma { dma_ns ≤ result }
+    ensures overlap_le_serial { result ≤ compute_ns + dma_ns }
+    ensures exact_when_compute_bound { dma_ns ≤ compute_ns → result ≡ compute_ns }
+    ensures exact_when_dma_bound { compute_ns < dma_ns → result ≡ dma_ns }
+{
+    if compute_ns >= dma_ns {
+        compute_ns
+    } else {
+        dma_ns
+    }
+}
+
+/// Total pipelined wall time across `num_layers` (prologue DMA + `num_layers - 1` overlapped + epilogue compute).
+#[total]
+pub fn dbl_pipeline_total_ns(num_layers: u64, compute_ns: u64, dma_ns: u64) -> u64
+    requires {
+        (num_layers ≤ 10000)
+        × (compute_ns ≤ 1000000000)
+        × (dma_ns ≤ 1000000000)
+    }
+    ensures zero_when_empty { num_layers ≡ 0 → result ≡ 0 }
+    ensures pipeline_le_serial { result ≤ num_layers * (compute_ns + dma_ns) }
+{
+    if num_layers == 0 {
+        0
+    } else {
+        let step_ns = if compute_ns >= dma_ns { compute_ns } else { dma_ns };
+        dma_ns + (num_layers - 1) * step_ns + compute_ns
+    }
+}
+
+// ============================================================================
+// Part 3: Router-Guided Single-Expert Prefetch Bound (top-1 MoE)
+// ============================================================================
+
+/// Exact number of experts fetched for a top-1 MoE layer once router logits select `selected_expert`.
+#[total]
+pub fn router_fetched_experts(total_experts: u64, selected_expert: u64) -> u64
+    requires {
+        (1 ≤ total_experts)
+        × (total_experts ≤ 64)
+        × (selected_expert < total_experts)
+    }
+    ensures exact_top1 { result ≡ 1 }
+    ensures bounded_by_total { result ≤ total_experts }
+{
+    1
+}
+
+/// Validates that the selected expert index is strictly within `[0, total_experts)` (zero missed active expert).
+#[total]
+pub fn router_selected_valid(total_experts: u64, selected_expert: u64) -> bool
+    requires {
+        (1 ≤ total_experts)
+        × (total_experts ≤ 64)
+        × (selected_expert ≤ 1000)
+    }
+    ensures oob_implies_false { total_experts ≤ selected_expert → result ≡ false }
+    ensures no_missed_expert { result ≡ true → selected_expert < total_experts }
+    ensures valid_implies_true { selected_expert < total_experts → result ≡ true }
+{
+    selected_expert < total_experts
+}
+
+/// Total expert weight bytes in a layer with `total_experts` equally sized experts.
+#[total]
+pub fn router_layer_expert_bytes(single_expert_bytes: u64, total_experts: u64) -> u64
+    requires {
+        (single_expert_bytes ≤ 100000000000)
+        × (1 ≤ total_experts)
+        × (total_experts ≤ 64)
+    }
+    ensures exact_layer_expert_bytes { result ≡ single_expert_bytes * total_experts }
+{
+    single_expert_bytes * total_experts
+}
+
+/// Exact bytes saved per layer by fetching only the top-1 active expert.
+#[total]
+pub fn router_saved_bytes(single_expert_bytes: u64, total_experts: u64) -> u64
+    requires {
+        (single_expert_bytes ≤ 100000000000)
+        × (1 ≤ total_experts)
+        × (total_experts ≤ 64)
+    }
+    ensures byte_conservation { single_expert_bytes + result ≡ single_expert_bytes * total_experts }
+    ensures exact_2_experts_half { total_experts ≡ 2 → result ≡ single_expert_bytes }
+    ensures exact_3_experts_two_thirds { total_experts ≡ 3 → result ≡ single_expert_bytes * 2 }
+{
+    single_expert_bytes * (total_experts - 1)
+}
+
+/// Effective bytes streamed per layer when non-expert shared weights + 1 active expert are fetched.
+#[total]
+pub fn router_effective_stream_bytes(
+    shared_bytes: u64,
+    single_expert_bytes: u64,
+    total_experts: u64,
+) -> u64
+    requires {
+        (shared_bytes ≤ 100000000000)
+        × (single_expert_bytes ≤ 100000000000)
+        × (1 ≤ total_experts)
+        × (total_experts ≤ 64)
+    }
+    ensures exact_stream { result ≡ shared_bytes + single_expert_bytes }
+    ensures le_all_experts { result ≤ shared_bytes + single_expert_bytes * total_experts }
+{
+    shared_bytes + single_expert_bytes
+}
+
+/// Concrete witness for live 906B RTX 2080 Ti streamed-decode parameters.
+#[total]
+pub fn streamed_decode_906b_witness() -> bool
+    ensures witness_holds { result ≡ true }
+{
+    let total_layers: u64 = 560;
+    let total_stream_bytes: u64 = 113892092928;
+    let cache_budget_bytes: u64 = 8412528640;
+    let resident_bytes: u64 = 206466048;
+    let baseline_ns: u64 = 14000000000;
+    let max_layer_bytes: u64 = (total_stream_bytes + total_layers - 1) / total_layers;
+
+    let spec_ok = spec_emitted_tokens(4, 0) == 1
+        && spec_emitted_tokens(4, 3) == 4
+        && spec_rejected_tokens(4, 3) == 1
+        && spec_non_regressive(baseline_ns, 50000000, 4, 2)
+        && spec_monotone_speedup(baseline_ns, 50000000, 1, 4)
+        && spec_drafter_fits_resident(16777216, resident_bytes);
+
+    let dbl_ok = dbl_buffers_budget_safe(max_layer_bytes, resident_bytes, cache_budget_bytes)
+        && dbl_other_buffer(0) == 1
+        && dbl_other_buffer(1) == 0
+        && dbl_active_buffer(0) != dbl_dma_buffer(0)
+        && dbl_layer_overlap_ns(5000000, 20000000) == 20000000;
+
+    let router_ok = router_fetched_experts(3, 1) == 1
+        && router_selected_valid(3, 2)
+        && !router_selected_valid(3, 3)
+        && router_saved_bytes(100, 2) == 100
+        && router_saved_bytes(100, 3) == 200;
+
+    spec_ok && dbl_ok && router_ok
+}
