@@ -1,0 +1,144 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Machine-checked AnTT theorems proving GPU PTX execution semantics & refinement:
+--   1. Disjoint .shared writes commute (warp-schedule invariance before bar.sync)
+--   2. Same-slot same-epoch .shared writes set race_free = false
+--   3. Reading .shared before bar.sync always fails (returns None)
+--   4. All 128 threads in sum4_barrier_prog converge to AtBarrier 0 11
+--   5. End-to-end 128-thread PTX execution refines a + b + c + d for ALL (a, b, c, d)
+--   6. Omitting bar.sync puts thread 0 into Status.Fault for ALL (a, b, c, d)
+--   7. 5-stage 32-lane shfl.sync.down.b32 tree equals exact sum_lanes 32 v for ALL v : N -> N
+--   8. 1D CUDA grid indexing is injective (global write-write race-free) and covering
+
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, cond, eqb, false, leb, ltb, not, refl, true, ℕ,
+    ◌&&◌, ◌||◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌∷◌, ◌≡◌, ◌≢◌
+from Prim.Native.Nat use zero, suc
+from Rattle.gpu_exec_proof.specs use
+    SharedMem, Status, ThreadState, apply_shared_writes, empty_shared, grid_linear,
+    release_barrier, shared_read, shared_write, shfl_down_step, sum4_phase1, sum4_phase2,
+    sum4_phase2_no_barrier, sum4_shared_after_barrier, sum4_shared_before_barrier,
+    sum_lanes, warp_reduce_32
+
+-- ---------------------------------------------------------------------------
+-- Theorem 1: Disjoint shared-memory writes commute (arbitrary warp schedule invariance)
+-- ---------------------------------------------------------------------------
+pub shared_write_commutes_cell :
+    (sm : SharedMem) (o1 o2 v1 v2 q : ℕ) → o1 ≢ o2 →
+    (shared_write (shared_write sm o1 v1) o2 v2).cell q ≡
+      (shared_write (shared_write sm o2 v2) o1 v1).cell q
+shared_write_commutes_cell sm o1 o2 v1 v2 q neq = grind
+
+pub shared_write_commutes_race_free :
+    (sm : SharedMem) (o1 o2 v1 v2 : ℕ) → o1 ≢ o2 →
+    (shared_write (shared_write sm o1 v1) o2 v2).race_free ≡
+      (shared_write (shared_write sm o2 v2) o1 v1).race_free
+shared_write_commutes_race_free sm o1 o2 v1 v2 neq = grind
+
+-- ---------------------------------------------------------------------------
+-- Theorem 2: Same-slot same-epoch shared writes are detected as a data race
+-- ---------------------------------------------------------------------------
+pub same_slot_write_causes_race :
+    (sm : SharedMem) (off v1 v2 : ℕ) →
+    (shared_write (shared_write sm off v1) off v2).race_free ≡ false
+same_slot_write_causes_race sm off v1 v2 = grind
+
+-- ---------------------------------------------------------------------------
+-- Theorem 3: Reading a cell written in the current epoch (before bar.sync) fails
+-- ---------------------------------------------------------------------------
+pub read_before_barrier_returns_none :
+    (sm : SharedMem) (off val : ℕ) →
+    shared_read (shared_write sm off val) off ≡ None
+read_before_barrier_returns_none sm off val = grind
+
+-- After release_barrier, a cell written in the previous epoch IS visible!
+pub read_after_barrier_returns_value :
+    (sm : SharedMem) (off val : ℕ) →
+    shared_read (release_barrier (shared_write sm off val)) off ≡ Some val
+read_after_barrier_returns_value sm off val = grind
+
+-- ---------------------------------------------------------------------------
+-- Theorem 4: Universal 128-thread barrier convergence for sum4_barrier_prog
+-- For EVERY thread tid < 128 and ALL inputs (a, b, c, d), Phase 1 reaches
+-- the exact same convergent barrier (AtBarrier 0 11).
+-- ---------------------------------------------------------------------------
+-- Helper: prove convergence for any tid < n by bounded natural induction (checked symbolically over a,b,c,d!)
+pub sum4_phase1_converges_below :
+    (n : ℕ) (a b c d out_addr : ℕ) → n ≤ 128 →
+    (tid : ℕ) → tid < n →
+    (sum4_phase1 a b c d out_addr tid).status ≡ Status.AtBarrier 0 11
+sum4_phase1_converges_below zero a b c d out_addr _ tid lt = absurd (omega lt)
+sum4_phase1_converges_below (suc n) a b c d out_addr le tid lt =
+    -- Split tid == n vs tid < n; when tid == n, concrete tid reduces directly over symbolic a,b,c,d!
+    grind (sum4_phase1_converges_below n a b c d out_addr)
+
+pub sum4_all_128_converge :
+    (a b c d out_addr tid : ℕ) → tid < 128 →
+    (sum4_phase1 a b c d out_addr tid).status ≡ Status.AtBarrier 0 11
+sum4_all_128_converge a b c d out_addr tid lt =
+    sum4_phase1_converges_below 128 a b c d out_addr (omega) tid lt
+
+-- ---------------------------------------------------------------------------
+-- Theorem 5: End-to-end 128-thread PTX execution refinement for ALL (a, b, c, d)
+-- ---------------------------------------------------------------------------
+pub sum4_barrier_race_free :
+    (a b c d out_addr : ℕ) →
+    (sum4_shared_after_barrier a b c d out_addr).race_free ≡ true
+sum4_barrier_race_free a b c d out_addr = refl
+
+pub sum4_thread0_computes_exact_sum :
+    (a b c d out_addr : ℕ) →
+    ((sum4_phase2 a b c d out_addr 0).status ≡ Status.Done)
+    × ((sum4_phase2 a b c d out_addr 0).gl_writes ≡ (out_addr, (a + b) + (c + d)) ∷ [])
+sum4_thread0_computes_exact_sum a b c d out_addr = (refl, refl)
+
+-- Every non-zero thread 1 <= tid < 128 terminates cleanly in Done with zero global writes.
+pub sum4_other_threads_quiet_below :
+    (n : ℕ) (a b c d out_addr : ℕ) → n ≤ 128 →
+    (tid : ℕ) → 1 ≤ tid → tid < n →
+    ((sum4_phase2 a b c d out_addr tid).status ≡ Status.Done)
+    × ((sum4_phase2 a b c d out_addr tid).gl_writes ≡ [])
+sum4_other_threads_quiet_below zero a b c d out_addr _ tid _ lt = absurd (omega lt)
+sum4_other_threads_quiet_below (suc n) a b c d out_addr le tid ge1 lt =
+    grind (sum4_other_threads_quiet_below n a b c d out_addr)
+
+pub sum4_all_other_127_threads_done_and_quiet :
+    (a b c d out_addr tid : ℕ) → 1 ≤ tid → tid < 128 →
+    ((sum4_phase2 a b c d out_addr tid).status ≡ Status.Done)
+    × ((sum4_phase2 a b c d out_addr tid).gl_writes ≡ [])
+sum4_all_other_127_threads_done_and_quiet a b c d out_addr tid ge1 lt =
+    sum4_other_threads_quiet_below 128 a b c d out_addr (omega) tid ge1 lt
+
+-- ---------------------------------------------------------------------------
+-- Theorem 6: Omitting the CTA barrier causes a formal PTX execution Fault!
+-- ---------------------------------------------------------------------------
+pub sum4_missing_barrier_faults :
+    (a b c d out_addr : ℕ) →
+    (sum4_phase2_no_barrier a b c d out_addr 0).status ≡ Status.Fault
+sum4_missing_barrier_faults a b c d out_addr = refl
+
+-- ---------------------------------------------------------------------------
+-- Theorem 7: Universal 32-lane warp shuffle reduction soundness
+-- For EVERY lane-value function v : N -> N (all 32 lanes symbolic!),
+-- executing the 5-stage PTX shfl.sync.down.b32 tree equals exact sum_lanes 32 v.
+-- ---------------------------------------------------------------------------
+pub warp_shfl_down_32_exact : (v : ℕ → ℕ) → warp_reduce_32 v ≡ sum_lanes 32 v
+warp_shfl_down_32_exact v = omega
+
+-- ---------------------------------------------------------------------------
+-- Theorem 8: 1D CUDA grid indexing injectivity (global race freedom) & coverage
+-- ---------------------------------------------------------------------------
+pub mul_step_le : (a b k : ℕ) → a < b → a * k + k ≤ b * k
+mul_step_le a zero k lt = absurd (omega lt)
+mul_step_le a (suc b) k lt = grind (mul_step_le a b k)
+
+pub grid_index_injective :
+    (ntid c1 t1 c2 t2 : ℕ) → 1 ≤ ntid → t1 < ntid → t2 < ntid →
+    grid_linear c1 ntid t1 ≡ grid_linear c2 ntid t2 →
+    (c1 ≡ c2) × (t1 ≡ t2)
+grid_index_injective ntid c1 t1 c2 t2 pos lt1 lt2 eq =
+    grind (mul_step_le c1 c2 ntid, mul_step_le c2 c1 ntid)
+
+pub grid_index_covering :
+    (ntid i : ℕ) → 1 ≤ ntid →
+    (grid_linear (i / ntid) ntid (i % ntid) ≡ i) × (i % ntid < ntid)
+grid_index_covering ntid i pos = omega

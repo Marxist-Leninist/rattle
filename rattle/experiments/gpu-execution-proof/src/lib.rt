@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Executable Rattle GPU execution helpers proved directly against the AnTT
+//! PTX/SIMT operational semantics in `specs/Lib.antt` and `proofs/GpuRefinement.antt`.
+#![dialect(Rattle)]
+
+/// Computes the .shared byte offset written by a warp leader in `sum4_barrier_prog`
+/// (0, 4, 8, 12 for tid in {0, 32, 64, 96}; sentinel 16 for non-producers).
+#[total]
+pub fn producer_shared_offset(tid: u64) -> u64
+    ensures { result ≡ specs.producer_slot tid }
+{
+    if tid < 128 && (tid & 31) == 0 {
+        (tid / 32) * 4
+    } else {
+        16
+    }
+}
+
+/// CPU specification matching the machine-checked 128-thread PTX execution of `sum4_barrier_prog`.
+/// Its contract ties the return value directly to `specs.sum4_phase2` (global write of thread 0)
+/// AND asserts barrier race-freedom (`specs.sum4_shared_after_barrier`).
+#[total]
+pub fn sum4_verified_reference(a: u64, b: u64, c: u64, d: u64, out_addr: u64) -> u64
+    requires { (a ≤ 4294967295) × (b ≤ 4294967295) × (c ≤ 4294967295) × (d ≤ 4294967295) }
+    ensures matches_ptx_execution {
+        (specs.sum4_phase2 a b c d out_addr 0).gl_writes ≡ (out_addr, result) ∷ []
+    }
+    ensures barrier_race_free {
+        (specs.sum4_shared_after_barrier a b c d out_addr).race_free ≡ true
+    }
+{
+    (a + b) + (c + d)
+}
+
+/// Single lane's arithmetic in PTX `shfl.sync.down.b32` with clamp=31.
+#[total]
+pub fn warp_shfl_down_combine(val: u64, partner: u64, lane: u64, delta: u64) -> u64
+    requires { (val ≤ 2147483647) × (partner ≤ 2147483647) × (lane < 32) × (delta ≤ 16) }
+    ensures { result ≡ specs.shfl_combine val partner lane delta }
+{
+    if lane + delta < 32 {
+        val + partner
+    } else {
+        val
+    }
+}
+
+/// Bijective 1D CUDA grid coordinate encoder (`ctaid * ntid + tid`).
+#[total]
+pub fn grid_encode(ctaid: u64, ntid: u64, tid: u64) -> u64
+    requires { (ctaid ≤ 65535) × (1 ≤ ntid) × (ntid ≤ 1024) × (tid < ntid) }
+    ensures exact { result ≡ specs.grid_linear ctaid ntid tid }
+{
+    ctaid * ntid + tid
+}
+
+/// Exact inverse of `grid_encode`: recovers `(ctaid, tid)` from linear element index `gid`.
+#[total]
+pub fn grid_decode_ctaid(gid: u64, ntid: u64) -> u64
+    requires { (1 ≤ ntid) × (ntid ≤ 1024) }
+    ensures { specs.grid_linear result ntid (gid % ntid) ≡ gid }
+{
+    gid / ntid
+}
+
+#[total]
+pub fn grid_decode_tid(gid: u64, ntid: u64) -> u64
+    requires { (1 ≤ ntid) × (ntid ≤ 1024) }
+    ensures in_block { result < ntid }
+    ensures inverse { specs.grid_linear (gid / ntid) ntid result ≡ gid }
+{
+    gid % ntid
+}

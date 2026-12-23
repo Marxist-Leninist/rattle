@@ -1,0 +1,315 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Formal small-step operational semantics of a PTX/SIMT GPU CTA subset in AnTT.
+-- Models per-thread registers/predicates/PC, epoch-checked shared memory with
+-- write-write race detection, convergent bar.sync barriers, 32-lane warp
+-- shfl.sync.down.b32 reductions, and 1D CUDA grid indexing.
+
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, cond, eqb, false, leb, ltb, not, true, ℕ,
+    ◌&&◌, ◌||◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌++◌, ◌∷◌, ◌≡◌
+from Prim.Native.Nat use zero, suc
+
+-- ---------------------------------------------------------------------------
+-- 1. PTX 7.5+ instruction AST for the verified GPU kernel subset
+-- ---------------------------------------------------------------------------
+pub data PtxInst : Type 0 where
+  MovTidX : ℕ → PtxInst
+  MovCtaidX : ℕ → PtxInst
+  MovNtidX : ℕ → PtxInst
+  LdParam : ℕ → ℕ → PtxInst
+  AndImm : ℕ → ℕ → ℕ → PtxInst
+  ShrImm : ℕ → ℕ → ℕ → PtxInst
+  MulImm : ℕ → ℕ → ℕ → PtxInst
+  AddReg : ℕ → ℕ → ℕ → PtxInst
+  MadLo : ℕ → ℕ → ℕ → ℕ → PtxInst
+  SetpEqImm : ℕ → ℕ → ℕ → PtxInst
+  SetpGe : ℕ → ℕ → ℕ → PtxInst
+  BraIfFalse : ℕ → ℕ → PtxInst
+  BraIfTrue : ℕ → ℕ → PtxInst
+  LdGlobalU32 : ℕ → ℕ → PtxInst
+  StSharedU32 : ℕ → ℕ → PtxInst
+  LdSharedOffU32 : ℕ → ℕ → PtxInst
+  BarSync : ℕ → PtxInst
+  StGlobalU64 : ℕ → ℕ → PtxInst
+  Ret : PtxInst
+
+pub data Status : Type 0 where
+  Running : Status
+  AtBarrier : ℕ → ℕ → Status
+  Done : Status
+  Fault : Status
+
+-- Shared memory with barrier-epoch visibility and same-epoch write-write race detection.
+-- `cell off = Some (val, write_epoch)` records the value and the epoch in which it was written.
+pub record SharedMem : Type 0 where
+  pub cell : ℕ → Option (ℕ × ℕ)
+  pub epoch : ℕ
+  pub race_free : Bool
+
+abbrev pub empty_shared : SharedMem
+empty_shared = record {
+  cell = λ _. None;
+  epoch = 0;
+  race_free = true;
+}
+
+-- Writing to `off` in `sm.epoch`:
+-- If `off` was already written in the SAME epoch, `race_free` becomes `false`.
+abbrev pub shared_write : SharedMem → ℕ → ℕ → SharedMem
+shared_write sm off val =
+    let conflict : Bool = elim (sm.cell off) [
+      | None ↦ false
+      | Some entry ↦ eqb entry.1 sm.epoch
+    ] in
+    record {
+      cell = λ q. cond (eqb q off) (Some (val, sm.epoch)) (sm.cell q);
+      epoch = sm.epoch;
+      race_free = sm.race_free && not conflict;
+    }
+
+-- Reading from `off` in `sm.epoch`:
+-- Succeeds ONLY if `off` was written in a STRICTLY EARLIER barrier epoch (`w_ep < sm.epoch`).
+-- Reading an unwritten cell or a same-epoch write returns `None` (data race / missing barrier).
+abbrev pub shared_read : SharedMem → ℕ → Option ℕ
+shared_read sm off = elim (sm.cell off) [
+  | None ↦ None
+  | Some entry ↦ cond (ltb entry.1 sm.epoch) (Some entry.0) None
+]
+
+-- Releasing a convergent CTA barrier advances the visibility epoch by 1.
+abbrev pub release_barrier : SharedMem → SharedMem
+release_barrier sm = record {
+  cell = sm.cell;
+  epoch = sm.epoch + 1;
+  race_free = sm.race_free;
+}
+
+abbrev pub apply_shared_writes : SharedMem → List (ℕ × ℕ) → SharedMem
+apply_shared_writes sm [] = sm
+apply_shared_writes sm ((off, val) ∷ rest) =
+    apply_shared_writes (shared_write sm off val) rest
+
+-- ---------------------------------------------------------------------------
+-- 2. Per-thread PTX state and small-step operational semantics
+-- ---------------------------------------------------------------------------
+pub record ThreadState : Type 0 where
+  pub tid : ℕ
+  pub ctaid : ℕ
+  pub ntid : ℕ
+  pub pc : ℕ
+  pub regs : ℕ → ℕ
+  pub preds : ℕ → Bool
+  pub status : Status
+  pub sh_writes : List (ℕ × ℕ)
+  pub gl_writes : List (ℕ × ℕ)
+
+abbrev pub init_thread : ℕ → ℕ → ℕ → ThreadState
+init_thread tid ctaid ntid = record {
+  tid = tid;
+  ctaid = ctaid;
+  ntid = ntid;
+  pc = 0;
+  regs = λ _. 0;
+  preds = λ _. false;
+  status = Status.Running;
+  sh_writes = [];
+  gl_writes = [];
+}
+
+abbrev pub set_reg : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+set_reg r dst val q = cond (eqb q dst) val (r q)
+
+abbrev pub set_pred : (ℕ → Bool) → ℕ → Bool → ℕ → Bool
+set_pred p dst val q = cond (eqb q dst) val (p q)
+
+abbrev pub nth_inst : List PtxInst → ℕ → Option PtxInst
+nth_inst [] _ = None
+nth_inst (x ∷ _) zero = Some x
+nth_inst (_ ∷ xs) (suc n) = nth_inst xs n
+
+abbrev pub pow2 : ℕ → ℕ
+pow2 zero = 1
+pow2 (suc n) = 2 * pow2 n
+
+-- One small-step PTX transition for a single thread given read-only params, global input,
+-- and the shared-memory snapshot from the last barrier release.
+abbrev pub step_inst :
+    (ℕ → ℕ) → (ℕ → ℕ) → SharedMem → List PtxInst → ThreadState → ThreadState
+step_inst params g_in sm prog st = elim st.status [
+  | Status.Running ↦ elim (nth_inst prog st.pc) [
+    | None ↦ record st { status = Status.Fault; }
+    | Some inst ↦ elim inst [
+      | PtxInst.MovTidX dst ↦
+          record st { pc = st.pc + 1; regs = set_reg st.regs dst st.tid; }
+      | PtxInst.MovCtaidX dst ↦
+          record st { pc = st.pc + 1; regs = set_reg st.regs dst st.ctaid; }
+      | PtxInst.MovNtidX dst ↦
+          record st { pc = st.pc + 1; regs = set_reg st.regs dst st.ntid; }
+      | PtxInst.LdParam dst pid ↦
+          record st { pc = st.pc + 1; regs = set_reg st.regs dst (params pid); }
+      | PtxInst.AndImm dst src mask ↦
+          record st { pc = st.pc + 1; regs = set_reg st.regs dst (bit_and (st.regs src) mask); }
+      | PtxInst.ShrImm dst src sh ↦
+          record st { pc = st.pc + 1; regs = set_reg st.regs dst (st.regs src / pow2 sh); }
+      | PtxInst.MulImm dst src k ↦
+          record st { pc = st.pc + 1; regs = set_reg st.regs dst (st.regs src * k); }
+      | PtxInst.AddReg dst a b ↦
+          record st { pc = st.pc + 1; regs = set_reg st.regs dst (st.regs a + st.regs b); }
+      | PtxInst.MadLo dst a b c ↦
+          record st { pc = st.pc + 1; regs = set_reg st.regs dst (st.regs a * st.regs b + st.regs c); }
+      | PtxInst.SetpEqImm p src v ↦
+          record st { pc = st.pc + 1; preds = set_pred st.preds p (eqb (st.regs src) v); }
+      | PtxInst.SetpGe p a b ↦
+          record st { pc = st.pc + 1; preds = set_pred st.preds p (leb (st.regs b) (st.regs a)); }
+      | PtxInst.BraIfFalse p target ↦
+          record st { pc = cond (st.preds p) (st.pc + 1) target; }
+      | PtxInst.BraIfTrue p target ↦
+          record st { pc = cond (st.preds p) target (st.pc + 1); }
+      | PtxInst.LdGlobalU32 dst addr ↦
+          record st { pc = st.pc + 1; regs = set_reg st.regs dst (g_in (st.regs addr)); }
+      | PtxInst.StSharedU32 addr val ↦
+          record st {
+            pc = st.pc + 1;
+            sh_writes = (st.regs addr, st.regs val) ∷ st.sh_writes;
+          }
+      | PtxInst.LdSharedOffU32 dst off ↦ elim (shared_read sm off) [
+        | None ↦ record st { status = Status.Fault; }
+        | Some v ↦ record st { pc = st.pc + 1; regs = set_reg st.regs dst v; }
+      ]
+      | PtxInst.BarSync bid ↦
+          record st { status = Status.AtBarrier bid (st.pc + 1); }
+      | PtxInst.StGlobalU64 addr val ↦
+          record st {
+            pc = st.pc + 1;
+            gl_writes = (st.regs addr, st.regs val) ∷ st.gl_writes;
+          }
+      | PtxInst.Ret ↦
+          record st { status = Status.Done; }
+    ]
+  ]
+  | Status.AtBarrier bid rpc ↦ st
+  | Status.Done ↦ st
+  | Status.Fault ↦ st
+]
+
+abbrev pub run_steps :
+    ℕ → (ℕ → ℕ) → (ℕ → ℕ) → SharedMem → List PtxInst → ThreadState → ThreadState
+run_steps zero _ _ _ _ st = st
+run_steps (suc fuel) params g_in sm prog st =
+    run_steps fuel params g_in sm prog (step_inst params g_in sm prog st)
+
+-- Resume a thread after a convergent CTA barrier releases.
+abbrev pub resume_after_barrier : ThreadState → ThreadState
+resume_after_barrier st = elim st.status [
+  | Status.AtBarrier _ rpc ↦ record st { pc = rpc; status = Status.Running; sh_writes = []; }
+  | _ ↦ record st { status = Status.Fault; }
+]
+
+-- ---------------------------------------------------------------------------
+-- 3. Exact 23-instruction PTX program `sum4_barrier_prog`
+--    Matches the physical PTX kernel executed on NVIDIA RTX 2060:
+--    128 threads (4 warps x 32 lanes). Warp leaders (tid & 31 == 0) load
+--    inp[warp*4] into shared[warp*4]; all 128 threads hit bar.sync 0 at pc=10;
+--    thread 0 reads shared[0,4,8,12], sums in u64, writes global_out[out].
+-- ---------------------------------------------------------------------------
+abbrev pub sum4_barrier_prog : List PtxInst
+sum4_barrier_prog = [
+  PtxInst.MovTidX 0,            -- pc 0:  mov.u32 %r0, %tid.x
+  PtxInst.AndImm 1 0 31,        -- pc 1:  and.b32 %r1, %r0, 31
+  PtxInst.SetpEqImm 0 1 0,      -- pc 2:  setp.eq.u32 %p0, %r1, 0
+  PtxInst.BraIfFalse 0 10,      -- pc 3:  @!%p0 bra JOIN (pc 10)
+  PtxInst.LdParam 2 0,          -- pc 4:  ld.param.u64 %rd_in, [inp]
+  PtxInst.ShrImm 3 0 5,         -- pc 5:  shr.u32 %r3, %r0, 5
+  PtxInst.MulImm 4 3 4,         -- pc 6:  mul.wide.u32 %off, %r3, 4
+  PtxInst.AddReg 5 2 4,         -- pc 7:  add.u64 %src, %rd_in, %off
+  PtxInst.LdGlobalU32 6 5,      -- pc 8:  ld.global.u32 %v, [%src]
+  PtxInst.StSharedU32 4 6,      -- pc 9:  st.shared.u32 [%off], %v
+  PtxInst.BarSync 0,            -- pc 10: JOIN: bar.sync 0
+  PtxInst.SetpEqImm 1 0 0,      -- pc 11: setp.eq.u32 %p1, %r0, 0
+  PtxInst.BraIfFalse 1 22,      -- pc 12: @!%p1 bra EXIT (pc 22)
+  PtxInst.LdSharedOffU32 7 0,   -- pc 13: ld.shared.u32 %a, [storage+0]
+  PtxInst.LdSharedOffU32 8 4,   -- pc 14: ld.shared.u32 %b, [storage+4]
+  PtxInst.LdSharedOffU32 9 8,   -- pc 15: ld.shared.u32 %c, [storage+8]
+  PtxInst.LdSharedOffU32 10 12, -- pc 16: ld.shared.u32 %d, [storage+12]
+  PtxInst.AddReg 11 7 8,        -- pc 17: add.u64 %l, %a, %b
+  PtxInst.AddReg 12 9 10,       -- pc 18: add.u64 %x, %c, %d
+  PtxInst.AddReg 13 11 12,      -- pc 19: add.u64 %total, %l, %x
+  PtxInst.LdParam 14 1,         -- pc 20: ld.param.u64 %rd_out, [out]
+  PtxInst.StGlobalU64 14 13,    -- pc 21: st.global.u64 [%rd_out], %total
+  PtxInst.Ret,                  -- pc 22: EXIT: ret
+]
+
+-- Standard parameter and global input memory for four u32 values (a, b, c, d) at base 0,
+-- writing to out_addr.
+abbrev pub sum4_params : ℕ → ℕ → ℕ
+sum4_params out_addr pid = cond (eqb pid 0) 0 out_addr
+
+abbrev pub sum4_g_in : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+sum4_g_in a b c d addr =
+    cond (eqb addr 0) a (
+      cond (eqb addr 4) b (
+        cond (eqb addr 8) c (
+          cond (eqb addr 12) d 0)))
+
+-- Phase 1 for thread `tid` of the 128-thread CTA (12 steps is enough for every path to reach pc=10).
+abbrev pub sum4_phase1 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ThreadState
+sum4_phase1 a b c d out_addr tid =
+    run_steps 12 (sum4_params out_addr) (sum4_g_in a b c d) empty_shared sum4_barrier_prog
+      (init_thread tid 0 128)
+
+-- Collect all shared writes across threads `0..n-1` in ascending order.
+abbrev pub collect_sh_writes : ℕ → (ℕ → ThreadState) → List (ℕ × ℕ)
+collect_sh_writes zero _ = []
+collect_sh_writes (suc n) f = collect_sh_writes n f ++ (f n).sh_writes
+
+-- Shared memory state right before and right after the convergent CTA barrier.
+abbrev pub sum4_shared_before_barrier : ℕ → ℕ → ℕ → ℕ → ℕ → SharedMem
+sum4_shared_before_barrier a b c d out_addr =
+    apply_shared_writes empty_shared (collect_sh_writes 128 (sum4_phase1 a b c d out_addr))
+
+abbrev pub sum4_shared_after_barrier : ℕ → ℕ → ℕ → ℕ → ℕ → SharedMem
+sum4_shared_after_barrier a b c d out_addr =
+    release_barrier (sum4_shared_before_barrier a b c d out_addr)
+
+-- Phase 2 for thread `tid` after convergent barrier release (14 steps reaches Ret on all paths).
+abbrev pub sum4_phase2 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ThreadState
+sum4_phase2 a b c d out_addr tid =
+    run_steps 14 (sum4_params out_addr) (sum4_g_in a b c d)
+      (sum4_shared_after_barrier a b c d out_addr) sum4_barrier_prog
+      (resume_after_barrier (sum4_phase1 a b c d out_addr tid))
+
+-- Phase 2 WITHOUT barrier release (negative semantics check: stays at epoch 0!).
+abbrev pub sum4_phase2_no_barrier : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ThreadState
+sum4_phase2_no_barrier a b c d out_addr tid =
+    run_steps 14 (sum4_params out_addr) (sum4_g_in a b c d)
+      (sum4_shared_before_barrier a b c d out_addr) sum4_barrier_prog
+      (resume_after_barrier (sum4_phase1 a b c d out_addr tid))
+
+-- ---------------------------------------------------------------------------
+-- 4. Formal 32-lane warp shuffle semantics (`shfl.sync.down.b32`, clamp=31)
+-- ---------------------------------------------------------------------------
+abbrev pub shfl_down_step : ℕ → (ℕ → ℕ) → ℕ → ℕ
+shfl_down_step delta state lane =
+    cond (ltb (lane + delta) 32) (state lane + state (lane + delta)) (state lane)
+
+abbrev pub warp_reduce_32 : (ℕ → ℕ) → ℕ
+warp_reduce_32 v =
+    shfl_down_step 1 (
+      shfl_down_step 2 (
+        shfl_down_step 4 (
+          shfl_down_step 8 (
+            shfl_down_step 16 v)))) 0
+
+abbrev pub sum_lanes : ℕ → (ℕ → ℕ) → ℕ
+sum_lanes zero _ = 0
+sum_lanes (suc n) v = sum_lanes n v + v n
+
+-- Producer shared-memory byte offset helper spec for executable Rattle functions.
+abbrev pub producer_slot : ℕ → ℕ
+producer_slot tid = cond (ltb tid 128 && eqb (bit_and tid 31) 0) ((tid / 32) * 4) 16
+
+abbrev pub shfl_combine : ℕ → ℕ → ℕ → ℕ → ℕ
+shfl_combine val partner lane delta = cond (ltb (lane + delta) 32) (val + partner) val
+
+abbrev pub grid_linear : ℕ → ℕ → ℕ → ℕ
+grid_linear ctaid ntid tid = ctaid * ntid + tid
