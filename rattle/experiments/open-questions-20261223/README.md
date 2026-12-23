@@ -23,7 +23,7 @@ This is an opt-in research integration branch. It incorporates five independentl
 - Distributed: 4,082 states, 64,153 transitions (reachability and induction checks); two-session product 2,116 states and 33,580 transitions; duplicate effects, forged ACKs and lost durable state rejected.
 - Ecosystem: 26 checks including actual Node → Python bridge → native process; no native Rattle build or non-JS client compilation yet.
 
-These are bounded test or model-checking results. Candidate Rattle contracts and AnTT proof sources are included; native theorem/typing execution is tracked separately. No general proof, real timing claim, verified foreign executable, physical kernel boot, or registry deployment is asserted.
+These are bounded test or model-checking results. Four local Rattle contract fixtures have now passed native theorem AND typing checks (8 successful phases) against hash-pinned compiler, core and logic inputs. See [native-proof-receipt.json](native-proof-receipt.json) for scope and artifact digests. No general proof, real timing claim, verified foreign executable, physical kernel boot, or registry deployment is asserted.
 
 ## Pinned origins
 - `rattle/experiments/liveness-ffi`: topic commit `786304fb68f3c5dfc38ebd648894d046edd9da82`, directory tree `977853aa508a39df922cf3769fdf55b4beb34b5c`.
@@ -33,4 +33,4 @@ These are bounded test or model-checking results. Candidate Rattle contracts and
 - `rattle/experiments/ecosystem-toolchain`: topic commit `340891380d0d492adf74af4906ec8327a6936492`, directory tree `a09925b4c5cce0acac85421f850f11b1d5b9e465`.
 
 ## Integration policy
-Keep the default branch unchanged until the exact compiler/source/logic/core inputs, proof outputs, negative controls and relevant native entry points have been checked. Distinguish theorem/typing, native functional behavior, target admission, timing-model assumptions and executable verification. The smallest next step is consolidated native Rattle verification of the arithmetic/contract fixtures; then verify compiler transformations and target-specific executable claims before proposing broader language changes.
+Keep the default branch unchanged until the exact compiler/source/logic/core inputs, proof outputs, negative controls and relevant native entry points have been checked. Distinguish theorem/typing, native functional behavior, target admission, timing-model assumptions and executable verification. Next extend the checked local contracts into compiler transformations, effect inference, resource semantics and target-specific executable claims before proposing broader language changes.
