@@ -74,5 +74,18 @@ lane/stage partner checks, and three structural negative controls:
 python3 check_hadamard_guard.py out/kernels_sm75.ptx
 ```
 
-No new physical GPU run is claimed; these are narrow contract proofs and an
-independent static PTX guard check, not a formal PTX execution proof.
+The exact guarded Hadamard kernel was subsequently JIT-compiled and executed
+on a physical RTX 2060 (sm_75, CUDA Driver API version integer 13030) on
+2026-12-23. All nine valid widths 1 through 256 passed 1,022 exact output
+values across two rows. Invalid widths 0, 3, 6, 12, 255, 257 and 512 left
+7,168 output sentinels exactly untouched. The independent dense Walsh parity
+oracle used exact quarter-integer inputs with binary32 normalization. No
+checkpoint was loaded. This is physical execution evidence for the Hadamard
+kernel only, not a formal PTX execution proof or an end-to-end model benchmark.
+
+```sh
+# Windows, NVIDIA driver and Python only, exact pinned emitted module
+python test_guard_gpu.py out/kernels_sm75.ptx
+```
+
+The TQ1_0 dequantize and matvec kernels still require their own hardware tests.
