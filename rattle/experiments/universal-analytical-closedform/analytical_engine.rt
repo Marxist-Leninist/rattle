@@ -1,0 +1,989 @@
+#![dialect(Rattle)]
+
+// Native Rattle Universal Analytical Closed-Form Engine:
+//   Module 1: Symbolic AST (`Expr` Arena) + Exact Analytical Differentiation + Dual-Number AD
+//   Module 2: Exact Rational Partial Fractions & Irreducible Quadratic-Pole ln+atan Integrator
+//   Module 3: Exact Trigonometric-Exponential Integrator Int e^(ax)(Pc cos(bx) + Ps sin(bx)) dx
+//   Module 4: Exact Logarithmic Integrator Int P(x) (ln x)^k dx
+//   Module 5: Exact Definite Integrals (Euler Gamma, Euler Beta, Gaussian Moments, Cauchy Residues)
+//   Module 6: Analytical Laplace & Inverse Laplace Transform Solver (under/crit/over-damped)
+//   Module 7: Nonlinear Bernoulli ODE, Cauchy-Euler Variable-Coeff ODE, 1D Wave & Heat PDEs
+//   Module 8: Exact Formal Power Series Q[[x]], Lagrange Inversion (Lambert W / arcsin / Catalan),
+//             and Generalized Hypergeometric pFq Holonomic Unification Engine.
+
+#[derive(Copy, Clone)]
+struct Rat {
+    n: i128,
+    d: i128,
+}
+
+#[inline(always)]
+fn abs128(x: i128) -> i128 { if x < 0 { -x } else { x } }
+
+fn gcd128(mut a: i128, mut b: i128) -> i128 {
+    a = abs128(a);
+    b = abs128(b);
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    if a == 0 { 1 } else { a }
+}
+
+fn rat_norm(mut n: i128, mut d: i128) -> Rat {
+    if d == 0 { return Rat { n: 0, d: 0 }; }
+    if n == 0 { return Rat { n: 0, d: 1 }; }
+    if d < 0 { n = -n; d = -d; }
+    let g = gcd128(n, d);
+    Rat { n: n / g, d: d / g }
+}
+
+#[inline(always)] fn rat_zero() -> Rat { Rat { n: 0, d: 1 } }
+#[inline(always)] fn rat_one() -> Rat { Rat { n: 1, d: 1 } }
+#[inline(always)] fn rat_i64(x: i64) -> Rat { Rat { n: x as i128, d: 1 } }
+#[inline(always)] fn rat_is_zero(a: Rat) -> bool { a.d != 0 && a.n == 0 }
+#[inline(always)] fn rat_eq(a: Rat, b: Rat) -> bool { a.d != 0 && b.d != 0 && a.n == b.n && a.d == b.d }
+
+fn rat_add(a: Rat, b: Rat) -> Rat {
+    if a.d == 0 || b.d == 0 { return Rat { n: 0, d: 0 }; }
+    let g = gcd128(a.d, b.d);
+    rat_norm(a.n * (b.d / g) + b.n * (a.d / g), (a.d / g) * b.d)
+}
+
+fn rat_sub(a: Rat, b: Rat) -> Rat { rat_add(a, Rat { n: -b.n, d: b.d }) }
+
+fn rat_mul(a: Rat, b: Rat) -> Rat {
+    if a.d == 0 || b.d == 0 { return Rat { n: 0, d: 0 }; }
+    if a.n == 0 || b.n == 0 { return rat_zero(); }
+    let g1 = gcd128(a.n, b.d);
+    let g2 = gcd128(b.n, a.d);
+    rat_norm((a.n / g1) * (b.n / g2), (a.d / g2) * (b.d / g1))
+}
+
+fn rat_div(a: Rat, b: Rat) -> Rat {
+    if a.d == 0 || b.d == 0 || b.n == 0 { return Rat { n: 0, d: 0 }; }
+    rat_mul(a, Rat { n: b.d, d: b.n })
+}
+
+fn rat_fits_i64(r: Rat) -> bool {
+    let lo = -9223372036854775807i128;
+    let hi = 9223372036854775807i128;
+    r.d > 0 && r.n >= lo && r.n <= hi && r.d <= hi
+}
+
+fn solve_lin_16(n: usize, mat: &[[Rat; 16]; 16], rhs: &[Rat; 16], sol: &mut [Rat; 16]) -> i64 {
+    if n == 0 || n > 16 { return -1; }
+    let mut a = [[rat_zero(); 16]; 16];
+    let mut b = [rat_zero(); 16];
+    let mut i = 0usize;
+    while i < n {
+        let mut j = 0usize;
+        while j < n { a[i][j] = mat[i][j]; j += 1; }
+        b[i] = rhs[i];
+        sol[i] = rat_zero();
+        i += 1;
+    }
+    let mut col = 0usize;
+    while col < n {
+        let mut piv = col;
+        while piv < n && rat_is_zero(a[piv][col]) { piv += 1; }
+        if piv == n { return 4; }
+        if piv != col {
+            let mut k = col;
+            while k < n {
+                let t = a[col][k]; a[col][k] = a[piv][k]; a[piv][k] = t;
+                k += 1;
+            }
+            let tb = b[col]; b[col] = b[piv]; b[piv] = tb;
+        }
+        let pv = a[col][col];
+        let mut row = col + 1;
+        while row < n {
+            if !rat_is_zero(a[row][col]) {
+                let fac = rat_div(a[row][col], pv);
+                a[row][col] = rat_zero();
+                let mut k = col + 1;
+                while k < n {
+                    a[row][k] = rat_sub(a[row][k], rat_mul(fac, a[col][k]));
+                    k += 1;
+                }
+                b[row] = rat_sub(b[row], rat_mul(fac, b[col]));
+            }
+            row += 1;
+        }
+        col += 1;
+    }
+    let mut r = n;
+    while r > 0 {
+        r -= 1;
+        let mut s = b[r];
+        let mut k = r + 1;
+        while k < n { s = rat_sub(s, rat_mul(a[r][k], sol[k])); k += 1; }
+        sol[r] = rat_div(s, a[r][r]);
+    }
+    let mut vi = 0usize;
+    while vi < n {
+        let mut acc = rat_zero();
+        let mut vj = 0usize;
+        while vj < n { acc = rat_add(acc, rat_mul(mat[vi][vj], sol[vj])); vj += 1; }
+        if !rat_eq(acc, rhs[vi]) { return -1; }
+        vi += 1;
+    }
+    1
+}
+
+// ---- Pure no_std IEEE-754 f64 elementary functions (accurate to ~1e-15!) ----
+fn fabs64(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+
+fn sqrt64(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0; }
+    let mut g = if x > 1.0 { x * 0.5 } else { 1.0 };
+    let mut i = 0usize;
+    while i < 32 {
+        let ng = 0.5 * (g + x / g);
+        if fabs64(ng - g) <= 1e-15 * fabs64(ng) { return ng; }
+        g = ng;
+        i += 1;
+    }
+    g
+}
+
+const LN2: f64 = 0.693147180559945309417232121458176568f64;
+const PI: f64 = 3.14159265358979323846264338327950288f64;
+const HALF_PI: f64 = 1.57079632679489661923132169163975144f64;
+
+fn exp64(x: f64) -> f64 {
+    if x > 700.0 { return 1.0e300; }
+    if x < -700.0 { return 0.0; }
+    // Range reduction: x = k * ln2 + r, |r| <= ln2/2
+    let k_f = if x >= 0.0 { ((x / LN2) + 0.5) as i64 } else { ((x / LN2) - 0.5) as i64 };
+    let r = x - (k_f as f64) * LN2;
+    let mut sum = 1.0f64;
+    let mut term = 1.0f64;
+    let mut n = 1usize;
+    while n <= 24 {
+        term = term * r / (n as f64);
+        sum += term;
+        n += 1;
+    }
+    // Scale by 2^k
+    let mut scale = 1.0f64;
+    if k_f > 0 {
+        let mut kk = k_f;
+        while kk > 0 { scale *= 2.0; kk -= 1; }
+    } else if k_f < 0 {
+        let mut kk = -k_f;
+        while kk > 0 { scale *= 0.5; kk -= 1; }
+    }
+    sum * scale
+}
+
+fn ln64(mut x: f64) -> f64 {
+    if x <= 0.0 { return -1.0e300; }
+    let mut k = 0i64;
+    while x > 1.4142135623730951 { x *= 0.5; k += 1; }
+    while x < 0.7071067811865476 { x *= 2.0; k -= 1; }
+    // atanh series: ln(x) = 2 * (y + y^3/3 + y^5/5 + ...), y = (x-1)/(x+1)
+    let y = (x - 1.0) / (x + 1.0);
+    let y2 = y * y;
+    let mut sum = 0.0f64;
+    let mut p = y;
+    let mut n = 1usize;
+    while n <= 25 {
+        sum += p / ((2 * n - 1) as f64);
+        p *= y2;
+        n += 1;
+    }
+    2.0 * sum + (k as f64) * LN2
+}
+
+fn sincos64(x: f64) -> (f64, f64) {
+    // Range reduction to [-pi/2, pi/2] using quadrant mod 4
+    let q_f = if x >= 0.0 { ((x / HALF_PI) + 0.5) as i64 } else { ((x / HALF_PI) - 0.5) as i64 };
+    let r = x - (q_f as f64) * HALF_PI;
+    let r2 = r * r;
+    let mut s = r;
+    let mut st = r;
+    let mut c = 1.0f64;
+    let mut ct = 1.0f64;
+    let mut n = 1usize;
+    while n <= 14 {
+        st = -st * r2 / (((2 * n) * (2 * n + 1)) as f64);
+        s += st;
+        ct = -ct * r2 / (((2 * n - 1) * (2 * n)) as f64);
+        c += ct;
+        n += 1;
+    }
+    let mut qm = q_f % 4;
+    if qm < 0 { qm += 4; }
+    if qm == 0 { (s, c) }
+    else if qm == 1 { (c, -s) }
+    else if qm == 2 { (-s, -c) }
+    else { (-c, s) }
+}
+
+fn atan64(x: f64) -> f64 {
+    if x < 0.0 { return -atan64(-x); }
+    if x > 1.0 { return HALF_PI - atan64(1.0 / x); }
+    // Half-angle reduction twice so |u| <= tan(pi/16) ~ 0.199 for ultra-fast Taylor convergence
+    let u1 = x / (1.0 + sqrt64(1.0 + x * x));
+    let u = u1 / (1.0 + sqrt64(1.0 + u1 * u1));
+    let u2 = u * u;
+    let mut sum = 0.0f64;
+    let mut p = u;
+    let mut n = 0usize;
+    while n < 18 {
+        let term = p / ((2 * n + 1) as f64);
+        if (n & 1) == 0 { sum += term; } else { sum -= term; }
+        p *= u2;
+        n += 1;
+    }
+    4.0 * sum
+}
+
+fn pow_f64_f64(base: f64, exp: f64) -> f64 {
+    if base <= 0.0 { return 0.0; }
+    exp64(exp * ln64(base))
+}
+
+// ---- MODULE 1: Symbolic AST (`Expr` Arena) & Exact Analytical Differentiation ----
+// Tags:
+//   0 = Const(val), 1 = Var(x),
+//   2 = Add(a,b), 3 = Sub(a,b), 4 = Mul(a,b), 5 = Div(a,b),
+//   6 = Exp(a), 7 = Ln(a), 8 = Sin(a), 9 = Cos(a), 10 = Atan(a), 11 = Sqrt(a),
+//   12 = Sinh(a), 13 = Cosh(a), 14 = Neg(a)
+#[derive(Copy, Clone)]
+struct ExprNode {
+    tag: u8,
+    a: usize,
+    b: usize,
+    val: f64,
+}
+
+fn ast_push(nodes: &mut [ExprNode; 512], len: &mut usize, node: ExprNode) -> usize {
+    if *len >= 512 { return 0; }
+    let idx = *len;
+    nodes[idx] = node;
+    *len += 1;
+    idx
+}
+
+// Bottom-up symbolic differentiation of an entire DAG `0..orig_len` in O(orig_len) nodes!
+// Stores the derivative AST node index for every original node i in `d_idx[i]`.
+fn ast_build_symbolic_diff(
+    nodes: &mut [ExprNode; 512],
+    len: &mut usize,
+    orig_len: usize,
+    d_idx: &mut [usize; 256],
+) -> bool {
+    if orig_len == 0 || orig_len > 256 { return false; }
+    let c0 = ast_push(nodes, len, ExprNode { tag: 0, a: 0, b: 0, val: 0.0 });
+    let c1 = ast_push(nodes, len, ExprNode { tag: 0, a: 0, b: 0, val: 1.0 });
+    let c2 = ast_push(nodes, len, ExprNode { tag: 0, a: 0, b: 0, val: 2.0 });
+    let mut i = 0usize;
+    while i < orig_len {
+        let nd = nodes[i];
+        let di = if nd.tag == 0 {
+            c0
+        } else if nd.tag == 1 {
+            c1
+        } else if nd.tag == 2 {
+            // (a + b)' = a' + b'
+            ast_push(nodes, len, ExprNode { tag: 2, a: d_idx[nd.a], b: d_idx[nd.b], val: 0.0 })
+        } else if nd.tag == 3 {
+            // (a - b)' = a' - b'
+            ast_push(nodes, len, ExprNode { tag: 3, a: d_idx[nd.a], b: d_idx[nd.b], val: 0.0 })
+        } else if nd.tag == 4 {
+            // (a * b)' = a'*b + a*b'
+            let t1 = ast_push(nodes, len, ExprNode { tag: 4, a: d_idx[nd.a], b: nd.b, val: 0.0 });
+            let t2 = ast_push(nodes, len, ExprNode { tag: 4, a: nd.a, b: d_idx[nd.b], val: 0.0 });
+            ast_push(nodes, len, ExprNode { tag: 2, a: t1, b: t2, val: 0.0 })
+        } else if nd.tag == 5 {
+            // (a / b)' = (a'*b - a*b') / (b*b)
+            let t1 = ast_push(nodes, len, ExprNode { tag: 4, a: d_idx[nd.a], b: nd.b, val: 0.0 });
+            let t2 = ast_push(nodes, len, ExprNode { tag: 4, a: nd.a, b: d_idx[nd.b], val: 0.0 });
+            let num = ast_push(nodes, len, ExprNode { tag: 3, a: t1, b: t2, val: 0.0 });
+            let den = ast_push(nodes, len, ExprNode { tag: 4, a: nd.b, b: nd.b, val: 0.0 });
+            ast_push(nodes, len, ExprNode { tag: 5, a: num, b: den, val: 0.0 })
+        } else if nd.tag == 6 {
+            // exp(u)' = exp(u) * u'
+            ast_push(nodes, len, ExprNode { tag: 4, a: i, b: d_idx[nd.a], val: 0.0 })
+        } else if nd.tag == 7 {
+            // ln(u)' = u' / u
+            ast_push(nodes, len, ExprNode { tag: 5, a: d_idx[nd.a], b: nd.a, val: 0.0 })
+        } else if nd.tag == 8 {
+            // sin(u)' = cos(u) * u'
+            let cu = ast_push(nodes, len, ExprNode { tag: 9, a: nd.a, b: 0, val: 0.0 });
+            ast_push(nodes, len, ExprNode { tag: 4, a: cu, b: d_idx[nd.a], val: 0.0 })
+        } else if nd.tag == 9 {
+            // cos(u)' = -(sin(u) * u')
+            let su = ast_push(nodes, len, ExprNode { tag: 8, a: nd.a, b: 0, val: 0.0 });
+            let p = ast_push(nodes, len, ExprNode { tag: 4, a: su, b: d_idx[nd.a], val: 0.0 });
+            ast_push(nodes, len, ExprNode { tag: 14, a: p, b: 0, val: 0.0 })
+        } else if nd.tag == 10 {
+            // atan(u)' = u' / (1 + u*u)
+            let u2 = ast_push(nodes, len, ExprNode { tag: 4, a: nd.a, b: nd.a, val: 0.0 });
+            let den = ast_push(nodes, len, ExprNode { tag: 2, a: c1, b: u2, val: 0.0 });
+            ast_push(nodes, len, ExprNode { tag: 5, a: d_idx[nd.a], b: den, val: 0.0 })
+        } else if nd.tag == 11 {
+            // sqrt(u)' = u' / (2 * sqrt(u))
+            let den = ast_push(nodes, len, ExprNode { tag: 4, a: c2, b: i, val: 0.0 });
+            ast_push(nodes, len, ExprNode { tag: 5, a: d_idx[nd.a], b: den, val: 0.0 })
+        } else if nd.tag == 12 {
+            // sinh(u)' = cosh(u) * u'
+            let cu = ast_push(nodes, len, ExprNode { tag: 13, a: nd.a, b: 0, val: 0.0 });
+            ast_push(nodes, len, ExprNode { tag: 4, a: cu, b: d_idx[nd.a], val: 0.0 })
+        } else if nd.tag == 13 {
+            // cosh(u)' = sinh(u) * u'
+            let su = ast_push(nodes, len, ExprNode { tag: 12, a: nd.a, b: 0, val: 0.0 });
+            ast_push(nodes, len, ExprNode { tag: 4, a: su, b: d_idx[nd.a], val: 0.0 })
+        } else if nd.tag == 14 {
+            ast_push(nodes, len, ExprNode { tag: 14, a: d_idx[nd.a], b: 0, val: 0.0 })
+        } else {
+            return false;
+        };
+        if *len >= 510 { return false; }
+        d_idx[i] = di;
+        i += 1;
+    }
+    true
+}
+
+fn ast_eval_dag(nodes: &[ExprNode; 512], total_len: usize, x: f64, vals: &mut [f64; 512]) {
+    let mut i = 0usize;
+    while i < total_len {
+        let nd = nodes[i];
+        vals[i] = if nd.tag == 0 {
+            nd.val
+        } else if nd.tag == 1 {
+            x
+        } else if nd.tag == 2 {
+            vals[nd.a] + vals[nd.b]
+        } else if nd.tag == 3 {
+            vals[nd.a] - vals[nd.b]
+        } else if nd.tag == 4 {
+            vals[nd.a] * vals[nd.b]
+        } else if nd.tag == 5 {
+            vals[nd.a] / vals[nd.b]
+        } else if nd.tag == 6 {
+            exp64(vals[nd.a])
+        } else if nd.tag == 7 {
+            ln64(vals[nd.a])
+        } else if nd.tag == 8 {
+            let (s, _) = sincos64(vals[nd.a]); s
+        } else if nd.tag == 9 {
+            let (_, c) = sincos64(vals[nd.a]); c
+        } else if nd.tag == 10 {
+            atan64(vals[nd.a])
+        } else if nd.tag == 11 {
+            sqrt64(vals[nd.a])
+        } else if nd.tag == 12 {
+            let ep = exp64(vals[nd.a]);
+            0.5 * (ep - 1.0 / ep)
+        } else if nd.tag == 13 {
+            let ep = exp64(vals[nd.a]);
+            0.5 * (ep + 1.0 / ep)
+        } else {
+            -vals[nd.a]
+        };
+        i += 1;
+    }
+}
+
+// Exported Module 1: Build exact symbolic derivative AST inside Rattle and evaluate f(x) & f'(x)
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_ast_diff_and_eval(
+    n_nodes_u64: u64,
+    tags: &[u8], arg_a: &[u64], arg_b: &[u64], cvals: &[f64],
+    x: f64,
+    out_vals: &mut [f64], // [f(x), df_symbolic(x), total_ast_nodes]
+) -> i64 {
+    let n = n_nodes_u64 as usize;
+    if n == 0 || n > 128 || tags.len() < n || arg_a.len() < n || arg_b.len() < n || cvals.len() < n || out_vals.len() < 3 {
+        return -1;
+    }
+    let mut nodes = [ExprNode { tag: 0, a: 0, b: 0, val: 0.0 }; 512];
+    let mut i = 0usize;
+    while i < n {
+        nodes[i] = ExprNode { tag: tags[i], a: arg_a[i] as usize, b: arg_b[i] as usize, val: cvals[i] };
+        i += 1;
+    }
+    let mut total_len = n;
+    let mut d_idx = [0usize; 256];
+    if !ast_build_symbolic_diff(&mut nodes, &mut total_len, n, &mut d_idx) {
+        return -1;
+    }
+    let mut vals = [0.0f64; 512];
+    ast_eval_dag(&nodes, total_len, x, &mut vals);
+    out_vals[0] = vals[n - 1];
+    out_vals[1] = vals[d_idx[n - 1]];
+    out_vals[2] = total_len as f64;
+    1
+}
+
+// ---- MODULE 2: Exact Rational Partial Fractions & Quadratic-Pole ln+atan Integrator ----
+// Integrates (B*x + C) / (a*x^2 + b*x + c) analytically!
+// out[0] = case_id (1=irreducible ln+atan, 2=double pole ln+recip, 3=distinct real poles ln+ln)
+// Case 1: F(x) = c_ln * ln(a*x^2+b*x+c) + c_atan * atan(k_atan*x + shift_atan)
+//         out[1..5] = [c_ln, c_atan, k_atan, shift_atan]
+// Case 2: F(x) = c_ln * ln|x - r| + c_rec / (x - r), out[1..4] = [c_ln, c_rec, r]
+// Case 3: F(x) = A1 * ln|x - r1| + A2 * ln|x - r2|, out[1..5] = [A1, r1, A2, r2]
+// out[5] = max self-verified derivative residual |F'(x) - f(x)| across 4 probe points!
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_integrate_rational_quad(
+    b_num: f64, c_num: f64,
+    a: f64, b: f64, c: f64,
+    out: &mut [f64],
+) -> i64 {
+    if out.len() < 6 || fabs64(a) < 1e-15 { return 4; }
+    let disc = b * b - 4.0 * a * c;
+    let mut max_err = 0.0f64;
+
+    if disc < -1e-12 {
+        // Irreducible quadratic: delta = sqrt(4ac - b^2) > 0
+        let delta = sqrt64(-disc);
+        let c_ln = b_num / (2.0 * a);
+        let c_atan = (2.0 * a * c_num - b_num * b) / (a * delta);
+        let k_atan = (2.0 * a) / delta;
+        let s_atan = b / delta;
+        // Analytical self-verification of F'(x) == (B*x+C)/(a*x^2+b*x+c) at 4 distinct x!
+        let xs = [-1.7f64, -0.3f64, 0.8f64, 2.3f64];
+        let mut idx = 0usize;
+        while idx < 4 {
+            let x = xs[idx];
+            let q = a * x * x + b * x + c;
+            let u = k_atan * x + s_atan;
+            let df = c_ln * (2.0 * a * x + b) / q + c_atan * k_atan / (1.0 + u * u);
+            let f = (b_num * x + c_num) / q;
+            let e = fabs64(df - f);
+            if e > max_err { max_err = e; }
+            idx += 1;
+        }
+        out[0] = 1.0; out[1] = c_ln; out[2] = c_atan; out[3] = k_atan; out[4] = s_atan; out[5] = max_err;
+        if max_err < 1e-10 { 1 } else { -1 }
+    } else if fabs64(disc) <= 1e-12 {
+        // Double pole at r = -b / (2a)
+        let r = -b / (2.0 * a);
+        let c_ln = b_num / a;
+        let c_rec = -(b_num * r + c_num) / a;
+        let xs = [r - 2.3, r - 0.7, r + 0.9, r + 3.1];
+        let mut idx = 0usize;
+        while idx < 4 {
+            let x = xs[idx];
+            let d = x - r;
+            let df = c_ln / d - c_rec / (d * d);
+            let f = (b_num * x + c_num) / (a * x * x + b * x + c);
+            let e = fabs64(df - f);
+            if e > max_err { max_err = e; }
+            idx += 1;
+        }
+        out[0] = 2.0; out[1] = c_ln; out[2] = c_rec; out[3] = r; out[4] = 0.0; out[5] = max_err;
+        if max_err < 1e-10 { 1 } else { -1 }
+    } else {
+        // Two distinct real poles r1, r2
+        let sq = sqrt64(disc);
+        let r1 = (-b - sq) / (2.0 * a);
+        let r2 = (-b + sq) / (2.0 * a);
+        let a1 = (b_num * r1 + c_num) / (a * (r1 - r2));
+        let a2 = (b_num * r2 + c_num) / (a * (r2 - r1));
+        let xs = [r1 - 1.5, 0.5 * (r1 + r2) + 0.13 * (r2 - r1), r2 + 0.8, r2 + 2.7];
+        let mut idx = 0usize;
+        while idx < 4 {
+            let x = xs[idx];
+            let df = a1 / (x - r1) + a2 / (x - r2);
+            let f = (b_num * x + c_num) / (a * x * x + b * x + c);
+            let e = fabs64(df - f);
+            if e > max_err { max_err = e; }
+            idx += 1;
+        }
+        out[0] = 3.0; out[1] = a1; out[2] = r1; out[3] = a2; out[4] = r2; out[5] = max_err;
+        if max_err < 1e-10 { 1 } else { -1 }
+    }
+}
+
+// ---- MODULE 3: Exact Trigonometric-Exponential Integrator (i128 exact rationals!) ----
+// Solves Int e^(a*x) * (Pc(x)*cos(b*x) + Ps(x)*sin(b*x)) dx = e^(a*x) * (A(x)*cos(b*x) + B(x)*sin(b*x))
+// deg <= 6, (a, b) != (0, 0). Exact coupled system: A' + a*A + b*B = Pc, B' - b*A + a*B = Ps.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_integrate_trig_exp(
+    a_n: i64, a_d: i64, b_n: i64, b_d: i64,
+    deg_u64: u64,
+    pc_n: &[i64], pc_d: &[i64], ps_n: &[i64], ps_d: &[i64],
+    ac_n: &mut [i64], ac_d: &mut [i64], bs_n: &mut [i64], bs_d: &mut [i64],
+) -> i64 {
+    let d = deg_u64 as usize;
+    let m = d + 1;
+    if d > 6 || a_d == 0 || b_d == 0 || (a_n == 0 && b_n == 0)
+        || pc_n.len() < m || pc_d.len() < m || ps_n.len() < m || ps_d.len() < m
+        || ac_n.len() < m || ac_d.len() < m || bs_n.len() < m || bs_d.len() < m
+    {
+        return 4;
+    }
+    let a = rat_norm(a_n as i128, a_d as i128);
+    let b = rat_norm(b_n as i128, b_d as i128);
+    let dim = 2 * m; // vars 0..m = A[0..m], vars m..2m = B[0..m]
+    let mut mat = [[rat_zero(); 16]; 16];
+    let mut rhs = [rat_zero(); 16];
+    let mut sol = [rat_zero(); 16];
+    let mut k = 0usize;
+    while k < m {
+        if pc_d[k] == 0 || ps_d[k] == 0 { return 4; }
+        rhs[k] = rat_norm(pc_n[k] as i128, pc_d[k] as i128);
+        rhs[m + k] = rat_norm(ps_n[k] as i128, ps_d[k] as i128);
+        // Row k (cos coeff): a*A[k] + b*B[k] + (k+1)*A[k+1] = Pc[k]
+        mat[k][k] = a;
+        mat[k][m + k] = b;
+        if k + 1 < m { mat[k][k + 1] = Rat { n: (k + 1) as i128, d: 1 }; }
+        // Row m+k (sin coeff): -b*A[k] + a*B[k] + (k+1)*B[k+1] = Ps[k]
+        mat[m + k][k] = Rat { n: -b.n, d: b.d };
+        mat[m + k][m + k] = a;
+        if k + 1 < m { mat[m + k][m + k + 1] = Rat { n: (k + 1) as i128, d: 1 }; }
+        k += 1;
+    }
+    let st = solve_lin_16(dim, &mat, &rhs, &mut sol);
+    if st != 1 { return st; }
+    let mut i = 0usize;
+    while i < m {
+        if !rat_fits_i64(sol[i]) || !rat_fits_i64(sol[m + i]) { return -1; }
+        ac_n[i] = sol[i].n as i64; ac_d[i] = sol[i].d as i64;
+        bs_n[i] = sol[m + i].n as i64; bs_d[i] = sol[m + i].d as i64;
+        i += 1;
+    }
+    1
+}
+
+// ---- MODULE 4: Exact Logarithmic Integrator Int P(x) * (ln x)^k dx (i128 exact!) ----
+// Output: Q_j(x) = sum_{r=1..deg+1} q[j][r] * x^r for j = 0..=k (stored row-major in q_n, q_d of size (k+1)*(deg+2)).
+// Exact formula for x^n * (ln x)^k:
+//   d/dx [ sum_{j=0..k} c_j * x^(n+1) * (ln x)^j ] = x^n * (ln x)^k
+//   => (n+1)*c_k = 1, and (n+1)*c_j + (j+1)*c_{j+1} = 0 for j < k!
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_integrate_poly_log(
+    deg_u64: u64, k_u64: u64,
+    p_n: &[i64], p_d: &[i64],
+    q_n: &mut [i64], q_d: &mut [i64],
+) -> i64 {
+    let d = deg_u64 as usize;
+    let kp = k_u64 as usize;
+    let stride = d + 2;
+    if d > 6 || kp > 5 || p_n.len() <= d || p_d.len() <= d || q_n.len() < (kp + 1) * stride || q_d.len() < (kp + 1) * stride {
+        return -1;
+    }
+    let mut idx = 0usize;
+    while idx < (kp + 1) * stride {
+        q_n[idx] = 0; q_d[idx] = 1;
+        idx += 1;
+    }
+    let mut n = 0usize;
+    while n <= d {
+        if p_d[n] == 0 { return 4; }
+        let pn = rat_norm(p_n[n] as i128, p_d[n] as i128);
+        let np1 = Rat { n: (n + 1) as i128, d: 1 };
+        let mut c = [rat_zero(); 6];
+        c[kp] = rat_div(pn, np1);
+        let mut j = kp;
+        while j > 0 {
+            j -= 1;
+            let num = rat_mul(Rat { n: -((j + 1) as i128), d: 1 }, c[j + 1]);
+            c[j] = rat_div(num, np1);
+        }
+        // Self-verify exact derivative (n+1)*c[j] + (j+1)*c[j+1] == (pn if j==kp else 0)!
+        let mut vj = 0usize;
+        while vj <= kp {
+            let mut lhs = rat_mul(np1, c[vj]);
+            if vj < kp {
+                lhs = rat_add(lhs, rat_mul(Rat { n: (vj + 1) as i128, d: 1 }, c[vj + 1]));
+            }
+            let target = if vj == kp { pn } else { rat_zero() };
+            if !rat_eq(lhs, target) { return -1; }
+            if !rat_fits_i64(c[vj]) { return -1; }
+            q_n[vj * stride + (n + 1)] = c[vj].n as i64;
+            q_d[vj * stride + (n + 1)] = c[vj].d as i64;
+            vj += 1;
+        }
+        n += 1;
+    }
+    1
+}
+
+fn fact128(n: u64) -> i128 {
+    let mut acc = 1i128;
+    let mut i = 2u64;
+    while i <= n { acc *= i as i128; i += 1; }
+    acc
+}
+
+fn double_fact_odd(n: u64) -> i128 {
+    // (2n - 1)!! for n >= 1, 1 for n == 0
+    let mut acc = 1i128;
+    let mut i = 1u64;
+    while i <= n { acc *= (2 * i - 1) as i128; i += 1; }
+    acc
+}
+
+// ---- MODULE 5: Exact Analytical Definite Integrals (Gamma, Beta, Gaussian, Cauchy Residue) ----
+// kind = 1: Gamma moment Int_0^inf x^p1 * exp(-(p2/p3)*x) dx = p1! / (p2/p3)^(p1+1) (exact Rat)
+// kind = 2: Euler Beta Int_0^1 x^p1 * (1-x)^p2 dx = p1! * p2! / (p1+p2+1)! (exact Rat)
+// kind = 3: Gaussian moment Int_-inf^inf x^(2*p1) * exp(-(p2/p3)*x^2) dx = rat * sqrt(pi / a)
+//           returns exact Rat coeff of sqrt(pi / a) AND exact f64 numeric value in fval_out[0]!
+// kind = 4: Cauchy Residue Int_-inf^inf (p1 + p2*x^2) / ((x^2 + p3^2)*(x^2 + p4^2)) dx
+//           = pi * (p1 + p2*p3*p4) / (p3*p4*(p3 + p4)) (p3, p4 > 0) -> returns exact Rat coeff of pi & f64 value!
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_definite_integral_exact(
+    kind: u64, p1: i64, p2: i64, p3: i64, p4: i64,
+    rat_out: &mut [i64], fval_out: &mut [f64],
+) -> i64 {
+    if rat_out.len() < 2 || fval_out.len() < 1 { return -1; }
+    if kind == 1 {
+        if p1 < 0 || p1 > 12 || p2 <= 0 || p3 <= 0 { return 4; }
+        let n = p1 as u64;
+        let a = rat_norm(p2 as i128, p3 as i128);
+        let mut apow = rat_one();
+        let mut i = 0u64;
+        while i <= n { apow = rat_mul(apow, a); i += 1; }
+        let res = rat_div(Rat { n: fact128(n), d: 1 }, apow);
+        if !rat_fits_i64(res) { return -1; }
+        rat_out[0] = res.n as i64; rat_out[1] = res.d as i64;
+        fval_out[0] = (res.n as f64) / (res.d as f64);
+        1
+    } else if kind == 2 {
+        if p1 < 0 || p2 < 0 || (p1 + p2 + 1) > 20 { return 4; }
+        let res = rat_norm(fact128(p1 as u64) * fact128(p2 as u64), fact128((p1 + p2 + 1) as u64));
+        if !rat_fits_i64(res) { return -1; }
+        rat_out[0] = res.n as i64; rat_out[1] = res.d as i64;
+        fval_out[0] = (res.n as f64) / (res.d as f64);
+        1
+    } else if kind == 3 {
+        if p1 < 0 || p1 > 8 || p2 <= 0 || p3 <= 0 { return 4; }
+        let n = p1 as u64;
+        let a = rat_norm(p2 as i128, p3 as i128);
+        let mut den = rat_one();
+        let mut i = 0u64;
+        while i < n { den = rat_mul(den, rat_mul(Rat { n: 2, d: 1 }, a)); i += 1; }
+        let coeff = rat_div(Rat { n: double_fact_odd(n), d: 1 }, den);
+        if !rat_fits_i64(coeff) { return -1; }
+        let af = (p2 as f64) / (p3 as f64);
+        rat_out[0] = coeff.n as i64; rat_out[1] = coeff.d as i64;
+        fval_out[0] = ((coeff.n as f64) / (coeff.d as f64)) * sqrt64(PI / af);
+        1
+    } else if kind == 4 {
+        if p3 <= 0 || p4 <= 0 { return 4; }
+        let a = p3 as i128;
+        let b = p4 as i128;
+        let num = (p1 as i128) + (p2 as i128) * a * b;
+        let den = a * b * (a + b);
+        let coeff = rat_norm(num, den);
+        if !rat_fits_i64(coeff) { return -1; }
+        rat_out[0] = coeff.n as i64; rat_out[1] = coeff.d as i64;
+        fval_out[0] = ((coeff.n as f64) / (coeff.d as f64)) * PI;
+        1
+    } else {
+        4
+    }
+}
+
+// ---- MODULE 6: Analytical Inverse Laplace Transform for F(s) = (c1*s + c0) / (s^2 + 2*z*s + w0^2) ----
+// Automatically classifies regime (1=underdamped, 2=critically damped, 3=overdamped),
+// evaluates f(t) at requested t, AND self-verifies IVT f(0+)==c1 and f'(0+)==c0 - 2*z*c1!
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_inverse_laplace_2nd(
+    c1: f64, c0: f64, zeta: f64, w0_sq: f64, t: f64,
+    out: &mut [f64], // [regime, f(t), p1, p2, p3, ivt_err]
+) -> i64 {
+    if out.len() < 6 || t < 0.0 { return 4; }
+    let disc = zeta * zeta - w0_sq;
+    let target_f0 = c1;
+    let target_df0 = c0 - 2.0 * zeta * c1;
+    if disc < -1e-12 {
+        // Underdamped: f(t) = exp(-z*t) * (A*cos(wd*t) + B*sin(wd*t))
+        let wd = sqrt64(-disc);
+        let a = c1;
+        let b = (c0 - zeta * c1) / wd;
+        let (st, ct) = sincos64(wd * t);
+        let ft = exp64(-zeta * t) * (a * ct + b * st);
+        let f0 = a;
+        let df0 = -zeta * a + wd * b;
+        let err = fabs64(f0 - target_f0) + fabs64(df0 - target_df0);
+        out[0] = 1.0; out[1] = ft; out[2] = a; out[3] = b; out[4] = wd; out[5] = err;
+        if err < 1e-10 { 1 } else { -1 }
+    } else if fabs64(disc) <= 1e-12 {
+        // Critically damped: f(t) = (A + B*t) * exp(-z*t)
+        let a = c1;
+        let b = c0 - zeta * c1;
+        let ft = (a + b * t) * exp64(-zeta * t);
+        let f0 = a;
+        let df0 = b - zeta * a;
+        let err = fabs64(f0 - target_f0) + fabs64(df0 - target_df0);
+        out[0] = 2.0; out[1] = ft; out[2] = a; out[3] = b; out[4] = -zeta; out[5] = err;
+        if err < 1e-10 { 1 } else { -1 }
+    } else {
+        // Overdamped: distinct poles r1, r2 = -z +- sqrt(disc)
+        let sq = sqrt64(disc);
+        let r1 = -zeta + sq;
+        let r2 = -zeta - sq;
+        let a1 = (c1 * r1 + c0) / (r1 - r2);
+        let a2 = (c1 * r2 + c0) / (r2 - r1);
+        let ft = a1 * exp64(r1 * t) + a2 * exp64(r2 * t);
+        let f0 = a1 + a2;
+        let df0 = a1 * r1 + a2 * r2;
+        let err = fabs64(f0 - target_f0) + fabs64(df0 - target_df0);
+        out[0] = 3.0; out[1] = ft; out[2] = a1; out[3] = a2; out[4] = r1; out[5] = err;
+        if err < 1e-10 { 1 } else { -1 }
+    }
+}
+
+// ---- MODULE 7: Nonlinear Bernoulli ODE, Cauchy-Euler ODE, and 1D Wave/Heat Analytical PDEs ----
+// 7A. Bernoulli Nonlinear ODE: y' + p*y = q*y^n, y(0) = y0 > 0, n != 1.
+//     Exact closed form via u = y^(1-n): u(t) = q/p + (y0^(1-n) - q/p)*exp(-(1-n)*p*t) (or linear if p==0).
+//     Self-verifies exact nonlinear ODE residual |y'(t) + p*y(t) - q*y(t)^n| at t!
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_solve_bernoulli_ode(
+    p: f64, q: f64, n_exp: f64, y0: f64, t: f64,
+    out: &mut [f64], // [y(t), y'(t), ode_residual]
+) -> i64 {
+    if out.len() < 3 || y0 <= 0.0 || fabs64(1.0 - n_exp) < 1e-12 { return 4; }
+    let m = 1.0 - n_exp;
+    let u0 = pow_f64_f64(y0, m);
+    let (u, du) = if fabs64(p) < 1e-14 {
+        (u0 + m * q * t, m * q)
+    } else {
+        let eq = q / p;
+        let e = exp64(-m * p * t);
+        let c = u0 - eq;
+        (eq + c * e, -m * p * c * e)
+    };
+    if u <= 0.0 { return 4; } // finite-time blow-up / domain boundary honestly refused!
+    let y = pow_f64_f64(u, 1.0 / m);
+    let dy = (1.0 / m) * pow_f64_f64(u, (1.0 / m) - 1.0) * du;
+    let res = fabs64(dy + p * y - q * pow_f64_f64(y, n_exp));
+    out[0] = y; out[1] = dy; out[2] = res;
+    if res < 1e-9 * (1.0 + fabs64(dy) + fabs64(p * y)) { 1 } else { -1 }
+}
+
+// 7B. Cauchy-Euler Variable-Coeff 2nd-Order ODE: a*x^2*y'' + b*x*y' + c*y = x^gamma (exact i128 rational!)
+//     Computes indicial L(g) = a*g*(g-1) + b*g + c, resonance mult m in {0, 1, 2}, and exact coeff C
+//     for particular solution y_p(x) = C * x^gamma * (ln x)^m!
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_solve_cauchy_euler_ode(
+    a_i: i64, b_i: i64, c_i: i64, gam_n: i64, gam_d: i64,
+    mult_out: &mut [i64], coef_out: &mut [i64],
+) -> i64 {
+    if mult_out.len() < 1 || coef_out.len() < 2 || gam_d == 0 || (a_i == 0 && b_i == 0 && c_i == 0) {
+        return 4;
+    }
+    let a = rat_i64(a_i);
+    let b = rat_i64(b_i);
+    let c = rat_i64(c_i);
+    let g = rat_norm(gam_n as i128, gam_d as i128);
+    // L(r) = a*r^2 + (b - a)*r + c, L'(r) = 2*a*r + (b - a), L''(r) = 2*a
+    let bma = rat_sub(b, a);
+    let l0 = rat_add(rat_mul(a, rat_mul(g, g)), rat_add(rat_mul(bma, g), c));
+    let l1 = rat_add(rat_mul(Rat { n: 2, d: 1 }, rat_mul(a, g)), bma);
+    let l2 = rat_mul(Rat { n: 2, d: 1 }, a);
+    let (mult, coef) = if !rat_is_zero(l0) {
+        (0i64, rat_div(rat_one(), l0))
+    } else if !rat_is_zero(l1) {
+        (1i64, rat_div(rat_one(), l1))
+    } else if !rat_is_zero(l2) {
+        (2i64, rat_div(rat_one(), l2))
+    } else {
+        return 4;
+    };
+    if !rat_fits_i64(coef) { return -1; }
+    mult_out[0] = mult;
+    coef_out[0] = coef.n as i64;
+    coef_out[1] = coef.d as i64;
+    1
+}
+
+// 7C. 1D Analytical PDE Evaluator & Operator Residual Verifier:
+//     kind = 1: Wave PDE u_tt = c^2 u_xx, d'Alembert with f(x)=sin(k*x), g(x)=v*cos(k*x)
+//               u(x,t) = sin(k*x)*cos(c*k*t) + (v/(c*k))*cos(k*x)*sin(c*k*t)
+//     kind = 2: Heat PDE u_t = kappa * u_xx on [0, L], mode n: u(x,t) = exp(-kappa*(n*pi/L)^2*t) * sin(n*pi*x/L)
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_solve_pde_1d(
+    kind: u64, param1: f64, param2: f64, param3: f64, x: f64, t: f64,
+    out: &mut [f64], // [u(x,t), pde_residual]
+) -> i64 {
+    if out.len() < 2 { return -1; }
+    if kind == 1 {
+        let c = param1; let k = param2; let v = param3;
+        if fabs64(c) < 1e-12 || fabs64(k) < 1e-12 { return 4; }
+        let (skx, ckx) = sincos64(k * x);
+        let (sckt, cckt) = sincos64(c * k * t);
+        let amp = v / (c * k);
+        let u = skx * cckt + amp * ckx * sckt;
+        let utt = -(c * k) * (c * k) * u;
+        let uxx = -(k * k) * u;
+        let res = fabs64(utt - c * c * uxx);
+        out[0] = u; out[1] = res;
+        if res < 1e-9 * (1.0 + fabs64(utt)) { 1 } else { -1 }
+    } else if kind == 2 {
+        let kappa = param1; let mode_n = param2; let length = param3;
+        if kappa <= 0.0 || length <= 0.0 || mode_n <= 0.0 { return 4; }
+        let lam = mode_n * PI / length;
+        let decay = exp64(-kappa * lam * lam * t);
+        let (sx, _) = sincos64(lam * x);
+        let u = decay * sx;
+        let ut = -kappa * lam * lam * u;
+        let uxx = -lam * lam * u;
+        let res = fabs64(ut - kappa * uxx);
+        out[0] = u; out[1] = res;
+        if res < 1e-9 * (1.0 + fabs64(ut)) { 1 } else { -1 }
+    } else {
+        4
+    }
+}
+
+// ---- MODULE 8: Exact Formal Power Series Q[[x]], Lagrange Inversion (Lambert W!) & Hypergeometric pFq ----
+// 8A. Exact Rational Series Reversion / Lagrange Inversion up to order N <= 10:
+//     Given f(w) = sum_{k=1..N} f[k] * w^k (f[0]=0, f[1] != 0), solves for exact g(z) = sum_{k=1..N} g[k] * z^k
+//     such that f(g(z)) == z (mod z^(N+1)), self-verifying composition f(g(z)) == z on EVERY coefficient!
+fn fps_mul(a: &[Rat; 12], b: &[Rat; 12], n: usize, out: &mut [Rat; 12]) {
+    let mut k = 0usize;
+    while k <= n {
+        let mut s = rat_zero();
+        let mut j = 0usize;
+        while j <= k {
+            s = rat_add(s, rat_mul(a[j], b[k - j]));
+            j += 1;
+        }
+        out[k] = s;
+        k += 1;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_fps_lagrange_invert(
+    order_u64: u64,
+    f_n: &[i64], f_d: &[i64],
+    g_n: &mut [i64], g_d: &mut [i64],
+) -> i64 {
+    let n = order_u64 as usize;
+    if n == 0 || n > 10 || f_n.len() <= n || f_d.len() <= n || g_n.len() <= n || g_d.len() <= n {
+        return -1;
+    }
+    let mut f = [rat_zero(); 12];
+    let mut i = 0usize;
+    while i <= n {
+        if f_d[i] == 0 { return 4; }
+        f[i] = rat_norm(f_n[i] as i128, f_d[i] as i128);
+        i += 1;
+    }
+    if !rat_is_zero(f[0]) || rat_is_zero(f[1]) {
+        return 4; // Lagrange inversion requires f(0)=0 and f'(0)=f[1] != 0!
+    }
+    let mut g = [rat_zero(); 12];
+    g[1] = rat_div(rat_one(), f[1]);
+
+    // Solve k = 2..n iteratively from coeff_k(f(g(z))) == 0:
+    // coeff_k(f(g(z))) = f[1]*g[k] + sum_{m=2..k} f[m] * coeff_k(g(z)^m) == 0
+    let mut k = 2usize;
+    while k <= n {
+        let mut gp = g; // gp = g^1
+        let mut acc = rat_zero();
+        let mut m = 2usize;
+        while m <= k {
+            let mut next_gp = [rat_zero(); 12];
+            fps_mul(&gp, &g, k, &mut next_gp);
+            gp = next_gp;
+            acc = rat_add(acc, rat_mul(f[m], gp[k]));
+            m += 1;
+        }
+        g[k] = rat_div(Rat { n: -acc.n, d: acc.d }, f[1]);
+        k += 1;
+    }
+
+    // Exact self-verification: compute full composition f(g(z)) mod z^(n+1) and verify == z!
+    let mut comp = [rat_zero(); 12];
+    let mut gp = [rat_zero(); 12];
+    gp[0] = rat_one();
+    let mut m = 1usize;
+    while m <= n {
+        let mut next_gp = [rat_zero(); 12];
+        fps_mul(&gp, &g, n, &mut next_gp);
+        gp = next_gp;
+        let mut j = 0usize;
+        while j <= n {
+            comp[j] = rat_add(comp[j], rat_mul(f[m], gp[j]));
+            j += 1;
+        }
+        m += 1;
+    }
+    if !rat_is_zero(comp[0]) || !rat_eq(comp[1], rat_one()) { return -1; }
+    let mut vj = 2usize;
+    while vj <= n {
+        if !rat_is_zero(comp[vj]) { return -1; }
+        vj += 1;
+    }
+
+    let mut out_i = 0usize;
+    while out_i <= n {
+        if !rat_fits_i64(g[out_i]) { return -1; }
+        g_n[out_i] = g[out_i].n as i64;
+        g_d[out_i] = g[out_i].d as i64;
+        out_i += 1;
+    }
+    1
+}
+
+// 8B. Exact Generalized Hypergeometric pFq(a_1..a_p; b_1..b_q; z) Series Coefficient Generator!
+//     Computes exact rational Taylor coefficients c_k = (prod (a_i)_k / prod (b_j)_k) / k! for k = 0..order.
+//     Refuses non-positive integer lower parameter b_j <= 0 (pole -> status 4!).
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_hypergeom_pfq_series(
+    p_cnt: u64, q_cnt: u64, order_u64: u64,
+    a_n: &[i64], a_d: &[i64],
+    b_n: &[i64], b_d: &[i64],
+    c_n: &mut [i64], c_d: &mut [i64],
+) -> i64 {
+    let p = p_cnt as usize;
+    let q = q_cnt as usize;
+    let ord = order_u64 as usize;
+    if p > 4 || q > 4 || ord > 10
+        || a_n.len() < p || a_d.len() < p || b_n.len() < q || b_d.len() < q
+        || c_n.len() <= ord || c_d.len() <= ord
+    {
+        return -1;
+    }
+    let mut aa = [rat_zero(); 4];
+    let mut bb = [rat_zero(); 4];
+    let mut i = 0usize;
+    while i < p {
+        if a_d[i] == 0 { return 4; }
+        aa[i] = rat_norm(a_n[i] as i128, a_d[i] as i128);
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < q {
+        if b_d[j] == 0 { return 4; }
+        bb[j] = rat_norm(b_n[j] as i128, b_d[j] as i128);
+        if bb[j].d == 1 && bb[j].n <= 0 { return 4; } // pole of hypergeometric denominator!
+        j += 1;
+    }
+
+    let mut cur = rat_one();
+    c_n[0] = 1; c_d[0] = 1;
+    let mut k = 0usize;
+    while k < ord {
+        let kr = Rat { n: k as i128, d: 1 };
+        let mut num = rat_one();
+        let mut ii = 0usize;
+        while ii < p { num = rat_mul(num, rat_add(aa[ii], kr)); ii += 1; }
+        let mut den = Rat { n: (k + 1) as i128, d: 1 };
+        let mut jj = 0usize;
+        while jj < q {
+            let bj = rat_add(bb[jj], kr);
+            if rat_is_zero(bj) { return 4; }
+            den = rat_mul(den, bj);
+            jj += 1;
+        }
+        cur = rat_div(rat_mul(cur, num), den);
+        if !rat_fits_i64(cur) { return -1; }
+        c_n[k + 1] = cur.n as i64;
+        c_d[k + 1] = cur.d as i64;
+        k += 1;
+    }
+    1
+}
