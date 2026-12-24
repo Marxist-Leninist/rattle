@@ -89,3 +89,7 @@ python test_guard_gpu.py out/kernels_sm75.ptx
 ```
 
 The TQ1_0 dequantize and matvec kernels still require their own hardware tests.
+
+## Dyadic CUDA kernel and multilingual host ABI
+
+See [DYADIC.md](DYADIC.md) for the sm75 dyadic causal mixer, actual physical GPU evidence, and C/C++/Rust/Python CUDA Driver API interoperability.
