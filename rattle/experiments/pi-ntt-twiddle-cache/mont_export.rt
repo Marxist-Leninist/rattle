@@ -1,0 +1,22 @@
+#![targets("x86_64-linux")]
+mod mont_policy;
+mod primitives;
+mod nt_policy;
+// Test exact modular multiplication over independently supplied arrays, no NTT wiring yet.
+unsafe fn get(addr:u64,i:u64)->u64{let x=unsafe{*((addr+4*i) as *const u32)};x as u64}
+unsafe fn put(addr:u64,i:u64,x:u64){unsafe{*((addr+4*i) as *mut u32)=x as u32;}}
+fn valid(a:u64,n:u64)->bool{a>0&&a<=281474976710656&&(a&3)==0&&n>0&&n<=1000000}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_mont_rows(a:*const u32,b:*const u32,out:*mut u32,n:u64,prime:u64,mode:u64)->u64{
+ let a=a as u64;let b=b as u64;let o=out as u64;
+ if prime>1||mode>1||!valid(a,n)||!valid(b,n)||!valid(o,n)||!nt_policy::separate(a,n,o,n)||!nt_policy::separate(b,n,o,n){return 0;}
+ let p=if prime==0{2013265921}else{1811939329};let mut i=0u64;
+ while i<n{if unsafe{get(a,i)}>=p||unsafe{get(b,i)}>=p{return 0;}i+=1;}
+ let mut j=0u64;
+ while j<n{
+  let x=unsafe{get(a,j)};let y=unsafe{get(b,j)};
+  let r=if mode==0{if prime==0{primitives::modmul0(x,y)}else{primitives::modmul1(x,y)}}else{if prime==0{mont_policy::mont0(x,y)}else{mont_policy::mont1(x,y)}};
+  unsafe{put(o,j,r);}j+=1;
+ }
+ n
+}

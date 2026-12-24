@@ -1,0 +1,251 @@
+#![targets("x86_64-linux")]
+mod primitives;
+mod nt_policy;
+mod cache_policy;
+// Caller owns all indicated live allocated disjoint writable/readable ranges.
+// Native FFI pointer provenance/whole recurrence remain outside arithmetic proofs.
+fn pow2(n:u64)->bool { n>0 && n<=67108864 && (n & (n-1))==0 }
+fn modulus(prime:u64)->u64 {if prime==0{2013265921}else{1811939329}}
+fn generator(prime:u64)->u64 {if prime==0{31}else{13}}
+fn mulmod(a:u64,b:u64,prime:u64)->u64 {
+ if prime==0{primitives::modmul0(a,b)}else{primitives::modmul1(a,b)}
+}
+fn power(mut a:u64,mut e:u64,prime:u64)->u64 {
+ let mut r=1u64;
+ while e>0 {
+  if (e&1)!=0 {r=mulmod(r,a,prime);}
+  e>>=1;
+  if e>0 {a=mulmod(a,a,prime);}
+ }
+ r
+}
+fn valid_span(a:u64,n:u64)->bool {a>0 && a<=281474976710656 && (a&3)==0 && n>0 && n<=67108864}
+unsafe fn get(addr:u64,i:u64)->u64{let value=unsafe{*((addr+4*i) as *const u32)};value as u64}
+unsafe fn put(addr:u64,i:u64,value:u64){unsafe{*((addr+4*i) as *mut u32)=value as u32;}}
+fn sep(a:u64,an:u64,b:u64,bn:u64)->bool{nt_policy::separate(a,an,b,bn)}
+unsafe fn valid_values(addr:u64,n:u64,limit:u64)->bool{
+ let mut i=0u64;while i<n{if unsafe{get(addr,i)}>=limit{return false;}i+=1;}true
+}
+// Iterative DIT Cooley-Tukey, bit reversal in-place, scalar twiddle recurrence.
+unsafe fn transform(addr:u64,n:u64,prime:u64,inverse:bool)->bool{
+ let p=modulus(prime);let g=generator(prime);
+ let mut j=0u64;let mut i=1u64;
+ while i<n {
+  let mut bit=n>>1;
+  while bit>0 && (j&bit)!=0 {j^=bit;bit>>=1;}
+  if bit==0{return false;}
+  j^=bit;
+  if j>=n{return false;}
+  if i<j {
+   let a=unsafe{get(addr,i)};let b=unsafe{get(addr,j)};
+   unsafe{put(addr,i,b);put(addr,j,a);}
+  }
+  i+=1;
+ }
+ let mut len=2u64;
+ while len<=n {
+  let half=len>>1;
+  let step=(p-1)/len;
+  let exponent=if inverse{p-1-step}else{step};
+  let root=power(g,exponent,prime);
+  let mut block=0u64;
+  while block<n {
+   if block+len>n{return false;}
+   let mut w=1u64;let mut k=0u64;
+   while k<half {
+    let a=unsafe{get(addr,block+k)};let b=unsafe{get(addr,block+k+half)};
+    let pair=if prime==0{primitives::butterfly0(a,b,w)}else{primitives::butterfly1(a,b,w)};
+    let (lo,hi)=primitives::words(pair);
+    unsafe{put(addr,block+k,lo);put(addr,block+k+half,hi);}
+    w=mulmod(w,root,prime);
+    k+=1;
+   }
+   block+=len;
+  }
+  len*=2;
+ }
+ if inverse {
+  let ni=power(n,p-2,prime);
+  let mut k=0u64;while k<n{
+   let v=mulmod(unsafe{get(addr,k)},ni,prime);unsafe{put(addr,k,v);}k+=1;
+  }
+ }
+ true
+}
+unsafe fn fill(a:u64,la:u64,b:u64,lb:u64,x:u64,y:u64,n:u64){
+ let mut i=0u64;
+ while i<n{
+  let u=if i<la{unsafe{get(a,i)}}else{0};let v=if i<lb{unsafe{get(b,i)}}else{0};
+  unsafe{put(x,i,u);put(y,i,v);}i+=1;
+ }
+}
+unsafe fn pointwise(x:u64,y:u64,n:u64,prime:u64){
+ let mut i=0u64;while i<n{let v=mulmod(unsafe{get(x,i)},unsafe{get(y,i)},prime);unsafe{put(x,i,v);}i+=1;}
+}
+// CRT+carry writes work, not out, until complete. Returned size canonical; out capacity exact la+lb.
+unsafe fn merge(r0:u64,r1:u64,work:u64,out:u64,conv:u64,la:u64,lb:u64)->u64{
+ let m=if la<lb{la}else{lb};let bound=nt_policy::coeff_bound(m);
+ let mut c=0u64;let mut i=0u64;
+ while i<conv {
+  let a=unsafe{get(r0,i)};let b=unsafe{get(r1,i)};
+  if a>=2013265921 || b>=1811939329{return 0;}
+  let coef=primitives::reconstruct(a,b);
+  if coef>bound || c>335510765568{return 0;}
+  let (digit,next)=primitives::words(primitives::carry(coef,c));
+  unsafe{put(work,i,digit);}c=next;i+=1;
+ }
+ if c>=10000{return 0;}
+ let mut used=conv+1;
+ // Trim logically using validated staged digits before publishing.
+ if c==0 {
+  used=conv;
+  while used>1 && unsafe{get(work,used-1)}==0{used-=1;}
+ }
+ let mut j=0u64;while j<conv{unsafe{put(out,j,get(work,j));}j+=1;}
+ unsafe{put(out,conv,c);}
+ used
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_ntt_transform(buf:*mut u32,n:u64,prime:u64,inverse:u64)->u64{
+ let a=buf as u64;
+ if prime>1 || inverse>1 || !pow2(n) || !valid_span(a,n){return 0;}
+ if !unsafe{valid_values(a,n,modulus(prime))}{return 0;}
+ if unsafe{transform(a,n,prime,inverse!=0)}{n}else{0}
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_ntt_pointwise(x:*mut u32,y:*const u32,n:u64,prime:u64)->u64{
+ let a=x as u64;let b=y as u64;
+ if prime>1 || !pow2(n) || !valid_span(a,n) || !valid_span(b,n) || !sep(a,n,b,n){return 0;}
+ if !unsafe{valid_values(a,n,modulus(prime))} || !unsafe{valid_values(b,n,modulus(prime))}{return 0;}
+ unsafe{pointwise(a,b,n,prime);}n
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_ntt_merge(r0:*const u32,r1:*const u32,work:*mut u32,out:*mut u32,la:u64,lb:u64,out_cap:u64)->u64{
+ if la==0||lb==0||la>33554432||lb>33554432||out_cap!=la+lb{return 0;}
+ let conv=nt_policy::conv_len(la,lb);let a=r0 as u64;let b=r1 as u64;let w=work as u64;let o=out as u64;
+ if !valid_span(a,conv)||!valid_span(b,conv)||!valid_span(w,conv)||!valid_span(o,out_cap){return 0;}
+ if !sep(a,conv,w,conv)||!sep(a,conv,o,out_cap)||!sep(b,conv,w,conv)||!sep(b,conv,o,out_cap)||!sep(w,conv,o,out_cap){return 0;}
+ unsafe{merge(a,b,w,o,conv,la,lb)}
+}
+// User-supplied scratch x[n], y[n], r0[conv]; no heap/twiddle/index allocation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_ntt_mul(a:*const u32,la:u64,b:*const u32,lb:u64,out:*mut u32,out_cap:u64,x:*mut u32,y:*mut u32,n:u64,r0:*mut u32,r0_cap:u64,budget_bytes:u64)->u64{
+ if la==0||lb==0||la>33554432||lb>33554432||out_cap!=la+lb{return 0;}
+ let conv=nt_policy::conv_len(la,lb);let mut exact=1u64;
+ while exact<conv{exact*=2;}
+ if n!=exact||!pow2(n)||r0_cap!=conv||budget_bytes<nt_policy::workspace(n,conv){return 0;}
+ let a=a as u64;let b=b as u64;let o=out as u64;let x=x as u64;let y=y as u64;let r=r0 as u64;
+ if !valid_span(a,la)||!valid_span(b,lb)||!valid_span(o,out_cap)||!valid_span(x,n)||!valid_span(y,n)||!valid_span(r,conv){return 0;}
+ // a,b are readonly and may alias each other. All writes disjoint from both and each other.
+ if !sep(a,la,o,out_cap)||!sep(a,la,x,n)||!sep(a,la,y,n)||!sep(a,la,r,conv)
+ ||!sep(b,lb,o,out_cap)||!sep(b,lb,x,n)||!sep(b,lb,y,n)||!sep(b,lb,r,conv)
+ ||!sep(o,out_cap,x,n)||!sep(o,out_cap,y,n)||!sep(o,out_cap,r,conv)
+ ||!sep(x,n,y,n)||!sep(x,n,r,conv)||!sep(y,n,r,conv){return 0;}
+ if !unsafe{valid_values(a,la,10000)}||!unsafe{valid_values(b,lb,10000)}{return 0;}
+ unsafe{fill(a,la,b,lb,x,y,n);}
+ if !unsafe{transform(x,n,0,false)}||!unsafe{transform(y,n,0,false)}{return 0;}
+ unsafe{pointwise(x,y,n,0);}
+ if !unsafe{transform(x,n,0,true)}{return 0;}
+ let mut i=0u64;while i<conv{unsafe{put(r,i,get(x,i));}i+=1;}
+ unsafe{fill(a,la,b,lb,x,y,n);}
+ if !unsafe{transform(x,n,1,false)}||!unsafe{transform(y,n,1,false)}{return 0;}
+ unsafe{pointwise(x,y,n,1);}
+ if !unsafe{transform(x,n,1,true)}{return 0;}
+ unsafe{merge(r,x,y,o,conv,la,lb)}
+}
+
+unsafe fn transform_cached(addr:u64,n:u64,prime:u64,inverse:bool,tw:u64,twcap:u64)->bool{
+ let p=modulus(prime);let g=generator(prime);
+ let mut j=0u64;let mut i=1u64;
+ while i<n {
+  let mut bit=n>>1;
+  while bit>0 && (j&bit)!=0 {j^=bit;bit>>=1;}
+  if bit==0{return false;}
+  j^=bit;
+  if j>=n{return false;}
+  if i<j {
+   let a=unsafe{get(addr,i)};let b=unsafe{get(addr,j)};
+   unsafe{put(addr,i,b);put(addr,j,a);}
+  }
+  i+=1;
+ }
+ // Length-two butterflies have twiddle exactly one, so no modular multiplication.
+ if n>=2 {
+  let mut j=0u64;while j<n{
+   let a=unsafe{get(addr,j)};let b=unsafe{get(addr,j+1)};
+   let lo=if prime==0{primitives::modadd0(a,b)}else{primitives::modadd1(a,b)};
+   let hi=if prime==0{primitives::modsub0(a,b)}else{primitives::modsub1(a,b)};
+   unsafe{put(addr,j,lo);put(addr,j+1,hi);}j+=2;
+  }
+ }
+ let mut len=4u64;
+ while len<=n {
+  let half=len>>1;
+  let step=(p-1)/len;
+  let exponent=if inverse{p-1-step}else{step};
+  let root=power(g,exponent,prime);
+  // Reuse a small table only when at least four full blocks use it.
+  let cached=len<=n/4;
+  if cached{
+   if half>twcap{return false;}
+   let mut j=0u64;let mut w=1u64;
+   while j<half{unsafe{put(tw,j,w);}j+=1;if j<half{w=mulmod(w,root,prime);}}
+  }
+  let mut block=0u64;
+  while block<n {
+   if block+len>n{return false;}
+   let mut w=1u64;let mut k=0u64;
+   while k<half {
+    let v=if cached{unsafe{get(tw,k)}}else{w};
+    let a=unsafe{get(addr,block+k)};let b=unsafe{get(addr,block+k+half)};
+    let pair=if prime==0{primitives::butterfly0(a,b,v)}else{primitives::butterfly1(a,b,v)};
+    let (lo,hi)=primitives::words(pair);
+    unsafe{put(addr,block+k,lo);put(addr,block+k+half,hi);}
+    k+=1;
+    if !cached && k<half{w=mulmod(w,root,prime);}
+   }
+   block+=len;
+  }
+  len*=2;
+ }
+ if inverse {
+  let ni=power(n,p-2,prime);
+  let mut k=0u64;while k<n{
+   let v=mulmod(unsafe{get(addr,k)},ni,prime);unsafe{put(addr,k,v);}k+=1;
+  }
+ }
+ true
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_ntt_mul_cached(a:*const u32,la:u64,b:*const u32,lb:u64,out:*mut u32,out_cap:u64,x:*mut u32,y:*mut u32,n:u64,r0:*mut u32,r0_cap:u64,tw:*mut u32,tw_cap:u64,budget_bytes:u64)->u64{
+ if la==0||lb==0||la>33554432||lb>33554432||out_cap!=la+lb{return 0;}
+ let conv=nt_policy::conv_len(la,lb);let mut exact=1u64;
+ while exact<conv{exact*=2;}
+ if n!=exact||!pow2(n)||r0_cap!=conv||tw_cap!=cache_policy::tw_capacity(n)||budget_bytes<cache_policy::cached_workspace(n,conv,tw_cap){return 0;}
+ let a=a as u64;let b=b as u64;let o=out as u64;let x=x as u64;let y=y as u64;let r=r0 as u64;let tw=tw as u64;
+ if !valid_span(a,la)||!valid_span(b,lb)||!valid_span(o,out_cap)||!valid_span(x,n)||!valid_span(y,n)||!valid_span(r,conv)||!valid_span(tw,tw_cap){return 0;}
+ // a,b are readonly and may alias each other. All writes disjoint from both and each other.
+ if !sep(a,la,o,out_cap)||!sep(a,la,x,n)||!sep(a,la,y,n)||!sep(a,la,r,conv)
+ ||!sep(b,lb,o,out_cap)||!sep(b,lb,x,n)||!sep(b,lb,y,n)||!sep(b,lb,r,conv)
+ ||!sep(o,out_cap,x,n)||!sep(o,out_cap,y,n)||!sep(o,out_cap,r,conv)
+ ||!sep(x,n,y,n)||!sep(x,n,r,conv)||!sep(y,n,r,conv)||!sep(tw,tw_cap,a,la)||!sep(tw,tw_cap,b,lb)||!sep(tw,tw_cap,o,out_cap)||!sep(tw,tw_cap,x,n)||!sep(tw,tw_cap,y,n)||!sep(tw,tw_cap,r,conv){return 0;}
+ if !unsafe{valid_values(a,la,10000)}||!unsafe{valid_values(b,lb,10000)}{return 0;}
+ unsafe{fill(a,la,b,lb,x,y,n);}
+ if !unsafe{transform_cached(x,n,0,false,tw,tw_cap)}||!unsafe{transform_cached(y,n,0,false,tw,tw_cap)}{return 0;}
+ unsafe{pointwise(x,y,n,0);}
+ if !unsafe{transform_cached(x,n,0,true,tw,tw_cap)}{return 0;}
+ let mut i=0u64;while i<conv{unsafe{put(r,i,get(x,i));}i+=1;}
+ unsafe{fill(a,la,b,lb,x,y,n);}
+ if !unsafe{transform_cached(x,n,1,false,tw,tw_cap)}||!unsafe{transform_cached(y,n,1,false,tw,tw_cap)}{return 0;}
+ unsafe{pointwise(x,y,n,1);}
+ if !unsafe{transform_cached(x,n,1,true,tw,tw_cap)}{return 0;}
+ unsafe{merge(r,x,y,o,conv,la,lb)}
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_ntt_transform_cached(buf:*mut u32,n:u64,prime:u64,inverse:u64,tw:*mut u32,twcap:u64)->u64{
+ let a=buf as u64;let w=tw as u64;
+ if prime>1||inverse>1||!pow2(n)||twcap!=cache_policy::tw_capacity(n)||!valid_span(a,n)||!valid_span(w,twcap)||!sep(a,n,w,twcap){return 0;}
+ if !unsafe{valid_values(a,n,modulus(prime))}{return 0;}
+ if unsafe{transform_cached(a,n,prime,inverse!=0,w,twcap)}{n}else{0}
+}
