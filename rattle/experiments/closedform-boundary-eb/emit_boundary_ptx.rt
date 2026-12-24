@@ -1,0 +1,97 @@
+#![dialect(Rattle)]
+
+fn put(out: &mut [u8], pos: &mut usize, s: &[u8]) -> bool {
+    let n = s.len();
+    if *pos + n > out.len() { return false; }
+    let mut i = 0usize;
+    while i < n {
+        out[*pos + i] = s[i];
+        i += 1;
+    }
+    *pos += n;
+    true
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_emit_adamw_sm75_ptx(out: &mut [u8]) -> i64 {
+    let mut pos = 0usize;
+    let ptx: &[u8] = b".version 7.0\n\
+.target sm_75\n\
+.address_size 64\n\n\
+.visible .entry rattle_adamw_sm75(\n\
+    .param .u64 param_p,\n\
+    .param .u64 param_g,\n\
+    .param .u64 param_m,\n\
+    .param .u64 param_v,\n\
+    .param .u64 param_n,\n\
+    .param .f32 param_lr,\n\
+    .param .f32 param_wd,\n\
+    .param .f32 param_b1,\n\
+    .param .f32 param_1mb1,\n\
+    .param .f32 param_b2,\n\
+    .param .f32 param_1mb2,\n\
+    .param .f32 param_ibc1,\n\
+    .param .f32 param_ibc2,\n\
+    .param .f32 param_eps\n\
+)\n\
+{\n\
+    .reg .pred  %p<2>;\n\
+    .reg .b32   %r<4>;\n\
+    .reg .b64   %rd<11>;\n\
+    .reg .f32   %f<24>;\n\n\
+    mov.u32     %r0, %ctaid.x;\n\
+    mov.u32     %r1, %ntid.x;\n\
+    mov.u32     %r2, %tid.x;\n\
+    mad.lo.u32  %r3, %r0, %r1, %r2;\n\
+    cvt.u64.u32 %rd0, %r3;\n\
+    ld.param.u64 %rd1, [param_n];\n\
+    setp.ge.u64 %p0, %rd0, %rd1;\n\
+    @%p0 bra    DONE;\n\n\
+    ld.param.u64 %rd2, [param_p];\n\
+    ld.param.u64 %rd3, [param_g];\n\
+    ld.param.u64 %rd4, [param_m];\n\
+    ld.param.u64 %rd5, [param_v];\n\
+    shl.b64     %rd6, %rd0, 2;\n\
+    add.s64     %rd7, %rd2, %rd6;\n\
+    add.s64     %rd8, %rd3, %rd6;\n\
+    add.s64     %rd9, %rd4, %rd6;\n\
+    add.s64     %rd10, %rd5, %rd6;\n\n\
+    ld.global.f32 %f0, [%rd7];\n\
+    ld.global.f32 %f1, [%rd8];\n\
+    ld.global.f32 %f2, [%rd9];\n\
+    ld.global.f32 %f3, [%rd10];\n\n\
+    ld.param.f32 %f4, [param_lr];\n\
+    ld.param.f32 %f5, [param_wd];\n\
+    ld.param.f32 %f6, [param_b1];\n\
+    ld.param.f32 %f7, [param_1mb1];\n\
+    ld.param.f32 %f8, [param_b2];\n\
+    ld.param.f32 %f9, [param_1mb2];\n\
+    ld.param.f32 %f10, [param_ibc1];\n\
+    ld.param.f32 %f11, [param_ibc2];\n\
+    ld.param.f32 %f12, [param_eps];\n\n\
+    mul.rn.f32  %f13, %f6, %f2;\n\
+    mul.rn.f32  %f14, %f7, %f1;\n\
+    add.rn.f32  %f15, %f13, %f14;\n\n\
+    mul.rn.f32  %f16, %f1, %f1;\n\
+    mul.rn.f32  %f17, %f8, %f3;\n\
+    mul.rn.f32  %f18, %f9, %f16;\n\
+    add.rn.f32  %f19, %f17, %f18;\n\n\
+    mul.rn.f32  %f20, %f15, %f10;\n\
+    mul.rn.f32  %f21, %f19, %f11;\n\
+    sqrt.rn.f32 %f21, %f21;\n\
+    add.rn.f32  %f21, %f21, %f12;\n\
+    mul.rn.f32  %f22, %f4, %f20;\n\
+    div.rn.f32  %f22, %f22, %f21;\n\
+    mul.rn.f32  %f23, %f0, %f5;\n\
+    sub.rn.f32  %f23, %f23, %f22;\n\n\
+    st.global.f32 [%rd9], %f15;\n\
+    st.global.f32 [%rd10], %f19;\n\
+    st.global.f32 [%rd7], %f23;\n\
+DONE:\n\
+    ret;\n\
+}\n";
+    if !put(out, &mut pos, ptx) {
+        return -1;
+    }
+    pos as i64
+}

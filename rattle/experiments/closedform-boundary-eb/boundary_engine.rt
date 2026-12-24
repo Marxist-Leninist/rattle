@@ -1,0 +1,152 @@
+#![dialect(Rattle)]
+
+use core::simd::f32x8;
+use core::simd::num::StdFloat;
+
+// Exact IEEE-754 FP32 AdamW update in native Rattle SIMD (8-wide AVX2, no FMA contraction)
+// Bit-for-bit identical to the Rattle-emitted sm_75 PTX kernel `rattle_adamw_sm75`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_adamw_cpu_f32(
+    p: &mut [f32],
+    g: &[f32],
+    m: &mut [f32],
+    v: &mut [f32],
+    n: u64,
+    lr: f32,
+    wd_factor: f32,
+    b1: f32,
+    one_m_b1: f32,
+    b2: f32,
+    one_m_b2: f32,
+    inv_bc1: f32,
+    inv_bc2: f32,
+    eps: f32,
+) -> i64 {
+    let nn = n as usize;
+    if p.len() < nn || g.len() < nn || m.len() < nn || v.len() < nn {
+        return -1;
+    }
+    let v_lr = f32x8::splat(lr);
+    let v_wd = f32x8::splat(wd_factor);
+    let v_b1 = f32x8::splat(b1);
+    let v_1mb1 = f32x8::splat(one_m_b1);
+    let v_b2 = f32x8::splat(b2);
+    let v_1mb2 = f32x8::splat(one_m_b2);
+    let v_ibc1 = f32x8::splat(inv_bc1);
+    let v_ibc2 = f32x8::splat(inv_bc2);
+    let v_eps = f32x8::splat(eps);
+
+    let mut i = 0usize;
+    while i + 8 <= nn {
+        let gp = f32x8::from_slice(&g[i .. i + 8]);
+        let mp = f32x8::from_slice(&m[i .. i + 8]);
+        let vp = f32x8::from_slice(&v[i .. i + 8]);
+        let pp = f32x8::from_slice(&p[i .. i + 8]);
+
+        let mm = (v_b1 * mp) + (v_1mb1 * gp);
+        let gg = gp * gp;
+        let vv = (v_b2 * vp) + (v_1mb2 * gg);
+
+        let m_hat = mm * v_ibc1;
+        let v_hat = vv * v_ibc2;
+        let denom = v_hat.sqrt() + v_eps;
+        let step = (v_lr * m_hat) / denom;
+        let p_new = (pp * v_wd) - step;
+
+        mm.copy_to_slice(&mut m[i .. i + 8]);
+        vv.copy_to_slice(&mut v[i .. i + 8]);
+        p_new.copy_to_slice(&mut p[i .. i + 8]);
+        i += 8;
+    }
+    while i < nn {
+        let gp = g[i];
+        let mm = (b1 * m[i]) + (one_m_b1 * gp);
+        let vv = (b2 * v[i]) + (one_m_b2 * (gp * gp));
+        let m_hat = mm * inv_bc1;
+        let v_hat = vv * inv_bc2;
+        let denom = v_hat.sqrt() + eps;
+        let step = (lr * m_hat) / denom;
+        let p_new = (p[i] * wd_factor) - step;
+        m[i] = mm;
+        v[i] = vv;
+        p[i] = p_new;
+        i += 1;
+    }
+    0
+}
+
+// Compiled native Rattle Empirical-Bayes Closed-Form Precision-Weighted Hybrid Policy
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_eb_hybrid_f64(
+    mu0: f64,
+    local_est: f64,
+    p0: f64,
+    pi: f64,
+    out: &mut [f64],
+) -> i64 {
+    if out.len() < 6 || p0 <= 0.0f64 || pi < 0.0f64 {
+        return -1;
+    }
+    let total = p0 + pi;
+    let w_local = pi / total;
+    let est = mu0 + w_local * (local_est - mu0);
+    let risk_hyb = 1.0f64 / total;
+    let risk_shared = 1.0f64 / p0;
+    let risk_local = if pi > 0.0f64 { 1.0f64 / pi } else { 1.0e300f64 };
+    let regime = if pi == 0.0f64 {
+        0.0f64
+    } else if pi < 8.0f64 * p0 {
+        1.0f64
+    } else {
+        2.0f64
+    };
+    out[0] = est;
+    out[1] = w_local;
+    out[2] = risk_hyb;
+    out[3] = risk_shared;
+    out[4] = risk_local;
+    out[5] = regime;
+    0
+}
+
+// Compiled native Rattle Piecewise Hardware Cost Predictor (two-regime cache/PCIe knee)
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_piecewise_predict_f64(
+    a: f64,
+    b1: f64,
+    b2: f64,
+    knee: f64,
+    n: f64,
+) -> f64 {
+    if n <= knee {
+        a + b1 * n
+    } else {
+        a + b1 * knee + b2 * (n - knee)
+    }
+}
+
+// Compiled native Rattle Hardware-Aware Boundary Selector (0 = CPU, 1 = GPU)
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_choose_boundary_device(
+    n: u64,
+    bpe: u64,
+    vram_avail: u64,
+    vram_reserve: u64,
+    sm_cap: u64,
+    req_sm: u64,
+    cpu_ns: f64,
+    gpu_ns: f64,
+) -> i64 {
+    if sm_cap < req_sm || vram_avail < vram_reserve {
+        return 0;
+    }
+    let usable = vram_avail - vram_reserve;
+    if bpe == 0 || n > usable / bpe {
+        return 0;
+    }
+    if gpu_ns < cpu_ns {
+        1
+    } else {
+        0
+    }
+}

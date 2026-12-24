@@ -1,0 +1,178 @@
+#![dialect(Rattle)]
+
+pub struct HybridDecision {
+    est: u64,
+    total_prec: u64,
+    opt_risk_scaled: u64,
+    shared_risk_scaled: u64,
+    local_risk_scaled: u64,
+}
+
+// 1. Unified Executable + Proved Closed-Form Empirical-Bayes Precision-Weighted Hybrid.
+//    Delta form: mu0 + (pi * (local_est - mu0)) / (p0 + pi) when mu0 <= local_est,
+//    preventing overflow while proving exact convex hull, exact shared fallback at pi == 0,
+//    and strict Bayes-risk dominance over BOTH shared-only and local-only when p0>=1, pi>=1.
+#[total]
+pub fn eb_hybrid_estimate(mu0: u64, local_est: u64, p0: u64, pi: u64) -> HybridDecision
+    requires {
+        mu0 ≤ 10000000
+        × local_est ≤ 10000000
+        × 1 ≤ p0 × p0 ≤ 10000
+        × pi ≤ 10000
+    }
+    ensures {
+        result.total_prec ≡ p0 + pi
+        × (mu0 ≤ local_est → mu0 ≤ result.est × result.est ≤ local_est)
+        × (local_est ≤ mu0 → local_est ≤ result.est × result.est ≤ mu0)
+        × (pi ≡ 0 → result.est ≡ mu0)
+        × (1 ≤ pi → result.opt_risk_scaled < result.shared_risk_scaled)
+        × (1 ≤ pi → result.opt_risk_scaled < result.local_risk_scaled)
+    }
+{
+    let total_prec = p0 + pi;
+    let est = if mu0 <= local_est {
+        let diff = local_est - mu0;
+        let step = (pi * diff) / total_prec;
+        mu0 + step
+    } else {
+        let diff = mu0 - local_est;
+        let step = (p0 * diff) / total_prec;
+        local_est + step
+    };
+    let opt_risk_scaled = p0 * pi;
+    let shared_risk_scaled = opt_risk_scaled + pi * pi;
+    let local_risk_scaled = opt_risk_scaled + p0 * p0;
+    HybridDecision { est, total_prec, opt_risk_scaled, shared_risk_scaled, local_risk_scaled }
+}
+
+// 2. Policy Regime Selector: 0 = shared (pi==0), 1 = balanced hybrid, 2 = local-dominant hybrid.
+#[total]
+pub fn select_policy_regime(p0: u64, pi: u64) -> u64
+    requires { 1 ≤ p0 × p0 ≤ 10000 × pi ≤ 100000 }
+    ensures {
+        (pi ≡ 0 → result ≡ 0)
+        × (1 ≤ pi × pi < 8 * p0 → result ≡ 1)
+        × (8 * p0 ≤ pi → result ≡ 2)
+    }
+{
+    if pi == 0 {
+        0
+    } else if pi < 8 * p0 {
+        1
+    } else {
+        2
+    }
+}
+
+// 3. Closed-Form Hardware Boundary Strict-Minimal Break-Even N*.
+//    Proves BOTH strict GPU advantage at N* AND CPU non-inferiority at N* - 1.
+#[total]
+pub fn closed_form_breakeven(c0: u64, c1: u64, g0: u64, g1: u64) -> u64
+    requires {
+        c0 < g0 × g0 ≤ 1000000000
+        × g1 < c1 × c1 ≤ 100000
+    }
+    ensures {
+        1 ≤ result
+        × g0 + g1 * result < c0 + c1 * result
+        × c0 + c1 * (result - 1) ≤ g0 + g1 * (result - 1)
+    }
+{
+    (g0 - c0) / (c1 - g1)
+}
+
+// 4. Piecewise Hardware Cache-Spill Cost Model (nonlinear regime break at L3 knee).
+//    Proves exact equality below/at knee and strict excess over naive linear past knee.
+#[total]
+pub fn piecewise_cpu_cost(c0: u64, c1: u64, c2: u64, knee: u64, n: u64) -> u64
+    requires {
+        c0 ≤ 1000000000
+        × c1 ≤ 10000 × c2 ≤ 10000
+        × knee ≤ 10000000 × n ≤ 10000000
+    }
+    ensures {
+        (n ≤ knee → result ≡ c0 + c1 * n)
+        × (knee < n × c1 < c2 → c0 + c1 * n < result)
+    }
+{
+    if n <= knee {
+        c0 + c1 * n
+    } else {
+        c0 + c1 * knee + c2 * (n - knee)
+    }
+}
+
+// 5. Aligned VRAM/RAM Capacity Ceiling with Maximal Tile Proof.
+#[total]
+pub fn safe_aligned_capacity(avail: u64, reserve: u64, bpe: u64, tile: u64) -> u64
+    requires {
+        reserve ≤ avail × avail ≤ 100000000000
+        × 1 ≤ bpe × bpe ≤ 1024
+        × 1 ≤ tile × tile ≤ 65536
+    }
+    ensures {
+        result % tile ≡ 0
+        × result * bpe + reserve ≤ avail
+        × avail < (result + tile) * bpe + reserve
+    }
+{
+    let usable = avail - reserve;
+    let raw_elems = usable / bpe;
+    (raw_elems / tile) * tile
+}
+
+// 6. 906B Production Matched-Replay Promotion Gate (protects unchanged baseline).
+#[total]
+pub fn production_replay_promotion_gate(
+    has_matched_replay: u64,
+    overflow_count: u64,
+    base_nll_p6: u64,
+    cand_nll_p6: u64,
+    rel_update_p6: u64,
+    trust_cap_p6: u64,
+) -> u64
+    requires {
+        has_matched_replay ≤ 1
+        × overflow_count ≤ 1000
+        × base_nll_p6 ≤ 100000000
+        × cand_nll_p6 ≤ 100000000
+        × rel_update_p6 ≤ 100000000
+        × trust_cap_p6 ≤ 100000000
+    }
+    ensures {
+        result ≤ 1
+        × (result ≡ 1 → has_matched_replay ≡ 1 × overflow_count ≡ 0 × cand_nll_p6 < base_nll_p6 × rel_update_p6 ≤ trust_cap_p6)
+        × (has_matched_replay ≡ 0 → result ≡ 0)
+    }
+{
+    if has_matched_replay == 1 && overflow_count == 0 && cand_nll_p6 < base_nll_p6 && rel_update_p6 <= trust_cap_p6 {
+        1
+    } else {
+        0
+    }
+}
+
+fn main() -> u8 {
+    let HybridDecision { est, total_prec, opt_risk_scaled, shared_risk_scaled, local_risk_scaled } =
+        eb_hybrid_estimate(3000, 6000, 100, 300);
+    let reg0 = select_policy_regime(100, 0);
+    let reg1 = select_policy_regime(100, 300);
+    let reg2 = select_policy_regime(100, 900);
+    let n_star = closed_form_breakeven(2000, 40, 50000, 10);
+    let pw_cost = piecewise_cpu_cost(2000, 40, 120, 65536, 131072);
+    let cap = safe_aligned_capacity(6442450944u64, 1610612736u64, 16, 256);
+    let prod_block = production_replay_promotion_gate(0, 0, 6177693, 6150000, 31250, 50000);
+    let prod_ok = production_replay_promotion_gate(1, 0, 6177693, 6150000, 31250, 50000);
+    if est == 5250 && total_prec == 400
+        && opt_risk_scaled == 30000 && shared_risk_scaled == 120000 && local_risk_scaled == 40000
+        && reg0 == 0 && reg1 == 1 && reg2 == 2
+        && n_star == 1601
+        && pw_cost == 10487760
+        && cap == 301989888
+        && prod_block == 0 && prod_ok == 1
+    {
+        42
+    } else {
+        1
+    }
+}

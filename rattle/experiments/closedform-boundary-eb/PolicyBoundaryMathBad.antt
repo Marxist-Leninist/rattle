@@ -1,0 +1,254 @@
+-- Formal Closed-Form Empirical-Bayes Shared/Local/Hybrid Policy Optimality,
+-- Piecewise/Nonlinear Hardware Boundary Break-Even Proofs, and
+-- RattleAssembly.Machine LeastSteps Certificate.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleAssembly.Machine use
+    Instruction, Memory, Rights, Runs, branches, jumps, passes, perform, performs, ret, returns
+from RattleAssembly.Operands use Operand, Width, reg, width64
+from RattleAssembly.Operations use Operation, scalar
+from RattleAssembly.Scalar use Binary, Scalar, binary, move, plus
+from RattleAssembly.State use Register, Registers, Size, rax, rcx, rdx, rsi, size64
+from native.Nat use mul-le-mul_left, mul-le-mul_right
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- 1. Asymptotic Big-O over unbounded natural numbers.
+abbrev pub BigO : (ℕ → ℕ) → (ℕ → ℕ) → Type 0
+BigO f g = (c : ℕ) × (n0 : ℕ) × (0 < c) × ((n : ℕ) → n0 ≤ n → f n ≤ c * g n)
+
+-- 2. Exact algebraic helpers over unbounded natural numbers.
+pub mul-zero-r : (x : ℕ) → x * zero ≡ zero
+mul-zero-r zero = refl
+mul-zero-r (suc x) = let ih = mul-zero-r x in omega ih
+
+pub mul-suc-r : (x y : ℕ) → x * suc y ≡ x + x * y
+mul-suc-r zero y = omega
+mul-suc-r (suc x) y = let ih = mul-suc-r x y in omega ih
+
+pub mul-add-l : (a b c : ℕ) → (a + b) * c ≡ a * c + b * c
+mul-add-l zero b c = omega
+mul-add-l (suc a) b c = let ih = mul-add-l a b c in omega ih
+
+pub mul-add-r : (a b c : ℕ) → a * (b + c) ≡ a * b + a * c
+mul-add-r a zero c = omega
+mul-add-r a (suc b) c =
+    let ih = mul-add-r a b c in
+    let h1 = mul-suc-r a (b + c) in
+    let h2 = mul-suc-r a b in
+    omega (ih, h1, h2)
+
+pub mul-comm : (a b : ℕ) → a * b ≡ b * a
+mul-comm zero b = let h = mul-zero-r b in omega h
+mul-comm (suc a) b =
+    let ih = mul-comm a b in
+    let h = mul-suc-r b a in
+    omega (ih, h)
+
+pub sq-ineq : (x y : ℕ) → 2 * (x * y) ≤ x * x + y * y
+sq-ineq zero y = omega
+sq-ineq (suc x) zero = let hz = mul-zero-r x in omega hz
+sq-ineq (suc x) (suc y) =
+    let ih : 2 * (x * y) ≤ x * x + y * y = sq-ineq x y in
+    let h1 : x * suc y ≡ x + x * y = mul-suc-r x y in
+    let h2 : x * suc x ≡ x + x * x = mul-suc-r x x in
+    let h3 : y * suc y ≡ y + y * y = mul-suc-r y y in
+    omega (ih, h1, h2, h3)
+
+-- 3. Closed-Form Empirical-Bayes Precision-Weighted Hybrid Risk Optimality.
+--    Shared prior precision p0 > 0 (variance 1/p0),
+--    Local replay precision pi > 0 (variance 1/pi),
+--    Arbitrary rational convex weight w = a/d (0 <= a <= d, d > 0).
+--    Cleared-denominator risk (multiplied by d^2 * p0 * pi * (p0 + pi)):
+--      RiskScaled p0 pi a d = (d - a)^2 * pi * (p0 + pi) + a^2 * p0 * (p0 + pi)
+--      OptRiskScaled p0 pi d = d^2 * p0 * pi
+abbrev pub RiskScaled : ℕ → ℕ → ℕ → ℕ → ℕ
+RiskScaled p0 pi a d = ((d - a) * (d - a)) * pi * (p0 + pi) + (a * a) * p0 * (p0 + pi)
+
+abbrev pub OptRiskScaled : ℕ → ℕ → ℕ → ℕ
+OptRiskScaled p0 pi d = (d * d) * p0 * pi
+
+pub eb-hybrid-strictly-beats-shared : (p0 pi : ℕ) → 1 ≤ p0 → 1 ≤ pi →
+    OptRiskScaled p0 pi 1 < RiskScaled p0 pi 0 1
+eb-hybrid-strictly-beats-shared p0 pi hp0 hpi =
+    let hpos : pi * 1 ≤ pi * pi = mul-le-mul_left pi hpi in
+    let hdist : pi * (p0 + pi) ≡ pi * p0 + pi * pi = mul-add-r pi p0 pi in
+    let hcomm : p0 * pi ≡ pi * p0 = mul-comm p0 pi in
+    omega (hp0, hpi, hpos, hdist, hcomm)
+
+pub eb-hybrid-strictly-beats-local : (p0 pi : ℕ) → 1 ≤ p0 → 1 ≤ pi →
+    OptRiskScaled p0 pi 1 < RiskScaled p0 pi 1 1
+eb-hybrid-strictly-beats-local p0 pi hp0 hpi =
+    let hpos : p0 * 1 ≤ p0 * p0 = mul-le-mul_left p0 hp0 in
+    let hdist : p0 * (p0 + pi) ≡ p0 * p0 + p0 * pi = mul-add-r p0 p0 pi in
+    omega (hp0, hpi, hpos, hdist)
+
+pub eb-local-beats-shared-iff-precision : (p0 pi : ℕ) → 1 ≤ p0 → 1 ≤ pi → p0 < pi →
+    RiskScaled p0 pi 1 1 < RiskScaled p0 pi 0 1
+eb-local-beats-shared-iff-precision p0 pi hp0 hpi hlt =
+    let h1 : (p0 + 1) * (p0 + pi) ≤ pi * (p0 + pi) = mul-le-mul_right (p0 + pi) (omega hlt) in
+    let hdist : (p0 + 1) * (p0 + pi) ≡ p0 * (p0 + pi) + 1 * (p0 + pi) = mul-add-l p0 1 (p0 + pi) in
+    omega (hp0, hpi, h1, hdist)
+
+--    Exact quadratic optimality gap for ALL unbounded (p0, pi, a, d):
+--    2 * (d*pi) * (a*(p0+pi)) <= (d*pi)^2 + (a*(p0+pi))^2.
+pub eb-closed-form-optimal-gap : (p0 pi a d : ℕ) →
+    2 * ((d * pi) * (a * (p0 + pi))) ≤ (d * pi) * (d * pi) + (a * (p0 + pi)) * (a * (p0 + pi))
+eb-closed-form-optimal-gap p0 pi a d = sq-ineq (d * pi) (a * (p0 + pi))
+
+-- 4. Closed-Form Convex Hull Bounds for Precision-Weighted Hybrid Estimator.
+pub eb-convex-hull-up : (p0 pi mu loc : ℕ) → 1 ≤ p0 + pi → mu ≤ loc →
+    (mu * (p0 + pi) ≤ p0 * mu + pi * loc) × (p0 * mu + pi * loc ≤ loc * (p0 + pi))
+eb-convex-hull-up p0 pi mu loc hsum hle =
+    let h1 : pi * mu ≤ pi * loc = mul-le-mul_left pi hle in
+    let h2 : p0 * mu ≤ p0 * loc = mul-le-mul_left p0 hle in
+    let hd1 : mu * (p0 + pi) ≡ mu * p0 + mu * pi = mul-add-r mu p0 pi in
+    let hd2 : loc * (p0 + pi) ≡ loc * p0 + loc * pi = mul-add-r loc p0 pi in
+    let hc1 : mu * p0 ≡ p0 * mu = mul-comm mu p0 in
+    let hc2 : mu * pi ≡ pi * mu = mul-comm mu pi in
+    let hc3 : loc * p0 ≡ p0 * loc = mul-comm loc p0 in
+    let hc4 : loc * pi ≡ pi * loc = mul-comm loc pi in
+    (omega (hsum, h1, hd1, hc1, hc2), omega (hsum, h2, hd2, hc3, hc4))
+
+-- 5. Closed-Form Hardware Boundary Break-Even & Piecewise Nonlinear Regime Proofs.
+abbrev pub LinearCost : ℕ → ℕ → ℕ → ℕ
+LinearCost a b n = a + b * n
+
+abbrev pub BreakEvenN : ℕ → ℕ → ℕ → ℕ → ℕ
+BreakEvenN c0 c1 g0 g1 = ((g0 - c0) / (c1 - g1)) + 1
+
+pub breakeven-strict-gpu-win : (c0 c1 g0 g1 n : ℕ) → c0 < g0 → g1 < c1 →
+    BreakEvenN c0 c1 g0 g1 ≤ n → LinearCost g0 g1 n < LinearCost c0 c1 n
+breakeven-strict-gpu-win c0 c1 g0 g1 n h0 h1 hn =
+    let dm = c1 - g1 in
+    let hdm : 1 ≤ dm = omega h1 in
+    let q = (g0 - c0) / dm in
+    let hdiv : g0 - c0 < (q + 1) * dm = omega hdm in
+    let hmul : (q + 1) * dm ≤ n * dm = mul-le-mul_right dm hn in
+    let hsum : (g1 + dm) * n ≡ g1 * n + dm * n = mul-add-l g1 dm n in
+    let hcomm : n * dm ≡ dm * n = mul-comm n dm in
+    let hceq : g1 + dm ≡ c1 = omega h1 in
+    let hlin : c1 * n ≡ g1 * n + dm * n =
+        let h_eq : (g1 + dm) * n ≡ c1 * n = grind hceq in
+        omega (hsum, h_eq)
+    in
+    omega (h0, h1, hdiv, hmul, hcomm, hlin)
+
+abbrev pub PiecewiseCpuCost : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+PiecewiseCpuCost c0 c1 c2 knee n = c0 + c1 * knee + c2 * (n - knee)
+
+pub piecewise-exceeds-naive-linear : (c0 c1 c2 knee n : ℕ) → c1 < c2 → knee < n →
+    LinearCost c0 c1 n < PiecewiseCpuCost c0 c1 c2 knee n
+piecewise-exceeds-naive-linear c0 c1 c2 knee n hslope hknee =
+    let d = n - knee in
+    let hd : 1 ≤ d = omega hknee in
+    let hmul : (c1 + 1) * d ≤ c2 * d = mul-le-mul_right d (omega hslope) in
+    let hdl : (c1 + 1) * d ≡ c1 * d + 1 * d = mul-add-l c1 1 d in
+    let hsplit : c1 * (knee + d) ≡ c1 * knee + c1 * d = mul-add-r c1 knee d in
+    let hneq : knee + d ≡ n = omega hknee in
+    let hcn : c1 * n ≡ c1 * knee + c1 * d = grind (hsplit, hneq) in
+    omega (hknee, hd, hmul, hdl, hcn)
+
+pub quad-contention-not-big-o-linear : (q : ℕ) → 1 ≤ q →
+    BigO (λ n. q * (n * n)) (λ n. n) → ⊥
+quad-contention-not-big-o-linear q hq (c, n0, _, bound) =
+    let n = n0 + c + 1 in
+    let hge : n0 ≤ n = omega in
+    let hb : q * (n * n) ≤ c * n = bound n hge in
+    let hq1 : 1 * (n * n) ≤ q * (n * n) = mul-le-mul_right (n * n) hq in
+    let hcn : c + 1 ≤ n = omega in
+    let hc : (c + 1) * n ≤ n * n = mul-le-mul_right n hcn in
+    let hdl : (c + 1) * n ≡ c * n + 1 * n = mul-add-l c 1 n in
+    omega (hb, hq1, hc, hdl)
+
+-- 6. RattleAssembly.Machine LeastSteps Certificate for Precision-Sum Kernel (p0 + pi).
+pub machine_steps :
+    {code : List Instruction} {rights : Rights} {Done : Registers → Memory → Type 0}
+    {pc : List Instruction} {s : Registers} {m : Memory}
+    → Runs code rights Done pc s m → ℕ
+machine_steps (returns _) = 1
+machine_steps (passes rest) = machine_steps rest
+machine_steps (jumps rest) = suc (machine_steps rest)
+machine_steps (branches _ _ rest) = suc (machine_steps rest)
+machine_steps (performs _ _ _ rest) = suc (machine_steps rest)
+
+abbrev pub LeastSteps :
+    ℕ → List Instruction → Rights → (Registers → Memory → Type 0) → Registers → Memory → Type 0
+LeastSteps k code rights Done s m =
+    (r : Runs code rights Done code s m)
+    × (machine_steps r ≡ k)
+    × ((other_code : List Instruction) (other_pc : List Instruction)
+       (other : Runs other_code rights Done other_pc s m) → k ≤ machine_steps other)
+
+pub at-least-one-step :
+    {code : List Instruction} {rights : Rights} {Done : Registers → Memory → Type 0}
+    {pc : List Instruction} {s : Registers} {m : Memory}
+    (r : Runs code rights Done pc s m) → 1 ≤ machine_steps r
+unfolding machine_steps
+at-least-one-step (returns _) = omega
+at-least-one-step (passes rest) = at-least-one-step rest
+at-least-one-step (jumps rest) = omega (at-least-one-step rest)
+at-least-one-step (branches _ _ rest) = omega (at-least-one-step rest)
+at-least-one-step (performs _ _ _ rest) = omega (at-least-one-step rest)
+
+pub state-change-at-least-two-steps :
+    {code : List Instruction} {rights : Rights} {Done : Registers → Memory → Type 0}
+    {pc : List Instruction} {s : Registers} {m : Memory}
+    → (Done s m → ⊥)
+    → (r : Runs code rights Done pc s m) → 2 ≤ machine_steps r
+unfolding machine_steps
+state-change-at-least-two-steps not_done (returns done_now) = omega (not_done done_now)
+state-change-at-least-two-steps not_done (passes rest) = state-change-at-least-two-steps not_done rest
+state-change-at-least-two-steps _ (jumps rest) = omega (at-least-one-step rest)
+state-change-at-least-two-steps _ (branches _ _ rest) = omega (at-least-one-step rest)
+state-change-at-least-two-steps _ (performs _ _ _ rest) = omega (at-least-one-step rest)
+
+abbrev pub no_mem_rights : Rights
+no_mem_rights = record { Reads = λ _. ⊥; Writes = λ _. ⊥ }
+
+abbrev pub prog_prec_sum_fast : List Instruction
+prog_prec_sum_fast = perform (scalar (binary plus width64 rax (reg rsi))) ∷ ret ∷ []
+
+abbrev pub prog_prec_sum_spilled : List Instruction
+prog_prec_sum_spilled =
+    perform (scalar (move size64 rcx (reg rsi)))
+    ∷ perform (scalar (binary plus width64 rax (reg rcx)))
+    ∷ perform (scalar (move size64 rdx (reg rax)))
+    ∷ ret
+    ∷ []
+
+abbrev pub PrecSumDone : (p0 pi : ℕ) (m0 : Memory) → Registers → Memory → Type 0
+PrecSumDone p0 pi m0 s' m' =
+    (s'.general rax ≡ (p0 + pi) % 2 ^ 64)
+    × (m' ≡ m0)
+
+pub prec-sum-fast-runs : (s : Registers) (m : Memory)
+    → Runs prog_prec_sum_fast no_mem_rights (PrecSumDone (s.general rax) (s.general rsi) m) prog_prec_sum_fast s m
+prec-sum-fast-runs s m = performs _ m (refl, refl) (returns (refl, refl))
+
+pub prec-sum-spilled-runs : (s : Registers) (m : Memory)
+    → Runs prog_prec_sum_spilled no_mem_rights (PrecSumDone (s.general rax) (s.general rsi) m) prog_prec_sum_spilled s m
+prec-sum-spilled-runs s m =
+    performs _ m (refl, refl)
+      (performs _ m (refl, refl)
+        (performs _ m (refl, refl) (returns (refl, refl))))
+
+pub prec-sum-fast-halves-steps : (s : Registers) (m : Memory)
+    → 2 * machine_steps (prec-sum-fast-runs s m) ≡ machine_steps (prec-sum-spilled-runs s m)
+unfolding prec-sum-fast-runs prec-sum-spilled-runs machine_steps
+prec-sum-fast-halves-steps s m = refl
+
+pub prec-sum-fast-is-least-steps : (s : Registers) (m : Memory)
+    → (PrecSumDone (s.general rax) (s.general rsi) m s m → ⊥)
+    → LeastSteps 2 prog_prec_sum_fast no_mem_rights (PrecSumDone (s.general rax) (s.general rsi) m) s m
+unfolding prec-sum-fast-runs machine_steps
+prec-sum-fast-is-least-steps s m changed =
+    ( prec-sum-fast-runs s m
+    , refl
+    , λ _ _ other. state-change-at-least-two-steps changed other
+    )
+
+-- Deliberately false theorem: claims shared-only beats closed-form hybrid for p0>=1, pi>=1.
+pub eb-false-shared-beats-hybrid : (p0 pi : ℕ) → 1 ≤ p0 → 1 ≤ pi →
+    RiskScaled p0 pi 0 1 ≤ OptRiskScaled p0 pi 1
+eb-false-shared-beats-hybrid p0 pi hp0 hpi = omega (hp0, hpi)
