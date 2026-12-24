@@ -1,0 +1,18 @@
+# Exact in-place dual-prime NTT arbitrary integer multiplication
+Real native Rattle implementation, bounded nonnegative base10^4 integer multiplication. Inputs uint32 little-endian digits, each length1..2^25; digits0..9999; output exact capacity la+lb. Transform n is smallest power-of-two >= la+lb-1, <=2^26. Common primes 2013265921(g=31) and 1811939329(g=13); exact independent primality/factor/root order/inverse certificates for every supported n. Strict coefficient bound min(la,lb)*9999² <=3354772144914432 < CRT modulus3647915701995307009; carry bound335510765568 maintained. No maximum-size physical run: tested smaller sizes only.
+Actual code ntt_export.rt implements iterative in-place Cooley-Tukey DIT, bit-reversal, recurrence twiddle (no table), two forwards/one inverse for each prime, exact CRT+carry. Two n-element uint32 buffers reused, retained p0 conv-length uint32; logical workspace 8*n+4*conv bytes. All allocation caller-owned, disjoint checked writable spans; readonly square alias allowed. Atomic output publication after entire carry validation; scratch undefined on failure. Raw pointer validity, FFI/linker, compiler/device and whole transform/convolution recurrence not formally proved; specialized native link uses --unproved. Proven modular butterfly, CRT and carry definitions preserved exactly from prior arithmetic stage, convenience adapter appended. Actual new arithmetic/index/bounds theorem+MIR passed; safe incorrect workspace undercount 7*n+4*conv rejected actual exact obligation. Original arithmetic source and oracle are not a full π/transcendental or record proof.
+Actual native independent evidence: 86 exact integer products (Python and GMP references, schoolbook for manageable cases), largest 8192×8192 base10^4 limbs; 14 independent direct DFT/inverse fixtures; 22 malformed/fail-closed controls; readonly alias-square exact. All passed. No π digit-generation record claimed; multiplication primitive only.
+## Paired native measurements (one CPU)
+Same operand integers, 7 paired repeats, preallocated native Rattle workspace; GMP normal native binary multiply after decimal conversion. Conversion/setup and output materialization measured separately. Native times:
+|limbs each|N|Rattle ms|GMP ms|scratch B|
+|---:|---:|---:|---:|---:|
+|16|32|0.0200|0.0054|380|
+|64|128|0.0434|0.0071|1532|
+|256|512|0.1277|0.0103|6140|
+|1024|2048|0.4826|0.0277|24572|
+|4096|8192|1.9095|0.1550|98300|
+|8192|16384|4.2729|0.4609|196604|
+Rattle is slower at these tested sizes (~9.27x at8192). Separated phase timing (additional validation and host staging) totals4.635ms, six transforms4.250ms, CRT/carry0.153ms. Transform dominates; do not infer end-to-end speed or record from asymptotics.
+Fresh separate process same imports and exact seed/output at8192: peak RSS Rattle21248KiB, GMP21376KiB (single samples, process high-water, not precise native allocator usage). Exact output SHA matched. Logical Rattle scratch196604B plus caller input/output131072B, no twiddle/bitrev tables. GMP internal workspace not measured directly.
+### Reproduce
+Use pinned Rattle compiler and matching checked core/codegen and logic argfile through prove.sh/build.sh. Prior primitive proof mathematical contracts are visible in primitives.rt; new policy proof and negative mutant via prove.sh. Run oracle.py for independent Python/GMP/reference checks. Build ntt shared object from actual Rattle source using build.sh; native qualify.py, benchmark.py, memory.py rattle / memory.py gmp. Test harness has64MiB logical array cap, use safe single-core low-priority bounded physical memory/deadline and no live resources. Native DSO not included (build yourself; optimized compiler may need AVX2 host). Only synthetic inputs/results.
