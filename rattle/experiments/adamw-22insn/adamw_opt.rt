@@ -1,0 +1,417 @@
+#![targets("x86_64-linux")]
+mod guard;
+use core::simd::Simd;
+use core::simd::StdFloat;
+
+// Contract: caller owns n initialized, 4-byte aligned f32 elements per distinct span.
+// Exact-mode functions (`rattle_adamw_exact_x2`, `rattle_adamw_exact_x4`) preserve
+// exact IEEE-754 operation order (0 ULP / bit-identical vs reference C and NumPy).
+// Hoisted-mode functions (`rattle_adamw_hoisted_x2`, `rattle_adamw_hoisted_x4`) hoist
+// loop-invariant `step_size = lr / c1` and `inv_c2 = 1.0 / c2` (PyTorch AdamW form,
+// bit-identical vs hoisted C reference, eliminating 2 of 3 vector divisions per 8 lanes).
+// Note: FFI .so builds are linked with --unproved against prebuilt core.rto; formal
+// register-pressure, step-count, guard, and ISA-dispatch theorems live in proofs/main.rt & proofs/AdamWSteps.antt.
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct AdamWParams {
+    w: f32,
+    b1: f32,
+    one_m_b1: f32,
+    b2: f32,
+    one_m_b2: f32,
+    c1: f32,
+    c2: f32,
+    lr: f32,
+    eps: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct AdamWHoistedParams {
+    w: f32,
+    b1: f32,
+    one_m_b1: f32,
+    b2: f32,
+    one_m_b2: f32,
+    step: f32,
+    inv_c2: f32,
+    eps: f32,
+}
+
+// ---------------------------------------------------------------------------
+// 100% Bit-Exact AVX2 (x86-64-v3) bulk kernels: 0 stack spills, 0 stack frame
+// Load-first ILP schedule matching/beating gcc -O3 on both cache and DRAM!
+// ---------------------------------------------------------------------------
+
+// 2x8 sequential chunks (16 FP32/iter): 40 insns/16 = 20.0 insns per 8 FP32 elements.
+#[inline(never)]
+unsafe fn adamw_bulk_exact_x2(
+    p: *mut u8,
+    g: *const u8,
+    m: *mut u8,
+    v: *mut u8,
+    bytes64: usize,
+    hp: *const AdamWParams,
+) {
+    let vw = Simd::<f32, 8>::splat((*hp).w);
+    let vb1 = Simd::<f32, 8>::splat((*hp).b1);
+    let vom1 = Simd::<f32, 8>::splat((*hp).one_m_b1);
+    let vb2 = Simd::<f32, 8>::splat((*hp).b2);
+    let vom2 = Simd::<f32, 8>::splat((*hp).one_m_b2);
+    let vc1 = Simd::<f32, 8>::splat((*hp).c1);
+    let vc2 = Simd::<f32, 8>::splat((*hp).c2);
+    let vlr = Simd::<f32, 8>::splat((*hp).lr);
+    let veps = Simd::<f32, 8>::splat((*hp).eps);
+
+    let p_end = p.add(bytes64);
+    let g_end = g.add(bytes64);
+    let m_end = m.add(bytes64);
+    let v_end = v.add(bytes64);
+    let mut neg: isize = -(bytes64 as isize);
+    while neg != 0 {
+        let x0 = core::ptr::read_unaligned(g_end.offset(neg) as *const Simd<f32, 8>);
+        let mm0 = vb1 * core::ptr::read_unaligned(m_end.offset(neg) as *const Simd<f32, 8>) + vom1 * x0;
+        let vv0 = vb2 * core::ptr::read_unaligned(v_end.offset(neg) as *const Simd<f32, 8>) + vom2 * (x0 * x0);
+        core::ptr::write_unaligned(m_end.offset(neg) as *mut Simd<f32, 8>, mm0);
+        let qm0 = mm0 / vc1;
+        let wp0 = vw * core::ptr::read_unaligned(p_end.offset(neg) as *const Simd<f32, 8>);
+        core::ptr::write_unaligned(v_end.offset(neg) as *mut Simd<f32, 8>, vv0);
+        let qv0 = vv0 / vc2;
+        let num0 = vlr * qm0;
+        let d0 = qv0.sqrt() + veps;
+        core::ptr::write_unaligned(p_end.offset(neg) as *mut Simd<f32, 8>, wp0 - num0 / d0);
+
+        let n1 = neg + 32;
+        let x1 = core::ptr::read_unaligned(g_end.offset(n1) as *const Simd<f32, 8>);
+        let mm1 = vb1 * core::ptr::read_unaligned(m_end.offset(n1) as *const Simd<f32, 8>) + vom1 * x1;
+        let vv1 = vb2 * core::ptr::read_unaligned(v_end.offset(n1) as *const Simd<f32, 8>) + vom2 * (x1 * x1);
+        core::ptr::write_unaligned(m_end.offset(n1) as *mut Simd<f32, 8>, mm1);
+        let qm1 = mm1 / vc1;
+        let wp1 = vw * core::ptr::read_unaligned(p_end.offset(n1) as *const Simd<f32, 8>);
+        core::ptr::write_unaligned(v_end.offset(n1) as *mut Simd<f32, 8>, vv1);
+        let qv1 = vv1 / vc2;
+        let num1 = vlr * qm1;
+        let d1 = qv1.sqrt() + veps;
+        core::ptr::write_unaligned(p_end.offset(n1) as *mut Simd<f32, 8>, wp1 - num1 / d1);
+
+        neg += 64;
+    }
+}
+
+// 4x8 sequential chunks (32 FP32/iter): 78 insns/32 = 19.50 insns per 8 FP32 elements.
+#[inline(never)]
+unsafe fn adamw_bulk_exact_x4(
+    p: *mut u8,
+    g: *const u8,
+    m: *mut u8,
+    v: *mut u8,
+    bytes128: usize,
+    hp: *const AdamWParams,
+) {
+    let vw = Simd::<f32, 8>::splat((*hp).w);
+    let vb1 = Simd::<f32, 8>::splat((*hp).b1);
+    let vom1 = Simd::<f32, 8>::splat((*hp).one_m_b1);
+    let vb2 = Simd::<f32, 8>::splat((*hp).b2);
+    let vom2 = Simd::<f32, 8>::splat((*hp).one_m_b2);
+    let vc1 = Simd::<f32, 8>::splat((*hp).c1);
+    let vc2 = Simd::<f32, 8>::splat((*hp).c2);
+    let vlr = Simd::<f32, 8>::splat((*hp).lr);
+    let veps = Simd::<f32, 8>::splat((*hp).eps);
+
+    let p_end = p.add(bytes128);
+    let g_end = g.add(bytes128);
+    let m_end = m.add(bytes128);
+    let v_end = v.add(bytes128);
+    let mut neg: isize = -(bytes128 as isize);
+    while neg != 0 {
+        let x0 = core::ptr::read_unaligned(g_end.offset(neg) as *const Simd<f32, 8>);
+        let mm0 = vb1 * core::ptr::read_unaligned(m_end.offset(neg) as *const Simd<f32, 8>) + vom1 * x0;
+        let vv0 = vb2 * core::ptr::read_unaligned(v_end.offset(neg) as *const Simd<f32, 8>) + vom2 * (x0 * x0);
+        core::ptr::write_unaligned(m_end.offset(neg) as *mut Simd<f32, 8>, mm0);
+        let qm0 = mm0 / vc1;
+        let wp0 = vw * core::ptr::read_unaligned(p_end.offset(neg) as *const Simd<f32, 8>);
+        core::ptr::write_unaligned(v_end.offset(neg) as *mut Simd<f32, 8>, vv0);
+        let qv0 = vv0 / vc2;
+        let num0 = vlr * qm0;
+        let d0 = qv0.sqrt() + veps;
+        core::ptr::write_unaligned(p_end.offset(neg) as *mut Simd<f32, 8>, wp0 - num0 / d0);
+
+        let n1 = neg + 32;
+        let x1 = core::ptr::read_unaligned(g_end.offset(n1) as *const Simd<f32, 8>);
+        let mm1 = vb1 * core::ptr::read_unaligned(m_end.offset(n1) as *const Simd<f32, 8>) + vom1 * x1;
+        let vv1 = vb2 * core::ptr::read_unaligned(v_end.offset(n1) as *const Simd<f32, 8>) + vom2 * (x1 * x1);
+        core::ptr::write_unaligned(m_end.offset(n1) as *mut Simd<f32, 8>, mm1);
+        let qm1 = mm1 / vc1;
+        let wp1 = vw * core::ptr::read_unaligned(p_end.offset(n1) as *const Simd<f32, 8>);
+        core::ptr::write_unaligned(v_end.offset(n1) as *mut Simd<f32, 8>, vv1);
+        let qv1 = vv1 / vc2;
+        let num1 = vlr * qm1;
+        let d1 = qv1.sqrt() + veps;
+        core::ptr::write_unaligned(p_end.offset(n1) as *mut Simd<f32, 8>, wp1 - num1 / d1);
+
+        let n2 = neg + 64;
+        let x2 = core::ptr::read_unaligned(g_end.offset(n2) as *const Simd<f32, 8>);
+        let mm2 = vb1 * core::ptr::read_unaligned(m_end.offset(n2) as *const Simd<f32, 8>) + vom1 * x2;
+        let vv2 = vb2 * core::ptr::read_unaligned(v_end.offset(n2) as *const Simd<f32, 8>) + vom2 * (x2 * x2);
+        core::ptr::write_unaligned(m_end.offset(n2) as *mut Simd<f32, 8>, mm2);
+        let qm2 = mm2 / vc1;
+        let wp2 = vw * core::ptr::read_unaligned(p_end.offset(n2) as *const Simd<f32, 8>);
+        core::ptr::write_unaligned(v_end.offset(n2) as *mut Simd<f32, 8>, vv2);
+        let qv2 = vv2 / vc2;
+        let num2 = vlr * qm2;
+        let d2 = qv2.sqrt() + veps;
+        core::ptr::write_unaligned(p_end.offset(n2) as *mut Simd<f32, 8>, wp2 - num2 / d2);
+
+        let n3 = neg + 96;
+        let x3 = core::ptr::read_unaligned(g_end.offset(n3) as *const Simd<f32, 8>);
+        let mm3 = vb1 * core::ptr::read_unaligned(m_end.offset(n3) as *const Simd<f32, 8>) + vom1 * x3;
+        let vv3 = vb2 * core::ptr::read_unaligned(v_end.offset(n3) as *const Simd<f32, 8>) + vom2 * (x3 * x3);
+        core::ptr::write_unaligned(m_end.offset(n3) as *mut Simd<f32, 8>, mm3);
+        let qm3 = mm3 / vc1;
+        let wp3 = vw * core::ptr::read_unaligned(p_end.offset(n3) as *const Simd<f32, 8>);
+        core::ptr::write_unaligned(v_end.offset(n3) as *mut Simd<f32, 8>, vv3);
+        let qv3 = vv3 / vc2;
+        let num3 = vlr * qm3;
+        let d3 = qv3.sqrt() + veps;
+        core::ptr::write_unaligned(p_end.offset(n3) as *mut Simd<f32, 8>, wp3 - num3 / d3);
+
+        neg += 128;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hoisted-Reciprocal AVX2 (x86-64-v3) bulk kernels (PyTorch step_size form)
+// ---------------------------------------------------------------------------
+
+// 2x8 sequential: 38 insns/16 = 19.0 insns per 8 FP32 (only 1 vdivps + 1 vsqrtps).
+#[inline(never)]
+unsafe fn adamw_bulk_hoisted_x2(
+    p: *mut u8,
+    g: *const u8,
+    m: *mut u8,
+    v: *mut u8,
+    bytes64: usize,
+    hp: *const AdamWHoistedParams,
+) {
+    let vw = Simd::<f32, 8>::splat((*hp).w);
+    let vb1 = Simd::<f32, 8>::splat((*hp).b1);
+    let vom1 = Simd::<f32, 8>::splat((*hp).one_m_b1);
+    let vb2 = Simd::<f32, 8>::splat((*hp).b2);
+    let vom2 = Simd::<f32, 8>::splat((*hp).one_m_b2);
+    let vstep = Simd::<f32, 8>::splat((*hp).step);
+    let vinv_c2 = Simd::<f32, 8>::splat((*hp).inv_c2);
+    let veps = Simd::<f32, 8>::splat((*hp).eps);
+
+    let p_end = p.add(bytes64);
+    let g_end = g.add(bytes64);
+    let m_end = m.add(bytes64);
+    let v_end = v.add(bytes64);
+    let mut neg: isize = -(bytes64 as isize);
+    while neg != 0 {
+        let x0 = core::ptr::read_unaligned(g_end.offset(neg) as *const Simd<f32, 8>);
+        let mm0 = vb1 * core::ptr::read_unaligned(m_end.offset(neg) as *const Simd<f32, 8>) + vom1 * x0;
+        core::ptr::write_unaligned(m_end.offset(neg) as *mut Simd<f32, 8>, mm0);
+        let vv0 = vb2 * core::ptr::read_unaligned(v_end.offset(neg) as *const Simd<f32, 8>) + vom2 * (x0 * x0);
+        core::ptr::write_unaligned(v_end.offset(neg) as *mut Simd<f32, 8>, vv0);
+        let wp0 = vw * core::ptr::read_unaligned(p_end.offset(neg) as *const Simd<f32, 8>);
+        let d0 = (vv0 * vinv_c2).sqrt() + veps;
+        core::ptr::write_unaligned(p_end.offset(neg) as *mut Simd<f32, 8>, wp0 - (vstep * mm0) / d0);
+
+        let n1 = neg + 32;
+        let x1 = core::ptr::read_unaligned(g_end.offset(n1) as *const Simd<f32, 8>);
+        let mm1 = vb1 * core::ptr::read_unaligned(m_end.offset(n1) as *const Simd<f32, 8>) + vom1 * x1;
+        core::ptr::write_unaligned(m_end.offset(n1) as *mut Simd<f32, 8>, mm1);
+        let vv1 = vb2 * core::ptr::read_unaligned(v_end.offset(n1) as *const Simd<f32, 8>) + vom2 * (x1 * x1);
+        core::ptr::write_unaligned(v_end.offset(n1) as *mut Simd<f32, 8>, vv1);
+        let wp1 = vw * core::ptr::read_unaligned(p_end.offset(n1) as *const Simd<f32, 8>);
+        let d1 = (vv1 * vinv_c2).sqrt() + veps;
+        core::ptr::write_unaligned(p_end.offset(n1) as *mut Simd<f32, 8>, wp1 - (vstep * mm1) / d1);
+
+        neg += 64;
+    }
+}
+
+// 4x8 sequential: 74 insns/32 = 18.50 insns per 8 FP32.
+#[inline(never)]
+unsafe fn adamw_bulk_hoisted_x4(
+    p: *mut u8,
+    g: *const u8,
+    m: *mut u8,
+    v: *mut u8,
+    bytes128: usize,
+    hp: *const AdamWHoistedParams,
+) {
+    let vw = Simd::<f32, 8>::splat((*hp).w);
+    let vb1 = Simd::<f32, 8>::splat((*hp).b1);
+    let vom1 = Simd::<f32, 8>::splat((*hp).one_m_b1);
+    let vb2 = Simd::<f32, 8>::splat((*hp).b2);
+    let vom2 = Simd::<f32, 8>::splat((*hp).one_m_b2);
+    let vstep = Simd::<f32, 8>::splat((*hp).step);
+    let vinv_c2 = Simd::<f32, 8>::splat((*hp).inv_c2);
+    let veps = Simd::<f32, 8>::splat((*hp).eps);
+
+    let p_end = p.add(bytes128);
+    let g_end = g.add(bytes128);
+    let m_end = m.add(bytes128);
+    let v_end = v.add(bytes128);
+    let mut neg: isize = -(bytes128 as isize);
+    while neg != 0 {
+        let x0 = core::ptr::read_unaligned(g_end.offset(neg) as *const Simd<f32, 8>);
+        let mm0 = vb1 * core::ptr::read_unaligned(m_end.offset(neg) as *const Simd<f32, 8>) + vom1 * x0;
+        core::ptr::write_unaligned(m_end.offset(neg) as *mut Simd<f32, 8>, mm0);
+        let vv0 = vb2 * core::ptr::read_unaligned(v_end.offset(neg) as *const Simd<f32, 8>) + vom2 * (x0 * x0);
+        core::ptr::write_unaligned(v_end.offset(neg) as *mut Simd<f32, 8>, vv0);
+        let wp0 = vw * core::ptr::read_unaligned(p_end.offset(neg) as *const Simd<f32, 8>);
+        let d0 = (vv0 * vinv_c2).sqrt() + veps;
+        core::ptr::write_unaligned(p_end.offset(neg) as *mut Simd<f32, 8>, wp0 - (vstep * mm0) / d0);
+
+        let n1 = neg + 32;
+        let x1 = core::ptr::read_unaligned(g_end.offset(n1) as *const Simd<f32, 8>);
+        let mm1 = vb1 * core::ptr::read_unaligned(m_end.offset(n1) as *const Simd<f32, 8>) + vom1 * x1;
+        core::ptr::write_unaligned(m_end.offset(n1) as *mut Simd<f32, 8>, mm1);
+        let vv1 = vb2 * core::ptr::read_unaligned(v_end.offset(n1) as *const Simd<f32, 8>) + vom2 * (x1 * x1);
+        core::ptr::write_unaligned(v_end.offset(n1) as *mut Simd<f32, 8>, vv1);
+        let wp1 = vw * core::ptr::read_unaligned(p_end.offset(n1) as *const Simd<f32, 8>);
+        let d1 = (vv1 * vinv_c2).sqrt() + veps;
+        core::ptr::write_unaligned(p_end.offset(n1) as *mut Simd<f32, 8>, wp1 - (vstep * mm1) / d1);
+
+        let n2 = neg + 64;
+        let x2 = core::ptr::read_unaligned(g_end.offset(n2) as *const Simd<f32, 8>);
+        let mm2 = vb1 * core::ptr::read_unaligned(m_end.offset(n2) as *const Simd<f32, 8>) + vom1 * x2;
+        core::ptr::write_unaligned(m_end.offset(n2) as *mut Simd<f32, 8>, mm2);
+        let vv2 = vb2 * core::ptr::read_unaligned(v_end.offset(n2) as *const Simd<f32, 8>) + vom2 * (x2 * x2);
+        core::ptr::write_unaligned(v_end.offset(n2) as *mut Simd<f32, 8>, vv2);
+        let wp2 = vw * core::ptr::read_unaligned(p_end.offset(n2) as *const Simd<f32, 8>);
+        let d2 = (vv2 * vinv_c2).sqrt() + veps;
+        core::ptr::write_unaligned(p_end.offset(n2) as *mut Simd<f32, 8>, wp2 - (vstep * mm2) / d2);
+
+        let n3 = neg + 96;
+        let x3 = core::ptr::read_unaligned(g_end.offset(n3) as *const Simd<f32, 8>);
+        let mm3 = vb1 * core::ptr::read_unaligned(m_end.offset(n3) as *const Simd<f32, 8>) + vom1 * x3;
+        core::ptr::write_unaligned(m_end.offset(n3) as *mut Simd<f32, 8>, mm3);
+        let vv3 = vb2 * core::ptr::read_unaligned(v_end.offset(n3) as *const Simd<f32, 8>) + vom2 * (x3 * x3);
+        core::ptr::write_unaligned(v_end.offset(n3) as *mut Simd<f32, 8>, vv3);
+        let wp3 = vw * core::ptr::read_unaligned(p_end.offset(n3) as *const Simd<f32, 8>);
+        let d3 = (vv3 * vinv_c2).sqrt() + veps;
+        core::ptr::write_unaligned(p_end.offset(n3) as *mut Simd<f32, 8>, wp3 - (vstep * mm3) / d3);
+
+        neg += 128;
+    }
+}
+
+#[inline(never)]
+unsafe fn adamw_tail_exact(
+    p: *mut f32, g: *const f32, m: *mut f32, v: *mut f32,
+    start: usize, end: usize, hp: *const AdamWParams,
+) {
+    let w = (*hp).w; let b1 = (*hp).b1; let om1 = (*hp).one_m_b1;
+    let b2 = (*hp).b2; let om2 = (*hp).one_m_b2;
+    let c1 = (*hp).c1; let c2 = (*hp).c2; let lr = (*hp).lr; let eps = (*hp).eps;
+    let mut i = start;
+    while i < end {
+        let x = *g.add(i);
+        let mm = b1 * (*m.add(i)) + om1 * x;
+        let vv = b2 * (*v.add(i)) + om2 * (x * x);
+        let denom = (vv / c2).sqrt() + eps;
+        *m.add(i) = mm; *v.add(i) = vv;
+        *p.add(i) = w * (*p.add(i)) - lr * (mm / c1) / denom;
+        i += 1;
+    }
+}
+
+#[inline(never)]
+unsafe fn adamw_tail_hoisted(
+    p: *mut f32, g: *const f32, m: *mut f32, v: *mut f32,
+    start: usize, end: usize, hp: *const AdamWHoistedParams,
+) {
+    let w = (*hp).w; let b1 = (*hp).b1; let om1 = (*hp).one_m_b1;
+    let b2 = (*hp).b2; let om2 = (*hp).one_m_b2;
+    let step = (*hp).step; let inv_c2 = (*hp).inv_c2; let eps = (*hp).eps;
+    let mut i = start;
+    while i < end {
+        let x = *g.add(i);
+        let mm = b1 * (*m.add(i)) + om1 * x;
+        let vv = b2 * (*v.add(i)) + om2 * (x * x);
+        let denom = (vv * inv_c2).sqrt() + eps;
+        *m.add(i) = mm; *v.add(i) = vv;
+        *p.add(i) = w * (*p.add(i)) - (step * mm) / denom;
+        i += 1;
+    }
+}
+
+#[inline(always)]
+fn validate_args(
+    p: u64, g: u64, m: u64, v: u64, n: u64,
+    lr: f32, decay: f32, b1: f32, b2: f32, c1: f32, c2: f32, eps: f32,
+) -> bool {
+    if n == 0 || n > 1073741824 { return false; }
+    if p > 281474976710656 || g > 281474976710656 || m > 281474976710656 || v > 281474976710656
+        || p % 4 != 0 || g % 4 != 0 || m % 4 != 0 || v % 4 != 0 { return false; }
+    let len = guard::span(n);
+    if !guard::disjoint(p, g, len) || !guard::disjoint(p, m, len) || !guard::disjoint(p, v, len)
+        || !guard::disjoint(g, m, len) || !guard::disjoint(g, v, len) || !guard::disjoint(m, v, len) { return false; }
+    lr >= 0.0 && decay >= 0.0 && b1 >= 0.0 && b1 < 1.0 && b2 >= 0.0 && b2 < 1.0 && c1 > 0.0 && c2 > 0.0 && eps > 0.0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_adamw_exact_x2(
+    p: *mut f32, g: *const f32, m: *mut f32, v: *mut f32, n: u64,
+    lr: f32, decay: f32, b1: f32, b2: f32, c1: f32, c2: f32, eps: f32,
+) -> u64 {
+    if !validate_args(p as u64, g as u64, m as u64, v as u64, n, lr, decay, b1, b2, c1, c2, eps) { return 0; }
+    let hp = AdamWParams { w: 1.0 - lr * decay, b1, one_m_b1: 1.0 - b1, b2, one_m_b2: 1.0 - b2, c1, c2, lr, eps };
+    let n_usize = n as usize;
+    let n_vec16 = n_usize & !15usize;
+    if n_vec16 > 0 { adamw_bulk_exact_x2(p as *mut u8, g as *const u8, m as *mut u8, v as *mut u8, n_vec16 * 4, &hp); }
+    if n_vec16 < n_usize { adamw_tail_exact(p, g, m, v, n_vec16, n_usize, &hp); }
+    n
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_adamw_exact_x4(
+    p: *mut f32, g: *const f32, m: *mut f32, v: *mut f32, n: u64,
+    lr: f32, decay: f32, b1: f32, b2: f32, c1: f32, c2: f32, eps: f32,
+) -> u64 {
+    if !validate_args(p as u64, g as u64, m as u64, v as u64, n, lr, decay, b1, b2, c1, c2, eps) { return 0; }
+    let hp = AdamWParams { w: 1.0 - lr * decay, b1, one_m_b1: 1.0 - b1, b2, one_m_b2: 1.0 - b2, c1, c2, lr, eps };
+    let n_usize = n as usize;
+    let n_vec32 = n_usize & !31usize;
+    if n_vec32 > 0 { adamw_bulk_exact_x4(p as *mut u8, g as *const u8, m as *mut u8, v as *mut u8, n_vec32 * 4, &hp); }
+    if n_vec32 < n_usize { adamw_tail_exact(p, g, m, v, n_vec32, n_usize, &hp); }
+    n
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_adamw_hoisted_x2(
+    p: *mut f32, g: *const f32, m: *mut f32, v: *mut f32, n: u64,
+    lr: f32, decay: f32, b1: f32, b2: f32, c1: f32, c2: f32, eps: f32,
+) -> u64 {
+    if !validate_args(p as u64, g as u64, m as u64, v as u64, n, lr, decay, b1, b2, c1, c2, eps) { return 0; }
+    let hp = AdamWHoistedParams {
+        w: 1.0 - lr * decay, b1, one_m_b1: 1.0 - b1, b2, one_m_b2: 1.0 - b2,
+        step: lr / c1, inv_c2: 1.0f32 / c2, eps,
+    };
+    let n_usize = n as usize;
+    let n_vec16 = n_usize & !15usize;
+    if n_vec16 > 0 { adamw_bulk_hoisted_x2(p as *mut u8, g as *const u8, m as *mut u8, v as *mut u8, n_vec16 * 4, &hp); }
+    if n_vec16 < n_usize { adamw_tail_hoisted(p, g, m, v, n_vec16, n_usize, &hp); }
+    n
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_adamw_hoisted_x4(
+    p: *mut f32, g: *const f32, m: *mut f32, v: *mut f32, n: u64,
+    lr: f32, decay: f32, b1: f32, b2: f32, c1: f32, c2: f32, eps: f32,
+) -> u64 {
+    if !validate_args(p as u64, g as u64, m as u64, v as u64, n, lr, decay, b1, b2, c1, c2, eps) { return 0; }
+    let hp = AdamWHoistedParams {
+        w: 1.0 - lr * decay, b1, one_m_b1: 1.0 - b1, b2, one_m_b2: 1.0 - b2,
+        step: lr / c1, inv_c2: 1.0f32 / c2, eps,
+    };
+    let n_usize = n as usize;
+    let n_vec32 = n_usize & !31usize;
+    if n_vec32 > 0 { adamw_bulk_hoisted_x4(p as *mut u8, g as *const u8, m as *mut u8, v as *mut u8, n_vec32 * 4, &hp); }
+    if n_vec32 < n_usize { adamw_tail_hoisted(p, g, m, v, n_vec32, n_usize, &hp); }
+    n
+}

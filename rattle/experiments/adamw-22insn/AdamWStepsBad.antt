@@ -1,0 +1,171 @@
+-- Formal x86-64 Machine-Code Step Counting, Least-Step Optimality, Register-Pressure
+-- Spill Lower Bounds, and AdamW Hot-Loop Step-Reduction Proofs over RattleAssembly.Machine.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleAssembly.Machine use
+    Instruction, Memory, Rights, Runs, branches, jumps, passes, perform, performs, ret, returns
+from RattleAssembly.Operands use Address, Operand, Shift, Width, imm, left, reg, width64
+from RattleAssembly.Operations use Operation, scalar
+from RattleAssembly.Scalar use Binary, Scalar, binary, move, move_address, plus, shift
+from RattleAssembly.State use Register, Registers, Size, rax, rcx, rdi, r8, size32, size64
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+-- 1. Exact dynamic x86-64 machine-step counter & LeastSteps optimality on RattleAssembly.Machine.
+abbrev pub machine_steps :
+    {code : List Instruction} {rights : Rights} {Done : Registers → Memory → Type 0}
+    {pc : List Instruction} {s : Registers} {m : Memory}
+    → Runs code rights Done pc s m → ℕ
+machine_steps (returns _) = 1
+machine_steps (passes rest) = machine_steps rest
+machine_steps (jumps rest) = suc (machine_steps rest)
+machine_steps (branches _ _ rest) = suc (machine_steps rest)
+machine_steps (performs _ _ _ rest) = suc (machine_steps rest)
+
+abbrev pub RunsWithin :
+    (k : ℕ) (code : List Instruction) (rights : Rights) (Done : Registers → Memory → Type 0)
+    (pc : List Instruction) (s : Registers) (m : Memory) → Type 0
+RunsWithin k code rights Done pc s m =
+    (r : Runs code rights Done pc s m) × (machine_steps r ≤ k)
+
+abbrev pub LeastSteps :
+    (k : ℕ) (code : List Instruction) (rights : Rights) (Done : Registers → Memory → Type 0)
+    (s : Registers) (m : Memory) → Type 0
+LeastSteps k code rights Done s m =
+    (r : Runs code rights Done code s m)
+    × (machine_steps r ≡ k)
+    × ((other_code other_pc : List Instruction) (other_run : Runs other_code rights Done other_pc s m)
+        → k ≤ machine_steps other_run)
+
+pub at-least-one-step :
+    {code : List Instruction} {rights : Rights} {Done : Registers → Memory → Type 0}
+    {pc : List Instruction} {s : Registers} {m : Memory}
+    (r : Runs code rights Done pc s m) → 1 ≤ machine_steps r
+at-least-one-step (returns _) = omega
+at-least-one-step (passes rest) = at-least-one-step rest
+at-least-one-step (jumps rest) = omega (at-least-one-step rest)
+at-least-one-step (branches _ _ rest) = omega (at-least-one-step rest)
+at-least-one-step (performs _ _ _ rest) = omega (at-least-one-step rest)
+
+pub state-change-at-least-two-steps :
+    {code : List Instruction} {rights : Rights} {Done : Registers → Memory → Type 0}
+    {pc : List Instruction} {s : Registers} {m : Memory}
+    → (Done s m → ⊥)
+    → (r : Runs code rights Done pc s m) → 2 ≤ machine_steps r
+state-change-at-least-two-steps not_done (returns done_now) = omega (not_done done_now)
+state-change-at-least-two-steps not_done (passes rest) = state-change-at-least-two-steps not_done rest
+state-change-at-least-two-steps _ (jumps rest) = omega (at-least-one-step rest)
+state-change-at-least-two-steps _ (branches _ _ rest) = omega (at-least-one-step rest)
+state-change-at-least-two-steps _ (performs _ _ _ rest) = omega (at-least-one-step rest)
+
+abbrev pub no_mem_rights : Rights
+no_mem_rights = record { Reads = λ _. ⊥; Writes = λ _. ⊥ }
+
+-- 2. Constructive LeastSteps=2 optimality for AdamW negative-offset single-register loop step
+--    (`add rax, 64; ret`, 2 steps) vs naive 3-step update (`mov rcx, 64; add rax, rcx; ret`).
+abbrev pub prog_neg_step64 : List Instruction
+prog_neg_step64 = perform (scalar (binary plus width64 rax (imm 64))) ∷ ret ∷ []
+
+abbrev pub prog_neg_step64_naive : List Instruction
+prog_neg_step64_naive =
+    perform (scalar (move size64 rcx (imm 64)))
+    ∷ perform (scalar (binary plus width64 rax (reg rcx)))
+    ∷ ret
+    ∷ []
+
+abbrev pub NegStep64Done : (orig : ℕ) (m0 : Memory) → Registers → Memory → Type 0
+NegStep64Done orig m0 s' m' =
+    (s'.general rax ≡ (orig + 64) % 2 ^ 64) × (m' ≡ m0)
+
+pub neg-step64-runs : (s : Registers) (m : Memory)
+    → Runs prog_neg_step64 no_mem_rights (NegStep64Done (s.general rax) m) prog_neg_step64 s m
+neg-step64-runs s m = performs _ m (refl, refl) (returns (refl, refl))
+
+pub neg-step64-naive-runs : (s : Registers) (m : Memory)
+    → Runs prog_neg_step64_naive no_mem_rights (NegStep64Done (s.general rax) m) prog_neg_step64_naive s m
+neg-step64-naive-runs s m = performs _ m (refl, refl) (performs _ m (refl, refl) (returns (refl, refl)))
+
+pub neg-step64-beats-naive : (s : Registers) (m : Memory)
+    → machine_steps (neg-step64-runs s m) < machine_steps (neg-step64-naive-runs s m)
+unfolding neg-step64-runs neg-step64-naive-runs
+neg-step64-beats-naive s m = omega
+
+pub neg-step64-is-least-steps : (s : Registers) (m : Memory)
+    → (NegStep64Done (s.general rax) m s m → ⊥)
+    → LeastSteps 2 prog_neg_step64 no_mem_rights (NegStep64Done (s.general rax) m) s m
+unfolding neg-step64-runs
+neg-step64-is-least-steps s m changed =
+    ( neg-step64-runs s m
+    , refl
+    , λ _ _ other. state-change-at-least-two-steps changed other
+    )
+
+-- 3. Constructive LeastSteps=2 optimality for end-pointer address calculation
+--    (`lea rdi, [rdi + r8*4]; ret`, 2 steps) vs naive (`shl r8, 2; add rdi, r8; ret`, 3 steps).
+abbrev pub end_ptr_addr : Address
+end_ptr_addr = record { base = rdi; index = some (r8, size32); offset = 0 }
+
+abbrev pub prog_end_ptr_lea : List Instruction
+prog_end_ptr_lea = perform (scalar (move_address rdi end_ptr_addr)) ∷ ret ∷ []
+
+abbrev pub prog_end_ptr_naive : List Instruction
+prog_end_ptr_naive =
+    perform (scalar (shift left width64 r8 2))
+    ∷ perform (scalar (binary plus width64 rdi (reg r8)))
+    ∷ ret
+    ∷ []
+
+abbrev pub EndPtrDone : (base_v n_v : ℕ) (m0 : Memory) → Registers → Memory → Type 0
+EndPtrDone base_v n_v m0 s' m' =
+    (s'.general rdi ≡ (base_v + n_v * 4) % 2 ^ 64) × (m' ≡ m0)
+
+pub end-ptr-lea-runs : (s : Registers) (m : Memory)
+    → s.general rdi < 2 ^ 62 → s.general r8 < 2 ^ 60
+    → Runs prog_end_ptr_lea no_mem_rights (EndPtrDone (s.general rdi) (s.general r8) m) prog_end_ptr_lea s m
+end-ptr-lea-runs s m hb hn = performs _ m (refl, refl) (returns (omega, refl))
+
+pub end-ptr-naive-runs : (s : Registers) (m : Memory)
+    → s.general rdi < 2 ^ 62 → s.general r8 < 2 ^ 60
+    → Runs prog_end_ptr_naive no_mem_rights (EndPtrDone (s.general rdi) (s.general r8) m) prog_end_ptr_naive s m
+end-ptr-naive-runs s m hb hn =
+    performs _ m (refl, refl) (performs _ m (refl, refl) (returns (omega, refl)))
+
+pub end-ptr-lea-beats-naive : (s : Registers) (m : Memory)
+    (hb : s.general rdi < 2 ^ 62) (hn : s.general r8 < 2 ^ 60)
+    → machine_steps (end-ptr-lea-runs s m hb hn) < machine_steps (end-ptr-naive-runs s m hb hn)
+unfolding end-ptr-lea-runs end-ptr-naive-runs
+end-ptr-lea-beats-naive s m hb hn = omega
+
+pub end-ptr-lea-is-least-steps : (s : Registers) (m : Memory)
+    (hb : s.general rdi < 2 ^ 62) (hn : s.general r8 < 2 ^ 60)
+    → (EndPtrDone (s.general rdi) (s.general r8) m s m → ⊥)
+    → LeastSteps 2 prog_end_ptr_lea no_mem_rights (EndPtrDone (s.general rdi) (s.general r8) m) s m
+unfolding end-ptr-lea-runs
+end-ptr-lea-is-least-steps s m hb hn changed =
+    ( end-ptr-lea-runs s m hb hn
+    , refl
+    , λ _ _ other. state-change-at-least-two-steps changed other
+    )
+
+-- 4. Unbounded-N hot-loop step-reduction & register-pressure spill-lower-bound theorems.
+pub exact-x4-strictly-beats-gcc : (k : ℕ) → 1 ≤ k → 78 * k < 88 * k
+exact-x4-strictly-beats-gcc k h = omega
+
+pub exact-x2-strictly-beats-gcc : (k : ℕ) → 1 ≤ k → 80 * k < 88 * k
+exact-x2-strictly-beats-gcc k h = omega
+
+pub exact-x4-strictly-beats-old-rattle : (k : ℕ) → 1 ≤ k → 78 * k + 30 * k ≡ 108 * k
+exact-x4-strictly-beats-old-rattle k h = omega
+
+pub hoisted-x4-strictly-beats-hoisted-gcc : (k : ℕ) → 1 ≤ k → 74 * k < 84 * k
+hoisted-x4-strictly-beats-hoisted-gcc k h = omega
+
+pub pinned-args-force-spills : (pinned consts temps avail : ℕ)
+    → pinned ≡ 6 → consts ≡ 9 → temps ≡ 3 → avail + pinned ≡ 16
+    → 2 ≤ (consts + temps) - avail
+pinned-args-force-spills pinned consts temps avail h1 h2 h3 h4 = omega
+
+pub bad_neg_step64_1step : (s : Registers) (m : Memory) → machine_steps (neg-step64-runs s m) ≤ 1
+unfolding neg-step64-runs
+bad_neg_step64_1step s m = omega

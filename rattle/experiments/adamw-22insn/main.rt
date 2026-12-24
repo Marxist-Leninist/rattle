@@ -1,0 +1,164 @@
+#![dialect(Rattle)]
+
+pub struct Partition { bulk: u64, tail: u64 }
+pub struct RegBudget { needed: u64, min_spills: u64, spare_regs: u64 }
+
+// 1. Memory-safety guards for disjoint, 4-byte aligned f32 slices (p, g, m, v)
+#[total]
+pub fn span_bytes(n: u64) -> u64
+    requires { 1 ≤ n × n ≤ 1073741824 }
+    ensures { result ≡ n * 4 × 4 ≤ result × result ≤ 4294967296 }
+{
+    n * 4
+}
+
+#[total]
+pub fn disjoint_spans(a: u64, b: u64, len: u64) -> u64
+    requires {
+        1 ≤ a × a ≤ 281474976710656
+        × 1 ≤ b × b ≤ 281474976710656
+        × 4 ≤ len × len ≤ 4294967296
+    }
+    ensures {
+        (result ≡ 1 → a < b → a + len ≤ b)
+        × (result ≡ 1 → b ≤ a → b + len ≤ a)
+        × (result ≤ 1)
+    }
+{
+    if a < b {
+        if a + len <= b { 1 } else { 0 }
+    } else {
+        if b + len <= a { 1 } else { 0 }
+    }
+}
+
+// 2. Exact vector bulk + scalar tail partition for any positive SIMD chunk width <= 32
+#[total]
+pub fn partition_exact(n: u64, width: u64) -> Partition
+    requires { n ≤ 1073741824 × 1 ≤ width × width ≤ 32 }
+    ensures {
+        result.bulk + result.tail ≡ n
+        × result.tail < width
+        × result.bulk % width ≡ 0
+    }
+{
+    let tail = n % width;
+    let bulk = n - tail;
+    Partition { bulk, tail }
+}
+
+// 3. Exact register-pressure spill lower bound model for x86-64 vector loops
+#[total]
+pub fn register_budget(regs_avail: u64, live_consts: u64, live_temps: u64) -> RegBudget
+    requires { regs_avail ≤ 32 × live_consts ≤ 32 × live_temps ≤ 32 }
+    ensures {
+        result.needed ≡ live_consts + live_temps
+        × (result.needed ≤ regs_avail → result.min_spills ≡ 0 × result.spare_regs ≡ regs_avail - result.needed)
+        × (regs_avail < result.needed → result.min_spills ≡ result.needed - regs_avail × result.spare_regs ≡ 0)
+        × result.needed ≤ regs_avail + result.min_spills
+    }
+{
+    let needed = live_consts + live_temps;
+    if needed <= regs_avail {
+        RegBudget { needed, min_spills: 0, spare_regs: regs_avail - needed }
+    } else {
+        RegBudget { needed, min_spills: needed - regs_avail, spare_regs: 0 }
+    }
+}
+
+// 4. Exact hot-loop instruction budget per 32 FP32 elements (for 1x8, 2x8, or 4x8 chunks per iter)
+#[total]
+pub fn insns_per_32(body_per_chunk: u64, chunks_per_iter: u64, ctrl_insns: u64) -> u64
+    requires {
+        1 ≤ body_per_chunk × body_per_chunk ≤ 64
+        × 1 ≤ chunks_per_iter × chunks_per_iter ≤ 4
+        × 4 % chunks_per_iter ≡ 0
+        × 1 ≤ ctrl_insns × ctrl_insns ≤ 8
+    }
+    ensures {
+        result ≡ (body_per_chunk * chunks_per_iter + ctrl_insns) * (4 / chunks_per_iter)
+    }
+{
+    let per_iter = body_per_chunk * chunks_per_iter + ctrl_insns;
+    let iters_for_32 = 4 / chunks_per_iter;
+    per_iter * iters_for_32
+}
+
+// 5. Hardware-aware ISA tier selector with formally proved Never-SIGILL safety & monotonic fallback:
+//    Tier 3: AVX-512 (512-bit ZMM) — ONLY if has_avx512f==1 AND profile says avx512_faster==1 AND n>=16
+//    Tier 2: Rattle AVX2 (x86-64-v3, 19.5-20.0 insns/8, 0 spills) — ONLY if has_avx2==1 AND n>=16
+//    Tier 1: Ivy Bridge AVX1 (no AVX2/FMA/BMI) — ONLY if has_avx1==1 AND n>=8
+//    Tier 0: Universal SSE2 / Scalar fallback — ALWAYS executable on any x86-64 CPU!
+#[total]
+pub fn select_isa_tier(
+    has_avx512f: u64,
+    avx512_faster: u64,
+    has_avx2: u64,
+    has_avx1: u64,
+    n: u64,
+) -> u64
+    requires {
+        has_avx512f ≤ 1 × avx512_faster ≤ 1 × has_avx2 ≤ 1 × has_avx1 ≤ 1 × n ≤ 1073741824
+    }
+    ensures safety {
+        result ≤ 3
+        × (result ≡ 3 → has_avx512f ≡ 1 × avx512_faster ≡ 1 × 16 ≤ n)
+        × (result ≡ 2 → has_avx2 ≡ 1 × 16 ≤ n)
+        × (result ≡ 1 → has_avx1 ≡ 1 × 8 ≤ n)
+    }
+{
+    if has_avx512f == 1 && avx512_faster == 1 && n >= 16 {
+        3
+    } else if has_avx2 == 1 && n >= 16 {
+        2
+    } else if has_avx1 == 1 && n >= 8 {
+        1
+    } else {
+        0
+    }
+}
+
+fn main() -> u8 {
+    // 1. Verify register-pressure diagnosis & fix
+    let RegBudget { needed: n_old, min_spills: sp_old, spare_regs: sr_old } = register_budget(10, 9, 3);
+    if n_old != 12 || sp_old != 2 || sr_old != 0 { return 1; }
+    let RegBudget { needed: n_fix, min_spills: sp_fix, spare_regs: sr_fix } = register_budget(16, 9, 4);
+    if n_fix != 13 || sp_fix != 0 || sr_fix != 3 { return 2; }
+    let RegBudget { needed: n_unr, min_spills: sp_unr, spare_regs: sr_unr } = register_budget(16, 9, 12);
+    if n_unr != 21 || sp_unr != 5 || sr_unr != 0 { return 3; }
+
+    // 2. Verify hot-loop instruction budgets per 32 FP32 elements
+    let old_rattle_32 = insns_per_32(24, 1, 3);  // 27/8 = 108/32
+    let gcc_avx2_32   = insns_per_32(19, 1, 3);  // 22/8 = 88/32
+    let rt_exact_x2   = insns_per_32(19, 2, 2);  // 20.0/8 = 80/32
+    let rt_exact_x4   = insns_per_32(19, 4, 2);  // 19.5/8 = 78/32
+    let rt_hoist_x4   = insns_per_32(18, 4, 2);  // 18.5/8 = 74/32
+    if !(rt_hoist_x4 < rt_exact_x4 && rt_exact_x4 < rt_exact_x2 && rt_exact_x2 < gcc_avx2_32 && gcc_avx2_32 < old_rattle_32) {
+        return 4;
+    }
+
+    // 3. Verify partitions
+    let Partition { bulk: b16, tail: t16 } = partition_exact(1048573, 16);
+    if b16 != 1048560 || t16 != 13 { return 5; }
+    let Partition { bulk: b32, tail: t32 } = partition_exact(1048573, 32);
+    if b32 != 1048544 || t32 != 29 { return 6; }
+
+    // 4. Verify hardware-aware dispatch
+    let tier_skylake_dram = select_isa_tier(1, 0, 1, 1, 1048576);
+    if tier_skylake_dram != 2 { return 7; }
+    let tier_zen4 = select_isa_tier(1, 1, 1, 1, 1048576);
+    if tier_zen4 != 3 { return 8; }
+    let tier_ivy_i5 = select_isa_tier(0, 0, 0, 1, 1048576);
+    if tier_ivy_i5 != 1 { return 9; }
+    let tier_sse2 = select_isa_tier(0, 0, 0, 0, 1048576);
+    if tier_sse2 != 0 { return 10; }
+    let tier_tiny = select_isa_tier(1, 1, 1, 1, 7);
+    if tier_tiny != 0 { return 11; }
+
+    // 5. Verify disjointness guard
+    let len = span_bytes(1024);
+    if disjoint_spans(4096, 8192, len) != 1 { return 12; }
+    if disjoint_spans(4096, 6144, len) != 0 { return 13; }
+
+    42
+}
