@@ -13,6 +13,7 @@ pub mod dyadic;
 pub mod dyadic_backward;
 pub mod adamw_gpu;
 pub mod sign4_gpu;
+pub mod sign4_fused_gpu;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SmTarget {
@@ -188,6 +189,8 @@ pub enum Inst {
     FmaRnF32(&'static str, &'static str, &'static str, &'static str),
     Ld(AddrSpace, PtxTy, &'static str, &'static str),
     LdSharedSymOff(PtxTy, &'static str, &'static str, u64),
+    LdSharedOff(PtxTy, &'static str, &'static str, u32),
+    StSharedOff(PtxTy, &'static str, u32, &'static str),
     St(AddrSpace, PtxTy, &'static str, &'static str),
     Setp(CmpOp, PtxTy, &'static str, &'static str, &'static str),
     SetpImmU32(CmpOp, &'static str, &'static str, u32),
@@ -230,6 +233,13 @@ pub enum Inst {
     StGlobalV4U32Off(&'static str, u32, &'static str, &'static str, &'static str, &'static str),
     StGlobalCsV4U32(&'static str, &'static str, &'static str, &'static str, &'static str),
     StGlobalCsV4U32Off(&'static str, u32, &'static str, &'static str, &'static str, &'static str),
+    MovB32(&'static str, &'static str),
+    MulWideU32(&'static str, &'static str, &'static str),
+    ShlU64Imm(&'static str, &'static str, u32),
+    LdGlobalV4U32(&'static str, &'static str, &'static str, &'static str, &'static str),
+    LdGlobalV4U32Off(&'static str, &'static str, &'static str, &'static str, &'static str, u32),
+    LdGlobalV4F32(&'static str, &'static str, &'static str, &'static str, &'static str),
+    LdGlobalV4F32Off(&'static str, &'static str, &'static str, &'static str, &'static str, u32),
     Raw(&'static str),
     Ret,
 }
@@ -345,6 +355,12 @@ fn emit_inst(out: &mut String, inst: &Inst) {
         }
         Inst::LdSharedSymOff(ty, dst, sym, off) => {
             out.push_str(&format!("    ld.shared{} {}, [{}+{}];\n", ty.as_str(), dst, sym, off));
+        }
+        Inst::LdSharedOff(ty, dst, addr, off) => {
+            out.push_str(&format!("    ld.shared{} {}, [{}+{}];\n", ty.as_str(), dst, addr, off));
+        }
+        Inst::StSharedOff(ty, addr, off, val) => {
+            out.push_str(&format!("    st.shared{} [{}+{}], {};\n", ty.as_str(), addr, off, val));
         }
         Inst::St(space, ty, addr, val) => {
             out.push_str(&format!("    st{}{} [{}], {};\n", space.as_str(), ty.as_str(), addr, val));
@@ -468,6 +484,27 @@ fn emit_inst(out: &mut String, inst: &Inst) {
         }
         Inst::StGlobalCsV4U32Off(addr, off, r0, r1, r2, r3) => {
             out.push_str(&format!("    st.global.cs.v4.u32 [{}+{}], {{{}, {}, {}, {}}};\n", addr, off, r0, r1, r2, r3));
+        }
+        Inst::MovB32(dst, src) => {
+            out.push_str(&format!("    mov.b32 {}, {};\n", dst, src));
+        }
+        Inst::MulWideU32(dst, a, b) => {
+            out.push_str(&format!("    mul.wide.u32 {}, {}, {};\n", dst, a, b));
+        }
+        Inst::ShlU64Imm(dst, a, imm) => {
+            out.push_str(&format!("    shl.b64 {}, {}, {};\n", dst, a, imm));
+        }
+        Inst::LdGlobalV4U32(r0, r1, r2, r3, addr) => {
+            out.push_str(&format!("    ld.global.v4.u32 {{{}, {}, {}, {}}}, [{}];\n", r0, r1, r2, r3, addr));
+        }
+        Inst::LdGlobalV4U32Off(r0, r1, r2, r3, addr, off) => {
+            out.push_str(&format!("    ld.global.v4.u32 {{{}, {}, {}, {}}}, [{}+{}];\n", r0, r1, r2, r3, addr, off));
+        }
+        Inst::LdGlobalV4F32(f0, f1, f2, f3, addr) => {
+            out.push_str(&format!("    ld.global.v4.f32 {{{}, {}, {}, {}}}, [{}];\n", f0, f1, f2, f3, addr));
+        }
+        Inst::LdGlobalV4F32Off(f0, f1, f2, f3, addr, off) => {
+            out.push_str(&format!("    ld.global.v4.f32 {{{}, {}, {}, {}}}, [{}+{}];\n", f0, f1, f2, f3, addr, off));
         }
         Inst::Raw(line) => {
             out.push_str(&format!("    {}\n", line));

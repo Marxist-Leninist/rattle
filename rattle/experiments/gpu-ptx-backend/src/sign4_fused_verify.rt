@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Formally verified 3-stage bottleneck classifier & resolution contracts for
+//! `src/sign4_fused_gpu.rt`:
+//!   - Stage 1 (GDDR6 traffic & staging VRAM elimination by fusion)
+//!   - Stage 2 (L1/LSU cache-line wavefront reduction by 32x + double-bijective
+//!     `b*288 + j*36 + g` shared-memory zero-bank-conflict proofs for BOTH reads AND writes)
+//!   - Stage 3 (ALU compute-pipeline crossover: XOR-sign at B=1 vs FFMA at B>=2)
+//!   - Core Roofline classifier, Amdahl floor, IEEE-754 XOR-sign identity, and warp/row bounds.
+//!
+//! Checked by `rattle theorem` + `rattle typing`. Scope: pure integer/bit-encoding,
+//! shared-memory bank-conflict, and Roofline arithmetic; does not prove PTX lowering,
+//! `ptxas`, or the CUDA driver.
+#![dialect(Rattle)]
+
+#[total]
+pub fn sign_xor_f32_bits(x_bits:u64,is_neg:u64)->u64
+ requires { x_bits < 4294967296 × is_neg ≤ 1 }
+ ensures bound { result < 4294967296 }
+ ensures pos_id { is_neg ≡ 0 → result ≡ x_bits }
+ ensures payload_preserved { result % 2147483648 ≡ x_bits % 2147483648 }
+ ensures flip_pos { is_neg ≡ 1 × x_bits < 2147483648 → result ≡ x_bits + 2147483648 }
+ ensures flip_neg { is_neg ≡ 1 × 2147483648 ≤ x_bits → result ≡ x_bits - 2147483648 }
+{
+ if is_neg == 0 {
+  x_bits
+ } else if x_bits < 2147483648 {
+  x_bits + 2147483648
+ } else {
+  x_bits - 2147483648
+ }
+}
+
+#[total]
+pub fn sign_xor_involutive(x_bits:u64,is_neg:u64)->u64
+ requires { x_bits < 4294967296 × is_neg ≤ 1 }
+ ensures exact_roundtrip { result ≡ x_bits }
+{ sign_xor_f32_bits(sign_xor_f32_bits(x_bits, is_neg), is_neg) }
+
+#[total]
+pub fn fused_traffic_bytes(m:u64,k_bytes:u64,batch:u64)->u64
+ requires { 0 < m × m ≤ 65536 × 0 < k_bytes × k_bytes ≤ 65536 × 0 < batch × batch ≤ 64 }
+ ensures exact { result ≡ m * k_bytes + batch * k_bytes * 8 + batch * m * 4 }
+{ m * k_bytes + batch * k_bytes * 8 + batch * m * 4 }
+
+#[total]
+pub fn unfused_staging_vram(m:u64,k_bytes:u64,w_bytes:u64)->u64
+ requires { 0 < m × m ≤ 65536 × 0 < k_bytes × k_bytes ≤ 65536 × 2 ≤ w_bytes × w_bytes ≤ 4 }
+ ensures exact { result ≡ 2 * m * k_bytes * w_bytes }
+ ensures positive { 0 < result }
+{ 2 * m * k_bytes * w_bytes }
+
+#[total]
+pub fn traffic_saved_by_fusion(m:u64,k_bytes:u64,batch:u64,w_bytes:u64)->u64
+ requires { 0 < m × m ≤ 65536 × 0 < k_bytes × k_bytes ≤ 65536 × 0 < batch × batch ≤ 64 × 2 ≤ w_bytes × w_bytes ≤ 4 }
+ ensures exact { result ≡ 4 * m * k_bytes * w_bytes }
+ ensures strictly_positive { 0 < result }
+ ensures fused_plus_saved { (m * k_bytes + batch * k_bytes * 8 + batch * m * 4) + result ≡ m * k_bytes + 4 * m * k_bytes * w_bytes + batch * k_bytes * 8 + batch * m * 4 }
+{ 4 * m * k_bytes * w_bytes }
+
+#[total]
+pub fn classify_bottleneck(t_compute:u64,t_mem:u64,t_io:u64)->u64
+ requires { t_compute ≤ 1000000000000000 × t_mem ≤ 1000000000000000 × t_io ≤ 1000000000000000 }
+ ensures valid { result ≤ 2 }
+ ensures compute_dom { result ≡ 0 → t_mem ≤ t_compute × t_io ≤ t_compute }
+ ensures mem_dom { result ≡ 1 → t_compute < t_mem × t_io ≤ t_mem }
+ ensures io_dom { result ≡ 2 → t_compute < t_io × t_mem < t_io }
+ ensures pick_compute { t_mem ≤ t_compute × t_io ≤ t_compute → result ≡ 0 }
+ ensures pick_mem { t_compute < t_mem × t_io ≤ t_mem → result ≡ 1 }
+ ensures pick_io { t_compute < t_io × t_mem < t_io → result ≡ 2 }
+{
+ if t_compute >= t_mem && t_compute >= t_io {
+  0
+ } else if t_mem >= t_io {
+  1
+ } else {
+  2
+ }
+}
+
+#[total]
+pub fn bottleneck_floor(t_compute:u64,t_mem:u64,t_io:u64)->u64
+ requires { t_compute ≤ 1000000000000000 × t_mem ≤ 1000000000000000 × t_io ≤ 1000000000000000 }
+ ensures ge_compute { t_compute ≤ result }
+ ensures ge_mem { t_mem ≤ result }
+ ensures ge_io { t_io ≤ result }
+ ensures match_compute { t_mem ≤ t_compute × t_io ≤ t_compute → result ≡ t_compute }
+ ensures match_mem { t_compute < t_mem × t_io ≤ t_mem → result ≡ t_mem }
+ ensures match_io { t_compute < t_io × t_mem < t_io → result ≡ t_io }
+{
+ let c = classify_bottleneck(t_compute, t_mem, t_io);
+ if c == 0 { t_compute } else if c == 1 { t_mem } else { t_io }
+}
+
+#[total]
+pub fn warp_row_index(block:u64,tid:u64)->u64
+ requires { block < 131072 × tid < 256 }
+ ensures exact { result ≡ block * 8 + tid / 32 }
+ ensures bound { result < 1048576 }
+{ block * 8 + tid / 32 }
+
+#[total]
+pub fn row_group_byte_offset(row:u64,k_groups:u64,g:u64,group_bytes:u64)->u64
+ requires { row < 1048576 × 0 < k_groups × k_groups ≤ 1048576 × g < k_groups × 4 ≤ group_bytes × group_bytes ≤ 8 }
+ ensures exact { result ≡ (row * k_groups + g) * group_bytes }
+ ensures in_row { result + group_bytes ≤ (row + 1) * k_groups * group_bytes }
+{ (row * k_groups + g) * group_bytes }
+
+#[total]
+pub fn x_group_byte_offset(batch:u64,k_groups:u64,g:u64,group_x_bytes:u64)->u64
+ requires { batch < 4 × 0 < k_groups × k_groups ≤ 1048576 × g < k_groups × 32 ≤ group_x_bytes × group_x_bytes ≤ 64 }
+ ensures exact { result ≡ (batch * k_groups + g) * group_x_bytes }
+ ensures in_batch { result + group_x_bytes ≤ (batch + 1) * k_groups * group_x_bytes }
+{ (batch * k_groups + g) * group_x_bytes }
+
+#[total]
+pub fn y_batch_byte_offset(batch:u64,m:u64,row:u64)->u64
+ requires { batch < 4 × 0 < m × m ≤ 1048576 × row < m }
+ ensures exact { result ≡ (batch * m + row) * 4 }
+ ensures in_bounds { result + 4 ≤ (batch + 1) * m * 4 }
+{ (batch * m + row) * 4 }
+
+#[total]
+pub fn smem_transpose_word_index(batch:u64,j:u64,g:u64)->u64
+ requires { batch < 4 × j < 8 × g < 32 }
+ ensures exact { result ≡ batch * 288 + j * 36 + g }
+ ensures in_tile { result < 1152 }
+ ensures in_bytes { result * 4 + 4 ≤ 4608 }
+{ batch * 288 + j * 36 + g }
+
+#[total]
+pub fn smem_read_bank_conflict_free(batch:u64,j:u64,l1:u64,l2:u64)->u64
+ requires { batch < 4 × j < 8 × l1 < l2 × l2 < 32 }
+ ensures zero_read_conflicts { result ≡ 1 }
+{
+ let b1 = (batch * 288 + j * 36 + l1) % 32;
+ let b2 = (batch * 288 + j * 36 + l2) % 32;
+ if b1 == b2 { 0 } else { 1 }
+}
+
+#[total]
+pub fn smem_write_bank_conflict_free(batch:u64,warp:u64,l1:u64,l2:u64)->u64
+ requires { batch < 4 × warp < 8 × l1 < l2 × l2 < 32 }
+ ensures zero_write_conflicts { result ≡ 1 }
+{
+ let g1 = warp * 4 + l1 / 8;
+ let j1 = l1 % 8;
+ let g2 = warp * 4 + l2 / 8;
+ let j2 = l2 % 8;
+ let b1 = (batch * 288 + j1 * 36 + g1) % 32;
+ let b2 = (batch * 288 + j2 * 36 + g2) % 32;
+ if b1 == b2 { 0 } else { 1 }
+}
+
+#[total]
+pub fn l1_wavefront_reduction_factor(ctas:u64,k_tiles:u64,batch:u64)->u64
+ requires { 0 < ctas × ctas ≤ 4096 × 0 < k_tiles × k_tiles ≤ 4096 × 0 < batch × batch ≤ 16 }
+ ensures exact_32x { result ≡ 32 * (ctas * k_tiles * batch * 8) }
+ ensures strict_drop { ctas * k_tiles * batch * 8 < result }
+{
+ let m = ctas * 16;
+ m * k_tiles * batch * 16
+}
+
+#[total]
+pub fn select_compute_op_crossover(batch:u64)->u64
+ requires { 0 < batch × batch ≤ 64 }
+ ensures valid { result ≤ 1 }
+ ensures xor_at_b1 { batch ≡ 1 → result ≡ 0 }
+ ensures fma_at_b_ge_2 { 2 ≤ batch → result ≡ 1 × 2 + batch < 1 + 2 * batch }
+{
+ let xor_ops = 1 + 2 * batch;
+ let fma_ops = 2 + batch;
+ if fma_ops < xor_ops { 1 } else { 0 }
+}

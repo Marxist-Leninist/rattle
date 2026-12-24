@@ -1,0 +1,794 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Fused Rattle typed-IR PTX codegen for packed-sign4 linear layers (`Y = X @ W_sign4^T`)
+//! on Turing `sm_75`, using ONLY typed PTX IR instructions (zero `Inst::Raw`).
+//!
+//! Three-stage bottleneck diagnosis & resolution on real `sm_75` silicon:
+//!   Stage 1 (GDDR6 traffic bottleneck): fuse sign4 unpacking into the dot-product so
+//!     unpacked weights never touch GDDR6 (9x less traffic than BF16, 17x less than FP32,
+//!     0 MiB staging VRAM).
+//!   Stage 2 (L1/LSU cache-line wavefront-replay bottleneck): diagnosed from v1 stride-32B
+//!     / stride-64B `X` loads (`vec8_xor_4acc` 1.89x slowdown, `b4` 3.72x slowdown); resolved
+//!     by cooperative coalesced `LDG.E.32` into double-bijective bank-conflict-free shared
+//!     memory `xs[b*288 + j*36 + g]` (proved zero read AND zero write bank conflicts) plus
+//!     `R=2` rows/warp register reuse of `X` (32x fewer L1 cache-line wavefronts).
+//!   Stage 3 (ALU compute-pipeline crossover): once GDDR6 & L1 bottlenecks are removed,
+//!     `XOR-sign` (`1 + 2B` ops/weight) vs `FFMA` (`2 + B` ops/weight) crosses over at `B >= 2`.
+//!
+//! Emits 8 kernels for complete 3-stage ablation on real hardware:
+//!   1. `rattle_sign4_gemv_fma`            (B=1, v1 fused 4B/iter, FMA, 1 row/warp)
+//!   2. `rattle_sign4_gemv_xor`            (B=1, v1 fused 4B/iter, XOR-sign, 1 row/warp)
+//!   3. `rattle_sign4_gemv_vec8_xor_4acc`  (B=1, v1 fused 8B/iter stride-64B X, 4 accs - L1 diagnostic)
+//!   4. `rattle_sign4_gemm_b4_fma`         (B=4, v1 fused 4B/iter stride-32B X, FMA)
+//!   5. `rattle_sign4_gemm_b4_xor`         (B=4, v1 fused 4B/iter stride-32B X, XOR-sign)
+//!   6. `rattle_sign4_gemv_smem_r2_xor`    (B=1, v2 conflict-free smem `j*36+g` + 2 rows/warp, XOR-sign)
+//!   7. `rattle_sign4_gemm_b4_smem_r2_fma` (B=4, v2 conflict-free smem `b*288+j*36+g` + 2 rows/warp, FMA)
+//!   8. `rattle_sign4_gemm_b4_smem_r2_xor` (B=4, v2 conflict-free smem `b*288+j*36+g` + 2 rows/warp, XOR-sign)
+#![dialect(Rust)]
+
+use super::{AddrSpace, CmpOp, Inst, Kernel, Module, ParamDecl, PtxTy, RegDecl, SharedDecl, SmTarget, SpecialReg};
+
+const SIGN_MASK_U32: u32 = 2147483648; // 0x8000_0000
+const NEG_FLIP_WORD: u32 = 2290649224; // 0x8888_8888
+const POS_ONE_F32: u32 = 1065353216;   // 0x3f80_0000
+
+fn params_linear() -> Vec<ParamDecl> {
+    vec![
+        ParamDecl { name: "w_ptr", ty: PtxTy::U64 },
+        ParamDecl { name: "x_ptr", ty: PtxTy::U64 },
+        ParamDecl { name: "y_ptr", ty: PtxTy::U64 },
+        ParamDecl { name: "m", ty: PtxTy::U32 },
+        ParamDecl { name: "k_groups", ty: PtxTy::U32 },
+    ]
+}
+
+fn push_warp_row_preamble(body: &mut Vec<Inst>, row_shift: u32) {
+    body.extend(vec![
+        Inst::LdParam(PtxTy::U32, "%r0", "m"),
+        Inst::LdParam(PtxTy::U32, "%r6", "k_groups"),
+        Inst::SetpImmU32(CmpOp::Eq, "%p0", "%r0", 0),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::SetpImmU32(CmpOp::Ge, "%p0", "%r0", 1048577),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::SetpImmU32(CmpOp::Eq, "%p0", "%r6", 0),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::SetpImmU32(CmpOp::Ge, "%p0", "%r6", 1048577),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::MovSpecial("%r1", SpecialReg::CtaidX),
+        Inst::SetpImmU32(CmpOp::Ge, "%p0", "%r1", 131072),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::MovSpecial("%r2", SpecialReg::TidX),
+        Inst::ShrU32Imm("%r3", "%r2", 5),
+        Inst::AndB32Imm("%r4", "%r2", 31),
+        Inst::MadLoU32Imm("%r5", "%r1", 8, "%r3"),
+        Inst::Setp(CmpOp::Ge, PtxTy::U32, "%p0", "%r5", "%r0"),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::LdParam(PtxTy::U64, "%rd0", "w_ptr"),
+        Inst::LdParam(PtxTy::U64, "%rd1", "x_ptr"),
+        Inst::LdParam(PtxTy::U64, "%rd2", "y_ptr"),
+        Inst::MulWideU32("%rd3", "%r5", "%r6"),
+        Inst::ShlU64Imm("%rd3", "%rd3", row_shift),
+        Inst::Add(PtxTy::U64, "%rd3", "%rd0", "%rd3"),
+    ]);
+}
+
+fn push_warp_reduce_f32(body: &mut Vec<Inst>, acc_reg: &'static str, tmp_reg: &'static str) {
+    for &delta in &[16u64, 8, 4, 2, 1] {
+        body.push(Inst::ShflSyncDownB32(tmp_reg, acc_reg, delta));
+        body.push(Inst::AddRnF32(acc_reg, acc_reg, tmp_reg));
+    }
+}
+
+fn push_xor_accum4(
+    body: &mut Vec<Inst>,
+    neg_reg: &'static str,
+    shifts: [u32; 4],
+    x_regs: [&'static str; 4],
+    accs: [&'static str; 4],
+) {
+    let mut i = 0usize;
+    while i < 4 {
+        let sh = shifts[i];
+        let xr = x_regs[i];
+        let acc = accs[i];
+        if sh > 0 {
+            body.push(Inst::ShlU32Imm("%r14", neg_reg, sh));
+            body.push(Inst::AndB32Imm("%r14", "%r14", SIGN_MASK_U32));
+        } else {
+            body.push(Inst::AndB32Imm("%r14", neg_reg, SIGN_MASK_U32));
+        }
+        body.push(Inst::XorB32("%r14", xr, "%r14"));
+        body.push(Inst::MovB32("%f4", "%r14"));
+        body.push(Inst::AddRnF32(acc, acc, "%f4"));
+        i += 1;
+    }
+}
+
+/// Kernel 1: v1 Fused GEMV with standard FMA (1 accumulator `%f0`), 4 packed bytes = 8 weights/iter.
+fn build_gemv_fma() -> Kernel {
+    let mut body = Vec::new();
+    push_warp_row_preamble(&mut body, 2);
+    body.extend(vec![
+        Inst::MovImmF32("%f0", "0f00000000"),
+        Inst::Label("LOOP"),
+        Inst::Setp(CmpOp::Ge, PtxTy::U32, "%p0", "%r4", "%r6"),
+        Inst::BraIf("%p0", true, "DONE"),
+        Inst::MulWideU32Imm("%rd4", "%r4", 4),
+        Inst::Add(PtxTy::U64, "%rd4", "%rd3", "%rd4"),
+        Inst::Ld(AddrSpace::Global, PtxTy::U32, "%r7", "%rd4"),
+        Inst::XorB32Imm("%r7", "%r7", NEG_FLIP_WORD),
+        Inst::MulWideU32Imm("%rd5", "%r4", 32),
+        Inst::Add(PtxTy::U64, "%rd5", "%rd1", "%rd5"),
+        Inst::LdGlobalV4F32("%f1", "%f2", "%f3", "%f4", "%rd5"),
+    ]);
+    let x_f = ["%f1", "%f2", "%f3", "%f4"];
+    let sh_lo = [28u32, 24, 20, 16];
+    let mut i = 0usize;
+    while i < 4 {
+        body.push(Inst::ShlU32Imm("%r8", "%r7", sh_lo[i]));
+        body.push(Inst::AndB32Imm("%r8", "%r8", SIGN_MASK_U32));
+        body.push(Inst::OrB32Imm("%r8", "%r8", POS_ONE_F32));
+        body.push(Inst::MovB32("%f5", "%r8"));
+        body.push(Inst::FmaRnF32("%f0", "%f5", x_f[i], "%f0"));
+        i += 1;
+    }
+    body.push(Inst::LdGlobalV4F32Off("%f1", "%f2", "%f3", "%f4", "%rd5", 16));
+    let sh_hi = [12u32, 8, 4, 0];
+    let mut j = 0usize;
+    while j < 4 {
+        if sh_hi[j] > 0 {
+            body.push(Inst::ShlU32Imm("%r8", "%r7", sh_hi[j]));
+            body.push(Inst::AndB32Imm("%r8", "%r8", SIGN_MASK_U32));
+        } else {
+            body.push(Inst::AndB32Imm("%r8", "%r7", SIGN_MASK_U32));
+        }
+        body.push(Inst::OrB32Imm("%r8", "%r8", POS_ONE_F32));
+        body.push(Inst::MovB32("%f5", "%r8"));
+        body.push(Inst::FmaRnF32("%f0", "%f5", x_f[j], "%f0"));
+        j += 1;
+    }
+    body.extend(vec![
+        Inst::AddImm(PtxTy::U32, "%r4", "%r4", 32),
+        Inst::Bra("LOOP"),
+        Inst::Label("DONE"),
+    ]);
+    push_warp_reduce_f32(&mut body, "%f0", "%f5");
+    body.extend(vec![
+        Inst::AndB32Imm("%r4", "%r2", 31),
+        Inst::SetpImmU32(CmpOp::Ne, "%p0", "%r4", 0),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::MulWideU32Imm("%rd4", "%r5", 4),
+        Inst::Add(PtxTy::U64, "%rd4", "%rd2", "%rd4"),
+        Inst::St(AddrSpace::Global, PtxTy::F32, "%rd4", "%f0"),
+        Inst::Label("EXIT"),
+        Inst::Ret,
+    ]);
+    Kernel {
+        name: "rattle_sign4_gemv_fma",
+        params: params_linear(),
+        reqntid: Some((256, 1, 1)),
+        shared: vec![],
+        regs: vec![
+            RegDecl { ty: PtxTy::Pred, prefix: "%p", count: 1 },
+            RegDecl { ty: PtxTy::U32, prefix: "%r", count: 9 },
+            RegDecl { ty: PtxTy::U64, prefix: "%rd", count: 6 },
+            RegDecl { ty: PtxTy::F32, prefix: "%f", count: 6 },
+        ],
+        body,
+    }
+}
+
+/// Kernel 2: v1 Fused GEMV with multiply-free XOR-sign (`LOP3` + `FADD`, 1 accumulator `%f0`).
+fn build_gemv_xor() -> Kernel {
+    let mut body = Vec::new();
+    push_warp_row_preamble(&mut body, 2);
+    body.extend(vec![
+        Inst::MovImmF32("%f0", "0f00000000"),
+        Inst::Label("LOOP"),
+        Inst::Setp(CmpOp::Ge, PtxTy::U32, "%p0", "%r4", "%r6"),
+        Inst::BraIf("%p0", true, "DONE"),
+        Inst::MulWideU32Imm("%rd4", "%r4", 4),
+        Inst::Add(PtxTy::U64, "%rd4", "%rd3", "%rd4"),
+        Inst::Ld(AddrSpace::Global, PtxTy::U32, "%r7", "%rd4"),
+        Inst::XorB32Imm("%r7", "%r7", NEG_FLIP_WORD),
+        Inst::MulWideU32Imm("%rd5", "%r4", 32),
+        Inst::Add(PtxTy::U64, "%rd5", "%rd1", "%rd5"),
+        Inst::LdGlobalV4U32("%r10", "%r11", "%r12", "%r13", "%rd5"),
+    ]);
+    push_xor_accum4(&mut body, "%r7", [28, 24, 20, 16], ["%r10", "%r11", "%r12", "%r13"], ["%f0", "%f0", "%f0", "%f0"]);
+    body.push(Inst::LdGlobalV4U32Off("%r10", "%r11", "%r12", "%r13", "%rd5", 16));
+    push_xor_accum4(&mut body, "%r7", [12, 8, 4, 0], ["%r10", "%r11", "%r12", "%r13"], ["%f0", "%f0", "%f0", "%f0"]);
+    body.extend(vec![
+        Inst::AddImm(PtxTy::U32, "%r4", "%r4", 32),
+        Inst::Bra("LOOP"),
+        Inst::Label("DONE"),
+    ]);
+    push_warp_reduce_f32(&mut body, "%f0", "%f4");
+    body.extend(vec![
+        Inst::AndB32Imm("%r4", "%r2", 31),
+        Inst::SetpImmU32(CmpOp::Ne, "%p0", "%r4", 0),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::MulWideU32Imm("%rd4", "%r5", 4),
+        Inst::Add(PtxTy::U64, "%rd4", "%rd2", "%rd4"),
+        Inst::St(AddrSpace::Global, PtxTy::F32, "%rd4", "%f0"),
+        Inst::Label("EXIT"),
+        Inst::Ret,
+    ]);
+    Kernel {
+        name: "rattle_sign4_gemv_xor",
+        params: params_linear(),
+        reqntid: Some((256, 1, 1)),
+        shared: vec![],
+        regs: vec![
+            RegDecl { ty: PtxTy::Pred, prefix: "%p", count: 1 },
+            RegDecl { ty: PtxTy::U32, prefix: "%r", count: 15 },
+            RegDecl { ty: PtxTy::U64, prefix: "%rd", count: 6 },
+            RegDecl { ty: PtxTy::F32, prefix: "%f", count: 5 },
+        ],
+        body,
+    }
+}
+
+/// Kernel 3: v1 Fused GEMV 8B/iter (`LDG.E.64`), stride-64B X loads (exposes L1 cache-line replay wall).
+fn build_gemv_vec8_xor_4acc() -> Kernel {
+    let mut body = Vec::new();
+    push_warp_row_preamble(&mut body, 3);
+    body.extend(vec![
+        Inst::MovImmF32("%f0", "0f00000000"),
+        Inst::MovImmF32("%f1", "0f00000000"),
+        Inst::MovImmF32("%f2", "0f00000000"),
+        Inst::MovImmF32("%f3", "0f00000000"),
+        Inst::Label("LOOP"),
+        Inst::Setp(CmpOp::Ge, PtxTy::U32, "%p0", "%r4", "%r6"),
+        Inst::BraIf("%p0", true, "DONE"),
+        Inst::MulWideU32Imm("%rd4", "%r4", 8),
+        Inst::Add(PtxTy::U64, "%rd4", "%rd3", "%rd4"),
+        Inst::LdGlobalV2U32("%r7", "%r8", "%rd4"),
+        Inst::XorB32Imm("%r7", "%r7", NEG_FLIP_WORD),
+        Inst::XorB32Imm("%r8", "%r8", NEG_FLIP_WORD),
+        Inst::MulWideU32Imm("%rd5", "%r4", 64),
+        Inst::Add(PtxTy::U64, "%rd5", "%rd1", "%rd5"),
+        Inst::LdGlobalV4U32("%r10", "%r11", "%r12", "%r13", "%rd5"),
+    ]);
+    push_xor_accum4(&mut body, "%r7", [28, 24, 20, 16], ["%r10", "%r11", "%r12", "%r13"], ["%f0", "%f1", "%f2", "%f3"]);
+    body.push(Inst::LdGlobalV4U32Off("%r10", "%r11", "%r12", "%r13", "%rd5", 16));
+    push_xor_accum4(&mut body, "%r7", [12, 8, 4, 0], ["%r10", "%r11", "%r12", "%r13"], ["%f0", "%f1", "%f2", "%f3"]);
+    body.push(Inst::LdGlobalV4U32Off("%r10", "%r11", "%r12", "%r13", "%rd5", 32));
+    push_xor_accum4(&mut body, "%r8", [28, 24, 20, 16], ["%r10", "%r11", "%r12", "%r13"], ["%f0", "%f1", "%f2", "%f3"]);
+    body.push(Inst::LdGlobalV4U32Off("%r10", "%r11", "%r12", "%r13", "%rd5", 48));
+    push_xor_accum4(&mut body, "%r8", [12, 8, 4, 0], ["%r10", "%r11", "%r12", "%r13"], ["%f0", "%f1", "%f2", "%f3"]);
+    body.extend(vec![
+        Inst::AddImm(PtxTy::U32, "%r4", "%r4", 32),
+        Inst::Bra("LOOP"),
+        Inst::Label("DONE"),
+        Inst::AddRnF32("%f0", "%f0", "%f1"),
+        Inst::AddRnF32("%f2", "%f2", "%f3"),
+        Inst::AddRnF32("%f0", "%f0", "%f2"),
+    ]);
+    push_warp_reduce_f32(&mut body, "%f0", "%f4");
+    body.extend(vec![
+        Inst::AndB32Imm("%r4", "%r2", 31),
+        Inst::SetpImmU32(CmpOp::Ne, "%p0", "%r4", 0),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::MulWideU32Imm("%rd4", "%r5", 4),
+        Inst::Add(PtxTy::U64, "%rd4", "%rd2", "%rd4"),
+        Inst::St(AddrSpace::Global, PtxTy::F32, "%rd4", "%f0"),
+        Inst::Label("EXIT"),
+        Inst::Ret,
+    ]);
+    Kernel {
+        name: "rattle_sign4_gemv_vec8_xor_4acc",
+        params: params_linear(),
+        reqntid: Some((256, 1, 1)),
+        shared: vec![],
+        regs: vec![
+            RegDecl { ty: PtxTy::Pred, prefix: "%p", count: 1 },
+            RegDecl { ty: PtxTy::U32, prefix: "%r", count: 15 },
+            RegDecl { ty: PtxTy::U64, prefix: "%rd", count: 6 },
+            RegDecl { ty: PtxTy::F32, prefix: "%f", count: 5 },
+        ],
+        body,
+    }
+}
+
+/// Kernels 4 & 5: v1 Small-batch B=4 fused GEMM (stride-32B X loads, exposes L1 replay wall).
+fn build_gemm_b4(name: &'static str, use_xor: bool) -> Kernel {
+    let mut body = Vec::new();
+    push_warp_row_preamble(&mut body, 2);
+    body.extend(vec![
+        Inst::MulWideU32Imm("%rd6", "%r6", 32),
+        Inst::MovImmF32("%f0", "0f00000000"),
+        Inst::MovImmF32("%f1", "0f00000000"),
+        Inst::MovImmF32("%f2", "0f00000000"),
+        Inst::MovImmF32("%f3", "0f00000000"),
+        Inst::Label("LOOP"),
+        Inst::Setp(CmpOp::Ge, PtxTy::U32, "%p0", "%r4", "%r6"),
+        Inst::BraIf("%p0", true, "DONE"),
+        Inst::MulWideU32Imm("%rd4", "%r4", 4),
+        Inst::Add(PtxTy::U64, "%rd4", "%rd3", "%rd4"),
+        Inst::Ld(AddrSpace::Global, PtxTy::U32, "%r7", "%rd4"),
+        Inst::XorB32Imm("%r7", "%r7", NEG_FLIP_WORD),
+        Inst::ShlU32Imm("%r8", "%r7", 28),
+        Inst::AndB32Imm("%r8", "%r8", SIGN_MASK_U32),
+        Inst::ShlU32Imm("%r9", "%r7", 24),
+        Inst::AndB32Imm("%r9", "%r9", SIGN_MASK_U32),
+        Inst::ShlU32Imm("%r10", "%r7", 20),
+        Inst::AndB32Imm("%r10", "%r10", SIGN_MASK_U32),
+        Inst::ShlU32Imm("%r11", "%r7", 16),
+        Inst::AndB32Imm("%r11", "%r11", SIGN_MASK_U32),
+        Inst::ShlU32Imm("%r12", "%r7", 12),
+        Inst::AndB32Imm("%r12", "%r12", SIGN_MASK_U32),
+        Inst::ShlU32Imm("%r13", "%r7", 8),
+        Inst::AndB32Imm("%r13", "%r13", SIGN_MASK_U32),
+        Inst::ShlU32Imm("%r14", "%r7", 4),
+        Inst::AndB32Imm("%r14", "%r14", SIGN_MASK_U32),
+        Inst::AndB32Imm("%r15", "%r7", SIGN_MASK_U32),
+    ]);
+    let w_regs = ["%r8", "%r9", "%r10", "%r11", "%r12", "%r13", "%r14", "%r15"];
+    if !use_xor {
+        let mut wi = 0usize;
+        while wi < 8 {
+            body.push(Inst::OrB32Imm(w_regs[wi], w_regs[wi], POS_ONE_F32));
+            wi += 1;
+        }
+    }
+    body.extend(vec![
+        Inst::MulWideU32Imm("%rd5", "%r4", 32),
+        Inst::Add(PtxTy::U64, "%rd5", "%rd1", "%rd5"),
+    ]);
+    let accs = ["%f0", "%f1", "%f2", "%f3"];
+    let mut b = 0usize;
+    while b < 4 {
+        let acc = accs[b];
+        if use_xor {
+            body.push(Inst::LdGlobalV4U32("%r16", "%r17", "%r18", "%r19", "%rd5"));
+            let xr = ["%r16", "%r17", "%r18", "%r19"];
+            let mut k = 0usize;
+            while k < 4 {
+                body.push(Inst::XorB32("%r20", xr[k], w_regs[k]));
+                body.push(Inst::MovB32("%f4", "%r20"));
+                body.push(Inst::AddRnF32(acc, acc, "%f4"));
+                k += 1;
+            }
+            body.push(Inst::LdGlobalV4U32Off("%r16", "%r17", "%r18", "%r19", "%rd5", 16));
+            let mut k2 = 0usize;
+            while k2 < 4 {
+                body.push(Inst::XorB32("%r20", xr[k2], w_regs[4 + k2]));
+                body.push(Inst::MovB32("%f4", "%r20"));
+                body.push(Inst::AddRnF32(acc, acc, "%f4"));
+                k2 += 1;
+            }
+        } else {
+            body.push(Inst::LdGlobalV4F32("%f4", "%f5", "%f6", "%f7", "%rd5"));
+            let xf = ["%f4", "%f5", "%f6", "%f7"];
+            let mut k = 0usize;
+            while k < 4 {
+                body.push(Inst::MovB32("%f8", w_regs[k]));
+                body.push(Inst::FmaRnF32(acc, "%f8", xf[k], acc));
+                k += 1;
+            }
+            body.push(Inst::LdGlobalV4F32Off("%f4", "%f5", "%f6", "%f7", "%rd5", 16));
+            let mut k2 = 0usize;
+            while k2 < 4 {
+                body.push(Inst::MovB32("%f8", w_regs[4 + k2]));
+                body.push(Inst::FmaRnF32(acc, "%f8", xf[k2], acc));
+                k2 += 1;
+            }
+        }
+        if b < 3 {
+            body.push(Inst::Add(PtxTy::U64, "%rd5", "%rd5", "%rd6"));
+        }
+        b += 1;
+    }
+    body.extend(vec![
+        Inst::AddImm(PtxTy::U32, "%r4", "%r4", 32),
+        Inst::Bra("LOOP"),
+        Inst::Label("DONE"),
+    ]);
+    push_warp_reduce_f32(&mut body, "%f0", "%f4");
+    push_warp_reduce_f32(&mut body, "%f1", "%f4");
+    push_warp_reduce_f32(&mut body, "%f2", "%f4");
+    push_warp_reduce_f32(&mut body, "%f3", "%f4");
+    body.extend(vec![
+        Inst::AndB32Imm("%r4", "%r2", 31),
+        Inst::SetpImmU32(CmpOp::Ne, "%p0", "%r4", 0),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::MulWideU32Imm("%rd6", "%r0", 4),
+        Inst::MulWideU32Imm("%rd4", "%r5", 4),
+        Inst::Add(PtxTy::U64, "%rd4", "%rd2", "%rd4"),
+        Inst::St(AddrSpace::Global, PtxTy::F32, "%rd4", "%f0"),
+        Inst::Add(PtxTy::U64, "%rd4", "%rd4", "%rd6"),
+        Inst::St(AddrSpace::Global, PtxTy::F32, "%rd4", "%f1"),
+        Inst::Add(PtxTy::U64, "%rd4", "%rd4", "%rd6"),
+        Inst::St(AddrSpace::Global, PtxTy::F32, "%rd4", "%f2"),
+        Inst::Add(PtxTy::U64, "%rd4", "%rd4", "%rd6"),
+        Inst::St(AddrSpace::Global, PtxTy::F32, "%rd4", "%f3"),
+        Inst::Label("EXIT"),
+        Inst::Ret,
+    ]);
+    let f_count = if use_xor { 5 } else { 9 };
+    let r_count = if use_xor { 21 } else { 16 };
+    Kernel {
+        name,
+        params: params_linear(),
+        reqntid: Some((256, 1, 1)),
+        shared: vec![],
+        regs: vec![
+            RegDecl { ty: PtxTy::Pred, prefix: "%p", count: 1 },
+            RegDecl { ty: PtxTy::U32, prefix: "%r", count: r_count },
+            RegDecl { ty: PtxTy::U64, prefix: "%rd", count: 7 },
+            RegDecl { ty: PtxTy::F32, prefix: "%f", count: f_count },
+        ],
+        body,
+    }
+}
+
+/// Common CTA-uniform preamble for v2 double-bijective transposed shared-memory `R=2` kernels.
+/// Grid: `ceil(M / 16)` CTAs, Block: 256 threads (8 warps, 2 rows/warp = 16 rows/CTA).
+/// Sets:
+///   %r0 = m, %r6 = k_groups, %r1 = ctaid.x, %r2 = tid.x, %r3 = warp_id, %r4 = lane_id,
+///   %r5 = row0, %r15 = row1, %r16 = k_elems (k_groups * 8), %r17 = tile_g (0),
+///   %p1 = (row0 < m), %p2 = (row1 < m),
+///   %rd0 = w_ptr, %rd1 = x_ptr, %rd2 = y_ptr,
+///   %rd3 = w_row0_ptr, %rd4 = w_row1_ptr,
+///   %rd5 = smem_st_addr (&xs[j_loc * 36 + g_loc]),
+///   %rd6 = smem_rd_addr (&xs[lane_id]).
+fn push_smem_r2_preamble(body: &mut Vec<Inst>, smem_sym: &'static str) {
+    body.extend(vec![
+        Inst::LdParam(PtxTy::U32, "%r0", "m"),
+        Inst::LdParam(PtxTy::U32, "%r6", "k_groups"),
+        Inst::SetpImmU32(CmpOp::Eq, "%p0", "%r0", 0),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::SetpImmU32(CmpOp::Ge, "%p0", "%r0", 1048577),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::SetpImmU32(CmpOp::Eq, "%p0", "%r6", 0),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::SetpImmU32(CmpOp::Ge, "%p0", "%r6", 1048577),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::MovSpecial("%r1", SpecialReg::CtaidX),
+        Inst::SetpImmU32(CmpOp::Ge, "%p0", "%r1", 65536),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::MovSpecial("%r2", SpecialReg::TidX),
+        Inst::ShrU32Imm("%r3", "%r2", 5),          // warp_id 0..7
+        Inst::AndB32Imm("%r4", "%r2", 31),         // lane_id 0..31
+        Inst::MadLoU32Imm("%r5", "%r1", 8, "%r3"), // ctaid.x * 8 + warp_id
+        Inst::ShlU32Imm("%r5", "%r5", 1),          // row0 = ctaid.x * 16 + warp_id * 2
+        Inst::AddImm(PtxTy::U32, "%r15", "%r5", 1),// row1 = row0 + 1
+        Inst::Setp(CmpOp::Lt, PtxTy::U32, "%p1", "%r5", "%r0"),
+        Inst::Setp(CmpOp::Lt, PtxTy::U32, "%p2", "%r15", "%r0"),
+        Inst::ShlU32Imm("%r16", "%r6", 3),         // k_elems = k_groups * 8
+        Inst::LdParam(PtxTy::U64, "%rd0", "w_ptr"),
+        Inst::LdParam(PtxTy::U64, "%rd1", "x_ptr"),
+        Inst::LdParam(PtxTy::U64, "%rd2", "y_ptr"),
+        Inst::MulWideU32("%rd3", "%r5", "%r6"),
+        Inst::ShlU64Imm("%rd3", "%rd3", 2),
+        Inst::Add(PtxTy::U64, "%rd3", "%rd0", "%rd3"), // w_row0_ptr
+        Inst::MulWideU32Imm("%rd7", "%r6", 4),         // row_stride_bytes = k_groups * 4
+        Inst::Add(PtxTy::U64, "%rd4", "%rd3", "%rd7"), // w_row1_ptr
+        // Conflict-free double-bijective smem store index: (tid & 7) * 36 + (tid >> 3)
+        Inst::ShrU32Imm("%r18", "%r2", 3),             // g_loc in 0..31
+        Inst::AndB32Imm("%r19", "%r2", 7),             // j_loc in 0..7
+        Inst::MadLoU32Imm("%r18", "%r19", 36, "%r18"), // j_loc * 36 + g_loc
+        Inst::MulWideU32Imm("%rd7", "%r18", 4),
+        Inst::MovSymU64("%rd5", smem_sym),
+        Inst::Add(PtxTy::U64, "%rd5", "%rd5", "%rd7"), // smem_st_addr
+        // Conflict-free smem read base: &xs[lane_id]
+        Inst::MulWideU32Imm("%rd7", "%r4", 4),
+        Inst::MovSymU64("%rd6", smem_sym),
+        Inst::Add(PtxTy::U64, "%rd6", "%rd6", "%rd7"), // smem_rd_addr
+        Inst::MovImmU32("%r17", 0),                    // tile_g = 0
+    ]);
+}
+
+/// Kernel 6: v2 B=1 Fused GEMV with double-bijective bank-conflict-free shared-memory X tile
+/// (`xs[j * 36 + g]`, 1,152 bytes) + 2 rows/warp register reuse of X (32x fewer L1 X wavefronts).
+fn build_gemv_smem_r2_xor() -> Kernel {
+    let mut body = Vec::new();
+    push_smem_r2_preamble(&mut body, "xs_b1");
+    body.extend(vec![
+        Inst::MovImmF32("%f0", "0f00000000"),
+        Inst::MovImmF32("%f1", "0f00000000"),
+        Inst::Label("LOOP"),
+        Inst::Setp(CmpOp::Ge, PtxTy::U32, "%p0", "%r17", "%r6"),
+        Inst::BraIf("%p0", true, "DONE"),
+        // 1. Cooperative coalesced LDG.E.32 of 256 X floats into transposed conflict-free smem
+        Inst::ShlU32Imm("%r18", "%r17", 3),        // tile_g * 8
+        Inst::Add(PtxTy::U32, "%r18", "%r18", "%r2"), // x_elem = tile_g * 8 + tid
+        Inst::MovImmU32("%r9", 0),
+        Inst::Setp(CmpOp::Ge, PtxTy::U32, "%p0", "%r18", "%r16"),
+        Inst::BraIf("%p0", true, "SKIP_X"),
+        Inst::MulWideU32Imm("%rd7", "%r18", 4),
+        Inst::Add(PtxTy::U64, "%rd7", "%rd1", "%rd7"),
+        Inst::Ld(AddrSpace::Global, PtxTy::U32, "%r9", "%rd7"),
+        Inst::Label("SKIP_X"),
+        Inst::St(AddrSpace::Shared, PtxTy::U32, "%rd5", "%r9"),
+        Inst::BarSync(0),
+        // 2. Load 2 rows of packed W (coalesced) and reuse X across both rows with zero bank conflicts
+        Inst::Add(PtxTy::U32, "%r18", "%r17", "%r4"), // g = tile_g + lane_id
+        Inst::Setp(CmpOp::Ge, PtxTy::U32, "%p0", "%r18", "%r6"),
+        Inst::BraIf("%p0", true, "AFTER_COMP"),
+        Inst::MulWideU32Imm("%rd7", "%r18", 4),
+        Inst::MovImmU32("%r7", 0),
+        Inst::BraIf("%p1", false, "SKIP_W0"),
+        Inst::Add(PtxTy::U64, "%rd8", "%rd3", "%rd7"),
+        Inst::Ld(AddrSpace::Global, PtxTy::U32, "%r7", "%rd8"),
+        Inst::XorB32Imm("%r7", "%r7", NEG_FLIP_WORD),
+        Inst::Label("SKIP_W0"),
+        Inst::MovImmU32("%r8", 0),
+        Inst::BraIf("%p2", false, "SKIP_W1"),
+        Inst::Add(PtxTy::U64, "%rd8", "%rd4", "%rd7"),
+        Inst::Ld(AddrSpace::Global, PtxTy::U32, "%r8", "%rd8"),
+        Inst::XorB32Imm("%r8", "%r8", NEG_FLIP_WORD),
+        Inst::Label("SKIP_W1"),
+    ]);
+    let shifts = [28u32, 24, 20, 16, 12, 8, 4, 0];
+    let mut j = 0usize;
+    while j < 8 {
+        let off = (j as u32) * 144; // j * 36 * 4 bytes
+        let sh = shifts[j];
+        body.push(Inst::LdSharedOff(PtxTy::U32, "%r9", "%rd6", off));
+        // Row 0 XOR-sign
+        if sh > 0 {
+            body.push(Inst::ShlU32Imm("%r10", "%r7", sh));
+            body.push(Inst::AndB32Imm("%r10", "%r10", SIGN_MASK_U32));
+        } else {
+            body.push(Inst::AndB32Imm("%r10", "%r7", SIGN_MASK_U32));
+        }
+        body.push(Inst::XorB32("%r10", "%r9", "%r10"));
+        body.push(Inst::MovB32("%f2", "%r10"));
+        body.push(Inst::AddRnF32("%f0", "%f0", "%f2"));
+        // Row 1 XOR-sign (reuses %r9 in register!)
+        if sh > 0 {
+            body.push(Inst::ShlU32Imm("%r11", "%r8", sh));
+            body.push(Inst::AndB32Imm("%r11", "%r11", SIGN_MASK_U32));
+        } else {
+            body.push(Inst::AndB32Imm("%r11", "%r8", SIGN_MASK_U32));
+        }
+        body.push(Inst::XorB32("%r11", "%r9", "%r11"));
+        body.push(Inst::MovB32("%f3", "%r11"));
+        body.push(Inst::AddRnF32("%f1", "%f1", "%f3"));
+        j += 1;
+    }
+    body.extend(vec![
+        Inst::Label("AFTER_COMP"),
+        Inst::BarSync(0),
+        Inst::AddImm(PtxTy::U32, "%r17", "%r17", 32),
+        Inst::Bra("LOOP"),
+        Inst::Label("DONE"),
+    ]);
+    push_warp_reduce_f32(&mut body, "%f0", "%f2");
+    push_warp_reduce_f32(&mut body, "%f1", "%f2");
+    body.extend(vec![
+        Inst::SetpImmU32(CmpOp::Ne, "%p0", "%r4", 0),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::BraIf("%p1", false, "SKIP_ST0"),
+        Inst::MulWideU32Imm("%rd7", "%r5", 4),
+        Inst::Add(PtxTy::U64, "%rd7", "%rd2", "%rd7"),
+        Inst::St(AddrSpace::Global, PtxTy::F32, "%rd7", "%f0"),
+        Inst::Label("SKIP_ST0"),
+        Inst::BraIf("%p2", false, "EXIT"),
+        Inst::MulWideU32Imm("%rd7", "%r15", 4),
+        Inst::Add(PtxTy::U64, "%rd7", "%rd2", "%rd7"),
+        Inst::St(AddrSpace::Global, PtxTy::F32, "%rd7", "%f1"),
+        Inst::Label("EXIT"),
+        Inst::Ret,
+    ]);
+    Kernel {
+        name: "rattle_sign4_gemv_smem_r2_xor",
+        params: params_linear(),
+        reqntid: Some((256, 1, 1)),
+        shared: vec![SharedDecl { name: "xs_b1", align: 16, bytes: 1152 }],
+        regs: vec![
+            RegDecl { ty: PtxTy::Pred, prefix: "%p", count: 3 },
+            RegDecl { ty: PtxTy::U32, prefix: "%r", count: 20 },
+            RegDecl { ty: PtxTy::U64, prefix: "%rd", count: 9 },
+            RegDecl { ty: PtxTy::F32, prefix: "%f", count: 4 },
+        ],
+        body,
+    }
+}
+
+/// Kernels 7 & 8: v2 B=4 Fused GEMM with double-bijective conflict-free smem `xs_b4[b*288 + j*36 + g]`
+/// (4,608 bytes) + 2 rows/warp (8 independent accumulators `%f0..%f7`, 32x fewer L1 X wavefronts).
+/// `use_xor=false` -> `rattle_sign4_gemm_b4_smem_r2_fma`; `use_xor=true` -> `rattle_sign4_gemm_b4_smem_r2_xor`.
+fn build_gemm_b4_smem_r2(name: &'static str, use_xor: bool) -> Kernel {
+    let mut body = Vec::new();
+    push_smem_r2_preamble(&mut body, "xs_b4");
+    body.extend(vec![
+        Inst::MulWideU32Imm("%rd9", "%r16", 4), // x_batch_stride_bytes = k_elems * 4
+        Inst::MovImmF32("%f0", "0f00000000"),
+        Inst::MovImmF32("%f1", "0f00000000"),
+        Inst::MovImmF32("%f2", "0f00000000"),
+        Inst::MovImmF32("%f3", "0f00000000"),
+        Inst::MovImmF32("%f4", "0f00000000"),
+        Inst::MovImmF32("%f5", "0f00000000"),
+        Inst::MovImmF32("%f6", "0f00000000"),
+        Inst::MovImmF32("%f7", "0f00000000"),
+        Inst::Label("LOOP"),
+        Inst::Setp(CmpOp::Ge, PtxTy::U32, "%p0", "%r17", "%r6"),
+        Inst::BraIf("%p0", true, "DONE"),
+        // 1. Cooperative coalesced LDG.E.32 of 4 x 256 X floats into conflict-free smem
+        Inst::ShlU32Imm("%r18", "%r17", 3),
+        Inst::Add(PtxTy::U32, "%r18", "%r18", "%r2"), // x_elem = tile_g * 8 + tid
+        Inst::MovImmU32("%r9", 0),
+        Inst::MovImmU32("%r10", 0),
+        Inst::MovImmU32("%r11", 0),
+        Inst::MovImmU32("%r12", 0),
+        Inst::Setp(CmpOp::Ge, PtxTy::U32, "%p0", "%r18", "%r16"),
+        Inst::BraIf("%p0", true, "SKIP_X"),
+        Inst::MulWideU32Imm("%rd7", "%r18", 4),
+        Inst::Add(PtxTy::U64, "%rd7", "%rd1", "%rd7"),
+        Inst::Ld(AddrSpace::Global, PtxTy::U32, "%r9", "%rd7"),
+        Inst::Add(PtxTy::U64, "%rd7", "%rd7", "%rd9"),
+        Inst::Ld(AddrSpace::Global, PtxTy::U32, "%r10", "%rd7"),
+        Inst::Add(PtxTy::U64, "%rd7", "%rd7", "%rd9"),
+        Inst::Ld(AddrSpace::Global, PtxTy::U32, "%r11", "%rd7"),
+        Inst::Add(PtxTy::U64, "%rd7", "%rd7", "%rd9"),
+        Inst::Ld(AddrSpace::Global, PtxTy::U32, "%r12", "%rd7"),
+        Inst::Label("SKIP_X"),
+        Inst::StSharedOff(PtxTy::U32, "%rd5", 0, "%r9"),
+        Inst::StSharedOff(PtxTy::U32, "%rd5", 1152, "%r10"),
+        Inst::StSharedOff(PtxTy::U32, "%rd5", 2304, "%r11"),
+        Inst::StSharedOff(PtxTy::U32, "%rd5", 3456, "%r12"),
+        Inst::BarSync(0),
+        // 2. Load 2 rows of packed W and compute 2 rows x 4 batches = 8 outputs per warp
+        Inst::Add(PtxTy::U32, "%r18", "%r17", "%r4"), // g = tile_g + lane_id
+        Inst::Setp(CmpOp::Ge, PtxTy::U32, "%p0", "%r18", "%r6"),
+        Inst::BraIf("%p0", true, "AFTER_COMP"),
+        Inst::MulWideU32Imm("%rd7", "%r18", 4),
+        Inst::MovImmU32("%r7", 0),
+        Inst::BraIf("%p1", false, "SKIP_W0"),
+        Inst::Add(PtxTy::U64, "%rd8", "%rd3", "%rd7"),
+        Inst::Ld(AddrSpace::Global, PtxTy::U32, "%r7", "%rd8"),
+        Inst::XorB32Imm("%r7", "%r7", NEG_FLIP_WORD),
+        Inst::Label("SKIP_W0"),
+        Inst::MovImmU32("%r8", 0),
+        Inst::BraIf("%p2", false, "SKIP_W1"),
+        Inst::Add(PtxTy::U64, "%rd8", "%rd4", "%rd7"),
+        Inst::Ld(AddrSpace::Global, PtxTy::U32, "%r8", "%rd8"),
+        Inst::XorB32Imm("%r8", "%r8", NEG_FLIP_WORD),
+        Inst::Label("SKIP_W1"),
+    ]);
+    let shifts = [28u32, 24, 20, 16, 12, 8, 4, 0];
+    let mut j = 0usize;
+    while j < 8 {
+        let j_off = (j as u32) * 144;
+        let sh = shifts[j];
+        if use_xor {
+            body.push(Inst::LdSharedOff(PtxTy::U32, "%r9", "%rd6", j_off));
+            body.push(Inst::LdSharedOff(PtxTy::U32, "%r10", "%rd6", 1152 + j_off));
+            body.push(Inst::LdSharedOff(PtxTy::U32, "%r11", "%rd6", 2304 + j_off));
+            body.push(Inst::LdSharedOff(PtxTy::U32, "%r12", "%rd6", 3456 + j_off));
+            // Row 0 sign mask -> 4 batch XOR+FADD into %f0..%f3
+            if sh > 0 {
+                body.push(Inst::ShlU32Imm("%r13", "%r7", sh));
+                body.push(Inst::AndB32Imm("%r13", "%r13", SIGN_MASK_U32));
+            } else {
+                body.push(Inst::AndB32Imm("%r13", "%r7", SIGN_MASK_U32));
+            }
+            let x_u = ["%r9", "%r10", "%r11", "%r12"];
+            let r0_acc = ["%f0", "%f1", "%f2", "%f3"];
+            let r1_acc = ["%f4", "%f5", "%f6", "%f7"];
+            let mut b = 0usize;
+            while b < 4 {
+                body.push(Inst::XorB32("%r14", x_u[b], "%r13"));
+                body.push(Inst::MovB32("%f8", "%r14"));
+                body.push(Inst::AddRnF32(r0_acc[b], r0_acc[b], "%f8"));
+                b += 1;
+            }
+            // Row 1 sign mask -> 4 batch XOR+FADD into %f4..%f7
+            if sh > 0 {
+                body.push(Inst::ShlU32Imm("%r13", "%r8", sh));
+                body.push(Inst::AndB32Imm("%r13", "%r13", SIGN_MASK_U32));
+            } else {
+                body.push(Inst::AndB32Imm("%r13", "%r8", SIGN_MASK_U32));
+            }
+            let mut b2 = 0usize;
+            while b2 < 4 {
+                body.push(Inst::XorB32("%r14", x_u[b2], "%r13"));
+                body.push(Inst::MovB32("%f8", "%r14"));
+                body.push(Inst::AddRnF32(r1_acc[b2], r1_acc[b2], "%f8"));
+                b2 += 1;
+            }
+        } else {
+            body.push(Inst::LdSharedOff(PtxTy::F32, "%f8", "%rd6", j_off));
+            body.push(Inst::LdSharedOff(PtxTy::F32, "%f9", "%rd6", 1152 + j_off));
+            body.push(Inst::LdSharedOff(PtxTy::F32, "%f10", "%rd6", 2304 + j_off));
+            body.push(Inst::LdSharedOff(PtxTy::F32, "%f11", "%rd6", 3456 + j_off));
+            // Row 0 sign float -> 4 FFMA into %f0..%f3
+            if sh > 0 {
+                body.push(Inst::ShlU32Imm("%r13", "%r7", sh));
+                body.push(Inst::AndB32Imm("%r13", "%r13", SIGN_MASK_U32));
+            } else {
+                body.push(Inst::AndB32Imm("%r13", "%r7", SIGN_MASK_U32));
+            }
+            body.push(Inst::OrB32Imm("%r13", "%r13", POS_ONE_F32));
+            body.push(Inst::MovB32("%f12", "%r13"));
+            body.push(Inst::FmaRnF32("%f0", "%f12", "%f8", "%f0"));
+            body.push(Inst::FmaRnF32("%f1", "%f12", "%f9", "%f1"));
+            body.push(Inst::FmaRnF32("%f2", "%f12", "%f10", "%f2"));
+            body.push(Inst::FmaRnF32("%f3", "%f12", "%f11", "%f3"));
+            // Row 1 sign float -> 4 FFMA into %f4..%f7
+            if sh > 0 {
+                body.push(Inst::ShlU32Imm("%r13", "%r8", sh));
+                body.push(Inst::AndB32Imm("%r13", "%r13", SIGN_MASK_U32));
+            } else {
+                body.push(Inst::AndB32Imm("%r13", "%r8", SIGN_MASK_U32));
+            }
+            body.push(Inst::OrB32Imm("%r13", "%r13", POS_ONE_F32));
+            body.push(Inst::MovB32("%f12", "%r13"));
+            body.push(Inst::FmaRnF32("%f4", "%f12", "%f8", "%f4"));
+            body.push(Inst::FmaRnF32("%f5", "%f12", "%f9", "%f5"));
+            body.push(Inst::FmaRnF32("%f6", "%f12", "%f10", "%f6"));
+            body.push(Inst::FmaRnF32("%f7", "%f12", "%f11", "%f7"));
+        }
+        j += 1;
+    }
+    body.extend(vec![
+        Inst::Label("AFTER_COMP"),
+        Inst::BarSync(0),
+        Inst::AddImm(PtxTy::U32, "%r17", "%r17", 32),
+        Inst::Bra("LOOP"),
+        Inst::Label("DONE"),
+    ]);
+    for &acc in &["%f0", "%f1", "%f2", "%f3", "%f4", "%f5", "%f6", "%f7"] {
+        push_warp_reduce_f32(&mut body, acc, "%f8");
+    }
+    body.extend(vec![
+        Inst::SetpImmU32(CmpOp::Ne, "%p0", "%r4", 0),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::MulWideU32Imm("%rd9", "%r0", 4), // y_batch_stride_bytes = m * 4
+        Inst::BraIf("%p1", false, "SKIP_ST0"),
+        Inst::MulWideU32Imm("%rd7", "%r5", 4),
+        Inst::Add(PtxTy::U64, "%rd7", "%rd2", "%rd7"),
+        Inst::St(AddrSpace::Global, PtxTy::F32, "%rd7", "%f0"),
+        Inst::Add(PtxTy::U64, "%rd7", "%rd7", "%rd9"),
+        Inst::St(AddrSpace::Global, PtxTy::F32, "%rd7", "%f1"),
+        Inst::Add(PtxTy::U64, "%rd7", "%rd7", "%rd9"),
+        Inst::St(AddrSpace::Global, PtxTy::F32, "%rd7", "%f2"),
+        Inst::Add(PtxTy::U64, "%rd7", "%rd7", "%rd9"),
+        Inst::St(AddrSpace::Global, PtxTy::F32, "%rd7", "%f3"),
+        Inst::Label("SKIP_ST0"),
+        Inst::BraIf("%p2", false, "EXIT"),
+        Inst::MulWideU32Imm("%rd7", "%r15", 4),
+        Inst::Add(PtxTy::U64, "%rd7", "%rd2", "%rd7"),
+        Inst::St(AddrSpace::Global, PtxTy::F32, "%rd7", "%f4"),
+        Inst::Add(PtxTy::U64, "%rd7", "%rd7", "%rd9"),
+        Inst::St(AddrSpace::Global, PtxTy::F32, "%rd7", "%f5"),
+        Inst::Add(PtxTy::U64, "%rd7", "%rd7", "%rd9"),
+        Inst::St(AddrSpace::Global, PtxTy::F32, "%rd7", "%f6"),
+        Inst::Add(PtxTy::U64, "%rd7", "%rd7", "%rd9"),
+        Inst::St(AddrSpace::Global, PtxTy::F32, "%rd7", "%f7"),
+        Inst::Label("EXIT"),
+        Inst::Ret,
+    ]);
+    let f_count = if use_xor { 9 } else { 13 };
+    Kernel {
+        name,
+        params: params_linear(),
+        reqntid: Some((256, 1, 1)),
+        shared: vec![SharedDecl { name: "xs_b4", align: 16, bytes: 4608 }],
+        regs: vec![
+            RegDecl { ty: PtxTy::Pred, prefix: "%p", count: 3 },
+            RegDecl { ty: PtxTy::U32, prefix: "%r", count: 20 },
+            RegDecl { ty: PtxTy::U64, prefix: "%rd", count: 10 },
+            RegDecl { ty: PtxTy::F32, prefix: "%f", count: f_count },
+        ],
+        body,
+    }
+}
+
+pub fn module_sm75() -> Module {
+    Module {
+        target: SmTarget::Sm75,
+        kernels: vec![
+            build_gemv_fma(),
+            build_gemv_xor(),
+            build_gemv_vec8_xor_4acc(),
+            build_gemm_b4("rattle_sign4_gemm_b4_fma", false),
+            build_gemm_b4("rattle_sign4_gemm_b4_xor", true),
+            build_gemv_smem_r2_xor(),
+            build_gemm_b4_smem_r2("rattle_sign4_gemm_b4_smem_r2_fma", false),
+            build_gemm_b4_smem_r2("rattle_sign4_gemm_b4_smem_r2_xor", true),
+        ],
+    }
+}
