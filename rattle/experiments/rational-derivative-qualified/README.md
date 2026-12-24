@@ -1,0 +1,5 @@
+# Linear rational quotient derivative and cancellation domains
+
+For f(x)=(a*x+b)/(c*x+d), the derivative on its domain is (a*d-b*c)/(c*x+d)^2. The bounded native Rattle proof verifies the signed offset encoding of the numerator for nonnegative inputs, denominator square bounds, and that cancellation by a common factor preserves equality only when the original denominator is nonzero. Holes remain excluded. Native theorem, MIR typing and verdict42 passed; three deliberately wrong rules were rejected. This does not constitute a general rational-function differentiation theorem, nor proof of arbitrary signed coefficients.
+
+The independent signed Fraction oracle checks the exact finite secant identity against the cross-product formula, including 56,252 accepted cases and 56,252 altered numerators rejected, 10,976 undefined cases refused, 4,352 exact cancellation cases and 561 preserved domain holes. Finite oracle evidence is separate from the bounded formal contracts. Run oracle.py with standard Python; progress.json records actual theorem/MIR/native evidence. No model data or production changes.
