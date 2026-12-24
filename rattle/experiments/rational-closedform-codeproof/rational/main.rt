@@ -1,0 +1,87 @@
+#![dialect(Rattle)]
+// Exact rational quadratic minimizer, f(x)=a*x^2-2*b*x+c, a>0.
+// x=u/v, v>0. The loss difference is (a*u-b*v)^2/(a*v^2).
+// Return absolute cross-numerator then its square; denominator positive.
+#[total]
+pub fn quadratic_gap(a:u64,b:u64,u:u64,v:u64)->u64
+ requires { 1 ≤ a × a ≤ 10000 × b ≤ 10000 × u ≤ 10000 × 1 ≤ v × v ≤ 10000 }
+ ensures { result ≤ 100000000 }
+ ensures { b * v ≤ a * u → result ≡ a * u - b * v }
+ ensures { a * u < b * v → result ≡ b * v - a * u }
+ ensures { result ≡ 0 → a * u ≡ b * v }
+ ensures { a * u ≡ b * v → result ≡ 0 }
+{ let x=a*u;let y=b*v;if x>=y{x-y}else{y-x} }
+#[total]
+pub fn minimizer_check(a:u64,b:u64)->u64
+ requires { 1 ≤ a × a ≤ 10000 × b ≤ 10000 }
+ ensures { result ≡ 0 }
+{ quadratic_gap(a,b,b,a) }
+// Sufficient nonsingular nonnegative Cramer case. a*d>b*c, etc.
+// General signed case and singular classification separately; never divide
+// by zero or reconstruct a lost solution.
+#[total]
+pub fn cramer_valid(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64)->bool
+ requires { a ≤ 1000 × b ≤ 1000 × c ≤ 1000 × d ≤ 1000 × e ≤ 1000 × f ≤ 1000 }
+ ensures { result ≡ true → b * c < a * d × b * f ≤ e * d × e * c ≤ a * f }
+{ a*d>b*c && e*d>=b*f && a*f>=e*c }
+pub struct Cramer { den:u64, nx:u64, ny:u64 }
+#[total]
+pub fn bounded_diff(x:u64,y:u64)->u64
+ requires { y ≤ x × x ≤ 1000000 }
+ ensures { result ≡ x - y × result ≤ 1000000 × result + y ≡ x }
+{ x-y }
+#[total]
+pub fn cramer_solution(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64)->Cramer
+ requires { a ≤ 1000 × b ≤ 1000 × c ≤ 1000 × d ≤ 1000 × e ≤ 1000 × f ≤ 1000 × b * c < a * d × b * f ≤ e * d × e * c ≤ a * f }
+ ensures {
+   result.den ≡ a * d - b * c × 1 ≤ result.den × result.den ≤ 1000000
+   × result.nx ≡ e * d - b * f × result.nx ≤ 1000000
+   × result.ny ≡ a * f - e * c × result.ny ≤ 1000000
+   × a * result.nx + b * result.ny ≡ e * result.den
+   × c * result.nx + d * result.ny ≡ f * result.den
+ }
+{
+ let den=bounded_diff(a*d,b*c);
+ let nx=bounded_diff(e*d,b*f);
+ let ny=bounded_diff(a*f,e*c);
+ Cramer { den,nx,ny }
+}
+#[total]
+pub fn bounded_mul(a:u64,x:u64)->u64
+ requires { a ≤ 1000 × x ≤ 1000000 }
+ ensures { result ≡ a * x × result ≤ 1000000000 }
+{ a*x }
+#[total]
+pub fn row_sum(a:u64,b:u64,x:u64,y:u64)->u64
+ requires { a ≤ 1000 × b ≤ 1000 × x ≤ 1000000 × y ≤ 1000000 }
+ ensures { result ≡ a * x + b * y × result ≤ 2000000000 }
+{ bounded_mul(a,x)+bounded_mul(b,y) }
+#[total]
+pub fn cramer_check(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64)->bool
+ requires { a ≤ 1000 × b ≤ 1000 × c ≤ 1000 × d ≤ 1000 × e ≤ 1000 × f ≤ 1000 × b * c < a * d × b * f ≤ e * d × e * c ≤ a * f }
+ ensures { result ≡ true }
+{
+ let Cramer {den,nx,ny}=cramer_solution(a,b,c,d,e,f);
+ row_sum(a,b,nx,ny)==bounded_mul(e,den) && row_sum(c,d,nx,ny)==bounded_mul(f,den)
+}
+pub struct Affine { den:u64, num:u64 }
+#[total]
+pub fn affine_solution(q:u64,k:u64)->Affine
+ requires { q < 1000000 × k ≤ 1000000 }
+ ensures {
+   result.den ≡ 1000000 - q × 1 ≤ result.den × result.den ≤ 1000000
+   × result.num ≡ k × result.num ≤ 1000000
+   × q * result.num + k * result.den ≡ 1000000 * result.num
+ }
+{ let den=bounded_diff(1000000,q); Affine { den,num:k } }
+#[total]
+pub fn affine_check(q:u64,k:u64)->bool
+ requires { q < 1000000 × k ≤ 1000000 }
+ ensures { result ≡ true }
+{ let Affine {den,num}=affine_solution(q,k); (q*num+k*den)==1000000*num }
+fn main()->u8 {
+ if minimizer_check(7,3)!=0||quadratic_gap(7,3,4,1)!=25 {return 43;}
+ if !cramer_valid(3,1,1,2,7,4)||!cramer_check(3,1,1,2,7,4)||cramer_valid(1,1,1,1,2,2) {return 43;}
+ if !affine_check(900000,20000) {return 43;}
+ 42
+}
