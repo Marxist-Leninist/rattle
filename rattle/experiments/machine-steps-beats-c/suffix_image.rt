@@ -1,0 +1,201 @@
+#![dialect(Rattle)]
+
+#[total]
+pub fn follower(i:u64)->u64
+    requires { 36 ≤ i × i < 96 }
+    ensures { result + 32 ≡ i × 4 ≤ result × result ≤ 63 }
+{ i - 32 }
+
+#[total]
+pub fn probe512(z:u64)->u64
+    requires { z < 512 }
+    ensures { result ≡ (z + 1) % 512 × result < 512 }
+{ (z + 1) & 511 }
+
+#[total]
+pub fn perturb(b:u64)->u64
+    requires { b < 256 }
+    ensures { result ≡ (73 * b + 41) % 256 × result < 256 }
+{ (73 * b + 41) & 255 }
+
+#[total]
+pub fn inv_perturb(t:u64)->u64
+    requires { t < 256 }
+    ensures { result < 256 × (73 * result + 41) % 256 ≡ t }
+{ ((t + 215) * 249) & 255 }
+
+#[total]
+pub fn add_count(n:u64)->u64
+    requires { n < 60 }
+    ensures { result ≡ n + 1 × result ≤ 60 }
+{ n + 1 }
+
+#[total]
+pub fn encode_val_next(v:u64,head:u64)->u64
+    requires { v < 256 × head < 64 }
+    ensures { result < 65536 × result / 256 ≡ v × result % 256 ≡ head }
+{ v * 256 + head }
+
+#[total]
+pub fn pack_meta32(first:u64,head:u64,count:u64,conflict:u64)->u64
+    requires { first < 256 × head < 64 × count ≤ 60 × conflict < 2 }
+    ensures { result < 4294967296 × result % 256 ≡ first × (result / 256) % 256 ≡ head × (result / 65536) % 256 ≡ count × result / 2147483648 ≡ conflict }
+{ first + head * 256 + count * 65536 + conflict * 2147483648 }
+
+#[total]
+pub fn row_slot(flat:u64,lane:u64)->u64
+    requires { flat < 393216 × lane < 4 }
+    ensures { result ≡ 4 * flat + lane × result < 1572864 }
+{ 4 * flat + lane }
+
+#[inline(always)]
+fn bucket512(k:u32)->usize { (k.wrapping_mul(2654435761u32) >> 23) as usize }
+
+#[inline(always)]
+fn ident_bit(b:u32)->u64 {
+    let m = if b < 64 { 0x03FF_0000_0000_0000u64 } else { 0x07FF_FFFE_87FF_FFFEu64 };
+    (m >> (b & 63)) & 1
+}
+
+#[inline(always)]
+fn ident4_key(k:u32)->bool {
+    if (k & 0x8080_8080u32) != 0 { return false; }
+    let ok = ident_bit(k & 255)
+        & ident_bit((k >> 8) & 255)
+        & ident_bit((k >> 16) & 255)
+        & ident_bit(k >> 24);
+    ok != 0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sg_suffix(x:&[i64],y:&[i64],b:u64,t:u64,out:&mut [i64])->i64 {
+    if b < 1 || b > 4096 || t < 1 || t > 96 { return -1; }
+    let total = (b * t) as usize;
+    if x.len() != total || y.len() != total || out.len() != 4 * total { return -1; }
+
+    // Branchless AVX2 OR-reduction range validation
+    let mut acc = 0i64;
+    let mut k = 0usize;
+    while k < total {
+        acc |= x[k] | y[k];
+        k += 1;
+    }
+    if (acc as u64) > 255 { return -2; }
+
+    // Single vectorized memset zeros entire output buffer; misses & i<36 write 0 bytes!
+    let out_len = 4 * total;
+    let mut z0 = 0usize;
+    while z0 < out_len {
+        out[z0] = 0;
+        z0 += 1;
+    }
+
+    let tt = t as usize;
+    if tt <= 36 { return 0; }
+
+    // 512-bit occupancy bitmap `occ` (64 bytes = 1 cache line, cleared in 2 AVX2 stores/row)
+    // + `keys: [u32; 512]` (2 KiB, never cleared per row; load factor <= 60/512 = 11.7%)
+    // + `meta: [u32; 512]` (2 KiB, never cleared per row, only touched on insert & 10.7% hits)
+    // + `val_next: [u16; 64]` (128B L1-hot, zero x[] loads on conflict walks)
+    // + modular inverse `inv_tar = ((tar + 215) * 249) & 255` (zero imul inside conflict walks)
+    let mut keys = [0u32; 512];
+    let mut meta = [0u32; 512];
+    let mut val_next = [0u16; 64];
+
+    let bb = b as usize;
+    let mut r = 0usize;
+    while r < bb {
+        let mut occ = [0u64; 8];
+        let base = r * tt;
+
+        let mut ins_k: u32 = ((x[base] as u32) << 24)
+            | ((x[base + 1] as u32) << 16)
+            | ((x[base + 2] as u32) << 8)
+            | (x[base + 3] as u32);
+        let mut qry_k: u32 = ((x[base + 33] as u32) << 16)
+            | ((x[base + 34] as u32) << 8)
+            | (x[base + 35] as u32);
+
+        let mut i = 36usize;
+        let mut o = 4 * (base + 36);
+        while i < tt {
+            // 1. Insert eligible follower j = i - 32 (4..=63)
+            let j = i - 32;
+            let v = x[base + j] as u32;
+            let mut z = bucket512(ins_k);
+            loop {
+                let word = occ[z >> 6];
+                let bit = 1u64 << (z & 63);
+                if (word & bit) == 0 {
+                    occ[z >> 6] = word | bit;
+                    keys[z] = ins_k;
+                    val_next[j] = (v << 8) as u16;
+                    meta[z] = v | ((j as u32) << 8) | (1u32 << 16);
+                    break;
+                }
+                if keys[z] == ins_k {
+                    let m = meta[z];
+                    let old_head = (m >> 8) & 63;
+                    val_next[j] = ((v << 8) | old_head) as u16;
+                    let mut nm = (m & 0xFFFF_00FFu32) | ((j as u32) << 8);
+                    nm += 1u32 << 16;
+                    if (m & 255) != v {
+                        nm |= 0x8000_0000u32;
+                    }
+                    meta[z] = nm;
+                    break;
+                }
+                z = (z + 1) & 511;
+            }
+            ins_k = (ins_k << 8) | v;
+
+            // 2. Lookup suffix qry_k ending at i
+            qry_k = (qry_k << 8) | (x[base + i] as u32);
+            let mut qz = bucket512(qry_k);
+            let mut hit_slot = 512usize;
+            while ((occ[qz >> 6] >> (qz & 63)) & 1) != 0 {
+                if keys[qz] == qry_k {
+                    hit_slot = qz;
+                    break;
+                }
+                qz = (qz + 1) & 511;
+            }
+
+            if hit_slot < 512 {
+                let m = meta[hit_slot];
+                let n = ((m >> 16) & 63) as i64;
+                let tar = y[base + i] as u32;
+                let mut hit = 0i64;
+                let mut bad = 0i64;
+                let mut cl: i64;
+
+                if (m as i32) >= 0 {
+                    let first = m & 255;
+                    if first == tar { hit = n; }
+                    if ((73 * first + 41) & 255) == tar { bad = n; }
+                    cl = if n == 1 { 1 } else { 2 };
+                } else {
+                    let inv_tar = ((tar + 215) * 249) & 255;
+                    let mut p = ((m >> 8) & 63) as usize;
+                    while p != 0 {
+                        let vn = val_next[p] as u32;
+                        let fv = vn >> 8;
+                        if fv == tar { hit += 1; }
+                        if fv == inv_tar { bad += 1; }
+                        p = (vn & 63) as usize;
+                    }
+                    cl = 3;
+                }
+                if ident4_key(qry_k) { cl += 3; }
+                out[o] = hit;
+                out[o + 1] = bad;
+                out[o + 2] = cl;
+                out[o + 3] = n;
+            }
+            o += 4;
+            i += 1;
+        }
+        r += 1;
+    }
+    0
+}

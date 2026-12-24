@@ -1,0 +1,109 @@
+#![dialect(Rattle)]
+
+#[total]
+pub fn follower(i:u64)->u64
+    requires { 36 ≤ i × i < 96 }
+    ensures { result + 32 ≡ i × 4 ≤ result × result ≤ 63 }
+{ i - 32 }
+
+#[total]
+pub fn probe512(z:u64)->u64
+    requires { z < 512 }
+    ensures { result ≡ (z + 1) % 512 × result < 512 }
+{ (z + 1) % 512 }
+
+#[total]
+pub fn perturb(b:u64)->u64
+    requires { b < 256 }
+    ensures { result ≡ (73 * b + 41) % 256 × result < 256 }
+{ (73 * b + 41) % 256 }
+
+#[total]
+pub fn inv_perturb(t:u64)->u64
+    requires { t < 256 }
+    ensures { result < 256 × (73 * result + 41) % 256 ≡ t }
+{ ((t + 215) * 249) % 256 }
+
+#[total]
+pub fn inv_perturb_left(b:u64)->u64
+    requires { b < 256 }
+    ensures { result ≡ b }
+{ inv_perturb(perturb(b)) }
+
+#[total]
+pub fn add_count(n:u64)->u64
+    requires { n < 60 }
+    ensures { result ≡ n + 1 × result ≤ 60 }
+{ n + 1 }
+
+#[total]
+pub fn encode_val_next(v:u64,head:u64)->u64
+    requires { v < 256 × head < 64 }
+    ensures { result < 65536 × result / 256 ≡ v × result % 256 ≡ head }
+{ v * 256 + head }
+
+#[total]
+pub fn pack_meta32(first:u64,head:u64,count:u64,conflict:u64)->u64
+    requires { first < 256 × head < 64 × count ≤ 60 × conflict < 2 }
+    ensures {
+        result < 4294967296
+        × result % 256 ≡ first
+        × (result / 256) % 256 ≡ head
+        × (result / 65536) % 256 ≡ count
+        × result / 2147483648 ≡ conflict
+    }
+{ first + head * 256 + count * 65536 + conflict * 2147483648 }
+
+#[total]
+pub fn update_meta32(first:u64,new_head:u64,old_count:u64,old_conflict:u64,v:u64)->u64
+    requires { first < 256 × new_head < 64 × old_count < 60 × old_conflict < 2 × v < 256 }
+    ensures {
+        result < 4294967296
+        × result % 256 ≡ first
+        × (result / 256) % 256 ≡ new_head
+        × (result / 65536) % 256 ≡ old_count + 1
+    }
+{
+    let new_conflict = if old_conflict != 0 || first != v { 1 } else { 0 };
+    pack_meta32(first, new_head, add_count(old_count), new_conflict)
+}
+
+#[total]
+pub fn bitmap_word(z:u64)->u64
+    requires { z < 512 }
+    ensures { result < 8 × result * 64 ≤ z × z < (result + 1) * 64 }
+{ z / 64 }
+
+#[total]
+pub fn bitmap_bit(z:u64)->u64
+    requires { z < 512 }
+    ensures { result < 64 × (z / 64) * 64 + result ≡ z }
+{ z % 64 }
+
+#[total]
+pub fn unanimous_hits(first:u64,tar:u64,n:u64)->u64
+    requires { first < 256 × tar < 256 × 1 ≤ n × n ≤ 60 }
+    ensures { result ≤ n }
+{ if first == tar { n } else { 0 } }
+
+#[total]
+pub fn row_slot(flat:u64,lane:u64)->u64
+    requires { flat < 393216 × lane < 4 }
+    ensures { result ≡ 4 * flat + lane × result < 1572864 }
+{ 4 * flat + lane }
+
+fn main()->u8 {
+    if follower(36) != 4 { return 43; }
+    if follower(95) != 63 { return 43; }
+    if probe512(511) != 0 { return 43; }
+    if inv_perturb(perturb(173)) != 173 { return 43; }
+    if inv_perturb_left(0) != 0 { return 43; }
+    if inv_perturb_left(255) != 255 { return 43; }
+    if encode_val_next(200, 63) != 51263 { return 43; }
+    if pack_meta32(65, 4, 1, 0) != 66625 { return 43; }
+    if update_meta32(65, 12, 1, 0, 66) != pack_meta32(65, 12, 2, 1) { return 43; }
+    if bitmap_word(511) != 7 || bitmap_bit(511) != 63 { return 43; }
+    if unanimous_hits(65, 65, 17) != 17 || unanimous_hits(65, 66, 17) != 0 { return 43; }
+    if row_slot(393215, 3) != 1572863 { return 43; }
+    42
+}
