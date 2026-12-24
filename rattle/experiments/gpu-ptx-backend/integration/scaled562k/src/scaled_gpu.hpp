@@ -334,7 +334,7 @@ public:
             ln1_inv[l] = alloc_bytes(maxR * 4);
             mix3[l] = alloc_bytes(maxR * 3 * W * 4);
             u_buf[l] = alloc_bytes(maxR * W * 4);
-            if (mode == 0) {
+            if (layer_is_dyadic(mode, l)) {
                 loc[l] = alloc_bytes(maxR * W * 4);
                 val[l] = alloc_bytes(maxR * W * 4);
                 gate[l] = alloc_bytes(maxR * W * 4);
@@ -355,9 +355,10 @@ public:
         row_nll = alloc_bytes(maxR * 4); row_acc = alloc_bytes(maxR * 4);
         dz = alloc_bytes(maxR * W * 4); dz_tmp = alloc_bytes(maxR * W * 4);
         du = alloc_bytes(maxR * W * 4);
-        if (mode == 0) {
+        if (mode != 15) {
             dl = alloc_bytes(maxR * W * 4); dv = alloc_bytes(maxR * W * 4); dg = alloc_bytes(maxR * W * 4);
-        } else {
+        }
+        if (mode != 0) {
             attn_dS = alloc_bytes((size_t)maxB * NH * T * T * 4);
         }
         dmix3 = alloc_bytes(maxR * 3 * W * 4);
@@ -423,7 +424,7 @@ public:
 
             gemm_nt(ln1_y[l], p_off(lb + L_MIX_W), p_off(lb + L_MIX_B), mix3[l], R, uW, 3 * uW);
 
-            if (mode == 0) {
+            if (layer_is_dyadic(mode, l)) {
                 void* a_sp[] = {&mix3[l], &loc[l], &val[l], &gate[l], &R, &uW};
                 launch1d(fn_dsplit, RW, a_sp);
                 // RATTLE-EMITTED SM75 DYADIC FORWARD KERNEL
@@ -522,7 +523,7 @@ public:
                 gemm_nn(dz, p_off(lb + L_PRJ_W), du, R, uW, uW, 0);
 
                 // Mixer backward
-                if (mode == 0) {
+                if (layer_is_dyadic(mode, l)) {
                     // RATTLE-EMITTED SM75 DYADIC BACKWARD KERNEL
                     void* a_rb[] = {&loc[l], &val[l], &gate[l], &du, &dl, &dv, &dg, &RW};
                     launch1d(fn_rb, RW, a_rb, 256);

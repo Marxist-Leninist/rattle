@@ -162,8 +162,12 @@ int main(int argc, char** argv) {
             float lr = 1.5e-3f;
             std::cout << std::setprecision(9);
             std::cout << "{\"cmd\":\"verify-parity\",\"params\":" << P << ",\"B\":" << B << ",\"T\":" << T << ",\"modes\":{";
-            for (int mode = 0; mode < 2; ++mode) {
-                std::string mname = mode == 0 ? "dyadic" : "transformer";
+            const std::vector<std::pair<std::string, int>> parity_modes = {
+                {"dyadic", 0}, {"transformer", 15}, {"hybrid_ddad", 4}, {"hybrid_dada", 10}
+            };
+            for (size_t mi = 0; mi < parity_modes.size(); ++mi) {
+                std::string mname = parity_modes[mi].first;
+                int mode = parity_modes[mi].second;
                 auto cpu = cpu_ref_step(mode, p0, m0, v0, pos, raw.data(), nullptr, B, 1, lr, 1.0f);
                 ScaledGPUEngine eng(drv, mode, B, cdir);
                 eng.load_state(p0, m0, v0);
@@ -181,7 +185,7 @@ int main(int argc, char** argv) {
                 auto vd = vec_diff(g_v, cpu.v_next);
 
                 bool pass = (bpb_diff < 1e-4) && (gd.rel_l2 < 1e-3) && (pd.rel_l2 < 1e-4) && (md.rel_l2 < 1e-3) && (vd.rel_l2 < 2e-3);
-                if (mode == 1) std::cout << ",";
+                if (mi > 0) std::cout << ",";
                 std::cout << "\"" << mname << "\":{"
                           << "\"pass\":" << (pass ? "true" : "false")
                           << ",\"cpu_bpb\":" << cpu.bpb << ",\"gpu_bpb\":" << gm.bpb << ",\"bpb_diff\":" << bpb_diff
@@ -199,11 +203,11 @@ int main(int argc, char** argv) {
         }
 
         if (cmd == "--lm-run") {
-            // --lm-run <dyadic|transformer> <seed> <chunk_steps> <wall_sec> <cubin_dir> <train_bin> <train_idx> <eval_bin> <eval_grp> <eval_corrupt_bin> <eval_tail> <lr> [start_step total_steps load_ckpt save_ckpt]
+            // --lm-run <mode> <seed> <chunk_steps> <wall_sec> <cubin_dir> <train_bin> <train_idx> <eval_bin> <eval_grp> <eval_corrupt_bin> <eval_tail> <lr> [start_step total_steps load_ckpt save_ckpt]
             req(argc >= 14, "lm-run args");
             std::string mstr = argv[2];
-            int mode = (mstr == "dyadic") ? 0 : ((mstr == "transformer") ? 1 : -1);
-            req(mode >= 0, "mode must be dyadic or transformer");
+            int mode = parse_mode_mask(mstr);
+            req(mode >= 0, "mode must be dyadic, transformer, hybrid_ddad, hybrid_dadd, hybrid_ddda, or hybrid_dada");
             uint64_t seed = std::stoull(argv[3]);
             int chunk_steps = std::stoi(argv[4]);
             double wall_limit = std::stod(argv[5]);
@@ -316,8 +320,8 @@ int main(int argc, char** argv) {
             // --recall-run <dyadic|transformer> <seed> <chunk_steps> <cubin_dir> <train_x> <train_m> <eval_x> <eval_m> <eval_g> <n_groups> <lr> [start_step total_steps load_ckpt save_ckpt]
             req(argc >= 13, "recall-run args");
             std::string mstr = argv[2];
-            int mode = (mstr == "dyadic") ? 0 : ((mstr == "transformer") ? 1 : -1);
-            req(mode >= 0, "mode");
+            int mode = parse_mode_mask(mstr);
+            req(mode >= 0, "mode must be dyadic, transformer, hybrid_ddad, hybrid_dadd, hybrid_ddda, or hybrid_dada");
             uint64_t seed = std::stoull(argv[3]);
             int chunk_steps = std::stoi(argv[4]);
             std::string cdir = argv[5];

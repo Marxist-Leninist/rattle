@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rattle)]
+// Formal architecture & resource proof for matched 562,944-parameter 4-layer
+// Rattle-Dyadic / Causal-Attention hybrid schedules (L=4, W=128, H=256, V=256, T=256, NH=4).
+// Each layer flag a_l in {0, 1}: 0 = Rattle-proved Gated Dyadic mixer, 1 = unproved CUDA C++ Attention.
+
+#[total]
+pub fn layer_params(is_attn:u64)->u64
+ requires { is_attn ≤ 1 }
+ ensures invariant { result ≡ 132480 }
+{
+  // LN1(256) + MIX_3W(49152+384) + PRJ(16384+128) + LN2(256) + UP(32768+256) + DN(32768+128) = 132480
+  // Identical parameter budget whether layer uses Rattle Dyadic or Causal Attention.
+  if is_attn==0 { 132480 } else { 132480 }
+}
+
+#[total]
+pub fn total_params(a0:u64,a1:u64,a2:u64,a3:u64)->u64
+ requires { a0 ≤ 1 × a1 ≤ 1 × a2 ≤ 1 × a3 ≤ 1 }
+ ensures exact { result ≡ 562944 }
+ ensures block_aligned { (result / 256) * 256 ≡ result }
+{ 32768 + layer_params(a0) + layer_params(a1) + layer_params(a2) + layer_params(a3) + 256 }
+
+#[total]
+pub fn attn_layers(a0:u64,a1:u64,a2:u64,a3:u64)->u64
+ requires { a0 ≤ 1 × a1 ≤ 1 × a2 ≤ 1 × a3 ≤ 1 }
+ ensures range { result ≤ 4 }
+ ensures exact { result ≡ a0 + a1 + a2 + a3 }
+{ a0 + a1 + a2 + a3 }
+
+#[total]
+pub fn rattle_proved_mixer_layers(a0:u64,a1:u64,a2:u64,a3:u64)->u64
+ requires { a0 ≤ 1 × a1 ≤ 1 × a2 ≤ 1 × a3 ≤ 1 }
+ ensures partition { result + a0 + a1 + a2 + a3 ≡ 4 }
+ ensures ddad_three { (a0 ≡ 0 × a1 ≡ 0 × a2 ≡ 1 × a3 ≡ 0) → result ≡ 3 }
+ ensures dada_two { (a0 ≡ 0 × a1 ≡ 1 × a2 ≡ 0 × a3 ≡ 1) → result ≡ 2 }
+ ensures honest_boundary { (1 ≤ a0 + a1 + a2 + a3) → result < 4 }
+{ 4 - (a0 + a1 + a2 + a3) }
+
+// Preceding-Dyadic binding invariant: layer 0 is Rattle Dyadic (providing exact O(T) delay=1
+// key-value binding without positional attention warmup) and at least one strictly later layer
+// provides global content-addressed Causal Attention.
+#[total]
+pub fn has_dyadic_before_attn(a0:u64,a1:u64,a2:u64,a3:u64)->bool
+ requires { a0 ≤ 1 × a1 ≤ 1 × a2 ≤ 1 × a3 ≤ 1 }
+ ensures exact { result ≡ true → (a0 ≡ 0 × (1 ≤ a1 + a2 + a3)) }
+ ensures ddad_ok { (a0 ≡ 0 × a1 ≡ 0 × a2 ≡ 1 × a3 ≡ 0) → result ≡ true }
+ ensures dadd_ok { (a0 ≡ 0 × a1 ≡ 1 × a2 ≡ 0 × a3 ≡ 0) → result ≡ true }
+ ensures dada_ok { (a0 ≡ 0 × a1 ≡ 1 × a2 ≡ 0 × a3 ≡ 1) → result ≡ true }
+ ensures pure_dyadic_no { (a0 ≡ 0 × a1 ≡ 0 × a2 ≡ 0 × a3 ≡ 0) → result ≡ false }
+ ensures attn_first_no { a0 ≡ 1 → result ≡ false }
+{ a0 == 0 && (a1 + a2 + a3) >= 1 }
+
+// Exact per-layer mixer activation bytes at B=16, T=256, W=128, NH=4, FP32 (4 bytes):
+// Dyadic layer stores loc, val, gate = 3 * 16 * 256 * 128 * 4 = 6,291,456 bytes.
+// Attention layer stores attn probs  = 16 * 4 * 256 * 256 * 4 = 16,777,216 bytes.
+#[total]
+pub fn mixer_act_bytes_b16(a0:u64,a1:u64,a2:u64,a3:u64)->u64
+ requires { a0 ≤ 1 × a1 ≤ 1 × a2 ≤ 1 × a3 ≤ 1 }
+ ensures pure_dyadic { (a0 ≡ 0 × a1 ≡ 0 × a2 ≡ 0 × a3 ≡ 0) → result ≡ 25165824 }
+ ensures pure_attn { (a0 ≡ 1 × a1 ≡ 1 × a2 ≡ 1 × a3 ≡ 1) → result ≡ 67108864 }
+ ensures ddad_exact { (a0 ≡ 0 × a1 ≡ 0 × a2 ≡ 1 × a3 ≡ 0) → result ≡ 35651584 }
+ ensures ddad_saves_30mib { (a0 ≡ 0 × a1 ≡ 0 × a2 ≡ 1 × a3 ≡ 0) → result + 31457280 ≡ 67108864 }
+ ensures monotone { result ≤ 67108864 }
+{
+  let k = a0 + a1 + a2 + a3;
+  (4 - k) * 6291456 + k * 16777216
+}

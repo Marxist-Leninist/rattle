@@ -58,6 +58,19 @@ inline void req(bool b, const char* msg) {
 
 inline int layer_base(int l) { return E_SZ + l * LAYER_STRIDE; }
 
+// 4-bit layer attention mask: bit l == 0 => Rattle Gated Dyadic, bit l == 1 => 4-head Causal Attention
+inline bool layer_is_dyadic(int attn_mask, int l) { return ((attn_mask >> l) & 1) == 0; }
+
+inline int parse_mode_mask(const std::string& s) {
+    if (s == "dyadic")      return 0;   // D-D-D-D (0b0000)
+    if (s == "transformer") return 15;  // A-A-A-A (0b1111)
+    if (s == "hybrid_ddad") return 4;   // D-D-A-D (0b0100)
+    if (s == "hybrid_dadd") return 2;   // D-A-D-D (0b0010)
+    if (s == "hybrid_ddda") return 8;   // D-D-D-A (0b1000)
+    if (s == "hybrid_dada") return 10;  // D-A-D-A (0b1010)
+    return -1;
+}
+
 inline Vec make_pos() {
     Vec pos(T * W, 0.f);
     const float pos_scale = 0.025f;
@@ -199,7 +212,7 @@ inline CPURefResult cpu_ref_step(
         cpu_ln_fwd(z.data(), p.data() + lb + L_LN1_W, p.data() + lb + L_LN1_B, ln1_y[l].data(), ln1_xh[l].data(), ln1_inv[l].data(), R);
         cpu_linear_fwd(ln1_y[l].data(), p.data() + lb + L_MIX_W, p.data() + lb + L_MIX_B, mix3[l].data(), R, W, 3 * W);
 
-        if (mode == 0) {
+        if (layer_is_dyadic(mode, l)) {
             loc[l].resize(R * W); val[l].resize(R * W); gate[l].resize(R * W);
             for (int r = 0; r < R; ++r)
                 for (int c = 0; c < W; ++c) {
@@ -316,7 +329,7 @@ inline CPURefResult cpu_ref_step(
         cpu_linear_bwd(u[l].data(), dz_mid.data(), p.data() + lb + L_PRJ_W, du.data(), dp.data() + lb + L_PRJ_W, dp.data() + lb + L_PRJ_B, R, W, W, false);
 
         Vec dmix3(R * 3 * W, 0.f);
-        if (mode == 0) {
+        if (layer_is_dyadic(mode, l)) {
             for (int b = 0; b < B; ++b)
                 for (int t = 0; t < T; ++t)
                     for (int c = 0; c < W; ++c) {
