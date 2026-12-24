@@ -1,0 +1,5 @@
+# Signed-offset synthetic division and cancellation holes
+
+For a quadratic divided by the monic factor x-r, the quotient is a*x+(b+a*r) and the remainder is c+b*r+a*r*r. Native Rattle checks bounded signed-offset b,c with a,r nonnegative and all values in the explicit source preconditions. The domain gate requires both the original common factor and remaining denominator be nonzero. Actual theorem, MIR typing and native verdict (exit 42) succeeded; each of the three intentionally wrong rules was rejected by the theorem checker. These are bounded source contracts, not a general formal proof of Euclidean GCD or arbitrary-degree polynomial cancellation.
+
+The separate standard Python Fraction oracle checks 2,970 signed rational GCD cases, all 2,970 altered numerator cross-products rejected, 52,201 exact values and 4,229 holes preserved. Run oracle.py to reproduce the finite test. progress.json is the actual compiler receipt with hashes and timing. No production deployment or universal symbolic solver claim.
