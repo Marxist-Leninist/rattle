@@ -1,0 +1,25 @@
+#![targets("x86_64-linux")]
+mod guard;
+// Contract: caller owns n initialized, aligned float elements per distinct span.
+// Finite inputs and positive bias corrections/epsilon are verified by host.
+// This native FFI is tested numerically, not a proved whole floating-point update.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_adamw_fused(p:*mut f32,g:*const f32,m:*mut f32,v:*mut f32,n:u64,lr:f32,decay:f32,b1:f32,b2:f32,c1:f32,c2:f32,eps:f32)->u64{
+ if n==0 || n>1073741824 {return 0;}
+ let a=p as u64;let b=g as u64;let c=m as u64;let d=v as u64;
+ if a>281474976710656 || b>281474976710656 || c>281474976710656 || d>281474976710656 || a%4!=0 || b%4!=0 || c%4!=0 || d%4!=0 {return 0;}
+ let len=guard::span(n);
+ if !guard::disjoint(a,b,len)||!guard::disjoint(a,c,len)||!guard::disjoint(a,d,len)||!guard::disjoint(b,c,len)||!guard::disjoint(b,d,len)||!guard::disjoint(c,d,len){return 0;}
+ if !(lr>=0.0 && decay>=0.0 && b1>=0.0 && b1<1.0 && b2>=0.0 && b2<1.0 && c1>0.0 && c2>0.0 && eps>0.0) {return 0;}
+ let w=1.0-lr*decay;
+ for i in 0..n as usize {unsafe {
+  let x=*g.add(i);let mm=b1*(*m.add(i))+(1.0-b1)*x;
+  *m.add(i)=mm;
+  let update_num=lr*(mm/c1);
+  let vv=b2*(*v.add(i))+(1.0-b2)*(x*x);
+  *v.add(i)=vv;
+  let denom=(vv/c2).sqrt()+eps;
+  *p.add(i)=(*p.add(i))*w-update_num/denom;
+ }}
+ n
+}

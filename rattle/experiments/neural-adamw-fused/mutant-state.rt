@@ -1,0 +1,38 @@
+#![dialect(Rattle)]
+// Optimizer persistent state only: no model, gradient, activation or allocator overhead.
+// 1 SGD, 2 momentum, 3 AdamW. 0 is invalid input; valid SGD is also zero state.
+#[total]
+pub fn valid(mode:u64,n:u64,b:u64)->bool
+ ensures { result ≡ true → (1 ≤ mode) × (mode ≤ 3) × (1 ≤ n) × (n ≤ 4294967295) × (1 ≤ b) × (b ≤ 8) }
+ ensures { 1 ≤ mode → mode ≤ 3 → 1 ≤ n → n ≤ 4294967295 → 1 ≤ b → b ≤ 8 → result ≡ true }
+{ 1<=mode && mode<=3 && 1<=n && n<=4294967295 && 1<=b && b<=8 }
+#[total]
+pub fn state_bytes(mode:u64,n:u64,b:u64)->u64
+ requires { 1 ≤ mode × mode ≤ 3 × 1 ≤ n × n ≤ 4294967295 × 1 ≤ b × b ≤ 8 }
+ ensures { mode ≡ 1 → result ≡ 0 }
+ ensures { mode ≡ 2 → result ≡ n * b }
+ ensures { mode ≡ 3 → result ≡ 2 * n * b }
+ ensures { result ≤ 68719476720 }
+{ if mode==1 {0} else if mode==2 {n * b} else {n * b} }
+// Exact bounded integer-coordinate update toward known minimizer,
+// independent from FP rounding and adaptive momentum. Distance cannot grow.
+// The strict improvement theorem requires a nonzero, non-overshooting update.
+#[total]
+pub fn contract(distance:u64,step:u64)->u64
+ requires { step ≤ distance }
+ ensures { result ≡ distance - step × result ≤ distance }
+ ensures { 0 < step → result < distance }
+{ distance - step }
+#[total]
+pub fn step_guard(distance:u64,step:u64)->bool
+ ensures { result ≡ true → (0 < step) × (step ≤ distance) }
+ ensures { 0 < step → step ≤ distance → result ≡ true }
+{ step>0 && step<=distance }
+fn main()->u8 {
+ if !valid(3,4294967295,8) || valid(4,1,4) || valid(1,0,4) {return 43;}
+ if state_bytes(1,400000000,4)!=0 || state_bytes(2,400000000,4)!=1600000000 || state_bytes(3,400000000,4)!=3200000000 {return 43;}
+ if state_bytes(3,4294967295,8)!=68719476720 {return 43;}
+ if !step_guard(10,3) || step_guard(10,11) || step_guard(0,0) {return 43;}
+ if contract(10,3)!=7 || contract(10,10)!=0 || contract(10,0)!=10 {return 43;}
+ 42
+}
