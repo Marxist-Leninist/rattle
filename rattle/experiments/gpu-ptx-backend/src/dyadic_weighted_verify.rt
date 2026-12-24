@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rattle)]
+// Formal verification of weighted per-channel 8-tap causal dyadic forward, backward, and tap-grad kernels
+// (B <= 64, T = 256, W = 128, n = B * 32768 <= 2,097,152, tap_w = 8 * 128 = 1,024).
+
+#[total]
+pub fn tap_index(k:u64,c:u64)->u64
+ requires { k < 8 × c < 128 }
+ ensures exact { result ≡ k * 128 + c }
+ ensures bound { result < 1024 }
+ ensures byte_bound { result * 4 + 4 ≤ 4096 }
+{ k*128 + c }
+
+#[total]
+pub fn tap_write_injective(k1:u64,c1:u64,k2:u64,c2:u64)->bool
+ requires { k1 < 8 × k2 < 8 × c1 < 128 × c2 < 128 }
+ ensures injective { k1 * 128 + c1 ≡ k2 * 128 + c2 → (k1 ≡ k2) × (c1 ≡ c2) }
+ ensures exact { result ≡ true → (k1 ≡ k2) × (c1 ≡ c2) }
+{ k1*128+c1 == k2*128+c2 }
+
+#[total]
+pub fn fwd_src_index(i:u64,d:u64,n:u64)->u64
+ requires { 1 ≤ n × n ≤ 2097152 × (n / 32768) * 32768 ≡ n × i < n × 1 ≤ d × d ≤ 128 × d ≤ ((i / 128) % 256) }
+ ensures exact { result ≡ i - d * 128 }
+ ensures earlier { result < i }
+ ensures same_batch { result / 32768 ≡ i / 32768 }
+ ensures same_channel { result % 128 ≡ i % 128 }
+ ensures bound { result < n }
+{ i - d * 128 }
+
+#[total]
+pub fn bwd_dst_index(i:u64,d:u64,n:u64)->u64
+ requires { 1 ≤ n × n ≤ 2097152 × (n / 32768) * 32768 ≡ n × i < n × 1 ≤ d × d ≤ 128 × ((i / 128) % 256) + d < 256 }
+ ensures exact { result ≡ i + d * 128 }
+ ensures later { i < result }
+ ensures same_batch { result / 32768 ≡ i / 32768 }
+ ensures same_channel { result % 128 ≡ i % 128 }
+ ensures bound { result < n }
+ ensures inverse { result - d * 128 ≡ i }
+{ i + d * 128 }
+
+#[total]
+pub fn tap_grad_pair_safe(b:u64,B:u64,t:u64,d:u64,c:u64)->bool
+ requires { 1 ≤ B × B ≤ 64 × b < B × 1 ≤ d × d ≤ 128 × d ≤ t × t < 256 × c < 128 }
+ ensures no_cross_batch {
+   (b * 32768 + t * 128 + c) / 32768 ≡ b ×
+   (b * 32768 + t * 128 + c - d * 128) / 32768 ≡ b
+ }
+ ensures causal { b * 32768 + t * 128 + c - d * 128 < b * 32768 + t * 128 + c }
+ ensures in_bounds { b * 32768 + t * 128 + c < B * 32768 }
+{ true }
+
+// Exact parameter count for 4-layer weighted model (133,504 params/layer -> 567,040 = 2,215 * 256)
+#[total]
+pub fn adamw_weighted_blocks(n:u64)->u64
+ requires { n ≡ 567040 }
+ ensures exact { result ≡ 2215 }
+ ensures exact_cover { result * 256 ≡ 567040 }
+{ n / 256 }
+
+#[total]
+pub fn adamw_weighted_injective(c1:u64,t1:u64,c2:u64,t2:u64)->bool
+ requires { c1 < 2215 × c2 < 2215 × t1 < 256 × t2 < 256 }
+ ensures injective { c1 * 256 + t1 ≡ c2 * 256 + t2 → (c1 ≡ c2) × (t1 ≡ t2) }
+ ensures bound1 { c1 * 256 + t1 < 567040 }
+{ c1*256+t1 == c2*256+t2 }

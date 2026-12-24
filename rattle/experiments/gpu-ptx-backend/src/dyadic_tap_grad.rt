@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Race-free 1,024-thread tap-weight gradient accumulation for weighted B x 256 x 128 FP32 dyadic mixer.
+//! Each thread tid in 0..1023 owns one unique (k = tid / 128, c = tid % 128) and writes dtap_w[tid] once (zero atomics).
+#![dialect(Rust)]
+use super::{AddrSpace, CmpOp, Inst, Kernel, Module, ParamDecl, PtxTy, RegDecl, SmTarget, SpecialReg};
+
+pub fn module_sm75() -> Module {
+    Module { target: SmTarget::Sm75, kernels: vec![build()] }
+}
+
+pub fn build() -> Kernel {
+    let mut body = vec![
+        Inst::LdParam(PtxTy::U32, "%r0", "n"),
+        Inst::SetpImmU32(CmpOp::Eq, "%p0", "%r0", 0), Inst::BraIf("%p0", true, "EXIT"),
+        Inst::SetpImmU32(CmpOp::Ge, "%p0", "%r0", 2097153), Inst::BraIf("%p0", true, "EXIT"),
+        Inst::RemU32Imm("%r1", "%r0", 32768), Inst::SetpImmU32(CmpOp::Ne, "%p0", "%r1", 0), Inst::BraIf("%p0", true, "EXIT"),
+        Inst::MovSpecial("%r2", SpecialReg::CtaidX),
+        Inst::SetpImmU32(CmpOp::Ge, "%p0", "%r2", 4), Inst::BraIf("%p0", true, "EXIT"),
+        Inst::MovSpecial("%r3", SpecialReg::TidX),
+        Inst::MadLoU32Imm("%r4", "%r2", 256, "%r3"), // tid_global in 0..1023
+        Inst::SetpImmU32(CmpOp::Ge, "%p0", "%r4", 1024), Inst::BraIf("%p0", true, "EXIT"),
+        Inst::DivU32Imm("%r5", "%r4", 128),         // k in 0..7
+        Inst::AndB32Imm("%r6", "%r4", 127),         // c in 0..127
+        Inst::DivU32Imm("%r7", "%r0", 32768),       // B in 1..64
+        // Compute delay = 1 << k without dynamic shift
+        Inst::MovImmU32("%r8", 1),
+    ];
+    for (kv, dv, lbl) in [(1u32, 2u32, "K1"), (2, 4, "K2"), (3, 8, "K3"), (4, 16, "K4"), (5, 32, "K5"), (6, 64, "K6"), (7, 128, "K7")] {
+        body.push(Inst::SetpImmU32(CmpOp::Ne, "%p0", "%r5", kv));
+        body.push(Inst::BraIf("%p0", true, lbl));
+        body.push(Inst::MovImmU32("%r8", dv));
+        body.push(Inst::Label(lbl));
+    }
+    body.extend(vec![
+        Inst::MulLoU32Imm("%r9", "%r8", 128), // delay_stride = delay * 128
+        Inst::LdParam(PtxTy::U64, "%rd0", "value_ptr"),
+        Inst::LdParam(PtxTy::U64, "%rd1", "mix_ptr"),
+        Inst::LdParam(PtxTy::U64, "%rd2", "du_ptr"),
+        Inst::LdParam(PtxTy::U64, "%rd3", "dtap_w_ptr"),
+        Inst::MovImmF32("%f0", "0f00000000"),
+        Inst::MovImmU32("%r10", 0), // b = 0
+        Inst::Label("LOOP_B"),
+        Inst::Setp(CmpOp::Ge, PtxTy::U32, "%p0", "%r10", "%r7"),
+        Inst::BraIf("%p0", true, "DONE_B"),
+        Inst::MulLoU32Imm("%r11", "%r10", 32768), // b_base = b * 32768
+        Inst::Add(PtxTy::U32, "%r11", "%r11", "%r6"), // b_base + c
+        Inst::MovImmU32("%r12", 0),
+        Inst::Add(PtxTy::U32, "%r12", "%r12", "%r8"), // t = delay
+        Inst::Label("LOOP_T"),
+        Inst::SetpImmU32(CmpOp::Ge, "%p0", "%r12", 256),
+        Inst::BraIf("%p0", true, "DONE_T"),
+        Inst::MadLoU32Imm("%r13", "%r12", 128, "%r11"), // dst = b*32768 + t*128 + c
+        Inst::SubU32("%r14", "%r13", "%r9"),            // src = dst - delay*128
+        Inst::MulWideU32Imm("%rd4", "%r13", 4),
+        Inst::Add(PtxTy::U64, "%rd5", "%rd1", "%rd4"), Inst::Ld(AddrSpace::Global, PtxTy::F32, "%f1", "%rd5"),
+        Inst::Add(PtxTy::U64, "%rd5", "%rd2", "%rd4"), Inst::Ld(AddrSpace::Global, PtxTy::F32, "%f2", "%rd5"),
+        Inst::MulRnF32("%f1", "%f1", "%f2"),
+        Inst::MulWideU32Imm("%rd4", "%r14", 4),
+        Inst::Add(PtxTy::U64, "%rd5", "%rd0", "%rd4"), Inst::Ld(AddrSpace::Global, PtxTy::F32, "%f2", "%rd5"),
+        Inst::MulRnF32("%f1", "%f1", "%f2"),
+        Inst::AddRnF32("%f0", "%f0", "%f1"),
+        Inst::AddImm(PtxTy::U32, "%r12", "%r12", 1),
+        Inst::Bra("LOOP_T"),
+        Inst::Label("DONE_T"),
+        Inst::AddImm(PtxTy::U32, "%r10", "%r10", 1),
+        Inst::Bra("LOOP_B"),
+        Inst::Label("DONE_B"),
+        // Add to dtap_w[tid_global] (or store; caller zeros dp before backward, so store == add)
+        Inst::MulWideU32Imm("%rd4", "%r4", 4),
+        Inst::Add(PtxTy::U64, "%rd5", "%rd3", "%rd4"),
+        Inst::St(AddrSpace::Global, PtxTy::F32, "%rd5", "%f0"),
+        Inst::Label("EXIT"),
+        Inst::Ret,
+    ]);
+    Kernel {
+        name: "dyadic_tap_grad_f32_t256_w128",
+        params: vec![
+            ParamDecl { name: "value_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "mix_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "du_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "dtap_w_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "n", ty: PtxTy::U32 },
+        ],
+        reqntid: Some((256, 1, 1)),
+        shared: vec![],
+        regs: vec![
+            RegDecl { ty: PtxTy::Pred, prefix: "%p", count: 1 },
+            RegDecl { ty: PtxTy::U32, prefix: "%r", count: 15 },
+            RegDecl { ty: PtxTy::U64, prefix: "%rd", count: 6 },
+            RegDecl { ty: PtxTy::F32, prefix: "%f", count: 3 },
+        ],
+        body,
+    }
+}

@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Weighted causal dyadic mixing: B x 256 x 128 FP32, 8 learned per-channel tap weights (delays 1..128).
+#![dialect(Rust)]
+use super::{AddrSpace, CmpOp, Inst, Kernel, Module, ParamDecl, PtxTy, RegDecl, SmTarget, SpecialReg};
+
+pub fn module_sm75() -> Module {
+    Module { target: SmTarget::Sm75, kernels: vec![build_dyadic_weighted()] }
+}
+
+pub fn build_dyadic_weighted() -> Kernel {
+    let mut body = vec![
+        Inst::LdParam(PtxTy::U32, "%r0", "n"),
+        Inst::SetpImmU32(CmpOp::Eq, "%p0", "%r0", 0),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::SetpImmU32(CmpOp::Ge, "%p0", "%r0", 2097153),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::RemU32Imm("%r1", "%r0", 32768),
+        Inst::SetpImmU32(CmpOp::Ne, "%p0", "%r1", 0),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::MovSpecial("%r2", SpecialReg::CtaidX),
+        Inst::SetpImmU32(CmpOp::Ge, "%p0", "%r2", 8192),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::MovSpecial("%r3", SpecialReg::TidX),
+        Inst::MadLoU32Imm("%r4", "%r2", 256, "%r3"),
+        Inst::Setp(CmpOp::Ge, PtxTy::U32, "%p0", "%r4", "%r0"),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::DivU32Imm("%r5", "%r4", 128),
+        Inst::RemU32Imm("%r5", "%r5", 256), // t in 0..255
+        Inst::AndB32Imm("%r6", "%r4", 127), // c in 0..127
+        Inst::LdParam(PtxTy::U64, "%rd0", "local_ptr"),
+        Inst::LdParam(PtxTy::U64, "%rd1", "value_ptr"),
+        Inst::LdParam(PtxTy::U64, "%rd2", "mix_ptr"),
+        Inst::LdParam(PtxTy::U64, "%rd3", "tap_w_ptr"),
+        Inst::LdParam(PtxTy::U64, "%rd4", "out_ptr"),
+        Inst::MulWideU32Imm("%rd5", "%r4", 4),
+        Inst::MovImmF32("%f0", "0f00000000"),
+    ];
+    for (k, delay, next) in [
+        (0u32, 1u32, "D1"), (1, 2, "D2"), (2, 4, "D4"), (3, 8, "D8"),
+        (4, 16, "D16"), (5, 32, "D32"), (6, 64, "D64"), (7, 128, "D128"),
+    ] {
+        body.push(Inst::SetpImmU32(CmpOp::Lt, "%p0", "%r5", delay));
+        body.push(Inst::BraIf("%p0", true, next));
+        body.push(Inst::SubU32Imm("%r7", "%r4", delay * 128));
+        body.push(Inst::MulWideU32Imm("%rd6", "%r7", 4));
+        body.push(Inst::Add(PtxTy::U64, "%rd7", "%rd1", "%rd6"));
+        body.push(Inst::Ld(AddrSpace::Global, PtxTy::F32, "%f1", "%rd7"));
+        body.push(Inst::AddImm(PtxTy::U32, "%r8", "%r6", k * 128));
+        body.push(Inst::MulWideU32Imm("%rd6", "%r8", 4));
+        body.push(Inst::Add(PtxTy::U64, "%rd7", "%rd3", "%rd6"));
+        body.push(Inst::Ld(AddrSpace::Global, PtxTy::F32, "%f2", "%rd7"));
+        body.push(Inst::MulRnF32("%f1", "%f1", "%f2"));
+        body.push(Inst::AddRnF32("%f0", "%f0", "%f1"));
+        body.push(Inst::Label(next));
+    }
+    body.extend(vec![
+        Inst::Add(PtxTy::U64, "%rd7", "%rd0", "%rd5"),
+        Inst::Ld(AddrSpace::Global, PtxTy::F32, "%f3", "%rd7"),
+        Inst::Add(PtxTy::U64, "%rd7", "%rd2", "%rd5"),
+        Inst::Ld(AddrSpace::Global, PtxTy::F32, "%f4", "%rd7"),
+        Inst::MovImmF32("%f5", "0f3f800000"),
+        Inst::SubRnF32("%f5", "%f5", "%f4"),
+        Inst::MulRnF32("%f3", "%f3", "%f5"),
+        Inst::MulRnF32("%f0", "%f0", "%f4"),
+        Inst::AddRnF32("%f0", "%f3", "%f0"),
+        Inst::Add(PtxTy::U64, "%rd7", "%rd4", "%rd5"),
+        Inst::St(AddrSpace::Global, PtxTy::F32, "%rd7", "%f0"),
+        Inst::Label("EXIT"),
+        Inst::Ret,
+    ]);
+    Kernel {
+        name: "dyadic_weighted_fwd_f32_t256_w128",
+        params: vec![
+            ParamDecl { name: "local_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "value_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "mix_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "tap_w_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "out_ptr", ty: PtxTy::U64 },
+            ParamDecl { name: "n", ty: PtxTy::U32 },
+        ],
+        reqntid: Some((256, 1, 1)),
+        shared: vec![],
+        regs: vec![
+            RegDecl { ty: PtxTy::Pred, prefix: "%p", count: 1 },
+            RegDecl { ty: PtxTy::U32, prefix: "%r", count: 9 },
+            RegDecl { ty: PtxTy::U64, prefix: "%rd", count: 8 },
+            RegDecl { ty: PtxTy::F32, prefix: "%f", count: 6 },
+        ],
+        body,
+    }
+}
