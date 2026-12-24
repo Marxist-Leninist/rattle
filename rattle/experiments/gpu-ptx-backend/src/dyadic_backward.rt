@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Race-free gather backward for the fixed B x 96 x 32 dyadic mixer.
+#![dialect(Rust)]
+use super::{AddrSpace, CmpOp, Inst, Kernel, Module, ParamDecl, PtxTy, RegDecl, SmTarget, SpecialReg};
+pub fn module_sm75() -> Module { Module { target: SmTarget::Sm75, kernels: vec![build()] } }
+
+pub fn build() -> Kernel {
+    let mut body = vec![
+        Inst::LdParam(PtxTy::U32,"%r0","n"),
+        Inst::SetpImmU32(CmpOp::Eq,"%p0","%r0",0), Inst::BraIf("%p0",true,"EXIT"),
+        Inst::SetpImmU32(CmpOp::Ge,"%p0","%r0",3145729), Inst::BraIf("%p0",true,"EXIT"),
+        Inst::RemU32Imm("%r1","%r0",3072), Inst::SetpImmU32(CmpOp::Ne,"%p0","%r1",0), Inst::BraIf("%p0",true,"EXIT"),
+        Inst::MovSpecial("%r2",SpecialReg::CtaidX), Inst::SetpImmU32(CmpOp::Ge,"%p0","%r2",12288), Inst::BraIf("%p0",true,"EXIT"),
+        Inst::MovSpecial("%r3",SpecialReg::TidX), Inst::MadLoU32Imm("%r4","%r2",256,"%r3"), Inst::Setp(CmpOp::Ge,PtxTy::U32,"%p0","%r4","%r0"), Inst::BraIf("%p0",true,"EXIT"),
+        Inst::DivU32Imm("%r5","%r4",32), Inst::RemU32Imm("%r5","%r5",96),
+        Inst::LdParam(PtxTy::U64,"%rd0","local_ptr"), Inst::LdParam(PtxTy::U64,"%rd1","value_ptr"), Inst::LdParam(PtxTy::U64,"%rd2","mix_ptr"), Inst::LdParam(PtxTy::U64,"%rd3","du_ptr"),
+        Inst::LdParam(PtxTy::U64,"%rd4","dl_ptr"), Inst::LdParam(PtxTy::U64,"%rd5","dv_ptr"), Inst::LdParam(PtxTy::U64,"%rd6","dg_ptr"),
+        Inst::MulWideU32Imm("%rd7","%r4",4), Inst::MovImmU32("%r6",0), Inst::MovImmF32("%f0","0f00000000"),
+    ];
+    // Recompute far at this output index with the exact forward accumulation order.
+    for (delay,next) in [(1u32,"P1"),(2,"P2"),(4,"P4"),(8,"P8"),(16,"P16"),(32,"P32"),(64,"P64")] {
+        body.extend(vec![Inst::SetpImmU32(CmpOp::Lt,"%p0","%r5",delay), Inst::BraIf("%p0",true,next),
+            Inst::SubU32Imm("%r7","%r4",delay*32), Inst::MulWideU32Imm("%rd8","%r7",4), Inst::Add(PtxTy::U64,"%rd9","%rd1","%rd8"),
+            Inst::Ld(AddrSpace::Global,PtxTy::F32,"%f1","%rd9"), Inst::AddRnF32("%f0","%f0","%f1"), Inst::AddImm(PtxTy::U32,"%r6","%r6",1), Inst::Label(next)]);
+    }
+    body.extend(vec![
+        Inst::SetpImmU32(CmpOp::Ne,"%p0","%r6",0), Inst::BraIf("%p0",true,"FAR"), Inst::MovImmU32("%r6",1), Inst::Label("FAR"),
+        Inst::CvtF32S32("%f2","%r6"), Inst::DivRnF32("%f0","%f0","%f2"),
+        Inst::Add(PtxTy::U64,"%rd9","%rd0","%rd7"), Inst::Ld(AddrSpace::Global,PtxTy::F32,"%f3","%rd9"),
+        Inst::Add(PtxTy::U64,"%rd9","%rd2","%rd7"), Inst::Ld(AddrSpace::Global,PtxTy::F32,"%f4","%rd9"),
+        Inst::Add(PtxTy::U64,"%rd9","%rd3","%rd7"), Inst::Ld(AddrSpace::Global,PtxTy::F32,"%f5","%rd9"),
+        Inst::MovImmF32("%f6","0f3f800000"), Inst::SubRnF32("%f6","%f6","%f4"),
+        Inst::MulRnF32("%f7","%f5","%f6"), Inst::Add(PtxTy::U64,"%rd9","%rd4","%rd7"), Inst::St(AddrSpace::Global,PtxTy::F32,"%rd9","%f7"),
+        // dMix=(du*far)-(du*local); sigmoid backward multiplies (1-mix) before mix.
+        Inst::MulRnF32("%f0","%f5","%f0"), Inst::MulRnF32("%f3","%f5","%f3"), Inst::SubRnF32("%f0","%f0","%f3"),
+        Inst::MulRnF32("%f0","%f0","%f6"), Inst::MulRnF32("%f0","%f0","%f4"), Inst::Add(PtxTy::U64,"%rd9","%rd6","%rd7"), Inst::St(AddrSpace::Global,PtxTy::F32,"%rd9","%f0"),
+        Inst::MovImmF32("%f0","0f00000000"), Inst::MovImmU32("%r10",1),
+    ]);
+    // dValue: gather from later positions, reverse delay order matching the captured PyTorch graph.
+    // No scatter, atomics, or cross-thread writes; each thread writes one output in each array.
+    for (delay,next) in [(64u32,"G64"),(32,"G32"),(16,"G16"),(8,"G8"),(4,"G4"),(2,"G2"),(1,"G1")] {
+        body.extend(vec![Inst::SetpImmU32(CmpOp::Ge,"%p0","%r5",96-delay),Inst::BraIf("%p0",true,next),
+            Inst::AddImm(PtxTy::U32,"%r7","%r4",delay*32),Inst::AddImm(PtxTy::U32,"%r8","%r5",delay),
+            Inst::MulWideU32Imm("%rd8","%r7",4),Inst::Add(PtxTy::U64,"%rd9","%rd2","%rd8"),Inst::Ld(AddrSpace::Global,PtxTy::F32,"%f1","%rd9"),
+            Inst::Add(PtxTy::U64,"%rd9","%rd3","%rd8"),Inst::Ld(AddrSpace::Global,PtxTy::F32,"%f2","%rd9"),Inst::MulRnF32("%f1","%f1","%f2"),
+            Inst::MovImmU32("%r9",1)]);
+        // destination time >=1, hence denominator 1 plus thresholds 2,4,..64.
+        for threshold in [2u32,4,8,16,32,64] {
+            body.push(Inst::SetpImmU32(CmpOp::Ge,"%p0","%r8",threshold));
+            body.push(Inst::SelpU32Imm("%r11","%r10",0,"%p0"));
+            body.push(Inst::Add(PtxTy::U32,"%r9","%r9","%r11"));
+        }
+        body.extend(vec![Inst::CvtF32S32("%f2","%r9"),Inst::DivRnF32("%f1","%f1","%f2"),Inst::AddRnF32("%f0","%f0","%f1"),Inst::Label(next)]);
+    }
+    body.extend(vec![Inst::Add(PtxTy::U64,"%rd9","%rd5","%rd7"),Inst::St(AddrSpace::Global,PtxTy::F32,"%rd9","%f0"),Inst::Label("EXIT"),Inst::Ret]);
+    Kernel {name:"dyadic_backward_f32_t96_w32",params:vec![ParamDecl{name:"local_ptr",ty:PtxTy::U64},ParamDecl{name:"value_ptr",ty:PtxTy::U64},ParamDecl{name:"mix_ptr",ty:PtxTy::U64},ParamDecl{name:"du_ptr",ty:PtxTy::U64},ParamDecl{name:"dl_ptr",ty:PtxTy::U64},ParamDecl{name:"dv_ptr",ty:PtxTy::U64},ParamDecl{name:"dg_ptr",ty:PtxTy::U64},ParamDecl{name:"n",ty:PtxTy::U32}],reqntid:Some((256,1,1)),shared:vec![],regs:vec![RegDecl{ty:PtxTy::Pred,prefix:"%p",count:1},RegDecl{ty:PtxTy::U32,prefix:"%r",count:12},RegDecl{ty:PtxTy::U64,prefix:"%rd",count:10},RegDecl{ty:PtxTy::F32,prefix:"%f",count:8}],body}
+}
