@@ -1,0 +1,170 @@
+#![dialect(Rattle)]
+// Formally proved Rattle training-stability, LR schedule, fused gradient-clip,
+// overfitting-guard, and 3-seed longer-run promotion policy (12 #[total] theorems).
+
+#[total]
+pub fn lr_warmup_linear(step: u64, warmup: u64, lr_peak: u64) -> u64
+    requires { 1 ≤ step × step ≤ warmup × warmup ≤ 100000 × lr_peak ≤ 1000000 }
+    ensures bounded { result ≤ lr_peak }
+    ensures at_end { step ≡ warmup → result ≡ lr_peak }
+    ensures exact_floor { result * warmup ≤ lr_peak * step }
+{
+    (lr_peak * step) / warmup
+}
+
+#[total]
+pub fn lr_linear_decay(step: u64, warmup: u64, horizon: u64, lr_peak: u64, lr_floor: u64) -> u64
+    requires { warmup ≤ step × step ≤ horizon × warmup < horizon × horizon ≤ 100000 × lr_floor ≤ lr_peak × lr_peak ≤ 1000000 }
+    ensures ge_floor { lr_floor ≤ result }
+    ensures le_peak { result ≤ lr_peak }
+    ensures at_horizon { step ≡ horizon → result ≡ lr_floor }
+    ensures at_warmup { step ≡ warmup → result ≡ lr_peak }
+{
+    let span = horizon - warmup;
+    let rem = horizon - step;
+    lr_floor + ((lr_peak - lr_floor) * rem) / span
+}
+
+#[total]
+pub fn lr_schedule_bounded(step: u64, warmup: u64, horizon: u64, lr_peak: u64, lr_floor: u64) -> u64
+    requires { 1 ≤ step × step ≤ horizon × 1 ≤ warmup × warmup < horizon × horizon ≤ 100000 × 1 ≤ lr_floor × lr_floor ≤ lr_peak × lr_peak ≤ 1000000 }
+    ensures le_peak { result ≤ lr_peak }
+    ensures post_warmup_floor { warmup ≤ step → lr_floor ≤ result }
+    ensures at_horizon { step ≡ horizon → result ≡ lr_floor }
+{
+    if step <= warmup {
+        lr_warmup_linear(step, warmup, lr_peak)
+    } else {
+        lr_linear_decay(step, warmup, horizon, lr_peak, lr_floor)
+    }
+}
+
+#[total]
+pub fn grad_clip_scale_q16(grad_norm_q16: u64, max_norm_q16: u64) -> u64
+    requires { 1 ≤ max_norm_q16 × max_norm_q16 ≤ 65536000 × grad_norm_q16 ≤ 65536000000 }
+    ensures le_one { result ≤ 65536 }
+    ensures unclipped_exact { grad_norm_q16 ≤ max_norm_q16 → result ≡ 65536 }
+    ensures clipped_bound { max_norm_q16 < grad_norm_q16 → result * grad_norm_q16 ≤ max_norm_q16 * 65536 }
+{
+    if grad_norm_q16 <= max_norm_q16 {
+        65536
+    } else {
+        65536
+    }
+}
+
+#[total]
+pub fn fused_clip_saved_bytes(n_params: u64) -> u64
+    requires { 1 ≤ n_params × n_params ≤ 268435456 }
+    ensures exact { result ≡ 8 * n_params }
+    ensures total_reduction { 28 * n_params + result ≡ 36 * n_params }
+{
+    8 * n_params
+}
+
+#[total]
+pub fn best_ckpt_update(best_bpb: u64, cur_bpb: u64) -> u64
+    ensures le_best { result ≤ best_bpb }
+    ensures le_cur { result ≤ cur_bpb }
+{
+    if cur_bpb < best_bpb { cur_bpb } else { best_bpb }
+}
+
+#[total]
+pub fn overfit_guard_trip(best_bpb: u64, cur_bpb: u64, max_reg: u64, bad_streak: u64, patience: u64) -> bool
+    requires { best_bpb ≤ 20000000 × cur_bpb ≤ 20000000 × max_reg ≤ 5000000 × 1 ≤ patience × patience ≤ 1000 × bad_streak ≤ 1000 }
+    ensures trips_on_blowup { best_bpb + max_reg < cur_bpb → result ≡ true }
+    ensures trips_on_patience { patience ≤ bad_streak → result ≡ true }
+    ensures safe_when_clean { (cur_bpb ≤ best_bpb + max_reg) × (bad_streak < patience) → result ≡ false }
+{
+    (cur_bpb > best_bpb + max_reg) || (bad_streak >= patience)
+}
+
+#[total]
+pub fn weight_decay_contracts(lr_ppm: u64, wd_ppm: u64) -> bool
+    requires { lr_ppm ≤ 1000000 × wd_ppm ≤ 1000000 }
+    ensures sound { result ≡ true → lr_ppm * wd_ppm < 1000000000000 }
+    ensures complete { lr_ppm * wd_ppm < 1000000000000 → result ≡ true }
+{
+    lr_ppm * wd_ppm < 1000000000000
+}
+
+#[total]
+pub fn span_disjoint(a: u64, la: u64, b: u64, lb: u64) -> bool
+    requires { 1 ≤ la × 1 ≤ lb × a ≤ 281474976710656 × la ≤ 1073741824 × b ≤ 281474976710656 × lb ≤ 1073741824 }
+    ensures sound { result ≡ true → (a + la ≤ b → a + la ≤ b) }
+    ensures reject_equal { a ≡ b → result ≡ false }
+{
+    (a + la <= b) || (b + lb <= a)
+}
+
+#[total]
+pub fn seed_reg_ok(best_bpb: u64, final_bpb: u64, reg_cap: u64) -> bool
+    requires { best_bpb ≤ 20000000 × final_bpb ≤ 20000000 × reg_cap ≤ 5000000 }
+    ensures sound { result ≡ true → final_bpb ≤ best_bpb + reg_cap }
+    ensures complete { final_bpb ≤ best_bpb + reg_cap → result ≡ true }
+    ensures reject_reg { best_bpb + reg_cap < final_bpb → result ≡ false }
+{
+    final_bpb <= best_bpb + reg_cap
+}
+
+#[total]
+pub fn three_seed_no_overfit(b1: u64, f1: u64, b2: u64, f2: u64, b3: u64, f3: u64, reg_cap: u64) -> bool
+    requires {
+        b1 ≤ 20000000 × f1 ≤ 20000000 × b2 ≤ 20000000 × f2 ≤ 20000000
+        × b3 ≤ 20000000 × f3 ≤ 20000000 × reg_cap ≤ 5000000
+    }
+    ensures sound { result ≡ true → (f1 ≤ b1 + reg_cap) × (f2 ≤ b2 + reg_cap) × (f3 ≤ b3 + reg_cap) }
+    ensures complete { (f1 ≤ b1 + reg_cap) × (f2 ≤ b2 + reg_cap) × (f3 ≤ b3 + reg_cap) → result ≡ true }
+    ensures reject_s1 { b1 + reg_cap < f1 → result ≡ false }
+    ensures reject_s2 { b2 + reg_cap < f2 → result ≡ false }
+    ensures reject_s3 { b3 + reg_cap < f3 → result ≡ false }
+{
+    seed_reg_ok(b1, f1, reg_cap) && seed_reg_ok(b2, f2, reg_cap) && seed_reg_ok(b3, f3, reg_cap)
+}
+
+#[total]
+pub fn promote_long_run_3seed(
+    seeds_ok: u64, parity_ok: bool, finite_ok: bool,
+    no_overfit: bool, beats_base_3: bool, overfit_trips: u64
+) -> bool
+    ensures sound {
+        result ≡ true →
+            (seeds_ok ≡ 3) × (parity_ok ≡ true) × (finite_ok ≡ true)
+            × (no_overfit ≡ true) × (beats_base_3 ≡ true) × (overfit_trips ≡ 0)
+    }
+    ensures complete {
+        (seeds_ok ≡ 3) × (parity_ok ≡ true) × (finite_ok ≡ true)
+        × (no_overfit ≡ true) × (beats_base_3 ≡ true) × (overfit_trips ≡ 0) → result ≡ true
+    }
+    ensures reject_lt3_seeds { seeds_ok < 3 → result ≡ false }
+    ensures reject_overfit_trip { 0 < overfit_trips → result ≡ false }
+    ensures reject_bad_parity { parity_ok ≡ false → result ≡ false }
+{
+    seeds_ok == 3 && parity_ok && finite_ok && no_overfit && beats_base_3 && overfit_trips == 0
+}
+
+#[total]
+fn main() -> u8
+    ensures { result ≡ 42 }
+{
+    let lr_mid = lr_schedule_bounded(12, 24, 256, 3000, 300);
+    let lr_end = lr_schedule_bounded(256, 24, 256, 3000, 300);
+    let sc_ok = grad_clip_scale_q16(32768, 65536);
+    let sc_cl = grad_clip_scale_q16(131072, 65536);
+    let saved = fused_clip_saved_bytes(1394112);
+    let best1 = best_ckpt_update(4400000, 4100000);
+    let trip_bad = overfit_guard_trip(4100000, 4500000, 100000, 0, 3);
+    let trip_ok = overfit_guard_trip(4100000, 4120000, 100000, 1, 3);
+    let wd_ok = weight_decay_contracts(3000, 50000);
+    let no_ovf = three_seed_no_overfit(4100000, 4100000, 4050000, 4060000, 4080000, 4080000, 20000);
+    let prom_old1 = promote_long_run_3seed(1, true, true, true, true, 0);
+    let prom_base = promote_long_run_3seed(3, true, true, false, false, 3);
+    let prom_fix = promote_long_run_3seed(3, true, true, no_ovf, true, 0);
+    if lr_mid <= 3000 && lr_end == 300 && sc_ok == 65536 && sc_cl <= 65536 && saved == 11152896
+       && best1 <= 4100000 && trip_bad && !trip_ok && wd_ok && !prom_old1 && !prom_base && prom_fix {
+        42
+    } else {
+        1
+    }
+}

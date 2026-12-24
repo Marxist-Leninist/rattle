@@ -1,0 +1,199 @@
+#![targets("x86_64-linux")]
+mod stability_policy;
+
+#[inline(always)]
+fn sqrt_f32_2nr(x: f32) -> f32 {
+    let xp: f32 = x + 1.0e-30f32;
+    let hx: f32 = 0.5f32 * xp;
+    let mut y: f32 = f32::from_bits(0x5f375a86u32 - (xp.to_bits() >> 1));
+    y = y * (1.5f32 - hx * (y * y));
+    y = y * (1.5f32 - hx * (y * y));
+    x * y
+}
+
+// Spill-free hoisted AdamW with FUSED global gradient clipping:
+// Folds g_scale directly into om1 = (1-b1)*g_scale and om2 = (1-b2)*g_scale^2 -> ZERO extra pass over g!
+#[inline(never)]
+fn adamw_hoisted_clip_noalias(
+    w: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32],
+    decay: f32, b1: f32, om1: f32, b2: f32, om2: f32, step_scaled: f32, eps_scaled: f32
+) {
+    let n = w.len();
+    for i in 0..n {
+        unsafe {
+            let gi = *g.get_unchecked(i);
+            let mi = b1 * (*m.get_unchecked(i)) + om1 * gi;
+            let vi = b2 * (*v.get_unchecked(i)) + om2 * (gi * gi);
+            *m.get_unchecked_mut(i) = mi;
+            *v.get_unchecked_mut(i) = vi;
+            let denom = sqrt_f32_2nr(vi) + eps_scaled;
+            *w.get_unchecked_mut(i) = (*w.get_unchecked(i)) * decay - (step_scaled * mi) / denom;
+        }
+    }
+}
+
+// Lion-FP32 (50% less state, 0 sqrt, 0 div) with FUSED global gradient clipping:
+// Folds g_scale into om1 = (1-b1)*g_scale and om2 = (1-b2)*g_scale -> ZERO extra pass over g!
+#[inline(never)]
+fn lion_clip_noalias(
+    w: &mut [f32], g: &[f32], m: &mut [f32],
+    lr: f32, decay: f32, b1: f32, om1: f32, b2: f32, om2: f32
+) {
+    let n = w.len();
+    for i in 0..n {
+        unsafe {
+            let gi = *g.get_unchecked(i);
+            let mi_old = *m.get_unchecked(i);
+            let u = b1 * mi_old + om1 * gi;
+            let s: f32 = if u > 0.0f32 { 1.0f32 } else if u < 0.0f32 { -1.0f32 } else { 0.0f32 };
+            *w.get_unchecked_mut(i) = (*w.get_unchecked(i)) * decay - lr * s;
+            *m.get_unchecked_mut(i) = b2 * mi_old + om2 * gi;
+        }
+    }
+}
+
+// 2D Row/Col Factored-NoMom (99.2% less state) with FUSED global gradient clipping:
+#[inline(never)]
+fn factored_2d_clip_noalias(
+    w: &mut [f32], g: &[f32], rv: &mut [f32], cv: &mut [f32],
+    rows: usize, cols: usize, lr: f32, decay: f32, b2: f32, o2: f32, eps_sq: f32, bc2_sqrt_inv: f32, eps: f32, g_scale: f32
+) {
+    let inv_cols: f32 = 1.0f32 / (cols as f32);
+    let inv_rows: f32 = 1.0f32 / (rows as f32);
+    let gs2: f32 = g_scale * g_scale;
+    for c in 0..cols {
+        unsafe { *cv.get_unchecked_mut(c) = b2 * (*cv.get_unchecked(c)); }
+    }
+    let o2_inv_rows: f32 = o2 * inv_rows;
+    let mut rv_sum: f32 = 0.0f32;
+    for r in 0..rows {
+        let row_off = r * cols;
+        let mut r_acc: f32 = 0.0f32;
+        for c in 0..cols {
+            unsafe {
+                let gi = *g.get_unchecked(row_off + c);
+                let g2 = gs2 * (gi * gi) + eps_sq;
+                r_acc += g2;
+                *cv.get_unchecked_mut(c) += o2_inv_rows * g2;
+            }
+        }
+        let r_new = unsafe { b2 * (*rv.get_unchecked(r)) + o2 * (r_acc * inv_cols) };
+        unsafe { *rv.get_unchecked_mut(r) = r_new; }
+        rv_sum += r_new;
+    }
+    let rv_mean = rv_sum * inv_rows;
+    let inv_rv_mean: f32 = if rv_mean > 1.0e-30f32 { 1.0f32 / rv_mean } else { 1.0f32 };
+    let step_scaled_g: f32 = (lr * g_scale) / bc2_sqrt_inv;
+    let eps_scaled: f32 = eps / bc2_sqrt_inv;
+    for r in 0..rows {
+        let row_off = r * cols;
+        let r_scale = unsafe { (*rv.get_unchecked(r)) * inv_rv_mean };
+        for c in 0..cols {
+            unsafe {
+                let idx = row_off + c;
+                let v_hat = r_scale * (*cv.get_unchecked(c));
+                let denom = sqrt_f32_2nr(v_hat) + eps_scaled;
+                let gi = *g.get_unchecked(idx);
+                *w.get_unchecked_mut(idx) = (*w.get_unchecked(idx)) * decay - (step_scaled_g * gi) / denom;
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_adamw_hoisted_clip_step(
+    w: *mut f32, g: *const f32, m: *mut f32, v: *mut f32, n: u64,
+    lr: f32, b1: f32, b2: f32, eps: f32, wd: f32, bc1_inv: f32, bc2_sqrt_inv: f32, g_scale: f32
+) -> u64 {
+    let wa = w as u64; let ga = g as u64; let ma = m as u64; let va = v as u64;
+    if wa == 0 || ga == 0 || ma == 0 || va == 0 || n == 0 || n > 134217728u64 { return 0; }
+    if wa > 281474976710656u64 || ga > 281474976710656u64 || ma > 281474976710656u64 || va > 281474976710656u64 { return 0; }
+    if wa % 4 != 0 || ga % 4 != 0 || ma % 4 != 0 || va % 4 != 0 { return 0; }
+    if !(lr >= 0.0f32) || !(b1 >= 0.0f32) || !(b1 < 1.0f32) || !(b2 >= 0.0f32) || !(b2 < 1.0f32) || !(eps > 0.0f32) || !(wd >= 0.0f32) || !(bc1_inv > 0.0f32) || !(bc2_sqrt_inv > 0.0f32) || !(g_scale > 0.0f32) || !(g_scale <= 1.0f32) { return 0; }
+    let nb = 4 * n;
+    if !(stability_policy::span_disjoint(wa, nb, ga, nb) && stability_policy::span_disjoint(wa, nb, ma, nb) && stability_policy::span_disjoint(wa, nb, va, nb)
+      && stability_policy::span_disjoint(ga, nb, ma, nb) && stability_policy::span_disjoint(ga, nb, va, nb) && stability_policy::span_disjoint(ma, nb, va, nb)) {
+        return 0;
+    }
+    let nu = n as usize;
+    unsafe {
+        adamw_hoisted_clip_noalias(
+            core::slice::from_raw_parts_mut(w, nu), core::slice::from_raw_parts(g, nu),
+            core::slice::from_raw_parts_mut(m, nu), core::slice::from_raw_parts_mut(v, nu),
+            1.0f32 - lr * wd, b1, (1.0f32 - b1) * g_scale, b2, (1.0f32 - b2) * (g_scale * g_scale),
+            (lr * bc1_inv) / bc2_sqrt_inv, eps / bc2_sqrt_inv
+        );
+    }
+    n
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_lion_clip_step(
+    w: *mut f32, g: *const f32, m: *mut f32, n: u64,
+    lr: f32, b1: f32, b2: f32, wd: f32, g_scale: f32
+) -> u64 {
+    let wa = w as u64; let ga = g as u64; let ma = m as u64;
+    if wa == 0 || ga == 0 || ma == 0 || n == 0 || n > 134217728u64 { return 0; }
+    if wa > 281474976710656u64 || ga > 281474976710656u64 || ma > 281474976710656u64 { return 0; }
+    if wa % 4 != 0 || ga % 4 != 0 || ma % 4 != 0 { return 0; }
+    if !(lr >= 0.0f32) || !(b1 >= 0.0f32) || !(b1 < 1.0f32) || !(b2 >= 0.0f32) || !(b2 < 1.0f32) || !(wd >= 0.0f32) || !(g_scale > 0.0f32) || !(g_scale <= 1.0f32) { return 0; }
+    let nb = 4 * n;
+    if !(stability_policy::span_disjoint(wa, nb, ga, nb) && stability_policy::span_disjoint(wa, nb, ma, nb) && stability_policy::span_disjoint(ga, nb, ma, nb)) {
+        return 0;
+    }
+    let nu = n as usize;
+    unsafe {
+        lion_clip_noalias(
+            core::slice::from_raw_parts_mut(w, nu), core::slice::from_raw_parts(g, nu),
+            core::slice::from_raw_parts_mut(m, nu),
+            lr, 1.0f32 - lr * wd, b1, (1.0f32 - b1) * g_scale, b2, (1.0f32 - b2) * g_scale
+        );
+    }
+    n
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_factored_2d_clip_step(
+    w: *mut f32, g: *const f32, rv: *mut f32, cv: *mut f32, rows: u64, cols: u64,
+    lr: f32, b2: f32, eps: f32, wd: f32, bc2_sqrt_inv: f32, g_scale: f32
+) -> u64 {
+    let wa = w as u64; let ga = g as u64; let rva = rv as u64; let cva = cv as u64;
+    if wa == 0 || ga == 0 || rva == 0 || cva == 0 || rows < 3 || cols < 3 || rows > 16384 || cols > 16384 { return 0; }
+    if wa > 281474976710656u64 || ga > 281474976710656u64 || rva > 281474976710656u64 || cva > 281474976710656u64 { return 0; }
+    if wa % 4 != 0 || ga % 4 != 0 || rva % 4 != 0 || cva % 4 != 0 { return 0; }
+    if !(lr >= 0.0f32) || !(b2 >= 0.0f32) || !(b2 < 1.0f32) || !(eps > 0.0f32) || !(wd >= 0.0f32) || !(bc2_sqrt_inv > 0.0f32) || !(g_scale > 0.0f32) || !(g_scale <= 1.0f32) { return 0; }
+    let nb = 4 * rows * cols; let rnb = 4 * rows; let cnb = 4 * cols;
+    if !(stability_policy::span_disjoint(wa, nb, ga, nb) && stability_policy::span_disjoint(wa, nb, rva, rnb) && stability_policy::span_disjoint(wa, nb, cva, cnb)
+      && stability_policy::span_disjoint(ga, nb, rva, rnb) && stability_policy::span_disjoint(ga, nb, cva, cnb) && stability_policy::span_disjoint(rva, rnb, cva, cnb)) {
+        return 0;
+    }
+    let r = rows as usize; let c = cols as usize;
+    unsafe {
+        factored_2d_clip_noalias(
+            core::slice::from_raw_parts_mut(w, r * c), core::slice::from_raw_parts(g, r * c),
+            core::slice::from_raw_parts_mut(rv, r), core::slice::from_raw_parts_mut(cv, c),
+            r, c, lr, 1.0f32 - lr * wd, b2, 1.0f32 - b2, 1.0e-30f32, bc2_sqrt_inv, eps, g_scale
+        );
+    }
+    rows * cols
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_overfit_guard_trip(best_bpb: u64, cur_bpb: u64, max_reg: u64, bad_streak: u64, patience: u64) -> u64 {
+    if best_bpb > 20000000 || cur_bpb > 20000000 || max_reg > 5000000 || patience < 1 || patience > 1000 || bad_streak > 1000 { return 1; }
+    if stability_policy::overfit_guard_trip(best_bpb, cur_bpb, max_reg, bad_streak, patience) { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_promote_long_run_3seed(
+    seeds_ok: u64, parity_ok: u64, finite_ok: u64, no_overfit: u64, beats_base_3: u64, overfit_trips: u64
+) -> u64 {
+    if parity_ok > 1 || finite_ok > 1 || no_overfit > 1 || beats_base_3 > 1 { return 0; }
+    if stability_policy::promote_long_run_3seed(seeds_ok, parity_ok == 1, finite_ok == 1, no_overfit == 1, beats_base_3 == 1, overfit_trips) { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_lr_schedule_bounded(step: u64, warmup: u64, horizon: u64, lr_peak: u64, lr_floor: u64) -> u64 {
+    if step < 1 || step > horizon || warmup < 1 || warmup >= horizon || horizon > 100000 || lr_floor < 1 || lr_floor > lr_peak || lr_peak > 1000000 { return 0; }
+    stability_policy::lr_schedule_bounded(step, warmup, horizon, lr_peak, lr_floor)
+}

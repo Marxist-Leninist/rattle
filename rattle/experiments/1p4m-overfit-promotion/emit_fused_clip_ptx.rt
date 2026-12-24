@@ -1,0 +1,121 @@
+#![targets("x86_64-linux")]
+
+unsafe extern "C" {
+    fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+}
+
+fn emit(s: &str) {
+    unsafe { write(1, s.as_ptr(), s.len()); }
+}
+
+pub fn main() {
+    emit(".version 6.5\n");
+    emit(".target sm_75\n");
+    emit(".address_size 64\n\n");
+
+    // 1. Rattle-emitted sm_75 FUSED-CLIP Hoisted AdamW kernel:
+    //    Folds g_scale into om1 = (1-b1)*g_scale and om2 = (1-b2)*g_scale^2 on host -> ZERO extra global memory pass over g!
+    emit(".visible .entry rattle_adamw_hoisted_clip_sm75(\n");
+    emit("    .param .u64 p_w, .param .u64 p_g, .param .u64 p_m, .param .u64 p_v, .param .u64 p_n,\n");
+    emit("    .param .f32 p_decay, .param .f32 p_b1, .param .f32 p_om1,\n");
+    emit("    .param .f32 p_b2, .param .f32 p_om2, .param .f32 p_step_sc, .param .f32 p_eps_sc\n");
+    emit(")\n{\n");
+    emit("    .reg .pred %p<2>;\n");
+    emit("    .reg .b32 %r<5>;\n");
+    emit("    .reg .b64 %rd<12>;\n");
+    emit("    .reg .f32 %f<20>;\n");
+    emit("    mov.u32 %r1, %ctaid.x;\n");
+    emit("    mov.u32 %r2, %ntid.x;\n");
+    emit("    mov.u32 %r3, %tid.x;\n");
+    emit("    mad.lo.u32 %r4, %r1, %r2, %r3;\n");
+    emit("    cvt.u64.u32 %rd1, %r4;\n");
+    emit("    ld.param.u64 %rd2, [p_n];\n");
+    emit("    setp.ge.u64 %p1, %rd1, %rd2;\n");
+    emit("    @%p1 bra DONE_AW;\n");
+    emit("    shl.b64 %rd3, %rd1, 2;\n");
+    emit("    ld.param.u64 %rd4, [p_w]; add.u64 %rd4, %rd4, %rd3;\n");
+    emit("    ld.param.u64 %rd5, [p_g]; add.u64 %rd5, %rd5, %rd3;\n");
+    emit("    ld.param.u64 %rd6, [p_m]; add.u64 %rd6, %rd6, %rd3;\n");
+    emit("    ld.param.u64 %rd7, [p_v]; add.u64 %rd7, %rd7, %rd3;\n");
+    emit("    ld.param.f32 %f1, [p_decay];\n");
+    emit("    ld.param.f32 %f2, [p_b1];\n");
+    emit("    ld.param.f32 %f3, [p_om1];\n");
+    emit("    ld.param.f32 %f4, [p_b2];\n");
+    emit("    ld.param.f32 %f5, [p_om2];\n");
+    emit("    ld.param.f32 %f6, [p_step_sc];\n");
+    emit("    ld.param.f32 %f7, [p_eps_sc];\n");
+    emit("    ld.global.f32 %f8, [%rd4];\n");   // wi
+    emit("    ld.global.f32 %f9, [%rd5];\n");   // gi (unmodified in VRAM!)
+    emit("    ld.global.f32 %f10, [%rd6];\n");  // mi_old
+    emit("    ld.global.f32 %f11, [%rd7];\n");  // vi_old
+    emit("    mul.rn.f32 %f12, %f2, %f10;\n");  // b1 * mi_old
+    emit("    mul.rn.f32 %f13, %f3, %f9;\n");   // om1 * gi  (with fused g_scale!)
+    emit("    add.rn.f32 %f10, %f12, %f13;\n"); // mi_new
+    emit("    mul.rn.f32 %f14, %f9, %f9;\n");   // gi * gi
+    emit("    mul.rn.f32 %f15, %f4, %f11;\n");  // b2 * vi_old
+    emit("    mul.rn.f32 %f16, %f5, %f14;\n");  // om2 * (gi*gi) (with fused g_scale^2!)
+    emit("    add.rn.f32 %f11, %f15, %f16;\n"); // vi_new
+    emit("    st.global.f32 [%rd6], %f10;\n");
+    emit("    st.global.f32 [%rd7], %f11;\n");
+    emit("    sqrt.rn.f32 %f17, %f11;\n");
+    emit("    add.rn.f32 %f17, %f17, %f7;\n");  // denom = sqrt(vi_new) + eps_sc
+    emit("    mul.rn.f32 %f18, %f6, %f10;\n");  // step_sc * mi_new
+    emit("    div.rn.f32 %f18, %f18, %f17;\n"); // step_sc * mi_new / denom
+    emit("    mul.rn.f32 %f19, %f8, %f1;\n");   // wi * decay
+    emit("    sub.rn.f32 %f8, %f19, %f18;\n");  // wi_new
+    emit("    st.global.f32 [%rd4], %f8;\n");
+    emit("DONE_AW:\n");
+    emit("    ret;\n");
+    emit("}\n\n");
+
+    // 2. Rattle-emitted sm_75 FUSED-CLIP Lion kernel (50% less VRAM state, 0 sqrt, 0 div):
+    emit(".visible .entry rattle_lion_clip_sm75(\n");
+    emit("    .param .u64 p_w, .param .u64 p_g, .param .u64 p_m, .param .u64 p_n,\n");
+    emit("    .param .f32 p_lr, .param .f32 p_decay,\n");
+    emit("    .param .f32 p_b1, .param .f32 p_om1, .param .f32 p_b2, .param .f32 p_om2\n");
+    emit(")\n{\n");
+    emit("    .reg .pred %p<4>;\n");
+    emit("    .reg .b32 %r<5>;\n");
+    emit("    .reg .b64 %rd<10>;\n");
+    emit("    .reg .f32 %f<18>;\n");
+    emit("    mov.u32 %r1, %ctaid.x;\n");
+    emit("    mov.u32 %r2, %ntid.x;\n");
+    emit("    mov.u32 %r3, %tid.x;\n");
+    emit("    mad.lo.u32 %r4, %r1, %r2, %r3;\n");
+    emit("    cvt.u64.u32 %rd1, %r4;\n");
+    emit("    ld.param.u64 %rd2, [p_n];\n");
+    emit("    setp.ge.u64 %p1, %rd1, %rd2;\n");
+    emit("    @%p1 bra DONE_LN;\n");
+    emit("    shl.b64 %rd3, %rd1, 2;\n");
+    emit("    ld.param.u64 %rd4, [p_w]; add.u64 %rd4, %rd4, %rd3;\n");
+    emit("    ld.param.u64 %rd5, [p_g]; add.u64 %rd5, %rd5, %rd3;\n");
+    emit("    ld.param.u64 %rd6, [p_m]; add.u64 %rd6, %rd6, %rd3;\n");
+    emit("    ld.param.f32 %f1, [p_lr];\n");
+    emit("    ld.param.f32 %f2, [p_decay];\n");
+    emit("    ld.param.f32 %f3, [p_b1];\n");
+    emit("    ld.param.f32 %f4, [p_om1];\n");
+    emit("    ld.param.f32 %f5, [p_b2];\n");
+    emit("    ld.param.f32 %f6, [p_om2];\n");
+    emit("    ld.global.f32 %f7, [%rd4];\n");   // wi
+    emit("    ld.global.f32 %f8, [%rd5];\n");   // gi
+    emit("    ld.global.f32 %f9, [%rd6];\n");   // mi_old
+    emit("    mul.rn.f32 %f10, %f3, %f9;\n");   // b1 * mi_old
+    emit("    mul.rn.f32 %f11, %f4, %f8;\n");   // om1 * gi (fused g_scale!)
+    emit("    add.rn.f32 %f12, %f10, %f11;\n"); // u
+    emit("    mov.f32 %f13, 0f00000000;\n");
+    emit("    setp.gt.f32 %p2, %f12, %f13;\n");
+    emit("    setp.lt.f32 %p3, %f12, %f13;\n");
+    emit("    selp.f32 %f14, 0f3f800000, %f13, %p2;\n");
+    emit("    selp.f32 %f14, 0fbf800000, %f14, %p3;\n"); // sign(u)
+    emit("    mul.rn.f32 %f15, %f7, %f2;\n");   // wi * decay
+    emit("    mul.rn.f32 %f16, %f1, %f14;\n");  // lr * s
+    emit("    sub.rn.f32 %f7, %f15, %f16;\n");
+    emit("    st.global.f32 [%rd4], %f7;\n");
+    emit("    mul.rn.f32 %f10, %f5, %f9;\n");   // b2 * mi_old
+    emit("    mul.rn.f32 %f11, %f6, %f8;\n");   // om2 * gi (fused g_scale!)
+    emit("    add.rn.f32 %f9, %f10, %f11;\n");
+    emit("    st.global.f32 [%rd6], %f9;\n");
+    emit("DONE_LN:\n");
+    emit("    ret;\n");
+    emit("}\n");
+}
