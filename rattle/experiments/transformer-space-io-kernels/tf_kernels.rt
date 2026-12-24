@@ -1,0 +1,525 @@
+#![dialect(Rattle)]
+
+use core::simd::{f32x4, f32x8, simd_swizzle, Select};
+use core::simd::cmp::SimdPartialOrd;
+use core::simd::num::{SimdFloat, StdFloat};
+
+#[inline(always)]
+fn v_relu(v: f32x8, zero: f32x8) -> f32x8 {
+    v.simd_gt(zero).select(v, zero)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_rmsnorm_fwd(
+    x: &[f32], g: &[f32], y: &mut [f32], inv_rms: &mut [f32],
+    rows: u64, d: u64, eps: f32,
+) -> i64 {
+    let r_n = rows as usize;
+    let d_n = d as usize;
+    if r_n == 0 || d_n == 0 { return -1; }
+    let total = r_n * d_n;
+    if x.len() < total || y.len() < total || g.len() < d_n || inv_rms.len() < r_n { return -1; }
+    let inv_d = 1.0f32 / (d_n as f32);
+    let mut r = 0usize;
+    while r < r_n {
+        let base = r * d_n;
+        let mut a0 = f32x8::splat(0.0f32);
+        let mut a1 = f32x8::splat(0.0f32);
+        let mut a2 = f32x8::splat(0.0f32);
+        let mut a3 = f32x8::splat(0.0f32);
+        let mut j = 0usize;
+        while j + 32 <= d_n {
+            let v0 = f32x8::from_slice(&x[base + j .. base + j + 8]);
+            let v1 = f32x8::from_slice(&x[base + j + 8 .. base + j + 16]);
+            let v2 = f32x8::from_slice(&x[base + j + 16 .. base + j + 24]);
+            let v3 = f32x8::from_slice(&x[base + j + 24 .. base + j + 32]);
+            a0 = v0.mul_add(v0, a0);
+            a1 = v1.mul_add(v1, a1);
+            a2 = v2.mul_add(v2, a2);
+            a3 = v3.mul_add(v3, a3);
+            j += 32;
+        }
+        let mut sum_sq = ((a0 + a1) + (a2 + a3)).reduce_sum();
+        while j < d_n {
+            let v = x[base + j];
+            sum_sq += v * v;
+            j += 1;
+        }
+        let inv = 1.0f32 / (sum_sq * inv_d + eps).sqrt();
+        inv_rms[r] = inv;
+        let vinv = f32x8::splat(inv);
+        j = 0;
+        while j + 32 <= d_n {
+            let x0 = f32x8::from_slice(&x[base + j .. base + j + 8]);
+            let g0 = f32x8::from_slice(&g[j .. j + 8]);
+            (x0 * vinv * g0).copy_to_slice(&mut y[base + j .. base + j + 8]);
+            let x1 = f32x8::from_slice(&x[base + j + 8 .. base + j + 16]);
+            let g1 = f32x8::from_slice(&g[j + 8 .. j + 16]);
+            (x1 * vinv * g1).copy_to_slice(&mut y[base + j + 8 .. base + j + 16]);
+            let x2 = f32x8::from_slice(&x[base + j + 16 .. base + j + 24]);
+            let g2 = f32x8::from_slice(&g[j + 16 .. j + 24]);
+            (x2 * vinv * g2).copy_to_slice(&mut y[base + j + 16 .. base + j + 24]);
+            let x3 = f32x8::from_slice(&x[base + j + 24 .. base + j + 32]);
+            let g3 = f32x8::from_slice(&g[j + 24 .. j + 32]);
+            (x3 * vinv * g3).copy_to_slice(&mut y[base + j + 24 .. base + j + 32]);
+            j += 32;
+        }
+        while j < d_n {
+            y[base + j] = x[base + j] * inv * g[j];
+            j += 1;
+        }
+        r += 1;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_rmsnorm_bwd(
+    x: &[f32], g: &[f32], inv_rms: &[f32], dy: &[f32],
+    dx: &mut [f32], dg: &mut [f32],
+    rows: u64, d: u64,
+) -> i64 {
+    let r_n = rows as usize;
+    let d_n = d as usize;
+    if r_n == 0 || d_n == 0 { return -1; }
+    let total = r_n * d_n;
+    if x.len() < total || dy.len() < total || dx.len() < total
+        || g.len() < d_n || dg.len() < d_n || inv_rms.len() < r_n
+    { return -1; }
+    let mut k = 0usize;
+    let vzero = f32x8::splat(0.0f32);
+    while k + 8 <= d_n {
+        vzero.copy_to_slice(&mut dg[k .. k + 8]);
+        k += 8;
+    }
+    while k < d_n { dg[k] = 0.0f32; k += 1; }
+    let inv_d = 1.0f32 / (d_n as f32);
+    let mut r = 0usize;
+    while r < r_n {
+        let base = r * d_n;
+        let inv = inv_rms[r];
+        let mut a0 = f32x8::splat(0.0f32);
+        let mut a1 = f32x8::splat(0.0f32);
+        let mut a2 = f32x8::splat(0.0f32);
+        let mut a3 = f32x8::splat(0.0f32);
+        let mut j = 0usize;
+        while j + 32 <= d_n {
+            let x0 = f32x8::from_slice(&x[base + j .. base + j + 8]);
+            let dy0 = f32x8::from_slice(&dy[base + j .. base + j + 8]);
+            let g0 = f32x8::from_slice(&g[j .. j + 8]);
+            a0 = (dy0 * g0).mul_add(x0, a0);
+            let x1 = f32x8::from_slice(&x[base + j + 8 .. base + j + 16]);
+            let dy1 = f32x8::from_slice(&dy[base + j + 8 .. base + j + 16]);
+            let g1 = f32x8::from_slice(&g[j + 8 .. j + 16]);
+            a1 = (dy1 * g1).mul_add(x1, a1);
+            let x2 = f32x8::from_slice(&x[base + j + 16 .. base + j + 24]);
+            let dy2 = f32x8::from_slice(&dy[base + j + 16 .. base + j + 24]);
+            let g2 = f32x8::from_slice(&g[j + 16 .. j + 24]);
+            a2 = (dy2 * g2).mul_add(x2, a2);
+            let x3 = f32x8::from_slice(&x[base + j + 24 .. base + j + 32]);
+            let dy3 = f32x8::from_slice(&dy[base + j + 24 .. base + j + 32]);
+            let g3 = f32x8::from_slice(&g[j + 24 .. j + 32]);
+            a3 = (dy3 * g3).mul_add(x3, a3);
+            j += 32;
+        }
+        let mut dot = ((a0 + a1) + (a2 + a3)).reduce_sum();
+        while j < d_n {
+            dot += (dy[base + j] * g[j]) * x[base + j];
+            j += 1;
+        }
+        let coeff = inv * inv * inv * inv_d * dot;
+        let vinv = f32x8::splat(inv);
+        let vncoeff = f32x8::splat(-coeff);
+        j = 0;
+        while j + 32 <= d_n {
+            let x0 = f32x8::from_slice(&x[base + j .. base + j + 8]);
+            let dy0 = f32x8::from_slice(&dy[base + j .. base + j + 8]);
+            let g0 = f32x8::from_slice(&g[j .. j + 8]);
+            let dg0 = f32x8::from_slice(&dg[j .. j + 8]);
+            let dyi0 = dy0 * vinv;
+            dyi0.mul_add(g0, vncoeff * x0).copy_to_slice(&mut dx[base + j .. base + j + 8]);
+            dyi0.mul_add(x0, dg0).copy_to_slice(&mut dg[j .. j + 8]);
+
+            let x1 = f32x8::from_slice(&x[base + j + 8 .. base + j + 16]);
+            let dy1 = f32x8::from_slice(&dy[base + j + 8 .. base + j + 16]);
+            let g1 = f32x8::from_slice(&g[j + 8 .. j + 16]);
+            let dg1 = f32x8::from_slice(&dg[j + 8 .. j + 16]);
+            let dyi1 = dy1 * vinv;
+            dyi1.mul_add(g1, vncoeff * x1).copy_to_slice(&mut dx[base + j + 8 .. base + j + 16]);
+            dyi1.mul_add(x1, dg1).copy_to_slice(&mut dg[j + 8 .. j + 16]);
+
+            let x2 = f32x8::from_slice(&x[base + j + 16 .. base + j + 24]);
+            let dy2 = f32x8::from_slice(&dy[base + j + 16 .. base + j + 24]);
+            let g2 = f32x8::from_slice(&g[j + 16 .. j + 24]);
+            let dg2 = f32x8::from_slice(&dg[j + 16 .. j + 24]);
+            let dyi2 = dy2 * vinv;
+            dyi2.mul_add(g2, vncoeff * x2).copy_to_slice(&mut dx[base + j + 16 .. base + j + 24]);
+            dyi2.mul_add(x2, dg2).copy_to_slice(&mut dg[j + 16 .. j + 24]);
+
+            let x3 = f32x8::from_slice(&x[base + j + 24 .. base + j + 32]);
+            let dy3 = f32x8::from_slice(&dy[base + j + 24 .. base + j + 32]);
+            let g3 = f32x8::from_slice(&g[j + 24 .. j + 32]);
+            let dg3 = f32x8::from_slice(&dg[j + 24 .. j + 32]);
+            let dyi3 = dy3 * vinv;
+            dyi3.mul_add(g3, vncoeff * x3).copy_to_slice(&mut dx[base + j + 24 .. base + j + 32]);
+            dyi3.mul_add(x3, dg3).copy_to_slice(&mut dg[j + 24 .. j + 32]);
+            j += 32;
+        }
+        while j < d_n {
+            let xv = x[base + j];
+            let dyv = dy[base + j];
+            dx[base + j] = dyv * g[j] * inv - coeff * xv;
+            dg[j] += dyv * xv * inv;
+            j += 1;
+        }
+        r += 1;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_relu2_rmsnorm_fwd(
+    u: &[f32], g: &[f32], y: &mut [f32], inv_rms: &mut [f32],
+    rows: u64, ff: u64, eps: f32,
+) -> i64 {
+    let r_n = rows as usize;
+    let f_n = ff as usize;
+    if r_n == 0 || f_n == 0 { return -1; }
+    let total = r_n * f_n;
+    if u.len() < total || y.len() < total || g.len() < f_n || inv_rms.len() < r_n { return -1; }
+    let inv_f = 1.0f32 / (f_n as f32);
+    let vzero = f32x8::splat(0.0f32);
+    let mut r = 0usize;
+    while r < r_n {
+        let base = r * f_n;
+        let mut a0 = f32x8::splat(0.0f32);
+        let mut a1 = f32x8::splat(0.0f32);
+        let mut a2 = f32x8::splat(0.0f32);
+        let mut a3 = f32x8::splat(0.0f32);
+        let mut j = 0usize;
+        while j + 32 <= f_n {
+            let r0 = v_relu(f32x8::from_slice(&u[base + j .. base + j + 8]), vzero);
+            let s0 = r0 * r0;
+            a0 = s0.mul_add(s0, a0);
+            let r1 = v_relu(f32x8::from_slice(&u[base + j + 8 .. base + j + 16]), vzero);
+            let s1 = r1 * r1;
+            a1 = s1.mul_add(s1, a1);
+            let r2 = v_relu(f32x8::from_slice(&u[base + j + 16 .. base + j + 24]), vzero);
+            let s2 = r2 * r2;
+            a2 = s2.mul_add(s2, a2);
+            let r3 = v_relu(f32x8::from_slice(&u[base + j + 24 .. base + j + 32]), vzero);
+            let s3 = r3 * r3;
+            a3 = s3.mul_add(s3, a3);
+            j += 32;
+        }
+        let mut sum_s2 = ((a0 + a1) + (a2 + a3)).reduce_sum();
+        while j < f_n {
+            let v = u[base + j];
+            let rv = if v > 0.0f32 { v } else { 0.0f32 };
+            let sv = rv * rv;
+            sum_s2 += sv * sv;
+            j += 1;
+        }
+        let inv = 1.0f32 / (sum_s2 * inv_f + eps).sqrt();
+        inv_rms[r] = inv;
+        let vinv = f32x8::splat(inv);
+        j = 0;
+        while j + 32 <= f_n {
+            let r0 = v_relu(f32x8::from_slice(&u[base + j .. base + j + 8]), vzero);
+            let g0 = f32x8::from_slice(&g[j .. j + 8]);
+            ((r0 * r0) * (vinv * g0)).copy_to_slice(&mut y[base + j .. base + j + 8]);
+            let r1 = v_relu(f32x8::from_slice(&u[base + j + 8 .. base + j + 16]), vzero);
+            let g1 = f32x8::from_slice(&g[j + 8 .. j + 16]);
+            ((r1 * r1) * (vinv * g1)).copy_to_slice(&mut y[base + j + 8 .. base + j + 16]);
+            let r2 = v_relu(f32x8::from_slice(&u[base + j + 16 .. base + j + 24]), vzero);
+            let g2 = f32x8::from_slice(&g[j + 16 .. j + 24]);
+            ((r2 * r2) * (vinv * g2)).copy_to_slice(&mut y[base + j + 16 .. base + j + 24]);
+            let r3 = v_relu(f32x8::from_slice(&u[base + j + 24 .. base + j + 32]), vzero);
+            let g3 = f32x8::from_slice(&g[j + 24 .. j + 32]);
+            ((r3 * r3) * (vinv * g3)).copy_to_slice(&mut y[base + j + 24 .. base + j + 32]);
+            j += 32;
+        }
+        while j < f_n {
+            let v = u[base + j];
+            let rv = if v > 0.0f32 { v } else { 0.0f32 };
+            y[base + j] = (rv * rv) * inv * g[j];
+            j += 1;
+        }
+        r += 1;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_relu2_rmsnorm_bwd(
+    u: &[f32], g: &[f32], inv_rms: &[f32], dy: &[f32],
+    du: &mut [f32], dg: &mut [f32],
+    rows: u64, ff: u64,
+) -> i64 {
+    let r_n = rows as usize;
+    let f_n = ff as usize;
+    if r_n == 0 || f_n == 0 { return -1; }
+    let total = r_n * f_n;
+    if u.len() < total || dy.len() < total || du.len() < total
+        || g.len() < f_n || dg.len() < f_n || inv_rms.len() < r_n
+    { return -1; }
+    let vzero = f32x8::splat(0.0f32);
+    let mut k = 0usize;
+    while k + 8 <= f_n {
+        vzero.copy_to_slice(&mut dg[k .. k + 8]);
+        k += 8;
+    }
+    while k < f_n { dg[k] = 0.0f32; k += 1; }
+    let inv_f = 1.0f32 / (f_n as f32);
+    let vtwo = f32x8::splat(2.0f32);
+    let mut r = 0usize;
+    while r < r_n {
+        let base = r * f_n;
+        let inv = inv_rms[r];
+        let mut a0 = f32x8::splat(0.0f32);
+        let mut a1 = f32x8::splat(0.0f32);
+        let mut a2 = f32x8::splat(0.0f32);
+        let mut a3 = f32x8::splat(0.0f32);
+        let mut j = 0usize;
+        while j + 32 <= f_n {
+            let r0 = v_relu(f32x8::from_slice(&u[base + j .. base + j + 8]), vzero);
+            let dy0 = f32x8::from_slice(&dy[base + j .. base + j + 8]);
+            let g0 = f32x8::from_slice(&g[j .. j + 8]);
+            a0 = (dy0 * g0).mul_add(r0 * r0, a0);
+
+            let r1 = v_relu(f32x8::from_slice(&u[base + j + 8 .. base + j + 16]), vzero);
+            let dy1 = f32x8::from_slice(&dy[base + j + 8 .. base + j + 16]);
+            let g1 = f32x8::from_slice(&g[j + 8 .. j + 16]);
+            a1 = (dy1 * g1).mul_add(r1 * r1, a1);
+
+            let r2 = v_relu(f32x8::from_slice(&u[base + j + 16 .. base + j + 24]), vzero);
+            let dy2 = f32x8::from_slice(&dy[base + j + 16 .. base + j + 24]);
+            let g2 = f32x8::from_slice(&g[j + 16 .. j + 24]);
+            a2 = (dy2 * g2).mul_add(r2 * r2, a2);
+
+            let r3 = v_relu(f32x8::from_slice(&u[base + j + 24 .. base + j + 32]), vzero);
+            let dy3 = f32x8::from_slice(&dy[base + j + 24 .. base + j + 32]);
+            let g3 = f32x8::from_slice(&g[j + 24 .. j + 32]);
+            a3 = (dy3 * g3).mul_add(r3 * r3, a3);
+            j += 32;
+        }
+        let mut dot = ((a0 + a1) + (a2 + a3)).reduce_sum();
+        while j < f_n {
+            let v = u[base + j];
+            let rv = if v > 0.0f32 { v } else { 0.0f32 };
+            dot += (dy[base + j] * g[j]) * (rv * rv);
+            j += 1;
+        }
+        let coeff = inv * inv * inv * inv_f * dot;
+        let vinv = f32x8::splat(inv);
+        let vncoeff = f32x8::splat(-coeff);
+        j = 0;
+        while j + 32 <= f_n {
+            let r0 = v_relu(f32x8::from_slice(&u[base + j .. base + j + 8]), vzero);
+            let s0 = r0 * r0;
+            let dyi0 = f32x8::from_slice(&dy[base + j .. base + j + 8]) * vinv;
+            let g0 = f32x8::from_slice(&g[j .. j + 8]);
+            let dg0 = f32x8::from_slice(&dg[j .. j + 8]);
+            let ds0 = dyi0.mul_add(g0, vncoeff * s0);
+            (vtwo * r0 * ds0).copy_to_slice(&mut du[base + j .. base + j + 8]);
+            dyi0.mul_add(s0, dg0).copy_to_slice(&mut dg[j .. j + 8]);
+
+            let r1 = v_relu(f32x8::from_slice(&u[base + j + 8 .. base + j + 16]), vzero);
+            let s1 = r1 * r1;
+            let dyi1 = f32x8::from_slice(&dy[base + j + 8 .. base + j + 16]) * vinv;
+            let g1 = f32x8::from_slice(&g[j + 8 .. j + 16]);
+            let dg1 = f32x8::from_slice(&dg[j + 8 .. j + 16]);
+            let ds1 = dyi1.mul_add(g1, vncoeff * s1);
+            (vtwo * r1 * ds1).copy_to_slice(&mut du[base + j + 8 .. base + j + 16]);
+            dyi1.mul_add(s1, dg1).copy_to_slice(&mut dg[j + 8 .. j + 16]);
+
+            let r2 = v_relu(f32x8::from_slice(&u[base + j + 16 .. base + j + 24]), vzero);
+            let s2 = r2 * r2;
+            let dyi2 = f32x8::from_slice(&dy[base + j + 16 .. base + j + 24]) * vinv;
+            let g2 = f32x8::from_slice(&g[j + 16 .. j + 24]);
+            let dg2 = f32x8::from_slice(&dg[j + 16 .. j + 24]);
+            let ds2 = dyi2.mul_add(g2, vncoeff * s2);
+            (vtwo * r2 * ds2).copy_to_slice(&mut du[base + j + 16 .. base + j + 24]);
+            dyi2.mul_add(s2, dg2).copy_to_slice(&mut dg[j + 16 .. j + 24]);
+
+            let r3 = v_relu(f32x8::from_slice(&u[base + j + 24 .. base + j + 32]), vzero);
+            let s3 = r3 * r3;
+            let dyi3 = f32x8::from_slice(&dy[base + j + 24 .. base + j + 32]) * vinv;
+            let g3 = f32x8::from_slice(&g[j + 24 .. j + 32]);
+            let dg3 = f32x8::from_slice(&dg[j + 24 .. j + 32]);
+            let ds3 = dyi3.mul_add(g3, vncoeff * s3);
+            (vtwo * r3 * ds3).copy_to_slice(&mut du[base + j + 24 .. base + j + 32]);
+            dyi3.mul_add(s3, dg3).copy_to_slice(&mut dg[j + 24 .. j + 32]);
+            j += 32;
+        }
+        while j < f_n {
+            let v = u[base + j];
+            let rv = if v > 0.0f32 { v } else { 0.0f32 };
+            let sv = rv * rv;
+            let dyv = dy[base + j];
+            let dsv = dyv * g[j] * inv - coeff * sv;
+            du[base + j] = 2.0f32 * rv * dsv;
+            dg[j] += dyv * sv * inv;
+            j += 1;
+        }
+        r += 1;
+    }
+    0
+}
+
+// Vectorized 8-lane (4 complex pairs per iter) RoPE via simd_swizzle!
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_qknorm_rope_fwd(
+    x: &[f32], cos_tab: &[f32], sin_tab: &[f32],
+    y: &mut [f32], inv_norm: &mut [f32],
+    bh: u64, t_len: u64, hd: u64, scale: f32,
+) -> i64 {
+    let bh_n = bh as usize;
+    let t_n = t_len as usize;
+    let hd_n = hd as usize;
+    if bh_n == 0 || t_n == 0 || hd_n < 2 || (hd_n & 1) != 0 { return -1; }
+    let half = hd_n / 2;
+    let rows = bh_n * t_n;
+    let total = rows * hd_n;
+    if x.len() < total || y.len() < total || inv_norm.len() < rows
+        || cos_tab.len() < t_n * half || sin_tab.len() < t_n * half
+    { return -1; }
+    let sign_flip = f32x8::from_array([-1.0f32, 1.0f32, -1.0f32, 1.0f32, -1.0f32, 1.0f32, -1.0f32, 1.0f32]);
+    let mut h_idx = 0usize;
+    while h_idx < bh_n {
+        let mut ti = 0usize;
+        while ti < t_n {
+            let row = h_idx * t_n + ti;
+            let base = row * hd_n;
+            let mut a0 = f32x8::splat(0.0f32);
+            let mut a1 = f32x8::splat(0.0f32);
+            let mut j = 0usize;
+            while j + 16 <= hd_n {
+                let v0 = f32x8::from_slice(&x[base + j .. base + j + 8]);
+                let v1 = f32x8::from_slice(&x[base + j + 8 .. base + j + 16]);
+                a0 = v0.mul_add(v0, a0);
+                a1 = v1.mul_add(v1, a1);
+                j += 16;
+            }
+            let mut nsq = (a0 + a1).reduce_sum();
+            while j < hd_n {
+                let v = x[base + j];
+                nsq += v * v;
+                j += 1;
+            }
+            let norm = nsq.sqrt();
+            let clamped = if norm > 1.0e-12f32 { norm } else { 1.0e-12f32 };
+            let inv = scale / clamped;
+            inv_norm[row] = inv;
+            let vinv = f32x8::splat(inv);
+            let cbase = ti * half;
+            let mut p = 0usize;
+            while p + 4 <= half {
+                let c4 = f32x4::from_slice(&cos_tab[cbase + p .. cbase + p + 4]);
+                let s4 = f32x4::from_slice(&sin_tab[cbase + p .. cbase + p + 4]);
+                let cc: f32x8 = simd_swizzle!(c4, [0, 0, 1, 1, 2, 2, 3, 3]);
+                let ss: f32x8 = simd_swizzle!(s4, [0, 0, 1, 1, 2, 2, 3, 3]) * sign_flip;
+                let xv = f32x8::from_slice(&x[base + 2 * p .. base + 2 * p + 8]) * vinv;
+                let xswap: f32x8 = simd_swizzle!(xv, [1, 0, 3, 2, 5, 4, 7, 6]);
+                xv.mul_add(cc, xswap * ss).copy_to_slice(&mut y[base + 2 * p .. base + 2 * p + 8]);
+                p += 4;
+            }
+            while p < half {
+                let c = cos_tab[cbase + p];
+                let s = sin_tab[cbase + p];
+                let x0 = x[base + 2 * p] * inv;
+                let x1 = x[base + 2 * p + 1] * inv;
+                y[base + 2 * p] = x0 * c - x1 * s;
+                y[base + 2 * p + 1] = x0 * s + x1 * c;
+                p += 1;
+            }
+            ti += 1;
+        }
+        h_idx += 1;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_qknorm_rope_bwd(
+    x: &[f32], cos_tab: &[f32], sin_tab: &[f32], inv_norm: &[f32], dy: &[f32],
+    dx: &mut [f32],
+    bh: u64, t_len: u64, hd: u64, scale: f32,
+) -> i64 {
+    let bh_n = bh as usize;
+    let t_n = t_len as usize;
+    let hd_n = hd as usize;
+    if bh_n == 0 || t_n == 0 || hd_n < 2 || (hd_n & 1) != 0 { return -1; }
+    let half = hd_n / 2;
+    let rows = bh_n * t_n;
+    let total = rows * hd_n;
+    if x.len() < total || dy.len() < total || dx.len() < total || inv_norm.len() < rows
+        || cos_tab.len() < t_n * half || sin_tab.len() < t_n * half
+    { return -1; }
+    let inv_scale = 1.0f32 / scale;
+    let clamp_inv = scale / 1.0e-12f32;
+    let sign_inv = f32x8::from_array([1.0f32, -1.0f32, 1.0f32, -1.0f32, 1.0f32, -1.0f32, 1.0f32, -1.0f32]);
+    let mut h_idx = 0usize;
+    while h_idx < bh_n {
+        let mut ti = 0usize;
+        while ti < t_n {
+            let row = h_idx * t_n + ti;
+            let base = row * hd_n;
+            let inv = inv_norm[row];
+            let cbase = ti * half;
+            let mut dacc = f32x8::splat(0.0f32);
+            let mut p = 0usize;
+            while p + 4 <= half {
+                let c4 = f32x4::from_slice(&cos_tab[cbase + p .. cbase + p + 4]);
+                let s4 = f32x4::from_slice(&sin_tab[cbase + p .. cbase + p + 4]);
+                let cc: f32x8 = simd_swizzle!(c4, [0, 0, 1, 1, 2, 2, 3, 3]);
+                let ss: f32x8 = simd_swizzle!(s4, [0, 0, 1, 1, 2, 2, 3, 3]) * sign_inv;
+                let dyv = f32x8::from_slice(&dy[base + 2 * p .. base + 2 * p + 8]);
+                let dyswap: f32x8 = simd_swizzle!(dyv, [1, 0, 3, 2, 5, 4, 7, 6]);
+                let rv = dyv.mul_add(cc, dyswap * ss);
+                let xv = f32x8::from_slice(&x[base + 2 * p .. base + 2 * p + 8]);
+                rv.copy_to_slice(&mut dx[base + 2 * p .. base + 2 * p + 8]);
+                dacc = rv.mul_add(xv, dacc);
+                p += 4;
+            }
+            let mut dot = dacc.reduce_sum();
+            while p < half {
+                let c = cos_tab[cbase + p];
+                let s = sin_tab[cbase + p];
+                let dy0 = dy[base + 2 * p];
+                let dy1 = dy[base + 2 * p + 1];
+                let r0 = dy0 * c + dy1 * s;
+                let r1 = dy1 * c - dy0 * s;
+                dx[base + 2 * p] = r0;
+                dx[base + 2 * p + 1] = r1;
+                dot += r0 * x[base + 2 * p] + r1 * x[base + 2 * p + 1];
+                p += 1;
+            }
+            let coeff = if inv < clamp_inv {
+                let inv_n = inv * inv_scale;
+                inv * inv_n * inv_n * dot
+            } else {
+                0.0f32
+            };
+            let vinv = f32x8::splat(inv);
+            let vncoeff = f32x8::splat(-coeff);
+            let mut j = 0usize;
+            while j + 16 <= hd_n {
+                let r0 = f32x8::from_slice(&dx[base + j .. base + j + 8]);
+                let x0 = f32x8::from_slice(&x[base + j .. base + j + 8]);
+                r0.mul_add(vinv, vncoeff * x0).copy_to_slice(&mut dx[base + j .. base + j + 8]);
+                let r1 = f32x8::from_slice(&dx[base + j + 8 .. base + j + 16]);
+                let x1 = f32x8::from_slice(&x[base + j + 8 .. base + j + 16]);
+                r1.mul_add(vinv, vncoeff * x1).copy_to_slice(&mut dx[base + j + 8 .. base + j + 16]);
+                j += 16;
+            }
+            while j < hd_n {
+                dx[base + j] = dx[base + j] * inv - x[base + j] * coeff;
+                j += 1;
+            }
+            ti += 1;
+        }
+        h_idx += 1;
+    }
+    0
+}

@@ -1,0 +1,90 @@
+#![dialect(Rattle)]
+
+pub struct CkptPlan { ram_cap: u64, disk_spill: u64 }
+
+// Exact conservation law for faa364_windows.py Windows.room hybrid RAM+disk activation spill
+#[total]
+pub fn checkpoint_budget_exact(total_inputs: u64, ram_limit: u64) -> CkptPlan
+    requires { total_inputs ≤ 1000000000000 × ram_limit ≤ 1000000000000 }
+    ensures {
+        result.ram_cap ≤ ram_limit
+        × result.ram_cap ≤ total_inputs
+        × result.ram_cap + result.disk_spill ≡ total_inputs
+    }
+{
+    let ram_cap = if total_inputs <= ram_limit { total_inputs } else { ram_limit };
+    let disk_spill = total_inputs - ram_cap;
+    CkptPlan { ram_cap, disk_spill }
+}
+
+pub struct IOStats { fused_bytes: u64, unfused_bytes: u64, bytes_saved: u64, fused_aux: u64, unfused_aux: u64 }
+
+// Exact fp32 DRAM/HBM traffic and auxiliary space for ReLU^2 -> RMSNorm (forward + backward)
+#[total]
+pub fn relu2_rmsnorm_io_bytes(rows: u64, ff: u64) -> IOStats
+    requires { 1 ≤ rows × rows ≤ 1000000 × 1 ≤ ff × ff ≤ 1000000 }
+    ensures {
+        result.fused_bytes ≡ 16 * (rows * ff)
+        × result.unfused_bytes ≡ 40 * (rows * ff)
+        × result.fused_bytes + result.bytes_saved ≡ result.unfused_bytes
+        × result.fused_bytes < result.unfused_bytes
+        × result.fused_aux ≡ 4 * rows
+        × result.unfused_aux ≡ 12 * (rows * ff)
+        × result.fused_aux < result.unfused_aux
+    }
+{
+    let elems = rows * ff;
+    let fused_bytes = 16 * elems;
+    let unfused_bytes = 40 * elems;
+    let bytes_saved = unfused_bytes - fused_bytes + 4;
+    let fused_aux = 4 * rows;
+    let unfused_aux = 12 * elems;
+    IOStats { fused_bytes, unfused_bytes, bytes_saved, fused_aux, unfused_aux }
+}
+
+// Exact fp32 DRAM traffic for fused QK-Norm + RoPE (shared cos/sin table vs unfused stack+norm)
+#[total]
+pub fn qknorm_rope_io_bytes(heads_tokens: u64, hd: u64) -> u64
+    requires { 1 ≤ heads_tokens × heads_tokens ≤ 1000000 × 2 ≤ hd × hd ≤ 4096 }
+    ensures { result ≡ 16 * (heads_tokens * hd) × result < 40 * (heads_tokens * hd) }
+{
+    16 * (heads_tokens * hd)
+}
+
+// Exact ReLU^2 zero-gate backward invariant (sign-magnitude model): non-positive u => grad == 0
+#[total]
+pub fn relu2_gate_zero(neg: bool, mag: u64, ds: u64) -> u64
+    requires { mag ≤ 1000000000 × ds ≤ 1000000000 }
+    ensures {
+        (neg ≡ true → result ≡ 0)
+        × (mag ≡ 0 → result ≡ 0)
+        × (neg ≡ false → result ≡ 2 * mag * ds)
+    }
+{
+    if neg || mag == 0 { 0 } else { 2 * mag * ds }
+}
+
+fn main() -> u8 {
+    // Real 906B Step #10,322 numbers: 140 segments x 536,870,912 B = 75,161,927,680 B, RAM cap 8 GiB
+    let CkptPlan { ram_cap, disk_spill } = checkpoint_budget_exact(75161927680u64, 8589934592u64);
+    let IOStats { fused_bytes, unfused_bytes, bytes_saved, fused_aux, unfused_aux } =
+        relu2_rmsnorm_io_bytes(512, 32768);
+    let qk = qknorm_rope_io_bytes(131072, 128);
+    let g0 = relu2_gate_zero(true, 7, 123);
+    let g1 = relu2_gate_zero(false, 5, 4);
+    if ram_cap == 8589934592u64
+        && disk_spill == 66571993088u64
+        && fused_bytes == 268435456u64
+        && unfused_bytes == 671088640u64
+        && bytes_saved == 402653184u64
+        && fused_aux == 2048u64
+        && unfused_aux == 201326592u64
+        && qk == 268435456u64
+        && g0 == 0
+        && g1 == 40
+    {
+        42
+    } else {
+        1
+    }
+}

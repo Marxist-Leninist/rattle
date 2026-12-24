@@ -1,0 +1,187 @@
+-- Formal Space, I/O Traffic, Activation-Checkpointing, and Machine-Step Proofs
+-- for Scott's 906B Transformer Training Kernels (agillm_lor.py + faa364_windows.py).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleAssembly.Machine use
+    Instruction, Memory, Rights, Runs, branches, jumps, passes, perform, performs, ret, returns
+from RattleAssembly.Operands use Operand, Width, reg, width64
+from RattleAssembly.Operations use Operation, scalar
+from RattleAssembly.Scalar use Binary, Scalar, binary, move, plus
+from RattleAssembly.State use Register, Registers, Size, rax, rcx, rdx, rsi, size64
+from native.Nat use mul-le-mul_left, mul-le-mul_right
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- 1. Asymptotic Big-O over unbounded natural numbers.
+abbrev pub BigO : (ℕ → ℕ) → (ℕ → ℕ) → Type 0
+BigO f g = (c : ℕ) × (n0 : ℕ) × (0 < c) × ((n : ℕ) → n0 ≤ n → f n ≤ c * g n)
+
+-- 2. Auxiliary Activation Space Separation: Fused vs Unfused ReLU^2 -> RMSNorm.
+--    Unfused saves 3 full [N, FF] buffers (relu(u), relu(u)^2, norm): (3 * FF) * N words.
+--    Fused saves only per-row inv_rms[N]: N words (O(1) per row in width FF).
+abbrev pub UnfusedAuxSpace : ℕ → ℕ → ℕ
+UnfusedAuxSpace n ff = (3 * ff) * n
+
+abbrev pub FusedAuxSpace : ℕ → ℕ → ℕ
+FusedAuxSpace n _ = n
+
+pub fused-aux-strictly-smaller : (n ff : ℕ) → 1 ≤ n → 1 ≤ ff → FusedAuxSpace n ff < UnfusedAuxSpace n ff
+fused-aux-strictly-smaller n ff hn hff =
+    let h3 : 3 ≤ 3 * ff = omega hff in
+    let hmul : 3 * n ≤ (3 * ff) * n = mul-le-mul_right n h3 in
+    omega (hn, hmul)
+
+pub unfused-aux-space-not-big-o-fused :
+    (n : ℕ) → 1 ≤ n → BigO (λ ff. UnfusedAuxSpace n ff) (λ ff. FusedAuxSpace n ff) → ⊥
+unfused-aux-space-not-big-o-fused n hn (c, n0, _, bound) =
+    let ff = n0 + c + 1 in
+    let hge : n0 ≤ ff = omega in
+    let hbound : (3 * ff) * n ≤ c * n = bound ff hge in
+    let h3 : c + 1 ≤ 3 * ff = omega in
+    let hmul : (c + 1) * n ≤ (3 * ff) * n = mul-le-mul_right n h3 in
+    omega (hn, hbound, hmul)
+
+-- 3. Segmented Activation Checkpointing (faa364_windows.py Windows.room model).
+--    For depth L = k * k and segment length S = k:
+--      Naive full checkpointing:  k * k saved layer boundaries  (Theta(L))
+--      Segmented checkpointing:   k segment inputs + 2*k inner = 3*k  (Theta(sqrt(L)))
+--      Total forward compute:     k*k (fwd) + k*k (recompute) = 2*(k*k) (Theta(L))
+abbrev pub NaiveCkptSpace : ℕ → ℕ
+NaiveCkptSpace k = k * k
+
+abbrev pub SegmentedCkptSpace : ℕ → ℕ
+SegmentedCkptSpace k = 3 * k
+
+abbrev pub SegmentedForwardCost : ℕ → ℕ
+SegmentedForwardCost k = k * k + k * k
+
+pub segmented-beats-naive-space : (k : ℕ) → 4 ≤ k → SegmentedCkptSpace k < NaiveCkptSpace k
+segmented-beats-naive-space k hk =
+    let hmul : 4 * k ≤ k * k = mul-le-mul_right k hk in
+    omega (hk, hmul)
+
+pub segmented-recompute-is-2x : (k : ℕ) → SegmentedForwardCost k ≡ 2 * (k * k)
+segmented-recompute-is-2x k = omega
+
+pub naive-ckpt-space-not-big-o-segmented : BigO NaiveCkptSpace SegmentedCkptSpace → ⊥
+naive-ckpt-space-not-big-o-segmented (c, n0, _, bound) =
+    let k = n0 + 3 * c + 1 in
+    let hge : n0 ≤ k = omega in
+    let hbound : k * k ≤ c * (3 * k) = bound k hge in
+    let hc : 3 * c + 1 ≤ k = omega in
+    let hmul : (3 * c + 1) * k ≤ k * k = mul-le-mul_right k hc in
+    let hpos : 1 ≤ k = omega in
+    omega (hbound, hmul, hpos)
+
+-- 4. DRAM/HBM I/O Traffic Reduction for Fused ReLU^2 -> RMSNorm (fwd + bwd).
+--    Unfused: 10 * (N * FF) element transfers across 5 separate ops.
+--    Fused:    4 * (N * FF) element transfers (read u + write y; read u,dy + write du).
+--    Savings:  6 * (N * FF) transfers (exact 2.5x lower DRAM traffic).
+abbrev pub UnfusedIOTraffic : ℕ → ℕ → ℕ
+UnfusedIOTraffic n ff = 10 * (n * ff)
+
+abbrev pub FusedIOTraffic : ℕ → ℕ → ℕ
+FusedIOTraffic n ff = 4 * (n * ff)
+
+pub fused-io-exact-ratio : (n ff : ℕ) → 5 * FusedIOTraffic n ff ≡ 2 * UnfusedIOTraffic n ff
+fused-io-exact-ratio n ff = omega
+
+pub fused-io-strict-saving : (n ff : ℕ) → FusedIOTraffic n ff + 6 * (n * ff) ≡ UnfusedIOTraffic n ff
+fused-io-strict-saving n ff = omega
+
+pub fused-io-less-than-half-unfused : (n ff : ℕ) → 1 ≤ n → 1 ≤ ff → 2 * FusedIOTraffic n ff < UnfusedIOTraffic n ff
+fused-io-less-than-half-unfused n ff hn hff =
+    let h1 : 1 * ff ≤ n * ff = mul-le-mul_right ff hn in
+    omega (hff, h1)
+
+-- 5. Exact dynamic x86-64 machine-step optimality on RattleAssembly.Machine.
+--    Fused in-register accumulation (`add rax, rsi; ret` = 2 steps, LeastSteps 2)
+--    strictly halves steps vs an unfused temp-copy sequence (4 steps).
+abbrev pub machine_steps :
+    {code : List Instruction} {rights : Rights} {Done : Registers → Memory → Type 0}
+    {pc : List Instruction} {s : Registers} {m : Memory}
+    → Runs code rights Done pc s m → ℕ
+machine_steps (returns _) = 1
+machine_steps (passes rest) = machine_steps rest
+machine_steps (jumps rest) = suc (machine_steps rest)
+machine_steps (branches _ _ rest) = suc (machine_steps rest)
+machine_steps (performs _ _ _ rest) = suc (machine_steps rest)
+
+abbrev pub LeastSteps :
+    (k : ℕ) (code : List Instruction) (rights : Rights) (Done : Registers → Memory → Type 0)
+    (s : Registers) (m : Memory) → Type 0
+LeastSteps k code rights Done s m =
+    (r : Runs code rights Done code s m)
+    × (machine_steps r ≡ k)
+    × ((other_code other_pc : List Instruction) (other_run : Runs other_code rights Done other_pc s m)
+        → k ≤ machine_steps other_run)
+
+pub at-least-one-step :
+    {code : List Instruction} {rights : Rights} {Done : Registers → Memory → Type 0}
+    {pc : List Instruction} {s : Registers} {m : Memory}
+    (r : Runs code rights Done pc s m) → 1 ≤ machine_steps r
+at-least-one-step (returns _) = omega
+at-least-one-step (passes rest) = at-least-one-step rest
+at-least-one-step (jumps rest) = omega (at-least-one-step rest)
+at-least-one-step (branches _ _ rest) = omega (at-least-one-step rest)
+at-least-one-step (performs _ _ _ rest) = omega (at-least-one-step rest)
+
+pub state-change-at-least-two-steps :
+    {code : List Instruction} {rights : Rights} {Done : Registers → Memory → Type 0}
+    {pc : List Instruction} {s : Registers} {m : Memory}
+    → (Done s m → ⊥)
+    → (r : Runs code rights Done pc s m) → 2 ≤ machine_steps r
+state-change-at-least-two-steps not_done (returns done_now) = omega (not_done done_now)
+state-change-at-least-two-steps not_done (passes rest) = state-change-at-least-two-steps not_done rest
+state-change-at-least-two-steps _ (jumps rest) = omega (at-least-one-step rest)
+state-change-at-least-two-steps _ (branches _ _ rest) = omega (at-least-one-step rest)
+state-change-at-least-two-steps _ (performs _ _ _ rest) = omega (at-least-one-step rest)
+
+abbrev pub no_mem_rights : Rights
+no_mem_rights = record { Reads = λ _. ⊥; Writes = λ _. ⊥ }
+
+abbrev pub prog_fused_accum : List Instruction
+prog_fused_accum = perform (scalar (binary plus width64 rax (reg rsi))) ∷ ret ∷ []
+
+abbrev pub prog_unfused_accum : List Instruction
+prog_unfused_accum =
+    perform (scalar (move size64 rcx (reg rsi)))
+    ∷ perform (scalar (binary plus width64 rax (reg rcx)))
+    ∷ perform (scalar (move size64 rdx (reg rax)))
+    ∷ ret
+    ∷ []
+
+abbrev pub AccumDone : (acc x : ℕ) (m0 : Memory) → Registers → Memory → Type 0
+AccumDone acc x m0 s' m' =
+    (s'.general rax ≡ (acc + x) % 2 ^ 64)
+    × (m' ≡ m0)
+
+pub fused-accum-runs : (s : Registers) (m : Memory)
+    → Runs prog_fused_accum no_mem_rights (AccumDone (s.general rax) (s.general rsi) m) prog_fused_accum s m
+fused-accum-runs s m = performs _ m (refl, refl) (returns (refl, refl))
+
+pub unfused-accum-runs : (s : Registers) (m : Memory)
+    → Runs prog_unfused_accum no_mem_rights (AccumDone (s.general rax) (s.general rsi) m) prog_unfused_accum s m
+unfused-accum-runs s m =
+    performs _ m (refl, refl)
+      (performs _ m (refl, refl)
+        (performs _ m (refl, refl) (returns (refl, refl))))
+
+pub fused-accum-halves-steps : (s : Registers) (m : Memory)
+    → 2 * machine_steps (fused-accum-runs s m) ≡ machine_steps (unfused-accum-runs s m)
+unfolding fused-accum-runs unfused-accum-runs
+fused-accum-halves-steps s m = refl
+
+pub fused-accum-is-least-steps : (s : Registers) (m : Memory)
+    → (AccumDone (s.general rax) (s.general rsi) m s m → ⊥)
+    → LeastSteps 2 prog_fused_accum no_mem_rights (AccumDone (s.general rax) (s.general rsi) m) s m
+unfolding fused-accum-runs
+fused-accum-is-least-steps s m changed =
+    ( fused-accum-runs s m
+    , refl
+    , λ _ _ other. state-change-at-least-two-steps changed other
+    )
+
+-- Deliberately false theorem: claiming O(k^2) naive checkpointing is BigO of O(3k) segmented
+pub bad_naive_is_big_o_segmented : BigO NaiveCkptSpace SegmentedCkptSpace
+bad_naive_is_big_o_segmented = (1000, 0, omega, λ k _. omega)
