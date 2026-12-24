@@ -1,0 +1,689 @@
+.version 7.5
+.target sm_80
+.address_size 64
+.visible .entry adamw_dense_256(
+.param .u64 p,.param .u64 g,.param .u64 m,.param .u64 v,.param .u32 n,
+ .param .f32 lr, .param .f32 decay, .param .f32 b1, .param .f32 b2,
+ .param .f32 c1, .param .f32 c2, .param .f32 eps
+) .reqntid 256,1,1
+{
+
+ .reg .pred %q<8>;
+ .reg .b32 %r<16>;
+ .reg .b64 %a<20>;
+ .reg .f32 %f<24>;
+
+ ld.param.u32 %r0,[n];
+ setp.eq.u32 %q0,%r0,0;
+ @%q0 bra EXIT;
+ setp.gt.u32 %q0,%r0,1073741824;
+ @%q0 bra EXIT;
+ mov.u32 %r1,%ctaid.y;
+ mov.u32 %r2,%ctaid.z;
+ or.b32 %r1,%r1,%r2;
+ setp.ne.u32 %q0,%r1,0;
+ @%q0 bra EXIT;
+ mov.u32 %r1,%ctaid.x;
+ add.u32 %r2,%r0,255;
+ div.u32 %r2,%r2,256;
+
+ setp.ge.u32 %q0,%r1,%r2;
+ @%q0 bra EXIT;
+ mov.u32 %r3,%tid.x;
+ mad.lo.u32 %r4,%r1,256,%r3;
+
+ setp.ge.u32 %q0,%r4,%r0;
+ @%q0 bra EXIT;
+ mul.wide.u32 %a4,%r4,4;
+
+ ld.param.f32 %f0,[lr];
+ ld.param.f32 %f1,[decay];
+ ld.param.f32 %f2,[b1];
+ ld.param.f32 %f3,[b2];
+ ld.param.f32 %f4,[c1];
+ ld.param.f32 %f5,[c2];
+ ld.param.f32 %f6,[eps];
+ mov.f32 %f7,0f3f800000;
+ mul.rn.f32 %f8,%f0,%f1;
+ sub.rn.f32 %f8,%f7,%f8;
+ sub.rn.f32 %f9,%f7,%f2;
+ sub.rn.f32 %f10,%f7,%f3;
+ ld.param.u64 %a0,[p];
+ add.u64 %a5,%a0,%a4;
+ ld.global.f32 %f11,[%a5];
+ ld.param.u64 %a1,[g];
+ add.u64 %a6,%a1,%a4;
+ ld.global.f32 %f12,[%a6];
+ ld.param.u64 %a2,[m];
+ add.u64 %a7,%a2,%a4;
+ ld.global.f32 %f13,[%a7];
+ ld.param.u64 %a3,[v];
+ add.u64 %a8,%a3,%a4;
+ ld.global.f32 %f14,[%a8];
+
+ // Independent rounded operations: CPU fused C/Rattle order.
+ mul.rn.f32 %f13,%f2,%f13;
+ mul.rn.f32 %f15,%f9,%f12;
+ add.rn.f32 %f13,%f13,%f15;
+ mul.rn.f32 %f14,%f3,%f14;
+ mul.rn.f32 %f15,%f12,%f12;
+ mul.rn.f32 %f15,%f10,%f15;
+ add.rn.f32 %f14,%f14,%f15;
+ div.rn.f32 %f15,%f14,%f5;
+ sqrt.rn.f32 %f15,%f15;
+ add.rn.f32 %f15,%f15,%f6;
+ div.rn.f32 %f16,%f13,%f4;
+ mul.rn.f32 %f16,%f0,%f16;
+ div.rn.f32 %f16,%f16,%f15;
+ mul.rn.f32 %f11,%f11,%f8;
+ sub.rn.f32 %f11,%f11,%f16;
+ st.global.f32 [%a7],%f13;
+ st.global.f32 [%a8],%f14;
+ st.global.f32 [%a5],%f11;
+ EXIT:
+ ret;
+}
+.visible .entry moment_row_256(.param .u64 g,.param .u64 out,.param .u32 rows,.param .u32 cols,.param .f32 b2) .reqntid 256,1,1
+{
+
+ .reg .pred %q<8>;
+ .reg .b32 %r<16>;
+ .reg .b64 %a<20>;
+ .reg .f32 %f<24>;
+ .shared .align 4 .b8 smem[1024];
+
+ ld.param.u32 %r0,[rows];
+ ld.param.u32 %r1,[cols];
+ setp.eq.u32 %q0,%r0,0;
+ @%q0 bra EXIT;
+ setp.eq.u32 %q0,%r1,0;
+ @%q0 bra EXIT;
+ setp.gt.u32 %q0,%r0,65536;
+ @%q0 bra EXIT;
+ setp.gt.u32 %q0,%r1,65536;
+ @%q0 bra EXIT;
+ mul.wide.u32 %a0,%r0,%r1;
+ setp.gt.u64 %q0,%a0,1073741824;
+ @%q0 bra EXIT;
+ mov.u32 %r2,%ctaid.y;
+ mov.u32 %r3,%ctaid.z;
+ or.b32 %r2,%r2,%r3;
+ setp.ne.u32 %q0,%r2,0;
+ @%q0 bra EXIT;
+ mov.u32 %r2,%ctaid.x;
+ setp.ge.u32 %q0,%r2,%r0; @%q0 bra EXIT; mov.u32 %r6,%r1;
+ ld.param.u64 %a1,[g];
+ ld.param.u64 %a2,[out];
+ ld.param.f32 %f0,[b2];
+ mov.f32 %f11,0f00000000;
+ mov.u32 %r3,%tid.x;
+ mov.u32 %r4,%r3;
+ LOOP:
+ setp.ge.u32 %q0,%r4,%r6;
+ @%q0 bra REDUCE;
+ mad.lo.u32 %r5,%r2,%r1,%r4;
+
+ mul.wide.u32 %a3,%r5,4;
+ add.u64 %a3,%a3,%a1;
+ ld.global.f32 %f12,[%a3];
+ mul.rn.f32 %f12,%f12,%f12;
+ add.rn.f32 %f11,%f11,%f12;
+ add.u32 %r4,%r4,256;
+ bra LOOP; REDUCE:
+ mov.u32 %r3,%tid.x;
+ mul.wide.u32 %a8,%r3,4;
+ mov.u64 %a9,smem;
+ add.u64 %a9,%a9,%a8;
+ st.shared.f32 [%a9],%f11;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,128;
+ @%q1 add.u64 %a10,%a9,512;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,64;
+ @%q1 add.u64 %a10,%a9,256;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,32;
+ @%q1 add.u64 %a10,%a9,128;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,16;
+ @%q1 add.u64 %a10,%a9,64;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,8;
+ @%q1 add.u64 %a10,%a9,32;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,4;
+ @%q1 add.u64 %a10,%a9,16;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,2;
+ @%q1 add.u64 %a10,%a9,8;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,1;
+ @%q1 add.u64 %a10,%a9,4;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+
+ setp.ne.u32 %q0,%r3,0;
+ @%q0 bra EXIT;
+ ld.shared.f32 %f11,[%a9];
+
+ cvt.rn.f32.u32 %f12,%r6;
+ div.rn.f32 %f11,%f11,%f12;
+ mul.wide.u32 %a3,%r2,4;
+ add.u64 %a3,%a3,%a2;
+ ld.global.f32 %f12,[%a3];
+ mul.rn.f32 %f12,%f12,%f0;
+ mov.f32 %f13,0f3f800000;
+ sub.rn.f32 %f13,%f13,%f0;
+ mul.rn.f32 %f11,%f11,%f13;
+ add.rn.f32 %f11,%f12,%f11;
+ st.global.f32 [%a3],%f11;
+ EXIT: ret;
+}
+.visible .entry moment_col_256(.param .u64 g,.param .u64 out,.param .u32 rows,.param .u32 cols,.param .f32 b2) .reqntid 256,1,1
+{
+
+ .reg .pred %q<8>;
+ .reg .b32 %r<16>;
+ .reg .b64 %a<20>;
+ .reg .f32 %f<24>;
+ .shared .align 4 .b8 smem[1024];
+
+ ld.param.u32 %r0,[rows];
+ ld.param.u32 %r1,[cols];
+ setp.eq.u32 %q0,%r0,0;
+ @%q0 bra EXIT;
+ setp.eq.u32 %q0,%r1,0;
+ @%q0 bra EXIT;
+ setp.gt.u32 %q0,%r0,65536;
+ @%q0 bra EXIT;
+ setp.gt.u32 %q0,%r1,65536;
+ @%q0 bra EXIT;
+ mul.wide.u32 %a0,%r0,%r1;
+ setp.gt.u64 %q0,%a0,1073741824;
+ @%q0 bra EXIT;
+ mov.u32 %r2,%ctaid.y;
+ mov.u32 %r3,%ctaid.z;
+ or.b32 %r2,%r2,%r3;
+ setp.ne.u32 %q0,%r2,0;
+ @%q0 bra EXIT;
+ mov.u32 %r2,%ctaid.x;
+ setp.ge.u32 %q0,%r2,%r1; @%q0 bra EXIT; mov.u32 %r6,%r0;
+ ld.param.u64 %a1,[g];
+ ld.param.u64 %a2,[out];
+ ld.param.f32 %f0,[b2];
+ mov.f32 %f11,0f00000000;
+ mov.u32 %r3,%tid.x;
+ mov.u32 %r4,%r3;
+ LOOP:
+ setp.ge.u32 %q0,%r4,%r6;
+ @%q0 bra REDUCE;
+ mad.lo.u32 %r5,%r4,%r1,%r2;
+
+ mul.wide.u32 %a3,%r5,4;
+ add.u64 %a3,%a3,%a1;
+ ld.global.f32 %f12,[%a3];
+ mul.rn.f32 %f12,%f12,%f12;
+ add.rn.f32 %f11,%f11,%f12;
+ add.u32 %r4,%r4,256;
+ bra LOOP; REDUCE:
+ mov.u32 %r3,%tid.x;
+ mul.wide.u32 %a8,%r3,4;
+ mov.u64 %a9,smem;
+ add.u64 %a9,%a9,%a8;
+ st.shared.f32 [%a9],%f11;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,128;
+ @%q1 add.u64 %a10,%a9,512;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,64;
+ @%q1 add.u64 %a10,%a9,256;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,32;
+ @%q1 add.u64 %a10,%a9,128;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,16;
+ @%q1 add.u64 %a10,%a9,64;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,8;
+ @%q1 add.u64 %a10,%a9,32;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,4;
+ @%q1 add.u64 %a10,%a9,16;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,2;
+ @%q1 add.u64 %a10,%a9,8;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,1;
+ @%q1 add.u64 %a10,%a9,4;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+
+ setp.ne.u32 %q0,%r3,0;
+ @%q0 bra EXIT;
+ ld.shared.f32 %f11,[%a9];
+
+ cvt.rn.f32.u32 %f12,%r6;
+ div.rn.f32 %f11,%f11,%f12;
+ mul.wide.u32 %a3,%r2,4;
+ add.u64 %a3,%a3,%a2;
+ ld.global.f32 %f12,[%a3];
+ mul.rn.f32 %f12,%f12,%f0;
+ mov.f32 %f13,0f3f800000;
+ sub.rn.f32 %f13,%f13,%f0;
+ mul.rn.f32 %f11,%f11,%f13;
+ add.rn.f32 %f11,%f12,%f11;
+ st.global.f32 [%a3],%f11;
+ EXIT: ret;
+}
+.visible .entry moment_mean_256(.param .u64 row,.param .u64 out,.param .u32 rows) .reqntid 256,1,1
+{
+
+ .reg .pred %q<8>;
+ .reg .b32 %r<16>;
+ .reg .b64 %a<20>;
+ .reg .f32 %f<24>;
+ .shared .align 4 .b8 smem[1024];
+
+ ld.param.u32 %r6,[rows];
+ setp.eq.u32 %q0,%r6,0;
+ @%q0 bra EXIT;
+ setp.gt.u32 %q0,%r6,65536;
+ @%q0 bra EXIT;
+ mov.u32 %r1,%ctaid.x;
+ mov.u32 %r2,%ctaid.y;
+ mov.u32 %r3,%ctaid.z;
+ or.b32 %r1,%r1,%r2;
+ or.b32 %r1,%r1,%r3;
+ setp.ne.u32 %q0,%r1,0;
+ @%q0 bra EXIT;
+ ld.param.u64 %a1,[row];
+ ld.param.u64 %a2,[out];
+ mov.f32 %f11,0f00000000;
+ mov.u32 %r4,%tid.x;
+ LOOP:
+ setp.ge.u32 %q0,%r4,%r6;
+ @%q0 bra REDUCE;
+ mul.wide.u32 %a3,%r4,4;
+ add.u64 %a3,%a3,%a1;
+ ld.global.f32 %f12,[%a3];
+ add.rn.f32 %f11,%f11,%f12;
+ add.u32 %r4,%r4,256;
+ bra LOOP; REDUCE:
+ mov.u32 %r3,%tid.x;
+ mul.wide.u32 %a8,%r3,4;
+ mov.u64 %a9,smem;
+ add.u64 %a9,%a9,%a8;
+ st.shared.f32 [%a9],%f11;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,128;
+ @%q1 add.u64 %a10,%a9,512;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,64;
+ @%q1 add.u64 %a10,%a9,256;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,32;
+ @%q1 add.u64 %a10,%a9,128;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,16;
+ @%q1 add.u64 %a10,%a9,64;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,8;
+ @%q1 add.u64 %a10,%a9,32;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,4;
+ @%q1 add.u64 %a10,%a9,16;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,2;
+ @%q1 add.u64 %a10,%a9,8;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+ setp.lt.u32 %q1,%r3,1;
+ @%q1 add.u64 %a10,%a9,4;
+
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+
+ setp.ne.u32 %q0,%r3,0;
+ @%q0 bra EXIT;
+ ld.shared.f32 %f11,[%a9];
+
+ cvt.rn.f32.u32 %f12,%r6;
+ div.rn.f32 %f11,%f11,%f12;
+ st.global.f32 [%a2],%f11;
+ EXIT: ret;
+}
+.visible .entry adamw_factored_m_256(
+.param .u64 p,.param .u64 g,.param .u64 m,.param .u64 row,.param .u64 col,.param .u64 mean,.param .u32 n,.param .u32 rows,.param .u32 cols,
+ .param .f32 lr, .param .f32 decay, .param .f32 b1, .param .f32 b2,
+ .param .f32 c1, .param .f32 c2, .param .f32 eps
+) .reqntid 256,1,1
+{
+
+ .reg .pred %q<8>;
+ .reg .b32 %r<16>;
+ .reg .b64 %a<20>;
+ .reg .f32 %f<24>;
+
+ ld.param.u32 %r0,[rows];
+ ld.param.u32 %r1,[cols];
+ setp.eq.u32 %q0,%r0,0;
+ @%q0 bra EXIT;
+ setp.eq.u32 %q0,%r1,0;
+ @%q0 bra EXIT;
+ setp.gt.u32 %q0,%r0,65536;
+ @%q0 bra EXIT;
+ setp.gt.u32 %q0,%r1,65536;
+ @%q0 bra EXIT;
+ mul.wide.u32 %a0,%r0,%r1;
+ setp.gt.u64 %q0,%a0,1073741824;
+ @%q0 bra EXIT;
+ mov.u32 %r2,%ctaid.y;
+ mov.u32 %r3,%ctaid.z;
+ or.b32 %r2,%r2,%r3;
+ setp.ne.u32 %q0,%r2,0;
+ @%q0 bra EXIT;
+ mov.u32 %r2,%ctaid.x;
+
+ ld.param.u32 %r7,[n];
+ cvt.u64.u32 %a1,%r7;
+ setp.ne.u64 %q0,%a0,%a1;
+ @%q0 bra EXIT;
+ mov.u32 %r8,%r1;
+
+ ld.param.u32 %r0,[n];
+ setp.eq.u32 %q0,%r0,0;
+ @%q0 bra EXIT;
+ setp.gt.u32 %q0,%r0,1073741824;
+ @%q0 bra EXIT;
+ mov.u32 %r1,%ctaid.y;
+ mov.u32 %r2,%ctaid.z;
+ or.b32 %r1,%r1,%r2;
+ setp.ne.u32 %q0,%r1,0;
+ @%q0 bra EXIT;
+ mov.u32 %r1,%ctaid.x;
+ add.u32 %r2,%r0,255;
+ div.u32 %r2,%r2,256;
+
+ setp.ge.u32 %q0,%r1,%r2;
+ @%q0 bra EXIT;
+ mov.u32 %r3,%tid.x;
+ mad.lo.u32 %r4,%r1,256,%r3;
+
+ setp.ge.u32 %q0,%r4,%r0;
+ @%q0 bra EXIT;
+ mul.wide.u32 %a4,%r4,4;
+
+ ld.param.f32 %f0,[lr];
+ ld.param.f32 %f1,[decay];
+ ld.param.f32 %f2,[b1];
+ ld.param.f32 %f3,[b2];
+ ld.param.f32 %f4,[c1];
+ ld.param.f32 %f5,[c2];
+ ld.param.f32 %f6,[eps];
+ mov.f32 %f7,0f3f800000;
+ mul.rn.f32 %f8,%f0,%f1;
+ sub.rn.f32 %f8,%f7,%f8;
+ sub.rn.f32 %f9,%f7,%f2;
+ sub.rn.f32 %f10,%f7,%f3;
+ ld.param.u64 %a0,[p];
+ add.u64 %a5,%a0,%a4;
+ ld.global.f32 %f11,[%a5];
+ ld.param.u64 %a1,[g];
+ add.u64 %a6,%a1,%a4;
+ ld.global.f32 %f12,[%a6];
+ ld.param.u64 %a2,[m];
+ add.u64 %a7,%a2,%a4;
+ ld.global.f32 %f13,[%a7];
+
+ mul.rn.f32 %f13,%f2,%f13;
+ mul.rn.f32 %f15,%f9,%f12;
+ add.rn.f32 %f13,%f13,%f15;
+ div.rn.f32 %f16,%f13,%f4;
+
+ div.u32 %r9,%r4,%r8;
+ rem.u32 %r10,%r4,%r8;
+ ld.param.u64 %a11,[row];
+ ld.param.u64 %a12,[col];
+ ld.param.u64 %a13,[mean];
+ mul.wide.u32 %a14,%r9,4;
+ mul.wide.u32 %a15,%r10,4;
+ add.u64 %a14,%a11,%a14;
+ add.u64 %a15,%a12,%a15;
+ ld.global.f32 %f17,[%a14];
+ ld.global.f32 %f18,[%a15];
+ ld.global.f32 %f19,[%a13];
+ // Define zero second-moment normalizer as zero reconstructed moment.
+ setp.eq.f32 %q1,%f19,0f00000000;
+ @%q1 mov.f32 %f14,0f00000000;
+ @!%q1 mul.rn.f32 %f14,%f17,%f18;
+ @!%q1 div.rn.f32 %f14,%f14,%f19;
+ div.rn.f32 %f15,%f14,%f5;
+ sqrt.rn.f32 %f15,%f15;
+ add.rn.f32 %f15,%f15,%f6;
+ mul.rn.f32 %f16,%f0,%f16;
+ div.rn.f32 %f16,%f16,%f15;
+ mul.rn.f32 %f11,%f11,%f8;
+ sub.rn.f32 %f11,%f11,%f16;
+ st.global.f32 [%a7],%f13;
+ st.global.f32 [%a5],%f11; EXIT: ret;}
+.visible .entry adamw_factored_n_256(
+.param .u64 p,.param .u64 g,.param .u64 m,.param .u64 row,.param .u64 col,.param .u64 mean,.param .u32 n,.param .u32 rows,.param .u32 cols,
+ .param .f32 lr, .param .f32 decay, .param .f32 b1, .param .f32 b2,
+ .param .f32 c1, .param .f32 c2, .param .f32 eps
+) .reqntid 256,1,1
+{
+
+ .reg .pred %q<8>;
+ .reg .b32 %r<16>;
+ .reg .b64 %a<20>;
+ .reg .f32 %f<24>;
+
+ ld.param.u32 %r0,[rows];
+ ld.param.u32 %r1,[cols];
+ setp.eq.u32 %q0,%r0,0;
+ @%q0 bra EXIT;
+ setp.eq.u32 %q0,%r1,0;
+ @%q0 bra EXIT;
+ setp.gt.u32 %q0,%r0,65536;
+ @%q0 bra EXIT;
+ setp.gt.u32 %q0,%r1,65536;
+ @%q0 bra EXIT;
+ mul.wide.u32 %a0,%r0,%r1;
+ setp.gt.u64 %q0,%a0,1073741824;
+ @%q0 bra EXIT;
+ mov.u32 %r2,%ctaid.y;
+ mov.u32 %r3,%ctaid.z;
+ or.b32 %r2,%r2,%r3;
+ setp.ne.u32 %q0,%r2,0;
+ @%q0 bra EXIT;
+ mov.u32 %r2,%ctaid.x;
+
+ ld.param.u32 %r7,[n];
+ cvt.u64.u32 %a1,%r7;
+ setp.ne.u64 %q0,%a0,%a1;
+ @%q0 bra EXIT;
+ mov.u32 %r8,%r1;
+
+ ld.param.u32 %r0,[n];
+ setp.eq.u32 %q0,%r0,0;
+ @%q0 bra EXIT;
+ setp.gt.u32 %q0,%r0,1073741824;
+ @%q0 bra EXIT;
+ mov.u32 %r1,%ctaid.y;
+ mov.u32 %r2,%ctaid.z;
+ or.b32 %r1,%r1,%r2;
+ setp.ne.u32 %q0,%r1,0;
+ @%q0 bra EXIT;
+ mov.u32 %r1,%ctaid.x;
+ add.u32 %r2,%r0,255;
+ div.u32 %r2,%r2,256;
+
+ setp.ge.u32 %q0,%r1,%r2;
+ @%q0 bra EXIT;
+ mov.u32 %r3,%tid.x;
+ mad.lo.u32 %r4,%r1,256,%r3;
+
+ setp.ge.u32 %q0,%r4,%r0;
+ @%q0 bra EXIT;
+ mul.wide.u32 %a4,%r4,4;
+
+ ld.param.f32 %f0,[lr];
+ ld.param.f32 %f1,[decay];
+ ld.param.f32 %f2,[b1];
+ ld.param.f32 %f3,[b2];
+ ld.param.f32 %f4,[c1];
+ ld.param.f32 %f5,[c2];
+ ld.param.f32 %f6,[eps];
+ mov.f32 %f7,0f3f800000;
+ mul.rn.f32 %f8,%f0,%f1;
+ sub.rn.f32 %f8,%f7,%f8;
+ sub.rn.f32 %f9,%f7,%f2;
+ sub.rn.f32 %f10,%f7,%f3;
+ ld.param.u64 %a0,[p];
+ add.u64 %a5,%a0,%a4;
+ ld.global.f32 %f11,[%a5];
+ ld.param.u64 %a1,[g];
+ add.u64 %a6,%a1,%a4;
+ ld.global.f32 %f12,[%a6];
+ mov.f32 %f16,%f12;
+
+ div.u32 %r9,%r4,%r8;
+ rem.u32 %r10,%r4,%r8;
+ ld.param.u64 %a11,[row];
+ ld.param.u64 %a12,[col];
+ ld.param.u64 %a13,[mean];
+ mul.wide.u32 %a14,%r9,4;
+ mul.wide.u32 %a15,%r10,4;
+ add.u64 %a14,%a11,%a14;
+ add.u64 %a15,%a12,%a15;
+ ld.global.f32 %f17,[%a14];
+ ld.global.f32 %f18,[%a15];
+ ld.global.f32 %f19,[%a13];
+ // Define zero second-moment normalizer as zero reconstructed moment.
+ setp.eq.f32 %q1,%f19,0f00000000;
+ @%q1 mov.f32 %f14,0f00000000;
+ @!%q1 mul.rn.f32 %f14,%f17,%f18;
+ @!%q1 div.rn.f32 %f14,%f14,%f19;
+ div.rn.f32 %f15,%f14,%f5;
+ sqrt.rn.f32 %f15,%f15;
+ add.rn.f32 %f15,%f15,%f6;
+ mul.rn.f32 %f16,%f0,%f16;
+ div.rn.f32 %f16,%f16,%f15;
+ mul.rn.f32 %f11,%f11,%f8;
+ sub.rn.f32 %f11,%f11,%f16;
+ st.global.f32 [%a5],%f11; EXIT: ret;}

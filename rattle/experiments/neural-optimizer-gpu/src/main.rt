@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Rattle typed specialization and code generation for small FP32 GPU optimizer kernels.
+//! Emits precise PTX instructions; NVIDIA assembler is still required for cubin generation.
+//! No claim of complete floating-point/GPU semantics proof.
+#![dialect(Rust)]
+use gpu_policy::{block_width,reduction_peer};
+fn regs(){
+ print!("{}", r#"
+ .reg .pred %q<8>;
+ .reg .b32 %r<16>;
+ .reg .b64 %a<20>;
+ .reg .f32 %f<24>;
+"#);
+}
+fn scalar_params(){
+ print!("{}", r#"
+ .param .f32 lr, .param .f32 decay, .param .f32 b1, .param .f32 b2,
+ .param .f32 c1, .param .f32 c2, .param .f32 eps
+"#);
+}
+fn grid_guard(w:u64){
+ print!("{}",r#"
+ ld.param.u32 %r0,[n];
+ setp.eq.u32 %q0,%r0,0;
+ @%q0 bra EXIT;
+ setp.gt.u32 %q0,%r0,1073741824;
+ @%q0 bra EXIT;
+ mov.u32 %r1,%ctaid.y;
+ mov.u32 %r2,%ctaid.z;
+ or.b32 %r1,%r1,%r2;
+ setp.ne.u32 %q0,%r1,0;
+ @%q0 bra EXIT;
+ mov.u32 %r1,%ctaid.x;
+"#);
+ println!(" add.u32 %r2,%r0,{};",w-1);
+ println!(" div.u32 %r2,%r2,{};",w);
+ print!("{}",r#"
+ setp.ge.u32 %q0,%r1,%r2;
+ @%q0 bra EXIT;
+ mov.u32 %r3,%tid.x;
+"#);
+ println!(" mad.lo.u32 %r4,%r1,{},%r3;",w);
+ print!("{}",r#"
+ setp.ge.u32 %q0,%r4,%r0;
+ @%q0 bra EXIT;
+ mul.wide.u32 %a4,%r4,4;
+"#);
+}
+fn scalars(){
+ print!("{}",r#"
+ ld.param.f32 %f0,[lr];
+ ld.param.f32 %f1,[decay];
+ ld.param.f32 %f2,[b1];
+ ld.param.f32 %f3,[b2];
+ ld.param.f32 %f4,[c1];
+ ld.param.f32 %f5,[c2];
+ ld.param.f32 %f6,[eps];
+ mov.f32 %f7,0f3f800000;
+ mul.rn.f32 %f8,%f0,%f1;
+ sub.rn.f32 %f8,%f7,%f8;
+ sub.rn.f32 %f9,%f7,%f2;
+ sub.rn.f32 %f10,%f7,%f3;
+"#);
+}
+fn ptr_load(n:&str,at:u64,addr:u64,reg:u64){
+ println!(" ld.param.u64 %a{},[{}];",at,n);
+ println!(" add.u64 %a{},%a{},%a4;",addr,at);
+ println!(" ld.global.f32 %f{},[%a{}];",reg,addr);
+}
+fn dense(w:u64){
+ println!(".visible .entry adamw_dense_{}(",w);
+ print!("{}",r#".param .u64 p,.param .u64 g,.param .u64 m,.param .u64 v,.param .u32 n,"#);
+ scalar_params();
+ println!(") .reqntid {},1,1",w);println!("{{");regs();grid_guard(w);scalars();
+ ptr_load("p",0,5,11);ptr_load("g",1,6,12);ptr_load("m",2,7,13);ptr_load("v",3,8,14);
+ print!("{}",r#"
+ // Independent rounded operations: CPU fused C/Rattle order.
+ mul.rn.f32 %f13,%f2,%f13;
+ mul.rn.f32 %f15,%f9,%f12;
+ add.rn.f32 %f13,%f13,%f15;
+ mul.rn.f32 %f14,%f3,%f14;
+ mul.rn.f32 %f15,%f12,%f12;
+ mul.rn.f32 %f15,%f10,%f15;
+ add.rn.f32 %f14,%f14,%f15;
+ div.rn.f32 %f15,%f14,%f5;
+ sqrt.rn.f32 %f15,%f15;
+ add.rn.f32 %f15,%f15,%f6;
+ div.rn.f32 %f16,%f13,%f4;
+ mul.rn.f32 %f16,%f0,%f16;
+ div.rn.f32 %f16,%f16,%f15;
+ mul.rn.f32 %f11,%f11,%f8;
+ sub.rn.f32 %f11,%f11,%f16;
+ st.global.f32 [%a7],%f13;
+ st.global.f32 [%a8],%f14;
+ st.global.f32 [%a5],%f11;
+ EXIT:
+ ret;
+"#);println!("}}");
+}
+// Row/column moment calculation: one block per row or column; deterministic
+// ascending stride per lane and fixed pairwise tree reduction (not a sequential sum).
+fn shared_reduce(w:u64){
+ println!(" .shared .align 4 .b8 smem[{}];",w*4);
+}
+fn tree(w:u64){
+ print!("{}",r#"
+ mov.u32 %r3,%tid.x;
+ mul.wide.u32 %a8,%r3,4;
+ mov.u64 %a9,smem;
+ add.u64 %a9,%a9,%a8;
+ st.shared.f32 [%a9],%f11;
+ bar.sync 0;
+"#);
+ let mut delta=w/2;
+ while delta>0 {
+  // The arithmetic helper has a separate Rattle theorem on its admissible range.
+  let peer=reduction_peer(0,delta,w);
+  println!(" setp.lt.u32 %q1,%r3,{};",delta);
+  println!(" @%q1 add.u64 %a10,%a9,{};",peer*4);
+  print!("{}",r#"
+ @%q1 ld.shared.f32 %f12,[%a9];
+ @%q1 ld.shared.f32 %f13,[%a10];
+ @%q1 add.rn.f32 %f12,%f12,%f13;
+ @%q1 st.shared.f32 [%a9],%f12;
+ bar.sync 0;
+"#);
+  delta=delta/2;
+ }
+ print!("{}",r#"
+ setp.ne.u32 %q0,%r3,0;
+ @%q0 bra EXIT;
+ ld.shared.f32 %f11,[%a9];
+"#);
+}
+fn dimensions(){
+ print!("{}",r#"
+ ld.param.u32 %r0,[rows];
+ ld.param.u32 %r1,[cols];
+ setp.eq.u32 %q0,%r0,0;
+ @%q0 bra EXIT;
+ setp.eq.u32 %q0,%r1,0;
+ @%q0 bra EXIT;
+ setp.gt.u32 %q0,%r0,65536;
+ @%q0 bra EXIT;
+ setp.gt.u32 %q0,%r1,65536;
+ @%q0 bra EXIT;
+ mul.wide.u32 %a0,%r0,%r1;
+ setp.gt.u64 %q0,%a0,1073741824;
+ @%q0 bra EXIT;
+ mov.u32 %r2,%ctaid.y;
+ mov.u32 %r3,%ctaid.z;
+ or.b32 %r2,%r2,%r3;
+ setp.ne.u32 %q0,%r2,0;
+ @%q0 bra EXIT;
+ mov.u32 %r2,%ctaid.x;
+"#);
+}
+fn moment(w:u64,row:bool){
+ let axis=if row{"row"}else{"col"};
+ println!(".visible .entry moment_{}_{}(.param .u64 g,.param .u64 out,.param .u32 rows,.param .u32 cols,.param .f32 b2) .reqntid {},1,1",axis,w,w);
+ println!("{{");regs();shared_reduce(w);dimensions();
+ if row {print!("{}",r#" setp.ge.u32 %q0,%r2,%r0; @%q0 bra EXIT; mov.u32 %r6,%r1;"#);}
+ else {print!("{}",r#" setp.ge.u32 %q0,%r2,%r1; @%q0 bra EXIT; mov.u32 %r6,%r0;"#);}
+ print!("{}",r#"
+ ld.param.u64 %a1,[g];
+ ld.param.u64 %a2,[out];
+ ld.param.f32 %f0,[b2];
+ mov.f32 %f11,0f00000000;
+ mov.u32 %r3,%tid.x;
+ mov.u32 %r4,%r3;
+ LOOP:
+ setp.ge.u32 %q0,%r4,%r6;
+ @%q0 bra REDUCE;
+"#);
+ if row {println!(" mad.lo.u32 %r5,%r2,%r1,%r4;");}
+ else {println!(" mad.lo.u32 %r5,%r4,%r1,%r2;");}
+ print!("{}",r#"
+ mul.wide.u32 %a3,%r5,4;
+ add.u64 %a3,%a3,%a1;
+ ld.global.f32 %f12,[%a3];
+ mul.rn.f32 %f12,%f12,%f12;
+ add.rn.f32 %f11,%f11,%f12;
+"#);println!(" add.u32 %r4,%r4,{};",w);
+ print!("{}",r#" bra LOOP; REDUCE:"#);
+ tree(w);
+ print!("{}",r#"
+ cvt.rn.f32.u32 %f12,%r6;
+ div.rn.f32 %f11,%f11,%f12;
+ mul.wide.u32 %a3,%r2,4;
+ add.u64 %a3,%a3,%a2;
+ ld.global.f32 %f12,[%a3];
+ mul.rn.f32 %f12,%f12,%f0;
+ mov.f32 %f13,0f3f800000;
+ sub.rn.f32 %f13,%f13,%f0;
+ mul.rn.f32 %f11,%f11,%f13;
+ add.rn.f32 %f11,%f12,%f11;
+ st.global.f32 [%a3],%f11;
+ EXIT: ret;
+"#);println!("}}");
+}
+fn row_mean(w:u64){
+ println!(".visible .entry moment_mean_{}(.param .u64 row,.param .u64 out,.param .u32 rows) .reqntid {},1,1",w,w);println!("{{");regs();shared_reduce(w);
+ print!("{}",r#"
+ ld.param.u32 %r6,[rows];
+ setp.eq.u32 %q0,%r6,0;
+ @%q0 bra EXIT;
+ setp.gt.u32 %q0,%r6,65536;
+ @%q0 bra EXIT;
+ mov.u32 %r1,%ctaid.x;
+ mov.u32 %r2,%ctaid.y;
+ mov.u32 %r3,%ctaid.z;
+ or.b32 %r1,%r1,%r2;
+ or.b32 %r1,%r1,%r3;
+ setp.ne.u32 %q0,%r1,0;
+ @%q0 bra EXIT;
+ ld.param.u64 %a1,[row];
+ ld.param.u64 %a2,[out];
+ mov.f32 %f11,0f00000000;
+ mov.u32 %r4,%tid.x;
+ LOOP:
+ setp.ge.u32 %q0,%r4,%r6;
+ @%q0 bra REDUCE;
+ mul.wide.u32 %a3,%r4,4;
+ add.u64 %a3,%a3,%a1;
+ ld.global.f32 %f12,[%a3];
+ add.rn.f32 %f11,%f11,%f12;
+"#);println!(" add.u32 %r4,%r4,{};",w);
+ print!("{}",r#" bra LOOP; REDUCE:"#);tree(w);
+ print!("{}",r#"
+ cvt.rn.f32.u32 %f12,%r6;
+ div.rn.f32 %f11,%f11,%f12;
+ st.global.f32 [%a2],%f11;
+ EXIT: ret;
+"#);println!("}}");
+}
+fn factored_apply(w:u64,first:bool){
+ let suffix=if first{"m"}else{"n"};
+ println!(".visible .entry adamw_factored_{}_{}(",suffix,w);
+ print!("{}",r#".param .u64 p,.param .u64 g,.param .u64 m,.param .u64 row,.param .u64 col,.param .u64 mean,.param .u32 n,.param .u32 rows,.param .u32 cols,"#);
+ scalar_params();println!(") .reqntid {},1,1",w);println!("{{");regs();
+ // Validate both flattened and matrix dimensions, do not touch output for mismatched n.
+ dimensions();
+ print!("{}",r#"
+ ld.param.u32 %r7,[n];
+ cvt.u64.u32 %a1,%r7;
+ setp.ne.u64 %q0,%a0,%a1;
+ @%q0 bra EXIT;
+ mov.u32 %r8,%r1;
+"#);
+ grid_guard(w);scalars();
+ ptr_load("p",0,5,11);ptr_load("g",1,6,12);
+ if first{
+ ptr_load("m",2,7,13);
+ print!("{}",r#"
+ mul.rn.f32 %f13,%f2,%f13;
+ mul.rn.f32 %f15,%f9,%f12;
+ add.rn.f32 %f13,%f13,%f15;
+ div.rn.f32 %f16,%f13,%f4;
+"#);}
+ else{println!(" mov.f32 %f16,%f12;");}
+ print!("{}",r#"
+ div.u32 %r9,%r4,%r8;
+ rem.u32 %r10,%r4,%r8;
+ ld.param.u64 %a11,[row];
+ ld.param.u64 %a12,[col];
+ ld.param.u64 %a13,[mean];
+ mul.wide.u32 %a14,%r9,4;
+ mul.wide.u32 %a15,%r10,4;
+ add.u64 %a14,%a11,%a14;
+ add.u64 %a15,%a12,%a15;
+ ld.global.f32 %f17,[%a14];
+ ld.global.f32 %f18,[%a15];
+ ld.global.f32 %f19,[%a13];
+ // Define zero second-moment normalizer as zero reconstructed moment.
+ setp.eq.f32 %q1,%f19,0f00000000;
+ @%q1 mov.f32 %f14,0f00000000;
+ @!%q1 mul.rn.f32 %f14,%f17,%f18;
+ @!%q1 div.rn.f32 %f14,%f14,%f19;
+ div.rn.f32 %f15,%f14,%f5;
+ sqrt.rn.f32 %f15,%f15;
+ add.rn.f32 %f15,%f15,%f6;
+ mul.rn.f32 %f16,%f0,%f16;
+ div.rn.f32 %f16,%f16,%f15;
+ mul.rn.f32 %f11,%f11,%f8;
+ sub.rn.f32 %f11,%f11,%f16;
+"#);
+ if first{println!(" st.global.f32 [%a7],%f13;");}
+ print!("{}",r#" st.global.f32 [%a5],%f11; EXIT: ret;"#);
+ println!("}}");
+}
+fn main()->u8{
+ let mut args=std::env::args();let _=args.next();
+ let target=match args.next(){Some(x)=>x,None=>return 2};
+ let w=match args.next(){Some(x)=>match x.as_str(){"128"=>128,"256"=>256,_=>return 2},None=>return 2};
+ if args.next().is_some() || !block_width(w){return 2;}
+ if target.as_str()!="sm_61"&&target.as_str()!="sm_75"&&target.as_str()!="sm_80"&&target.as_str()!="sm_86"{return 2;}
+ println!(".version 7.5\n.target {}\n.address_size 64",target);
+ dense(w);moment(w,true);moment(w,false);row_mean(w);factored_apply(w,true);factored_apply(w,false);
+ 0
+}
