@@ -1,0 +1,129 @@
+#![dialect(Rattle)]
+mod hardware;
+// Micro-bpb integer bounds, outward rounded by the host. No claim of
+// statistical confidence or arbitrary neural optimisation convergence.
+#[total]
+pub fn quality_ok(base:u64,cand:u64,tol:u64)->bool
+    ensures { result ≡ true → (base ≤ 20000000) × (cand ≤ 20000000) × (tol ≤ 100000) × (cand ≤ base + tol) }
+    ensures { base ≤ 20000000 → cand ≤ 20000000 → tol ≤ 100000 → cand ≤ base + tol → result ≡ true }
+{
+ if base>20000000 || cand>20000000 || tol>100000 {return false;}
+ if cand<=base {return true;}
+ cand-base<=tol
+}
+// Three distinct paired seeds are bound by the caller to a single track.
+#[total]
+pub fn quality_three(b1:u64,c1:u64,b2:u64,c2:u64,b3:u64,c3:u64,tol:u64)->bool
+    ensures { result ≡ true → (tol ≤ 100000) × (b1 ≤ 20000000) × (c1 ≤ 20000000) × (b2 ≤ 20000000) × (c2 ≤ 20000000) × (b3 ≤ 20000000) × (c3 ≤ 20000000) × (c1 ≤ b1 + tol) × (c2 ≤ b2 + tol) × (c3 ≤ b3 + tol) }
+{ quality_ok(b1,c1,tol) && quality_ok(b2,c2,tol) && quality_ok(b3,c3,tol) }
+// Generic lower-is-better repeatable improvement with checked subtraction.
+#[total]
+pub fn improved(before:u64,after:u64,margin:u64)->bool
+    ensures { result ≡ true → (0 < margin) × (after + margin ≤ before) }
+    ensures { 0 < margin → after + margin ≤ before → result ≡ true }
+{
+ if margin==0 || after>before {return false;}
+ before-after>=margin
+}
+#[total]
+pub fn wins_three(b1:u64,c1:u64,m1:u64,b2:u64,c2:u64,m2:u64,b3:u64,c3:u64,m3:u64)->bool
+    ensures { result ≡ true → (0 < m1) × (0 < m2) × (0 < m3) × (c1 + m1 ≤ b1) × (c2 + m2 ≤ b2) × (c3 + m3 ≤ b3) }
+{ improved(b1,c1,m1) && improved(b2,c2,m2) && improved(b3,c3,m3) }
+// Flags are validated by the host on exact matched tracks and receipts.
+// Candidate must pass both quality tracks and show a repeated benefit in at
+// least one admitted objective. The baseline takes no candidate-benefit flag.
+#[total]
+pub fn admit_candidate(pinned:bool,parity:bool,fresh:bool,seeds:u64,tokens_ok:bool,wall_ok:bool,q_gain:bool,s_gain:bool,m_gain:bool,payload:u64,peak:u64,ns:u64,budget:u64,reserve:u64)->bool
+    ensures { result ≡ true → (pinned ≡ true) × (parity ≡ true) × (fresh ≡ true) × (seeds ≡ 3) × (tokens_ok ≡ true) × (wall_ok ≡ true) × (0 < ns) × (0 < payload) × (0 < peak) × (reserve ≤ budget) × (payload + reserve ≤ budget) × (peak + reserve ≤ budget) }
+    ensures { q_gain ≡ false → s_gain ≡ false → m_gain ≡ false → result ≡ false }
+{
+ if seeds!=3 || !tokens_ok || !wall_ok || (!q_gain && !s_gain && !m_gain) {return false;}
+ hardware::eligible(pinned && parity && fresh,payload,peak,ns,budget,reserve)
+}
+#[total]
+pub fn admit_baseline(pinned:bool,parity:bool,fresh:bool,seeds:u64,payload:u64,peak:u64,ns:u64,budget:u64,reserve:u64)->bool
+    ensures { result ≡ true → (pinned ≡ true) × (parity ≡ true) × (fresh ≡ true) × (seeds ≡ 3) × (0 < ns) × (0 < payload) × (0 < peak) × (reserve ≤ budget) × (payload + reserve ≤ budget) × (peak + reserve ≤ budget) }
+{
+ if seeds!=3 {return false;}
+ hardware::eligible(pinned && parity && fresh,payload,peak,ns,budget,reserve)
+}
+// Each objective has uniform units; host requires mode in 1..4. Zero is
+// a valid perfect bpb score, so unknown modes are refused by separate gate.
+#[total]
+pub fn objective_valid(mode:u64)->bool
+    ensures { result ≡ true → (1 ≤ mode) × (mode ≤ 4) }
+{ mode>=1 && mode<=4 }
+#[total]
+pub fn objective_score(mode:u64,q:u64,ns:u64,peak:u64,instructions:u64)->u64
+    ensures { (mode ≡ 1 → result ≡ q) × (mode ≡ 2 → result ≡ ns) × (mode ≡ 3 → result ≡ peak) × (mode ≡ 4 → result ≡ instructions) }
+{
+ if mode==1 {return q;}
+ if mode==2 {return ns;}
+ if mode==3 {return peak;}
+ if mode==4 {return instructions;}
+ 0
+}
+#[total]
+pub fn pick_rank(e1:bool,t1:u64,p1:u64,e2:bool,t2:u64,p2:u64,e3:bool,t3:u64,p3:u64,e4:bool,t4:u64,p4:u64)->u64
+    ensures { result ≤ 4 × (result ≡ 0 → (e1 ≡ false) × (e2 ≡ false) × (e3 ≡ false) × (e4 ≡ false)) }
+{ hardware::pick4(e1,t1,p1,e2,t2,p2,e3,t3,p3,e4,t4,p4) }
+// Sequential exclusive phase classifier. 0 unknown/invalid, 1 kernel,
+// 2 separately measured data movement, 3 allocation/first-touch, 4 storage,
+// 5 mixed. At exact half ties storage, allocation, movement, kernel.
+#[total]
+pub fn diagnose(separate:bool,wall:u64,kernel:u64,movement:u64,alloc:u64,storage:u64)->u64
+    ensures { result ≤ 5 × (separate ≡ false → result ≡ 0) × (wall ≡ 0 → result ≡ 0) }
+    ensures { 0 < result → (separate ≡ true) × (0 < wall) × (kernel + movement + alloc + storage ≤ wall) }
+    ensures { result ≡ 4 → wall ≤ 2 * storage }
+    ensures { result ≡ 3 → (wall ≤ 2 * alloc) × (2 * storage < wall) }
+    ensures { result ≡ 2 → (wall ≤ 2 * movement) × (2 * storage < wall) × (2 * alloc < wall) }
+    ensures { result ≡ 1 → (wall ≤ 2 * kernel) × (2 * storage < wall) × (2 * alloc < wall) × (2 * movement < wall) }
+    ensures { result ≡ 5 → (2 * kernel < wall) × (2 * movement < wall) × (2 * alloc < wall) × (2 * storage < wall) }
+{
+ if !separate || wall==0 || kernel>wall {return 0;}
+ let a=wall-kernel;
+ if movement>a {return 0;}
+ let b=a-movement;
+ if alloc>b {return 0;}
+ let c=b-alloc;
+ if storage>c {return 0;}
+ let half=wall/2+wall%2;
+ if storage>=half {return 4;}
+ if alloc>=half {return 3;}
+ if movement>=half {return 2;}
+ if kernel>=half {return 1;}
+ 5
+}
+// Idealized transfer-time estimate (integer floor), given measured bandwidth.
+// Logical bytes may differ from actual device/DRAM traffic; this is not a
+// physical lower-bound proof. Bounded numerator cannot overflow u64.
+#[total]
+pub fn roofline_floor_ns(bytes:u64,bandwidth_bps:u64)->u64
+    ensures { (bytes ≡ 0 → result ≡ 0) × (4294967295 < bytes → result ≡ 0) × (bandwidth_bps ≡ 0 → result ≡ 0) }
+    ensures { 0 < bytes → bytes ≤ 4294967295 → 0 < bandwidth_bps → result ≡ (bytes * 1000000000) / bandwidth_bps }
+{
+ if bytes==0 || bytes>4294967295 || bandwidth_bps==0 {return 0;}
+ bytes*1000000000/bandwidth_bps
+}
+fn main()->u8 {
+ if !quality_ok(4000000,4000000,0) || quality_ok(4000000,4000001,0) {return 43;}
+ if !quality_ok(4000000,4100000,100000) || quality_ok(4000000,4100001,100000) {return 43;}
+ if quality_ok(4000000,4000000,100001) || quality_ok(18446744073709551615,1,0) {return 43;}
+ if !quality_three(4000000,3999999,4010000,4000000,4030000,4029999,0) {return 43;}
+ if quality_three(4000000,3999999,4010000,4000000,4030000,4030001,0) {return 43;}
+ if !wins_three(100,90,10,100,91,9,100,99,1) || wins_three(100,90,11,100,91,9,100,99,1) {return 43;}
+ if improved(18446744073709551615,18446744073709551615,1) || !improved(18446744073709551615,0,18446744073709551615) {return 43;}
+ if !admit_candidate(true,true,true,3,true,true,false,true,false,1,2,3,10,2) {return 43;}
+ if admit_candidate(true,true,true,3,true,true,false,false,false,1,2,3,10,2) {return 43;}
+ if admit_candidate(true,true,true,3,true,false,true,true,true,1,2,3,10,2) {return 43;}
+ if admit_candidate(true,false,true,3,true,true,true,true,true,1,2,3,10,2) {return 43;}
+ if admit_candidate(true,true,true,2,true,true,true,true,true,1,2,3,10,2) {return 43;}
+ if admit_candidate(true,true,true,3,true,true,true,true,true,1,18446744073709551615,3,18446744073709551615,1) {return 43;}
+ if !admit_baseline(true,true,true,3,1,2,3,10,2) {return 43;}
+ if admit_baseline(true,true,false,3,1,2,3,10,2) {return 43;}
+ if !objective_valid(1) || objective_valid(0) || objective_valid(5) || !objective_valid(4) {return 43;}
+ if objective_score(1,4,5,6,7)!=4 || objective_score(2,4,5,6,7)!=5 || objective_score(3,4,5,6,7)!=6 || objective_score(4,4,5,6,7)!=7 {return 43;}
+ if pick_rank(true,100,30,false,1,1,false,1,1,false,1,1)!=1 {return 43;}
+ if pick_rank(true,100,30,true,99,30,false,1,1,false,1,1)!=2 {return 43;}
+ 42
+}
