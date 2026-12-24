@@ -1,0 +1,7 @@
+# Native calibrated selector integration
+
+The parent experiment formally proved the bounded decision predicate. This standalone Rattle shared library embeds the exact decision expression in its native export, with an outer invalid-domain fail-closed check. The native runtime is linked with --unproved; the full ABI and machine-code equivalence remain outside the theorem. A real Python test caller invokes the actual compiled Rattle selector and guarded/baseline kernels selected by the prior hardware-bound timing table.
+
+Actual 8,748 boundary and malformed selector inputs agreed with the independent predicate; 48 invalid update cases returned zero with every state byte unchanged; 14,991,453 compared word-equivalents across three independent seeds, 18 shapes and four successive updates had exact final state against the original checked path. Eight measured shapes selected native, nine measured plus one unmeasured fell back, and mismatched hardware fell back. This is not a measured end-to-end speed gain or a production deployment.
+
+Set RATTLE_COMPILER and RATTLE_CORE_DIR for build, RATTLE_GUARDED_DIR and RATTLE_BASELINE_SO for the test. The exact original calibration table digest and hardware signature are checked; on different hardware generate an independently measured table and record new pins, rather than forging a match. Actual dispatch.json is unchanged; portable runners only replace local paths.
