@@ -1,0 +1,25 @@
+#![targets("x86_64-linux")]
+mod pairpolicy;
+// Boundary: caller owns n readable bytes and out writable bytes; validate size,
+// nonoverlap and alignment; OS/pointer validity remains the caller's contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_bink_sign4(src:*const u8,n:u64,dst:*mut u8,out:u64,kind:u64)->u64{
+ let stride=if kind==0 {8u64} else if kind<=2 {4u64} else {return 0;};
+ let s=src as u64;let d=dst as u64;
+ if s>281474976710656 || d>281474976710656 || n>134217728 || out>1073741824 || d%stride!=0 {return 0;}
+ if !pairpolicy::span_ok(s,d,n,out,stride){return 0;}
+ if kind==0 {
+  let mut table=[0u64;256];
+  for q in 0..256 {table[q]=pairpolicy::word_f32(q as u64);}
+  let target=dst as *mut u64;
+  for i in 0..n as usize {unsafe { *target.add(i)=table[*src.add(i) as usize]; }}
+ } else {
+  let mut table=[0u32;256];
+  for q in 0..256 {
+   table[q]=if kind==1 {pairpolicy::word_bf16(q as u64) as u32} else {pairpolicy::word_f16(q as u64) as u32};
+  }
+  let target=dst as *mut u32;
+  for i in 0..n as usize {unsafe { *target.add(i)=table[*src.add(i) as usize]; }}
+ }
+ n
+}
