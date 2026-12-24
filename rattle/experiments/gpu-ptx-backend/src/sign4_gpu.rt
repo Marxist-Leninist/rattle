@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Rattle typed-IR PTX codegen for packed 4-bit sign weight expansion on sm_75.
+//!
+//! Each packed input byte `q` encodes two sign weights:
+//!   - low nibble `(q & 0x0f) >= 8`  => +1.0, else -1.0  (weight index 2*i)
+//!   - high nibble `(q >> 4)  >= 8`  => +1.0, else -1.0  (weight index 2*i + 1)
+//!
+//! Emits 12 kernels using ONLY typed PTX IR instructions (zero `Inst::Raw`):
+//!   - `rattle_sign4_byte1_{f32,bf16,f16}`: 1 input byte -> 2 weights (handles any `n` and tails)
+//!   - `rattle_sign4_vec4_{f32,bf16,f16}`: 4 input bytes (`ld.global.u32`) -> 8 weights via 128-bit `st.global.v4.u32`
+//!   - `rattle_sign4_vec8_{f32,bf16,f16}`: 8 input bytes (`ld.global.v2.u32`) -> 16 weights via 128-bit `st.global.v4.u32`
+//!   - `rattle_sign4_vec8_cs_{f32,bf16,f16}`: 8 input bytes -> 16 weights via streaming `st.global.cs.v4.u32`
+//!
+//! Arithmetic, bounds, partition, and alignment invariants live in `src/sign4_gpu_verify.rt`
+//! (`#![dialect(Rattle)]`, proved by `rattle theorem` + `rattle typing`). Host owns disjoint,
+//! valid, properly aligned device buffers.
+#![dialect(Rust)]
+
+use super::{AddrSpace, CmpOp, Inst, Kernel, Module, ParamDecl, PtxTy, RegDecl, SmTarget, SpecialReg};
+
+const SIGN_MASK_U32: u32 = 2147483648; // 0x8000_0000
+const SIGN_LO16_MASK: u32 = 32768;     // 0x0000_8000
+const NEG_FLIP_BYTE: u32 = 136;        // 0x88
+const NEG_FLIP_HALF: u32 = 34952;      // 0x8888
+const NEG_FLIP_WORD: u32 = 2290649224; // 0x8888_8888
+const POS_ONE_F32: u32 = 1065353216;   // 0x3f80_0000
+const POS_PAIR_BF16: u32 = 1065369472; // 0x3f80_3f80
+const POS_PAIR_F16: u32 = 1006648320;  // 0x3c00_3c00
+
+fn params_sign4() -> Vec<ParamDecl> {
+    vec![
+        ParamDecl { name: "src", ty: PtxTy::U64 },
+        ParamDecl { name: "dst", ty: PtxTy::U64 },
+        ParamDecl { name: "n", ty: PtxTy::U32 },
+    ]
+}
+
+fn push_preamble(body: &mut Vec<Inst>, max_n_plus1: u32, max_blocks: u32) {
+    body.extend(vec![
+        Inst::LdParam(PtxTy::U32, "%r0", "n"),
+        Inst::SetpImmU32(CmpOp::Eq, "%p0", "%r0", 0),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::SetpImmU32(CmpOp::Ge, "%p0", "%r0", max_n_plus1),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::MovSpecial("%r1", SpecialReg::CtaidX),
+        Inst::SetpImmU32(CmpOp::Ge, "%p0", "%r1", max_blocks),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::MovSpecial("%r2", SpecialReg::TidX),
+        Inst::MadLoU32Imm("%r3", "%r1", 256, "%r2"),
+        Inst::Setp(CmpOp::Ge, PtxTy::U32, "%p0", "%r3", "%r0"),
+        Inst::BraIf("%p0", true, "EXIT"),
+        Inst::LdParam(PtxTy::U64, "%rd0", "src"),
+        Inst::LdParam(PtxTy::U64, "%rd1", "dst"),
+    ]);
+}
+
+/// Emit unpacking of one 32-bit word `in_reg` (already XORed with 0x88888888) into 8 weights.
+/// Uses %r6..%r10 as output/scratch registers and stores to `[%rd3 + base_off]`.
+fn push_unpack_word(body: &mut Vec<Inst>, in_reg: &'static str, kind: u32, base_off: u32, streaming: bool) {
+    if kind == 0 {
+        // 8 FP32 weights -> two 128-bit stores (at base_off and base_off + 16)
+        body.extend(vec![
+            Inst::ShlU32Imm("%r6", in_reg, 28),
+            Inst::AndB32Imm("%r6", "%r6", SIGN_MASK_U32),
+            Inst::OrB32Imm("%r6", "%r6", POS_ONE_F32),
+            Inst::ShlU32Imm("%r7", in_reg, 24),
+            Inst::AndB32Imm("%r7", "%r7", SIGN_MASK_U32),
+            Inst::OrB32Imm("%r7", "%r7", POS_ONE_F32),
+            Inst::ShlU32Imm("%r8", in_reg, 20),
+            Inst::AndB32Imm("%r8", "%r8", SIGN_MASK_U32),
+            Inst::OrB32Imm("%r8", "%r8", POS_ONE_F32),
+            Inst::ShlU32Imm("%r9", in_reg, 16),
+            Inst::AndB32Imm("%r9", "%r9", SIGN_MASK_U32),
+            Inst::OrB32Imm("%r9", "%r9", POS_ONE_F32),
+        ]);
+        if streaming {
+            if base_off == 0 {
+                body.push(Inst::StGlobalCsV4U32("%rd3", "%r6", "%r7", "%r8", "%r9"));
+            } else {
+                body.push(Inst::StGlobalCsV4U32Off("%rd3", base_off, "%r6", "%r7", "%r8", "%r9"));
+            }
+        } else if base_off == 0 {
+            body.push(Inst::StGlobalV4U32("%rd3", "%r6", "%r7", "%r8", "%r9"));
+        } else {
+            body.push(Inst::StGlobalV4U32Off("%rd3", base_off, "%r6", "%r7", "%r8", "%r9"));
+        }
+        body.extend(vec![
+            Inst::ShlU32Imm("%r6", in_reg, 12),
+            Inst::AndB32Imm("%r6", "%r6", SIGN_MASK_U32),
+            Inst::OrB32Imm("%r6", "%r6", POS_ONE_F32),
+            Inst::ShlU32Imm("%r7", in_reg, 8),
+            Inst::AndB32Imm("%r7", "%r7", SIGN_MASK_U32),
+            Inst::OrB32Imm("%r7", "%r7", POS_ONE_F32),
+            Inst::ShlU32Imm("%r8", in_reg, 4),
+            Inst::AndB32Imm("%r8", "%r8", SIGN_MASK_U32),
+            Inst::OrB32Imm("%r8", "%r8", POS_ONE_F32),
+            Inst::AndB32Imm("%r9", in_reg, SIGN_MASK_U32),
+            Inst::OrB32Imm("%r9", "%r9", POS_ONE_F32),
+        ]);
+        if streaming {
+            body.push(Inst::StGlobalCsV4U32Off("%rd3", base_off + 16, "%r6", "%r7", "%r8", "%r9"));
+        } else {
+            body.push(Inst::StGlobalV4U32Off("%rd3", base_off + 16, "%r6", "%r7", "%r8", "%r9"));
+        }
+    } else {
+        // 8 BF16/FP16 weights -> four 32-bit packed pairs -> one 128-bit store at base_off
+        let pair_base = if kind == 1 { POS_PAIR_BF16 } else { POS_PAIR_F16 };
+        body.extend(vec![
+            // Byte 0: bit 3 -> bit 15 (<<12), bit 7 -> bit 31 (<<24)
+            Inst::ShlU32Imm("%r6", in_reg, 12),
+            Inst::AndB32Imm("%r6", "%r6", SIGN_LO16_MASK),
+            Inst::ShlU32Imm("%r10", in_reg, 24),
+            Inst::AndB32Imm("%r10", "%r10", SIGN_MASK_U32),
+            Inst::OrB32("%r6", "%r6", "%r10"),
+            Inst::OrB32Imm("%r6", "%r6", pair_base),
+            // Byte 1: bit 11 -> bit 15 (<<4), bit 15 -> bit 31 (<<16)
+            Inst::ShlU32Imm("%r7", in_reg, 4),
+            Inst::AndB32Imm("%r7", "%r7", SIGN_LO16_MASK),
+            Inst::ShlU32Imm("%r10", in_reg, 16),
+            Inst::AndB32Imm("%r10", "%r10", SIGN_MASK_U32),
+            Inst::OrB32("%r7", "%r7", "%r10"),
+            Inst::OrB32Imm("%r7", "%r7", pair_base),
+            // Byte 2: bit 19 -> bit 15 (>>4), bit 23 -> bit 31 (<<8)
+            Inst::ShrU32Imm("%r8", in_reg, 4),
+            Inst::AndB32Imm("%r8", "%r8", SIGN_LO16_MASK),
+            Inst::ShlU32Imm("%r10", in_reg, 8),
+            Inst::AndB32Imm("%r10", "%r10", SIGN_MASK_U32),
+            Inst::OrB32("%r8", "%r8", "%r10"),
+            Inst::OrB32Imm("%r8", "%r8", pair_base),
+            // Byte 3: bit 27 -> bit 15 (>>12), bit 31 -> bit 31 (<<0)
+            Inst::ShrU32Imm("%r9", in_reg, 12),
+            Inst::AndB32Imm("%r9", "%r9", SIGN_LO16_MASK),
+            Inst::AndB32Imm("%r10", in_reg, SIGN_MASK_U32),
+            Inst::OrB32("%r9", "%r9", "%r10"),
+            Inst::OrB32Imm("%r9", "%r9", pair_base),
+        ]);
+        if streaming {
+            if base_off == 0 {
+                body.push(Inst::StGlobalCsV4U32("%rd3", "%r6", "%r7", "%r8", "%r9"));
+            } else {
+                body.push(Inst::StGlobalCsV4U32Off("%rd3", base_off, "%r6", "%r7", "%r8", "%r9"));
+            }
+        } else if base_off == 0 {
+            body.push(Inst::StGlobalV4U32("%rd3", "%r6", "%r7", "%r8", "%r9"));
+        } else {
+            body.push(Inst::StGlobalV4U32Off("%rd3", base_off, "%r6", "%r7", "%r8", "%r9"));
+        }
+    }
+}
+
+fn build_byte1(name: &'static str, kind: u32) -> Kernel {
+    let stride = if kind == 0 { 8 } else { 4 };
+    let mut body = Vec::new();
+    // 1 <= n <= 134,217,728; max_blocks = 524,288 (524,288 * 256 = 134,217,728)
+    push_preamble(&mut body, 134217729, 524288);
+    body.extend(vec![
+        Inst::CvtU64U32("%rd2", "%r3"),
+        Inst::Add(PtxTy::U64, "%rd2", "%rd0", "%rd2"),
+        Inst::LdGlobalU8("%r4", "%rd2"),
+        Inst::XorB32Imm("%r4", "%r4", NEG_FLIP_BYTE),
+        Inst::AndB32Imm("%r5", "%r4", 8),
+        Inst::AndB32Imm("%r6", "%r4", 128),
+        Inst::MulWideU32Imm("%rd3", "%r3", stride),
+        Inst::Add(PtxTy::U64, "%rd3", "%rd1", "%rd3"),
+    ]);
+    if kind == 0 {
+        body.extend(vec![
+            Inst::ShlU32Imm("%r5", "%r5", 28),
+            Inst::ShlU32Imm("%r6", "%r6", 24),
+            Inst::OrB32Imm("%r5", "%r5", POS_ONE_F32),
+            Inst::OrB32Imm("%r6", "%r6", POS_ONE_F32),
+            Inst::MovPackB64("%rd4", "%r5", "%r6"),
+            Inst::St(AddrSpace::Global, PtxTy::U64, "%rd3", "%rd4"),
+        ]);
+    } else {
+        let pair_base = if kind == 1 { POS_PAIR_BF16 } else { POS_PAIR_F16 };
+        body.extend(vec![
+            Inst::ShlU32Imm("%r5", "%r5", 12),
+            Inst::ShlU32Imm("%r6", "%r6", 24),
+            Inst::OrB32("%r5", "%r5", "%r6"),
+            Inst::OrB32Imm("%r5", "%r5", pair_base),
+            Inst::St(AddrSpace::Global, PtxTy::U32, "%rd3", "%r5"),
+        ]);
+    }
+    body.extend(vec![Inst::Label("EXIT"), Inst::Ret]);
+    Kernel {
+        name,
+        params: params_sign4(),
+        reqntid: Some((256, 1, 1)),
+        shared: vec![],
+        regs: vec![
+            RegDecl { ty: PtxTy::Pred, prefix: "%p", count: 1 },
+            RegDecl { ty: PtxTy::U32, prefix: "%r", count: 7 },
+            RegDecl { ty: PtxTy::U64, prefix: "%rd", count: 5 },
+        ],
+        body,
+    }
+}
+
+/// 2 packed input bytes (`ld.global.u16`) -> 4 FP32 weights via ONE 128-bit `st.global.v4.u32` (16B/thread).
+fn build_vec2_f32(name: &'static str) -> Kernel {
+    let mut body = Vec::new();
+    // n = number of 2-byte groups: 1 <= n <= 67,108,864; max_blocks = 262,144
+    push_preamble(&mut body, 67108865, 262144);
+    body.extend(vec![
+        Inst::MulWideU32Imm("%rd2", "%r3", 2),
+        Inst::Add(PtxTy::U64, "%rd2", "%rd0", "%rd2"),
+        Inst::LdGlobalU16("%r4", "%rd2"),
+        Inst::XorB32Imm("%r4", "%r4", NEG_FLIP_HALF),
+        Inst::MulWideU32Imm("%rd3", "%r3", 16),
+        Inst::Add(PtxTy::U64, "%rd3", "%rd1", "%rd3"),
+        Inst::ShlU32Imm("%r6", "%r4", 28),
+        Inst::AndB32Imm("%r6", "%r6", SIGN_MASK_U32),
+        Inst::OrB32Imm("%r6", "%r6", POS_ONE_F32),
+        Inst::ShlU32Imm("%r7", "%r4", 24),
+        Inst::AndB32Imm("%r7", "%r7", SIGN_MASK_U32),
+        Inst::OrB32Imm("%r7", "%r7", POS_ONE_F32),
+        Inst::ShlU32Imm("%r8", "%r4", 20),
+        Inst::AndB32Imm("%r8", "%r8", SIGN_MASK_U32),
+        Inst::OrB32Imm("%r8", "%r8", POS_ONE_F32),
+        Inst::ShlU32Imm("%r9", "%r4", 16),
+        Inst::AndB32Imm("%r9", "%r9", SIGN_MASK_U32),
+        Inst::OrB32Imm("%r9", "%r9", POS_ONE_F32),
+        Inst::StGlobalV4U32("%rd3", "%r6", "%r7", "%r8", "%r9"),
+        Inst::Label("EXIT"),
+        Inst::Ret,
+    ]);
+    Kernel {
+        name,
+        params: params_sign4(),
+        reqntid: Some((256, 1, 1)),
+        shared: vec![],
+        regs: vec![
+            RegDecl { ty: PtxTy::Pred, prefix: "%p", count: 1 },
+            RegDecl { ty: PtxTy::U32, prefix: "%r", count: 10 },
+            RegDecl { ty: PtxTy::U64, prefix: "%rd", count: 4 },
+        ],
+        body,
+    }
+}
+
+fn build_vec4(name: &'static str, kind: u32) -> Kernel {
+    let dst_stride = if kind == 0 { 32 } else { 16 };
+    let mut body = Vec::new();
+    // n = number of 4-byte groups: 1 <= n <= 33,554,432; max_blocks = 131,072
+    push_preamble(&mut body, 33554433, 131072);
+    body.extend(vec![
+        Inst::MulWideU32Imm("%rd2", "%r3", 4),
+        Inst::Add(PtxTy::U64, "%rd2", "%rd0", "%rd2"),
+        Inst::Ld(AddrSpace::Global, PtxTy::U32, "%r4", "%rd2"),
+        Inst::XorB32Imm("%r4", "%r4", NEG_FLIP_WORD),
+        Inst::MulWideU32Imm("%rd3", "%r3", dst_stride),
+        Inst::Add(PtxTy::U64, "%rd3", "%rd1", "%rd3"),
+    ]);
+    push_unpack_word(&mut body, "%r4", kind, 0, false);
+    body.extend(vec![Inst::Label("EXIT"), Inst::Ret]);
+    Kernel {
+        name,
+        params: params_sign4(),
+        reqntid: Some((256, 1, 1)),
+        shared: vec![],
+        regs: vec![
+            RegDecl { ty: PtxTy::Pred, prefix: "%p", count: 1 },
+            RegDecl { ty: PtxTy::U32, prefix: "%r", count: 11 },
+            RegDecl { ty: PtxTy::U64, prefix: "%rd", count: 4 },
+        ],
+        body,
+    }
+}
+
+fn build_vec8(name: &'static str, kind: u32, streaming: bool) -> Kernel {
+    let dst_stride = if kind == 0 { 64 } else { 32 };
+    let second_off = if kind == 0 { 32 } else { 16 };
+    let mut body = Vec::new();
+    // n = number of 8-byte groups: 1 <= n <= 16,777,216; max_blocks = 65,536
+    push_preamble(&mut body, 16777217, 65536);
+    body.extend(vec![
+        Inst::MulWideU32Imm("%rd2", "%r3", 8),
+        Inst::Add(PtxTy::U64, "%rd2", "%rd0", "%rd2"),
+        Inst::LdGlobalV2U32("%r4", "%r5", "%rd2"),
+        Inst::XorB32Imm("%r4", "%r4", NEG_FLIP_WORD),
+        Inst::XorB32Imm("%r5", "%r5", NEG_FLIP_WORD),
+        Inst::MulWideU32Imm("%rd3", "%r3", dst_stride),
+        Inst::Add(PtxTy::U64, "%rd3", "%rd1", "%rd3"),
+    ]);
+    push_unpack_word(&mut body, "%r4", kind, 0, streaming);
+    push_unpack_word(&mut body, "%r5", kind, second_off, streaming);
+    body.extend(vec![Inst::Label("EXIT"), Inst::Ret]);
+    Kernel {
+        name,
+        params: params_sign4(),
+        reqntid: Some((256, 1, 1)),
+        shared: vec![],
+        regs: vec![
+            RegDecl { ty: PtxTy::Pred, prefix: "%p", count: 1 },
+            RegDecl { ty: PtxTy::U32, prefix: "%r", count: 11 },
+            RegDecl { ty: PtxTy::U64, prefix: "%rd", count: 4 },
+        ],
+        body,
+    }
+}
+
+pub fn module_sm75() -> Module {
+    Module {
+        target: SmTarget::Sm75,
+        kernels: vec![
+            build_byte1("rattle_sign4_byte1_f32", 0),
+            build_byte1("rattle_sign4_byte1_bf16", 1),
+            build_byte1("rattle_sign4_byte1_f16", 2),
+            build_vec2_f32("rattle_sign4_vec2_f32"),
+            build_vec4("rattle_sign4_vec4_f32", 0),
+            build_vec4("rattle_sign4_vec4_bf16", 1),
+            build_vec4("rattle_sign4_vec4_f16", 2),
+            build_vec8("rattle_sign4_vec8_f32", 0, false),
+            build_vec8("rattle_sign4_vec8_bf16", 1, false),
+            build_vec8("rattle_sign4_vec8_f16", 2, false),
+            build_vec8("rattle_sign4_vec8_cs_f32", 0, true),
+            build_vec8("rattle_sign4_vec8_cs_bf16", 1, true),
+            build_vec8("rattle_sign4_vec8_cs_f16", 2, true),
+        ],
+    }
+}

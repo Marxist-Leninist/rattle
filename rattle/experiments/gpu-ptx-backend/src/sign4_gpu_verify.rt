@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Formally verified arithmetic, vectorization, indexing, partition, and host
+//! launch-guard contracts for the packed-sign4 GPU kernels (`src/sign4_gpu.rt`).
+//! Checked by `rattle theorem` + `rattle typing`. Scope: pure integer/bit-encoding
+//! and memory-span arithmetic; does not prove PTX lowering, `ptxas`, or CUDA driver.
+#![dialect(Rattle)]
+
+#[total]
+pub fn sign32(n:u64)->u64
+ requires { n < 16 }
+ ensures pos { 8 ≤ n → result ≡ 1065353216 }
+ ensures neg { n < 8 → result ≡ 3212836864 }
+ ensures range { result ≤ 3212836864 }
+{ if n>=8 {1065353216} else {3212836864} }
+
+#[total]
+pub fn sign_bf16(n:u64)->u64
+ requires { n < 16 }
+ ensures pos { 8 ≤ n → result ≡ 16256 }
+ ensures neg { n < 8 → result ≡ 49024 }
+ ensures range { result ≤ 49024 }
+{ if n>=8 {16256} else {49024} }
+
+#[total]
+pub fn sign_f16(n:u64)->u64
+ requires { n < 16 }
+ ensures pos { 8 ≤ n → result ≡ 15360 }
+ ensures neg { n < 8 → result ≡ 48128 }
+ ensures range { result ≤ 48128 }
+{ if n>=8 {15360} else {48128} }
+
+#[total]
+pub fn pack32(low:u64,high:u64)->u64
+ requires { low ≤ 3212836864 × high ≤ 3212836864 }
+ ensures { result ≡ low + high * 4294967296 }
+{ low + high * 4294967296 }
+
+#[total]
+pub fn pack16(low:u64,high:u64)->u64
+ requires { low ≤ 65535 × high ≤ 65535 }
+ ensures { result ≡ low + high * 65536 × result < 4294967296 }
+{ low + high * 65536 }
+
+#[total]
+pub fn word_f32(q:u64)->u64
+ requires { q ≤ 255 }
+{ pack32(sign32(q%16),sign32(q/16)) }
+
+#[total]
+pub fn word_bf16(q:u64)->u64
+ requires { q ≤ 255 }
+ ensures { result < 4294967296 }
+{ pack16(sign_bf16(q%16),sign_bf16(q/16)) }
+
+#[total]
+pub fn word_f16(q:u64)->u64
+ requires { q ≤ 255 }
+ ensures { result < 4294967296 }
+{ pack16(sign_f16(q%16),sign_f16(q/16)) }
+
+
+#[total]
+pub fn u16_pack2(b0:u64,b1:u64)->u64
+ requires { b0 < 256 × b1 < 256 }
+ ensures exact { result ≡ b0 + b1 * 256 }
+ ensures bound { result < 65536 }
+{ b0 + b1 * 256 }
+
+#[total]
+pub fn u16_lane_byte(w:u64,lane:u64)->u64
+ requires { w < 65536 × lane < 2 }
+ ensures bound { result < 256 }
+ ensures lane0 { lane ≡ 0 → result ≡ w % 256 }
+ ensures lane1 { lane ≡ 1 → result ≡ w / 256 }
+{ if lane == 0 { w % 256 } else { w / 256 } }
+
+#[total]
+pub fn u32_pack4(b0:u64,b1:u64,b2:u64,b3:u64)->u64
+ requires { b0 < 256 × b1 < 256 × b2 < 256 × b3 < 256 }
+ ensures exact { result ≡ b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 }
+ ensures bound { result < 4294967296 }
+{ b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 }
+
+#[total]
+pub fn u32_lane_byte(w:u64,lane:u64)->u64
+ requires { w < 4294967296 × lane < 4 }
+ ensures bound { result < 256 }
+ ensures lane0 { lane ≡ 0 → result ≡ w % 256 }
+ ensures lane1 { lane ≡ 1 → result ≡ (w / 256) % 256 }
+ ensures lane2 { lane ≡ 2 → result ≡ (w / 65536) % 256 }
+ ensures lane3 { lane ≡ 3 → result ≡ w / 16777216 }
+{
+ if lane == 0 { w % 256 }
+ else if lane == 1 { (w / 256) % 256 }
+ else if lane == 2 { (w / 65536) % 256 }
+ else { w / 16777216 }
+}
+
+#[total]
+pub fn tid_bound(block:u64,lane:u64,max_blocks:u64)->u64
+ requires { 0 < max_blocks × max_blocks ≤ 524288 × block < max_blocks × lane < 256 }
+ ensures exact { result ≡ block * 256 + lane }
+ ensures in_range { result < max_blocks * 256 }
+{ block * 256 + lane }
+
+#[total]
+pub fn vec_split_count(n:u64,width:u64)->u64
+ requires { 0 < n × n ≤ 134217728 × 0 < width × width ≤ 8 }
+ ensures exact { result * width + n % width ≡ n }
+ ensures bound { result * width ≤ n }
+{ n / width }
+
+#[total]
+pub fn vec_split_tail(n:u64,width:u64)->u64
+ requires { 0 < n × n ≤ 134217728 × 0 < width × width ≤ 8 }
+ ensures small { result < width }
+ ensures cover { (n / width) * width + result ≡ n }
+{ n % width }
+
+#[total]
+pub fn dst_span_offset(tid:u64,count:u64,out_stride:u64)->u64
+ requires { 0 < count × count ≤ 134217728 × tid < count × 0 < out_stride × out_stride ≤ 64 }
+ ensures exact { result ≡ tid * out_stride }
+ ensures in_bounds { result + out_stride ≤ count * out_stride }
+{ tid * out_stride }
+
+#[total]
+pub fn dst_disjoint_next(tid1:u64,tid2:u64,count:u64,out_stride:u64)->u64
+ requires { 0 < count × count ≤ 134217728 × tid1 < tid2 × tid2 < count × 0 < out_stride × out_stride ≤ 64 }
+ ensures end_of_tid1 { result ≡ tid1 * out_stride + out_stride }
+ ensures no_overlap { result ≤ tid2 * out_stride }
+{ tid1 * out_stride + out_stride }
+
+#[total]
+pub fn tail_partition_dst(n:u64,width:u64,byte_stride:u64)->u64
+ requires { 0 < n × n ≤ 134217728 × 0 < width × width ≤ 8 × 0 < byte_stride × byte_stride ≤ 8 }
+ ensures start { result ≡ (n / width) * width * byte_stride }
+ ensures exact_cover { result + (n % width) * byte_stride ≡ n * byte_stride }
+{ (n / width) * width * byte_stride }
+
+#[total]
+pub fn host_launch_guard(src:u64,dst:u64,n:u64,out_bytes:u64,byte_stride:u64,src_align:u64,dst_align:u64)->bool
+ requires {
+  src ≤ 281474976710656 × dst ≤ 281474976710656 × n ≤ 134217728 × out_bytes ≤ 1073741824 ×
+  0 < byte_stride × byte_stride ≤ 8 ×
+  0 < src_align × src_align ≤ 8 ×
+  0 < dst_align × dst_align ≤ 16
+ }
+ ensures shape { result ≡ true → 0 < src × 0 < dst × 0 < n × out_bytes ≡ n * byte_stride }
+ ensures disjoint1 { result ≡ true × src ≤ dst → src + n ≤ dst }
+ ensures disjoint2 { result ≡ true × dst ≤ src → dst + out_bytes ≤ src }
+ ensures aligned { result ≡ true → src % src_align ≡ 0 × dst % dst_align ≡ 0 }
+{
+ if src > 0 && dst > 0 && n > 0 && out_bytes == n * byte_stride &&
+    (src + n <= dst || dst + out_bytes <= src) &&
+    src % src_align == 0 && dst % dst_align == 0 {
+  true
+ } else {
+  false
+ }
+}
