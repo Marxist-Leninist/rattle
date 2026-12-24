@@ -1,0 +1,363 @@
+-- Formal Unbounded-Nat Inductive Closed-Form Mathematics Library & Impossibility Taxonomy
+-- Proves arbitrary-n induction for Faulhaber (k, k^2, k^3), Geometric Series, Universal
+-- Gosper Telescoping FTC for arbitrary monotone F : Nat -> Nat, Arbitrary 2nd-Order Linear
+-- Recurrence Closed Forms, Cramer 2x2 Exact Residual Identities, and RattleAssembly.Machine LeastSteps.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleAssembly.Machine use
+    Instruction, Memory, Rights, Runs, branches, jumps, passes, perform, performs, ret, returns
+from RattleAssembly.Operands use Operand, Width, reg, width64
+from RattleAssembly.Operations use Operation, scalar
+from RattleAssembly.Scalar use Binary, Scalar, binary, move, plus
+from RattleAssembly.State use Register, Registers, Size, rax, rcx, rdx, rsi, size64
+from native.Nat use mul-le-mul_left, mul-le-mul_right
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- 1. Exact Ring Algebra Helpers over Unbounded Natural Numbers.
+pub mul-zero-r : (x : ℕ) → x * zero ≡ zero
+mul-zero-r zero = refl
+mul-zero-r (suc x) = let ih = mul-zero-r x in omega ih
+
+pub mul-suc-r : (x y : ℕ) → x * suc y ≡ x + x * y
+mul-suc-r zero y = omega
+mul-suc-r (suc x) y = let ih = mul-suc-r x y in omega ih
+
+pub mul-add-l : (a b c : ℕ) → (a + b) * c ≡ a * c + b * c
+mul-add-l zero b c = omega
+mul-add-l (suc a) b c = let ih = mul-add-l a b c in omega ih
+
+pub mul-add-r : (a b c : ℕ) → a * (b + c) ≡ a * b + a * c
+mul-add-r a zero c = omega
+mul-add-r a (suc b) c =
+    let ih = mul-add-r a b c in
+    let h1 = mul-suc-r a (b + c) in
+    let h2 = mul-suc-r a b in
+    omega (ih, h1, h2)
+
+pub mul-comm : (a b : ℕ) → a * b ≡ b * a
+mul-comm zero b = let h = mul-zero-r b in omega h
+mul-comm (suc a) b =
+    let ih = mul-comm a b in
+    let h = mul-suc-r b a in
+    omega (ih, h)
+
+pub mul-assoc : (a b c : ℕ) → (a * b) * c ≡ a * (b * c)
+mul-assoc zero b c = omega
+mul-assoc (suc a) b c =
+    let ih = mul-assoc a b c in
+    let hd = mul-add-l b (a * b) c in
+    omega (ih, hd)
+
+pub mul-sub-r : (k x y : ℕ) → y ≤ x → k * (x - y) + k * y ≡ k * x
+mul-sub-r k x y hle =
+    let hadd = mul-add-r k (x - y) y in
+    let heq : (x - y) + y ≡ x = omega hle in
+    grind (hadd, heq)
+
+pub four-mul-sq : (x : ℕ) → (2 * x) * (2 * x) ≡ 4 * (x * x)
+four-mul-sq x =
+    let h1 = mul-add-l x x (2 * x) in
+    let h2 = mul-add-r x x x in
+    omega (h1, h2)
+
+pub bounded-sq-lt-u64 : (n s1 : ℕ) → n ≤ 1000 → 2 * s1 ≤ n * (n + 1) → s1 * s1 < 2 ^ 64
+bounded-sq-lt-u64 n s1 hn hs =
+    let h1 : n * (n + 1) ≤ 1000 * (n + 1) = mul-le-mul_right (n + 1) hn in
+    let hn1 : n + 1 ≤ 1001 = omega hn in
+    let h2 : 1000 * (n + 1) ≤ 1000 * 1001 = mul-le-mul_left 1000 hn1 in
+    let hs_le : s1 ≤ 500500 = omega (hs, h1, h2) in
+    let hsq1 : s1 * s1 ≤ s1 * 500500 = mul-le-mul_left s1 hs_le in
+    let hsq2 : s1 * 500500 ≤ 500500 * 500500 = mul-le-mul_right 500500 hs_le in
+    omega (hsq1, hsq2)
+
+-- 2. Exact 2x2 Cramer Residual Identities over Unbounded Natural Numbers.
+pub cramer-row1 : (a b c d e f : ℕ) → b * c ≤ a * d → b * f ≤ e * d → e * c ≤ a * f →
+    a * (e * d - b * f) + b * (a * f - e * c) ≡ e * (a * d - b * c)
+cramer-row1 a b c d e f hdet hbf hec =
+    let s1 = mul-sub-r a (e * d) (b * f) hbf in
+    let s2 = mul-sub-r b (a * f) (e * c) hec in
+    let s3 = mul-sub-r e (a * d) (b * c) hdet in
+    let c1 : a * (e * d) ≡ e * (a * d) =
+        let g1 = mul-assoc a e d in
+        let g2 = mul-comm a e in
+        let g3 = mul-assoc e a d in
+        grind (g1, g2, g3)
+    in
+    let c2 : a * (b * f) ≡ b * (a * f) =
+        let g1 = mul-assoc a b f in
+        let g2 = mul-comm a b in
+        let g3 = mul-assoc b a f in
+        grind (g1, g2, g3)
+    in
+    let c3 : b * (e * c) ≡ e * (b * c) =
+        let g1 = mul-assoc b e c in
+        let g2 = mul-comm b e in
+        let g3 = mul-assoc e b c in
+        grind (g1, g2, g3)
+    in
+    omega (s1, s2, s3, c1, c2, c3)
+
+pub cramer-row2 : (a b c d e f : ℕ) → b * c ≤ a * d → b * f ≤ e * d → e * c ≤ a * f →
+    c * (e * d - b * f) + d * (a * f - e * c) ≡ f * (a * d - b * c)
+cramer-row2 a b c d e f hdet hbf hec =
+    let s1 = mul-sub-r c (e * d) (b * f) hbf in
+    let s2 = mul-sub-r d (a * f) (e * c) hec in
+    let s3 = mul-sub-r f (a * d) (b * c) hdet in
+    let c1 : c * (e * d) ≡ d * (e * c) =
+        let g1 = mul-assoc c e d in
+        let g2 = mul-comm (c * e) d in
+        let g3 = mul-comm c e in
+        grind (g1, g2, g3)
+    in
+    let c2 : c * (b * f) ≡ f * (b * c) =
+        let g1 = mul-assoc c b f in
+        let g2 = mul-comm (c * b) f in
+        let g3 = mul-comm c b in
+        grind (g1, g2, g3)
+    in
+    let c3 : d * (a * f) ≡ f * (a * d) =
+        let g1 = mul-assoc d a f in
+        let g2 = mul-comm (d * a) f in
+        let g3 = mul-comm d a in
+        grind (g1, g2, g3)
+    in
+    omega (s1, s2, s3, c1, c2, c3)
+
+-- 3. General Finite Summation Operators over Unbounded Nat.
+pub SumUpTo : (ℕ → ℕ) → ℕ → ℕ
+SumUpTo f zero = f zero
+SumUpTo f (suc n) = SumUpTo f n + f (suc n)
+
+pub SumBelow : (ℕ → ℕ) → ℕ → ℕ
+SumBelow f zero = zero
+SumBelow f (suc n) = SumBelow f n + f n
+
+-- 4. Universal Gosper / Discrete Fundamental Theorem of Calculus (Higher-Order over ANY monotone F!).
+pub gosper-telescoping-ftc : (F : ℕ → ℕ) → ((k : ℕ) → F k ≤ F (suc k)) → (n : ℕ) →
+    SumBelow (λ k. F (suc k) - F k) n + F zero ≡ F n
+unfolding SumBelow
+gosper-telescoping-ftc F mono zero = omega
+gosper-telescoping-ftc F mono (suc n) =
+    let ih = gosper-telescoping-ftc F mono n in
+    let hm = mono n in
+    omega (ih, hm)
+
+-- 5. Faulhaber Degree 1: Arithmetic Series Closed Form for ALL unbounded n : Nat.
+pub faulhaber-1-closed-form : (n : ℕ) → 2 * SumUpTo (λ k. k) n ≡ n * (n + 1)
+unfolding SumUpTo
+faulhaber-1-closed-form zero = omega
+faulhaber-1-closed-form (suc n) =
+    let ih = faulhaber-1-closed-form n in
+    let h1 = mul-suc-r n (n + 1) in
+    let h2 = mul-suc-r (suc n) (n + 1) in
+    omega (ih, h1, h2)
+
+-- 6. Faulhaber Degree 2: Sum of Squares Closed Form for ALL unbounded n : Nat.
+pub faulhaber-2-closed-form : (n : ℕ) → 6 * SumUpTo (λ k. k * k) n ≡ (n * (n + 1)) * (2 * n + 1)
+unfolding SumUpTo
+faulhaber-2-closed-form zero = omega
+faulhaber-2-closed-form (suc n) =
+    let ih = faulhaber-2-closed-form n in
+    let h_sq = mul-suc-r n n in
+    let h_n1 = mul-suc-r n (n + 1) in
+    let h_lhs_p = mul-add-r (n * (n + 1)) (2 * n) 1 in
+    let h_nn = mul-add-r n n 1 in
+    let h_sn_sn1 = mul-add-r (suc n) n 2 in
+    let h_rhs = mul-add-r ((suc n) * (suc n + 1)) (2 * n) 3 in
+    let h_a1 = mul-add-l (n * n) n (2 * n) in
+    let h_a2 = mul-add-l (n * n) (3 * n + 2) (2 * n) in
+    let h_c1 = mul-comm (n * n) (2 * n) in
+    let h_c2 = mul-comm n (2 * n) in
+    let h_c3 = mul-comm (3 * n + 2) (2 * n) in
+    let h_3n = mul-add-r (2 * n) (3 * n) 2 in
+    let h_t1 = mul-add-l (2 * n) 0 n in
+    let h_t2 = mul-comm 2 n in
+    let h_2n_n = mul-add-l n n n in
+    let h_2n_3n = mul-add-r (2 * n) (2 * n) n in
+    let h_2n_2n = mul-add-l n n (2 * n) in
+    let h_n_2n = mul-add-r n n n in
+    grind (ih, h_sq, h_n1, h_lhs_p, h_nn, h_sn_sn1, h_rhs, h_a1, h_a2, h_c1, h_c2, h_c3, h_3n, h_t1, h_t2, h_2n_n, h_2n_3n, h_2n_2n, h_n_2n)
+
+-- 7. Faulhaber Degree 3 (Nicomachus's Theorem): Sum of Cubes for ALL unbounded n : Nat.
+pub faulhaber-3-nicomachus : (n : ℕ) →
+    4 * SumUpTo (λ k. (k * k) * k) n ≡ (n * (n + 1)) * (n * (n + 1))
+unfolding SumUpTo
+faulhaber-3-nicomachus zero = omega
+faulhaber-3-nicomachus (suc n) =
+    let ih = faulhaber-3-nicomachus n in
+    let s = suc n in
+    let a = n * s in
+    let b = s * (suc s) in
+    let h_ba : b ≡ a + 2 * s =
+        let h1 = mul-suc-r s s in
+        let h2 = mul-comm n s in
+        let h3 = mul-suc-r s (suc s) in
+        let h4 = mul-comm s (suc s) in
+        omega (h1, h2, h3, h4)
+    in
+    let h_b2 : b * b ≡ (a + 2 * s) * (a + 2 * s) = grind h_ba in
+    let h_exp1 : (a + 2 * s) * (a + 2 * s) ≡ a * (a + 2 * s) + (2 * s) * (a + 2 * s) = mul-add-l a (2 * s) (a + 2 * s) in
+    let h_exp2 : a * (a + 2 * s) ≡ a * a + a * (2 * s) = mul-add-r a a (2 * s) in
+    let h_exp3 : (2 * s) * (a + 2 * s) ≡ (2 * s) * a + (2 * s) * (2 * s) = mul-add-r (2 * s) a (2 * s) in
+    let h_comm_as : a * (2 * s) ≡ (2 * s) * a = mul-comm a (2 * s) in
+    let h_2s_2s : (2 * s) * (2 * s) ≡ 4 * (s * s) = four-mul-sq s in
+    let h_2sa : (2 * s) * a ≡ 2 * (s * a) =
+        let g1 = mul-add-l s s a in
+        omega g1
+    in
+    let h_sa : s * a ≡ n * (s * s) =
+        let g1 = mul-comm s (n * s) in
+        let g2 = mul-assoc n s s in
+        omega (g1, g2)
+    in
+    let h_s3 : (s * s) * s ≡ s * s + n * (s * s) =
+        let g1 = mul-comm (s * s) s in
+        let g2 = mul-comm n (s * s) in
+        omega (g1, g2)
+    in
+    let h_4s3 : 4 * ((s * s) * s) ≡ 4 * (s * s) + 4 * (n * (s * s)) = grind h_s3 in
+    grind (ih, h_b2, h_exp1, h_exp2, h_exp3, h_comm_as, h_2s_2s, h_2sa, h_sa, h_4s3)
+
+-- 8. Geometric Series Closed Form for ALL r >= 1 and ALL unbounded n : Nat.
+pub PowNat : ℕ → ℕ → ℕ
+PowNat _ zero = 1
+PowNat r (suc n) = r * PowNat r n
+
+pub geometric-series-closed-form : (r n : ℕ) → 1 ≤ r →
+    (r - 1) * SumBelow (λ k. PowNat r k) n + 1 ≡ PowNat r n
+unfolding SumBelow PowNat
+geometric-series-closed-form r zero hr = omega hr
+geometric-series-closed-form r (suc n) hr =
+    let ih = geometric-series-closed-form r n hr in
+    let hd = mul-add-r (r - 1) (SumBelow (λ k. PowNat r k) n) (PowNat r n) in
+    let hp = PowNat r n in
+    let h_r1 : (r - 1) * hp + hp ≡ r * hp =
+        let h_add = mul-add-l (r - 1) 1 hp in
+        let h_eq : (r - 1) + 1 ≡ r = omega hr in
+        let h_cong : ((r - 1) + 1) * hp ≡ r * hp = grind h_eq in
+        omega (h_add, h_cong)
+    in
+    omega (ih, hd, h_r1)
+
+-- 9. Arbitrary 2nd-Order Linear Homogeneous Recurrence Closed-Form Induction over ALL unbounded n : Nat.
+abbrev pub Rec2Sol : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+Rec2Sol a b r1 r2 n = a * PowNat r1 n + b * PowNat r2 n
+
+pub second-order-recurrence-closed-form : (a b r1 r2 n : ℕ) →
+    Rec2Sol a b r1 r2 (suc (suc n)) + (r1 * r2) * Rec2Sol a b r1 r2 n
+    ≡ (r1 + r2) * Rec2Sol a b r1 r2 (suc n)
+unfolding PowNat
+second-order-recurrence-closed-form a b r1 r2 n =
+    let p1 = PowNat r1 n in
+    let p2 = PowNat r2 n in
+    let t1 = a * p1 in
+    let t2 = b * p2 in
+    let ha1 : a * (r1 * p1) ≡ r1 * t1 =
+        let g1 = mul-assoc a r1 p1 in
+        let g2 = mul-comm a r1 in
+        let g3 = mul-assoc r1 a p1 in
+        grind (g1, g2, g3)
+    in
+    let ha2 : a * (r1 * (r1 * p1)) ≡ r1 * (r1 * t1) =
+        let g1 = mul-assoc a r1 (r1 * p1) in
+        let g2 = mul-comm a r1 in
+        let g3 = mul-assoc r1 a (r1 * p1) in
+        grind (g1, g2, g3, ha1)
+    in
+    let hb1 : b * (r2 * p2) ≡ r2 * t2 =
+        let g1 = mul-assoc b r2 p2 in
+        let g2 = mul-comm b r2 in
+        let g3 = mul-assoc r2 b p2 in
+        grind (g1, g2, g3)
+    in
+    let hb2 : b * (r2 * (r2 * p2)) ≡ r2 * (r2 * t2) =
+        let g1 = mul-assoc b r2 (r2 * p2) in
+        let g2 = mul-comm b r2 in
+        let g3 = mul-assoc r2 b (r2 * p2) in
+        grind (g1, g2, g3, hb1)
+    in
+    let h_lhs_d : (r1 * r2) * (t1 + t2) ≡ (r1 * r2) * t1 + (r1 * r2) * t2 = mul-add-r (r1 * r2) t1 t2 in
+    let h_rhs_d1 : (r1 + r2) * (r1 * t1 + r2 * t2) ≡ r1 * (r1 * t1 + r2 * t2) + r2 * (r1 * t1 + r2 * t2) =
+        mul-add-l r1 r2 (r1 * t1 + r2 * t2) in
+    let h_rhs_d2 : r1 * (r1 * t1 + r2 * t2) ≡ r1 * (r1 * t1) + r1 * (r2 * t2) = mul-add-r r1 (r1 * t1) (r2 * t2) in
+    let h_rhs_d3 : r2 * (r1 * t1 + r2 * t2) ≡ r2 * (r1 * t1) + r2 * (r2 * t2) = mul-add-r r2 (r1 * t1) (r2 * t2) in
+    let h_cross1 : (r1 * r2) * t1 ≡ r2 * (r1 * t1) =
+        let g1 = mul-comm r1 r2 in
+        let g2 = mul-assoc r2 r1 t1 in
+        grind (g1, g2)
+    in
+    let h_cross2 : (r1 * r2) * t2 ≡ r1 * (r2 * t2) = mul-assoc r1 r2 t2 in
+    grind (ha1, ha2, hb1, hb2, h_lhs_d, h_rhs_d1, h_rhs_d2, h_rhs_d3, h_cross1, h_cross2)
+
+-- 10. RattleAssembly.Machine LeastSteps 2 Certificate for Recurrence Accumulator Step.
+pub machine_steps :
+    {code : List Instruction} {rights : Rights} {Done : Registers → Memory → Type 0}
+    {pc : List Instruction} {s : Registers} {m : Memory}
+    → Runs code rights Done pc s m → ℕ
+machine_steps (returns _) = 1
+machine_steps (passes rest) = machine_steps rest
+machine_steps (jumps rest) = suc (machine_steps rest)
+machine_steps (branches _ _ rest) = suc (machine_steps rest)
+machine_steps (performs _ _ _ rest) = suc (machine_steps rest)
+
+abbrev pub LeastSteps :
+    ℕ → List Instruction → Rights → (Registers → Memory → Type 0) → Registers → Memory → Type 0
+LeastSteps k code rights Done s m =
+    (r : Runs code rights Done code s m)
+    × (machine_steps r ≡ k)
+    × ((other_code : List Instruction) (other_pc : List Instruction)
+       (other : Runs other_code rights Done other_pc s m) → k ≤ machine_steps other)
+
+pub at-least-one-step :
+    {code : List Instruction} {rights : Rights} {Done : Registers → Memory → Type 0}
+    {pc : List Instruction} {s : Registers} {m : Memory}
+    (r : Runs code rights Done pc s m) → 1 ≤ machine_steps r
+unfolding machine_steps
+at-least-one-step (returns _) = omega
+at-least-one-step (passes rest) = at-least-one-step rest
+at-least-one-step (jumps rest) = omega (at-least-one-step rest)
+at-least-one-step (branches _ _ rest) = omega (at-least-one-step rest)
+at-least-one-step (performs _ _ _ rest) = omega (at-least-one-step rest)
+
+pub state-change-at-least-two-steps :
+    {code : List Instruction} {rights : Rights} {Done : Registers → Memory → Type 0}
+    {pc : List Instruction} {s : Registers} {m : Memory}
+    → (Done s m → ⊥)
+    → (r : Runs code rights Done pc s m) → 2 ≤ machine_steps r
+unfolding machine_steps
+state-change-at-least-two-steps not_done (returns done_now) = omega (not_done done_now)
+state-change-at-least-two-steps not_done (passes rest) = state-change-at-least-two-steps not_done rest
+state-change-at-least-two-steps _ (jumps rest) = omega (at-least-one-step rest)
+state-change-at-least-two-steps _ (branches _ _ rest) = omega (at-least-one-step rest)
+state-change-at-least-two-steps _ (performs _ _ _ rest) = omega (at-least-one-step rest)
+
+abbrev pub no_mem_rights : Rights
+no_mem_rights = record { Reads = λ _. ⊥; Writes = λ _. ⊥ }
+
+abbrev pub prog_horner_add_fast : List Instruction
+prog_horner_add_fast = perform (scalar (binary plus width64 rax (reg rsi))) ∷ ret ∷ []
+
+abbrev pub HornerDone : (acc term : ℕ) (m0 : Memory) → Registers → Memory → Type 0
+HornerDone acc term m0 s' m' =
+    (s'.general rax ≡ (acc + term) % 2 ^ 64) × (m' ≡ m0)
+
+pub horner-fast-runs : (s : Registers) (m : Memory)
+    → Runs prog_horner_add_fast no_mem_rights (HornerDone (s.general rax) (s.general rsi) m) prog_horner_add_fast s m
+horner-fast-runs s m = performs _ m (refl, refl) (returns (refl, refl))
+
+pub horner-fast-is-least-steps : (s : Registers) (m : Memory)
+    → (HornerDone (s.general rax) (s.general rsi) m s m → ⊥)
+    → LeastSteps 2 prog_horner_add_fast no_mem_rights (HornerDone (s.general rax) (s.general rsi) m) s m
+unfolding horner-fast-runs machine_steps
+horner-fast-is-least-steps s m changed =
+    ( horner-fast-runs s m
+    , refl
+    , λ _ _ other. state-change-at-least-two-steps changed other
+    )
+
+-- Deliberately false theorem: wrong Faulhaber denominator 4 instead of 6 for sum of squares.
+pub faulhaber-2-false : (n : ℕ) → 4 * SumUpTo (λ k. k * k) n ≡ (n * (n + 1)) * (2 * n + 1)
+unfolding SumUpTo
+faulhaber-2-false zero = omega
+faulhaber-2-false (suc n) = omega

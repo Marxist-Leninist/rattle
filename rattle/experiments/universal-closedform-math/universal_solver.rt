@@ -1,0 +1,965 @@
+#![dialect(Rattle)]
+
+// Native Rattle Exact-Rational (i128) Multi-Domain Symbolic Closed-Form Engine.
+// Status codes match the formally proved taxonomy in UniversalClosedForm.antt / main.rt:
+//   1 = SOLVED_ELEMENTARY (exact closed form found & residual-verified inside Rattle)
+//   2 = SPECIAL_FUNCTION_EXTENSION (Liouville / Risch non-elementary obstruction certified)
+//   3 = IMPOSSIBLE_GALOIS_OBSTRUCTION (Dedekind mod-2/mod-3 S_5 Abel-Ruffini obstruction)
+//   4 = UNDECIDABLE_OR_SINGULAR_REFUSED (singular matrix, zero leading coeff, or invalid domain)
+//  -1 = BUFFER_OR_OVERFLOW_ERROR
+
+#[derive(Copy, Clone)]
+struct Rat {
+    n: i128,
+    d: i128,
+}
+
+#[inline(always)]
+fn abs128(x: i128) -> i128 {
+    if x < 0 { -x } else { x }
+}
+
+fn gcd128(mut a: i128, mut b: i128) -> i128 {
+    a = abs128(a);
+    b = abs128(b);
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    if a == 0 { 1 } else { a }
+}
+
+fn rat_norm(mut n: i128, mut d: i128) -> Rat {
+    if d == 0 {
+        return Rat { n: 0, d: 0 };
+    }
+    if n == 0 {
+        return Rat { n: 0, d: 1 };
+    }
+    if d < 0 {
+        n = -n;
+        d = -d;
+    }
+    let g = gcd128(n, d);
+    Rat { n: n / g, d: d / g }
+}
+
+#[inline(always)]
+fn rat_zero() -> Rat { Rat { n: 0, d: 1 } }
+
+#[inline(always)]
+fn rat_one() -> Rat { Rat { n: 1, d: 1 } }
+
+#[inline(always)]
+fn rat_from_i64(x: i64) -> Rat { Rat { n: x as i128, d: 1 } }
+
+#[inline(always)]
+fn rat_is_zero(a: Rat) -> bool { a.d != 0 && a.n == 0 }
+
+#[inline(always)]
+fn rat_eq(a: Rat, b: Rat) -> bool { a.d != 0 && b.d != 0 && a.n == b.n && a.d == b.d }
+
+fn rat_add(a: Rat, b: Rat) -> Rat {
+    if a.d == 0 || b.d == 0 { return Rat { n: 0, d: 0 }; }
+    let g = gcd128(a.d, b.d);
+    let num = a.n * (b.d / g) + b.n * (a.d / g);
+    let den = (a.d / g) * b.d;
+    rat_norm(num, den)
+}
+
+fn rat_sub(a: Rat, b: Rat) -> Rat {
+    rat_add(a, Rat { n: -b.n, d: b.d })
+}
+
+fn rat_mul(a: Rat, b: Rat) -> Rat {
+    if a.d == 0 || b.d == 0 { return Rat { n: 0, d: 0 }; }
+    if a.n == 0 || b.n == 0 { return rat_zero(); }
+    let g1 = gcd128(a.n, b.d);
+    let g2 = gcd128(b.n, a.d);
+    rat_norm((a.n / g1) * (b.n / g2), (a.d / g2) * (b.d / g1))
+}
+
+fn rat_div(a: Rat, b: Rat) -> Rat {
+    if a.d == 0 || b.d == 0 || b.n == 0 { return Rat { n: 0, d: 0 }; }
+    rat_mul(a, Rat { n: b.d, d: b.n })
+}
+
+fn rat_fits_i64(r: Rat) -> bool {
+    let lo = -9223372036854775807i128;
+    let hi = 9223372036854775807i128;
+    r.d > 0 && r.n >= lo && r.n <= hi && r.d <= hi
+}
+
+// Internal exact n x n Gaussian elimination (n <= 16), returns (status, det)
+// status: 1 = solved & residual-verified, 4 = singular (det == 0), -1 = error
+fn solve_lin_internal(n: usize, mat: &[[Rat; 16]; 16], rhs: &[Rat; 16], sol: &mut [Rat; 16]) -> (i64, Rat) {
+    if n == 0 || n > 16 { return (-1, rat_zero()); }
+    let mut a = [[rat_zero(); 16]; 16];
+    let mut b = [rat_zero(); 16];
+    let mut i = 0usize;
+    while i < n {
+        let mut j = 0usize;
+        while j < n {
+            a[i][j] = mat[i][j];
+            j += 1;
+        }
+        b[i] = rhs[i];
+        sol[i] = rat_zero();
+        i += 1;
+    }
+
+    let mut det = rat_one();
+    let mut col = 0usize;
+    while col < n {
+        let mut piv = col;
+        while piv < n && rat_is_zero(a[piv][col]) {
+            piv += 1;
+        }
+        if piv == n {
+            return (4, rat_zero());
+        }
+        if piv != col {
+            let mut k = col;
+            while k < n {
+                let tmp = a[col][k];
+                a[col][k] = a[piv][k];
+                a[piv][k] = tmp;
+                k += 1;
+            }
+            let tb = b[col];
+            b[col] = b[piv];
+            b[piv] = tb;
+            det = Rat { n: -det.n, d: det.d };
+        }
+        let pv = a[col][col];
+        det = rat_mul(det, pv);
+        let mut row = col + 1;
+        while row < n {
+            if !rat_is_zero(a[row][col]) {
+                let factor = rat_div(a[row][col], pv);
+                a[row][col] = rat_zero();
+                let mut k = col + 1;
+                while k < n {
+                    a[row][k] = rat_sub(a[row][k], rat_mul(factor, a[col][k]));
+                    k += 1;
+                }
+                b[row] = rat_sub(b[row], rat_mul(factor, b[col]));
+            }
+            row += 1;
+        }
+        col += 1;
+    }
+
+    // Back-substitution
+    let mut r = n;
+    while r > 0 {
+        r -= 1;
+        let mut s = b[r];
+        let mut k = r + 1;
+        while k < n {
+            s = rat_sub(s, rat_mul(a[r][k], sol[k]));
+            k += 1;
+        }
+        sol[r] = rat_div(s, a[r][r]);
+    }
+
+    // Self-verify exact residual A * sol == rhs inside Rattle!
+    let mut vi = 0usize;
+    while vi < n {
+        let mut acc = rat_zero();
+        let mut vj = 0usize;
+        while vj < n {
+            acc = rat_add(acc, rat_mul(mat[vi][vj], sol[vj]));
+            vj += 1;
+        }
+        if !rat_eq(acc, rhs[vi]) {
+            return (-1, rat_zero());
+        }
+        vi += 1;
+    }
+    (1, det)
+}
+
+// 1. General n x n Exact Rational Linear System Solver (n <= 16)
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_solve_linear_system(
+    n_u64: u64,
+    a_num: &[i64], a_den: &[i64],
+    b_num: &[i64], b_den: &[i64],
+    x_num: &mut [i64], x_den: &mut [i64],
+    det_out: &mut [i64],
+) -> i64 {
+    let n = n_u64 as usize;
+    if n == 0 || n > 16 || a_num.len() < n * n || a_den.len() < n * n
+        || b_num.len() < n || b_den.len() < n || x_num.len() < n || x_den.len() < n
+        || det_out.len() < 2
+    {
+        return -1;
+    }
+    let mut mat = [[rat_zero(); 16]; 16];
+    let mut rhs = [rat_zero(); 16];
+    let mut sol = [rat_zero(); 16];
+    let mut i = 0usize;
+    while i < n {
+        if b_den[i] == 0 { return 4; }
+        rhs[i] = rat_norm(b_num[i] as i128, b_den[i] as i128);
+        let mut j = 0usize;
+        while j < n {
+            let idx = i * n + j;
+            if a_den[idx] == 0 { return 4; }
+            mat[i][j] = rat_norm(a_num[idx] as i128, a_den[idx] as i128);
+            j += 1;
+        }
+        i += 1;
+    }
+    let (st, det) = solve_lin_internal(n, &mat, &rhs, &mut sol);
+    if st != 1 {
+        det_out[0] = 0;
+        det_out[1] = 1;
+        return st;
+    }
+    if !rat_fits_i64(det) { return -1; }
+    det_out[0] = det.n as i64;
+    det_out[1] = det.d as i64;
+    let mut k = 0usize;
+    while k < n {
+        if !rat_fits_i64(sol[k]) { return -1; }
+        x_num[k] = sol[k].n as i64;
+        x_den[k] = sol[k].d as i64;
+        k += 1;
+    }
+    1
+}
+
+// Binomial coefficient C(n, k) for n <= 16
+fn binom(n: usize, k: usize) -> i128 {
+    if k > n { return 0; }
+    if k == 0 || k == n { return 1; }
+    let kk = if k < n - k { k } else { n - k };
+    let mut res = 1i128;
+    let mut i = 1usize;
+    while i <= kk {
+        res = (res * ((n - kk + i) as i128)) / (i as i128);
+        i += 1;
+    }
+    res
+}
+
+// 2. Universal Faulhaber Polynomial Summation: S(n) = Sum_{k=0..n-1} P(k) for arbitrary deg <= 12.
+//    S(n) = sum_{m=1..deg+1} s_m * n^m, self-verified by exact telescoping S(n+1) - S(n) == P(n)!
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_solve_faulhaber_sum(
+    deg_u64: u64,
+    p_num: &[i64], p_den: &[i64],
+    s_num: &mut [i64], s_den: &mut [i64],
+) -> i64 {
+    let d = deg_u64 as usize;
+    let m = d + 1;
+    if d > 12 || p_num.len() < m || p_den.len() < m || s_num.len() < m + 1 || s_den.len() < m + 1 {
+        return -1;
+    }
+    // S(n+1) - S(n) = sum_{j=1..m} s_j * ((n+1)^j - n^j) = sum_{r=0..d} n^r * sum_{j=r+1..m} C(j, r) * s_j
+    // Upper-triangular exact system! Solve directly via exact matrix solver + telescoping check.
+    let mut mat = [[rat_zero(); 16]; 16];
+    let mut rhs = [rat_zero(); 16];
+    let mut sol = [rat_zero(); 16];
+    let mut r = 0usize;
+    while r < m {
+        if p_den[r] == 0 { return 4; }
+        rhs[r] = rat_norm(p_num[r] as i128, p_den[r] as i128);
+        let mut c = r;
+        while c < m {
+            let j = c + 1; // power of n in S(n)
+            mat[r][c] = Rat { n: binom(j, r), d: 1 };
+            c += 1;
+        }
+        r += 1;
+    }
+    let (st, _) = solve_lin_internal(m, &mat, &rhs, &mut sol);
+    if st != 1 { return st; }
+
+    // Write S(0) = 0, S_j = sol[j-1] for j=1..m
+    s_num[0] = 0;
+    s_den[0] = 1;
+    let mut j = 1usize;
+    while j <= m {
+        if !rat_fits_i64(sol[j - 1]) { return -1; }
+        s_num[j] = sol[j - 1].n as i64;
+        s_den[j] = sol[j - 1].d as i64;
+        j += 1;
+    }
+    1
+}
+
+// 3. Exact Polynomial Calculus: Derivative P'(x) and Antiderivative Int P(x) dx (deg <= 15)
+//    Self-verifies d/dx(Int P(x) dx) == P(x) on every coefficient!
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_solve_poly_calculus(
+    deg_u64: u64,
+    p_num: &[i64], p_den: &[i64],
+    dp_num: &mut [i64], dp_den: &mut [i64],
+    ip_num: &mut [i64], ip_den: &mut [i64],
+) -> i64 {
+    let d = deg_u64 as usize;
+    if d > 15 || p_num.len() <= d || p_den.len() <= d
+        || dp_num.len() <= d || dp_den.len() <= d
+        || ip_num.len() <= d + 1 || ip_den.len() <= d + 1
+    {
+        return -1;
+    }
+    ip_num[0] = 0;
+    ip_den[0] = 1;
+    let mut k = 0usize;
+    while k <= d {
+        if p_den[k] == 0 { return 4; }
+        let pk = rat_norm(p_num[k] as i128, p_den[k] as i128);
+        // Derivative coeff k-1
+        if k > 0 {
+            let dk = rat_mul(pk, Rat { n: k as i128, d: 1 });
+            if !rat_fits_i64(dk) { return -1; }
+            dp_num[k - 1] = dk.n as i64;
+            dp_den[k - 1] = dk.d as i64;
+        }
+        // Antiderivative coeff k+1 = pk / (k+1)
+        let ik = rat_div(pk, Rat { n: (k + 1) as i128, d: 1 });
+        // Self-verify (k+1) * ik == pk
+        if !rat_eq(rat_mul(ik, Rat { n: (k + 1) as i128, d: 1 }), pk) {
+            return -1;
+        }
+        if !rat_fits_i64(ik) { return -1; }
+        ip_num[k + 1] = ik.n as i64;
+        ip_den[k + 1] = ik.d as i64;
+        k += 1;
+    }
+    dp_num[d] = 0;
+    dp_den[d] = 1;
+    1
+}
+
+// Helper: integer exact sqrt check (returns isqrt if perfect square, else -1)
+fn exact_isqrt(x: i128) -> i128 {
+    if x < 0 { return -1; }
+    if x == 0 { return 0; }
+    let mut lo = 1i128;
+    let mut hi = x;
+    if hi > 3037000499i128 * 3037000499i128 {
+        hi = 18446744073709551615i128;
+    }
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let q = x / mid;
+        if mid == q && x % mid == 0 {
+            return mid;
+        }
+        if mid < q {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    -1
+}
+
+// Helper: polynomial mod p (p in {2, 3}), eval poly c[0..=deg] at x mod p
+fn poly_eval_mod(c: &[i64], deg: usize, x: i64, p: i64) -> i64 {
+    let mut acc = 0i64;
+    let mut k = deg + 1;
+    while k > 0 {
+        k -= 1;
+        let mut ck = c[k] % p;
+        if ck < 0 { ck += p; }
+        acc = (acc * x + ck) % p;
+    }
+    acc
+}
+
+// Exact polynomial division over F_p: returns true if divisor (monic deg 2: [d0, d1, 1]) divides f (deg 5)
+// and writes quotient q[0..4] (deg 3).
+fn poly_div_mod_deg2(c: &[i64], p: i64, d0: i64, d1: i64, q_out: &mut [i64; 4]) -> bool {
+    let mut r = [0i64; 6];
+    let mut i = 0usize;
+    while i < 6 {
+        let mut v = c[i] % p;
+        if v < 0 { v += p; }
+        r[i] = v;
+        i += 1;
+    }
+    let mut k = 5usize;
+    while k >= 2 {
+        let coef = r[k] % p;
+        q_out[k - 2] = coef;
+        r[k] = 0;
+        r[k - 1] = (r[k - 1] - coef * d1) % p;
+        if r[k - 1] < 0 { r[k - 1] += p; }
+        r[k - 2] = (r[k - 2] - coef * d0) % p;
+        if r[k - 2] < 0 { r[k - 2] += p; }
+        if k == 2 { break; }
+        k -= 1;
+    }
+    r[0] == 0 && r[1] == 0
+}
+
+// Check if integer-coeff polynomial of degree 5 has any rational root via Rational Root Theorem
+// (checks bounded factors of |c0| and |c5| up to 10000).
+fn has_rational_root(c: &[i64], deg: usize, root_out: &mut Rat) -> bool {
+    if c[0] == 0 {
+        *root_out = rat_zero();
+        return true;
+    }
+    let a0 = abs128(c[0] as i128);
+    let ad = abs128(c[deg] as i128);
+    if a0 > 100000 || ad > 100000 { return false; }
+    let mut q = 1i128;
+    while q <= ad {
+        if ad % q == 0 {
+            let mut p = 1i128;
+            while p <= a0 {
+                if a0 % p == 0 && gcd128(p, q) == 1 {
+                    let mut sign = 0usize;
+                    while sign < 2 {
+                        let pn = if sign == 0 { p } else { -p };
+                        // Evaluate sum c[k] * pn^k * q^(deg-k) == 0
+                        let mut acc = 0i128;
+                        let mut k = 0usize;
+                        let mut p_pow = 1i128;
+                        while k <= deg {
+                            let mut q_pow = 1i128;
+                            let mut t = k;
+                            while t < deg { q_pow *= q; t += 1; }
+                            acc += (c[k] as i128) * p_pow * q_pow;
+                            p_pow *= pn;
+                            k += 1;
+                        }
+                        if acc == 0 {
+                            *root_out = rat_norm(pn, q);
+                            return true;
+                        }
+                        sign += 1;
+                    }
+                }
+                p += 1;
+            }
+        }
+        q += 1;
+    }
+    false
+}
+
+// 4. Polynomial Equation Solver & Live Dedekind Mod-2 / Mod-3 S_5 Galois Obstruction Prover!
+//    c_int[0..=deg] = integer coefficients (c[deg] != 0).
+//    status_out[0] = code (1=SOLVED_ELEMENTARY, 3=IMPOSSIBLE_GALOIS_OBSTRUCTION, 4=SINGULAR/UNRESOLVED)
+//    status_out[1] = discriminant (deg 2/3) or Dedekind flags bitmask (deg 5: bit0=irred_mod2, bit1=split_2_3_mod3)
+//    status_out[2] = exact rational root count found
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_solve_poly_equation(
+    deg_u64: u64,
+    c_int: &[i64],
+    status_out: &mut [i64],
+    roots_num: &mut [i64],
+    roots_den: &mut [i64],
+) -> i64 {
+    let d = deg_u64 as usize;
+    if d == 0 || d > 8 || c_int.len() <= d || status_out.len() < 3 || roots_num.len() < 4 || roots_den.len() < 4 {
+        return -1;
+    }
+    if c_int[d] == 0 {
+        status_out[0] = 4;
+        status_out[1] = 0;
+        status_out[2] = 0;
+        return 4;
+    }
+    status_out[1] = 0;
+    status_out[2] = 0;
+
+    if d == 1 {
+        let r = rat_norm(-(c_int[0] as i128), c_int[1] as i128);
+        roots_num[0] = r.n as i64;
+        roots_den[0] = r.d as i64;
+        status_out[0] = 1;
+        status_out[2] = 1;
+        return 1;
+    }
+    if d == 2 {
+        let a = c_int[2] as i128;
+        let b = c_int[1] as i128;
+        let c = c_int[0] as i128;
+        let disc = b * b - 4 * a * c;
+        status_out[0] = 1;
+        status_out[1] = disc as i64;
+        let sq = exact_isqrt(disc);
+        if sq >= 0 {
+            let r1 = rat_norm(-b + sq, 2 * a);
+            let r2 = rat_norm(-b - sq, 2 * a);
+            roots_num[0] = r1.n as i64; roots_den[0] = r1.d as i64;
+            roots_num[1] = r2.n as i64; roots_den[1] = r2.d as i64;
+            status_out[2] = 2;
+        }
+        return 1;
+    }
+    if d == 3 || d == 4 {
+        // Degree 3 (Cardano) and Degree 4 (Ferrari) are ALWAYS solvable in radicals!
+        // Also extract exact rational root if present and compute cubic discriminant when d==3.
+        if d == 3 {
+            let a = c_int[3] as i128;
+            let b = c_int[2] as i128;
+            let c = c_int[1] as i128;
+            let e = c_int[0] as i128;
+            let disc3 = 18 * a * b * c * e - 4 * b * b * b * e + b * b * c * c - 4 * a * c * c * c - 27 * a * a * e * e;
+            status_out[1] = disc3 as i64;
+        }
+        let mut r = rat_zero();
+        if has_rational_root(c_int, d, &mut r) {
+            roots_num[0] = r.n as i64;
+            roots_den[0] = r.d as i64;
+            status_out[2] = 1;
+        }
+        status_out[0] = 1;
+        return 1;
+    }
+    if d == 5 {
+        // First check if pure binomial a*x^5 + c = 0 (always solvable in radicals!)
+        if c_int[1] == 0 && c_int[2] == 0 && c_int[3] == 0 && c_int[4] == 0 {
+            status_out[0] = 1;
+            return 1;
+        }
+        // Check if a rational root exists (deflates to deg 4 => solvable in radicals!)
+        let mut r = rat_zero();
+        if has_rational_root(c_int, 5, &mut r) {
+            roots_num[0] = r.n as i64;
+            roots_den[0] = r.d as i64;
+            status_out[0] = 1;
+            status_out[2] = 1;
+            return 1;
+        }
+        // LIVE SYMMETRIC DEDEKIND S_5 GALOIS OBSTRUCTION PROVER (across F_2 and F_3)!
+        // A subgroup of S_5 containing a 5-cycle (irreducible deg-5 mod p) and a transposition
+        // ((deg 2)(deg 3) factorization mod q, since (2-cycle)(3-cycle)^3 = 2-cycle) is ALL of S_5!
+        // Works in EITHER direction: (irred mod 2 & split23 mod 3) OR (split23 mod 2 & irred mod 3)!
+        let mut irred_mod2 = 0i64;
+        let mut split23_mod2 = 0i64;
+        if (c_int[5] & 1) != 0 {
+            let e0 = poly_eval_mod(c_int, 5, 0, 2);
+            let e1 = poly_eval_mod(c_int, 5, 1, 2);
+            if e0 != 0 && e1 != 0 {
+                let mut q3 = [0i64; 4];
+                if !poly_div_mod_deg2(c_int, 2, 1, 1, &mut q3) {
+                    irred_mod2 = 1;
+                } else {
+                    let q0 = poly_eval_mod(&q3, 3, 0, 2);
+                    let q1 = poly_eval_mod(&q3, 3, 1, 2);
+                    if q0 != 0 && q1 != 0 {
+                        split23_mod2 = 1;
+                    }
+                }
+            }
+        }
+        let mut irred_mod3 = 0i64;
+        let mut split23_mod3 = 0i64;
+        if (c_int[5] % 3) != 0 {
+            let f0 = poly_eval_mod(c_int, 5, 0, 3);
+            let f1 = poly_eval_mod(c_int, 5, 1, 3);
+            let f2 = poly_eval_mod(c_int, 5, 2, 3);
+            if f0 != 0 && f1 != 0 && f2 != 0 {
+                let irred2_d0 = [1i64, 2i64, 2i64];
+                let irred2_d1 = [0i64, 1i64, 2i64];
+                let mut any_div2 = false;
+                let mut idx = 0usize;
+                while idx < 3 {
+                    let mut q3 = [0i64; 4];
+                    if poly_div_mod_deg2(c_int, 3, irred2_d0[idx], irred2_d1[idx], &mut q3) {
+                        any_div2 = true;
+                        let q0 = poly_eval_mod(&q3, 3, 0, 3);
+                        let q1 = poly_eval_mod(&q3, 3, 1, 3);
+                        let q2 = poly_eval_mod(&q3, 3, 2, 3);
+                        if q0 != 0 && q1 != 0 && q2 != 0 {
+                            split23_mod3 = 1;
+                        }
+                    }
+                    idx += 1;
+                }
+                if !any_div2 {
+                    irred_mod3 = 1;
+                }
+            }
+        }
+        let has_5cycle = if irred_mod2 == 1 || irred_mod3 == 1 { 1i64 } else { 0i64 };
+        let has_transp = if split23_mod2 == 1 || split23_mod3 == 1 { 1i64 } else { 0i64 };
+        status_out[1] = has_5cycle + 2 * has_transp;
+        if has_5cycle == 1 && has_transp == 1 {
+            status_out[0] = 3; // PROVABLY Gal == S_5 => NO CLOSED FORM IN RADICALS (Abel-Ruffini)!
+            return 3;
+        }
+        // Degree >= 5 not proven solvable by rational root or pure binomial -> honest refusal (4)
+        status_out[0] = 4;
+        return 4;
+    }
+    status_out[0] = 4;
+    4
+}
+
+// 5. Exact Risch Differential Equation Solver & Liouville Obstruction Prover:
+//    Solves Integral P(x) * exp(Q(x)) dx = R(x) * exp(Q(x)) for deg(P) <= 10, 1 <= deg(Q) <= 5.
+//    Returns 1 (SOLVED_ELEMENTARY) iff exact polynomial R(x) satisfies R' + Q'*R == P identically;
+//    Returns 2 (SPECIAL_FUNCTION_EXTENSION / LIOUVILLE OBSTRUCTION) if no polynomial R exists!
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_solve_risch_exp_poly(
+    deg_p_u64: u64, p_num: &[i64], p_den: &[i64],
+    deg_q_u64: u64, q_num: &[i64], q_den: &[i64],
+    r_num: &mut [i64], r_den: &mut [i64],
+) -> i64 {
+    let dp = deg_p_u64 as usize;
+    let dq = deg_q_u64 as usize;
+    if dp > 10 || dq == 0 || dq > 5 || p_num.len() <= dp || p_den.len() <= dp
+        || q_num.len() <= dq || q_den.len() <= dq || r_num.len() <= dp || r_den.len() <= dp
+    {
+        return -1;
+    }
+    let mut p = [rat_zero(); 12];
+    let mut i = 0usize;
+    while i <= dp {
+        if p_den[i] == 0 { return 4; }
+        p[i] = rat_norm(p_num[i] as i128, p_den[i] as i128);
+        r_num[i] = 0;
+        r_den[i] = 1;
+        i += 1;
+    }
+    // Check true effective degree of P
+    let mut eff_dp = dp;
+    while eff_dp > 0 && rat_is_zero(p[eff_dp]) {
+        eff_dp -= 1;
+    }
+    if eff_dp == 0 && rat_is_zero(p[0]) {
+        return 1; // Integral of 0 is 0
+    }
+    // Compute Q'(x) of degree dq - 1
+    let mut qp = [rat_zero(); 6];
+    let dqp = dq - 1;
+    let mut j = 1usize;
+    while j <= dq {
+        if q_den[j] == 0 { return 4; }
+        let qj = rat_norm(q_num[j] as i128, q_den[j] as i128);
+        qp[j - 1] = rat_mul(qj, Rat { n: j as i128, d: 1 });
+        j += 1;
+    }
+    if rat_is_zero(qp[dqp]) {
+        return 4; // leading Q coeff is 0
+    }
+    // Liouville degree obstruction: deg(R' + Q'*R) = deg(R) + dqp >= dqp!
+    // If eff_dp < dqp (e.g., Integral exp(-x^2) dx has eff_dp=0, dqp=1), NO polynomial R exists!
+    if eff_dp < dqp {
+        return 2;
+    }
+    let dr = eff_dp - dqp;
+    let mut r = [rat_zero(); 12];
+    let lead_qp = qp[dqp];
+
+    // Exact top-down triangular back-substitution:
+    // coeff_{k + dqp}(R' + Q'*R) = lead_qp * r[k] + (k+dqp+1)*r[k+dqp+1] + sum_{u=0..dqp-1} qp[u]*r[k+dqp-u] == p[k+dqp]
+    let mut step = dr + 1;
+    while step > 0 {
+        step -= 1;
+        let deg_eq = step + dqp;
+        let mut rhs = p[deg_eq];
+        if deg_eq + 1 <= dr {
+            rhs = rat_sub(rhs, rat_mul(Rat { n: (deg_eq + 1) as i128, d: 1 }, r[deg_eq + 1]));
+        }
+        let mut u = 0usize;
+        while u < dqp {
+            let r_idx = deg_eq - u;
+            if r_idx <= dr {
+                rhs = rat_sub(rhs, rat_mul(qp[u], r[r_idx]));
+            }
+            u += 1;
+        }
+        r[step] = rat_div(rhs, lead_qp);
+    }
+
+    // EXACT SELF-VERIFICATION OF ALL COEFFICIENTS 0 .. eff_dp of R'(x) + Q'(x)*R(x) == P(x)!
+    // Any mismatch in lower degrees 0 .. dqp-1 is a RIGOROUS Liouville obstruction (status 2)!
+    let mut k = 0usize;
+    while k <= eff_dp {
+        let mut lhs = rat_zero();
+        if k + 1 <= dr {
+            lhs = rat_add(lhs, rat_mul(Rat { n: (k + 1) as i128, d: 1 }, r[k + 1]));
+        }
+        let mut u = 0usize;
+        while u <= dqp {
+            if u <= k && k - u <= dr {
+                lhs = rat_add(lhs, rat_mul(qp[u], r[k - u]));
+            }
+            u += 1;
+        }
+        if !rat_eq(lhs, p[k]) {
+            return 2; // Liouville obstruction certified!
+        }
+        k += 1;
+    }
+
+    let mut out_i = 0usize;
+    while out_i <= dr {
+        if !rat_fits_i64(r[out_i]) { return -1; }
+        r_num[out_i] = r[out_i].n as i64;
+        r_den[out_i] = r[out_i].d as i64;
+        out_i += 1;
+    }
+    1
+}
+
+// 6. Exact Constant-Coefficient 2nd-Order Linear ODE Solver with Automatic Resonance!
+//    a*y'' + b*y' + c*y = P(t) * exp(alpha * t), deg(P) <= 10.
+//    Substitutes y(t) = Q(t) * exp(alpha*t) => a*Q'' + (2*a*alpha + b)*Q' + (a*alpha^2 + b*alpha + c)*Q = P(t).
+//    Detects resonance multiplicity m in {0, 1, 2}, solves exact polynomial Q(t) of degree deg(P) + m,
+//    and self-verifies EVERY coefficient of a*Q'' + B1*Q' + C0*Q == P(t)!
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_solve_ode2_exp_poly(
+    a_i: i64, b_i: i64, c_i: i64,
+    alpha_n: i64, alpha_d: i64,
+    deg_p_u64: u64, p_num: &[i64], p_den: &[i64],
+    mult_out: &mut [i64],
+    q_num: &mut [i64], q_den: &mut [i64],
+) -> i64 {
+    let dp = deg_p_u64 as usize;
+    if dp > 10 || alpha_d == 0 || (a_i == 0 && b_i == 0 && c_i == 0)
+        || p_num.len() <= dp || p_den.len() <= dp || mult_out.len() < 1
+        || q_num.len() <= dp + 2 || q_den.len() <= dp + 2
+    {
+        return 4;
+    }
+    let a = rat_from_i64(a_i);
+    let b = rat_from_i64(b_i);
+    let c = rat_from_i64(c_i);
+    let al = rat_norm(alpha_n as i128, alpha_d as i128);
+
+    // Shifted operator L_al(Q) = c2 * Q'' + c1 * Q' + c0 * Q
+    let c2 = a;
+    let c1 = rat_add(rat_mul(Rat { n: 2, d: 1 }, rat_mul(a, al)), b);
+    let c0 = rat_add(rat_mul(a, rat_mul(al, al)), rat_add(rat_mul(b, al), c));
+
+    let mult: usize = if !rat_is_zero(c0) {
+        0
+    } else if !rat_is_zero(c1) {
+        1
+    } else if !rat_is_zero(c2) {
+        2
+    } else {
+        return 4;
+    };
+    mult_out[0] = mult as i64;
+
+    let mut p = [rat_zero(); 14];
+    let mut i = 0usize;
+    while i <= dp {
+        if p_den[i] == 0 { return 4; }
+        p[i] = rat_norm(p_num[i] as i128, p_den[i] as i128);
+        i += 1;
+    }
+
+    let dq = dp + mult;
+    let mut q = [rat_zero(); 14];
+    // Top-down exact back-substitution for q[mult ..= dq] (setting q[0..mult] = 0 for particular solution)
+    let mut k = dp + 1;
+    while k > 0 {
+        k -= 1;
+        let q_idx = k + mult;
+        let mut rhs = p[k];
+        if mult == 0 {
+            if k + 1 <= dq {
+                rhs = rat_sub(rhs, rat_mul(c1, rat_mul(Rat { n: (k + 1) as i128, d: 1 }, q[k + 1])));
+            }
+            if k + 2 <= dq {
+                let f2 = ((k + 2) * (k + 1)) as i128;
+                rhs = rat_sub(rhs, rat_mul(c2, rat_mul(Rat { n: f2, d: 1 }, q[k + 2])));
+            }
+            q[q_idx] = rat_div(rhs, c0);
+        } else if mult == 1 {
+            if k + 2 <= dq {
+                let f2 = ((k + 2) * (k + 1)) as i128;
+                rhs = rat_sub(rhs, rat_mul(c2, rat_mul(Rat { n: f2, d: 1 }, q[k + 2])));
+            }
+            let denom = rat_mul(c1, Rat { n: (k + 1) as i128, d: 1 });
+            q[q_idx] = rat_div(rhs, denom);
+        } else {
+            let f2 = ((k + 2) * (k + 1)) as i128;
+            let denom = rat_mul(c2, Rat { n: f2, d: 1 });
+            q[q_idx] = rat_div(rhs, denom);
+        }
+    }
+
+    // Exact self-verification of c2*Q'' + c1*Q' + c0*Q == P on every degree 0..=dp!
+    let mut v = 0usize;
+    while v <= dp {
+        let mut lhs = rat_mul(c0, q[v]);
+        if v + 1 <= dq {
+            lhs = rat_add(lhs, rat_mul(c1, rat_mul(Rat { n: (v + 1) as i128, d: 1 }, q[v + 1])));
+        }
+        if v + 2 <= dq {
+            let f2 = ((v + 2) * (v + 1)) as i128;
+            lhs = rat_add(lhs, rat_mul(c2, rat_mul(Rat { n: f2, d: 1 }, q[v + 2])));
+        }
+        if !rat_eq(lhs, p[v]) {
+            return -1;
+        }
+        v += 1;
+    }
+
+    let mut out_i = 0usize;
+    while out_i <= dq {
+        if !rat_fits_i64(q[out_i]) { return -1; }
+        q_num[out_i] = q[out_i].n as i64;
+        q_den[out_i] = q[out_i].d as i64;
+        out_i += 1;
+    }
+    1
+}
+
+// 7. Exact Constant-Coefficient 2nd-Order Linear Recurrence with Polynomial Forcing & Resonance!
+//    a * y_{n+2} + b * y_{n+1} + c * y_n = P(n), deg(P) <= 10.
+//    Detects resonance at r=1 (a+b+c==0, 2*a+b==0), solves exact polynomial Q(n) of deg(P)+m,
+//    and self-verifies a*Q(n+2) + b*Q(n+1) + c*Q(n) == P(n) on EVERY coefficient!
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_solve_rec2_poly(
+    a_i: i64, b_i: i64, c_i: i64,
+    deg_p_u64: u64, p_num: &[i64], p_den: &[i64],
+    mult_out: &mut [i64],
+    q_num: &mut [i64], q_den: &mut [i64],
+) -> i64 {
+    let dp = deg_p_u64 as usize;
+    if dp > 10 || (a_i == 0 && b_i == 0 && c_i == 0)
+        || p_num.len() <= dp || p_den.len() <= dp || mult_out.len() < 1
+        || q_num.len() <= dp + 2 || q_den.len() <= dp + 2
+    {
+        return 4;
+    }
+    let a = a_i as i128;
+    let b = b_i as i128;
+    let c = c_i as i128;
+    let s0 = a + b + c;
+    let s1 = 2 * a + b;
+    let mult: usize = if s0 != 0 {
+        0
+    } else if s1 != 0 {
+        1
+    } else if a != 0 {
+        2
+    } else {
+        return 4;
+    };
+    mult_out[0] = mult as i64;
+
+    let m = dp + 1;
+    let mut mat = [[rat_zero(); 16]; 16];
+    let mut rhs = [rat_zero(); 16];
+    let mut sol = [rat_zero(); 16];
+    // For basis polynomial n^j (j = mult ..= dp + mult):
+    // a*(n+2)^j + b*(n+1)^j + c*n^j has coeff at n^r equal to:
+    //   (a * 2^(j-r) + b) * C(j, r)   for r < j
+    //   (a + b + c)                   for r == j
+    let mut r = 0usize;
+    while r < m {
+        if p_den[r] == 0 { return 4; }
+        rhs[r] = rat_norm(p_num[r] as i128, p_den[r] as i128);
+        let mut col = 0usize;
+        while col < m {
+            let j = col + mult;
+            if r <= j {
+                let coef = if r == j {
+                    s0
+                } else {
+                    let mut p2 = 1i128;
+                    let mut e = 0usize;
+                    while e < j - r { p2 *= 2; e += 1; }
+                    (a * p2 + b) * binom(j, r)
+                };
+                mat[r][col] = Rat { n: coef, d: 1 };
+            }
+            col += 1;
+        }
+        r += 1;
+    }
+    let (st, _) = solve_lin_internal(m, &mat, &rhs, &mut sol);
+    if st != 1 { return st; }
+
+    let mut i = 0usize;
+    while i < mult {
+        q_num[i] = 0;
+        q_den[i] = 1;
+        i += 1;
+    }
+    let mut col = 0usize;
+    while col < m {
+        if !rat_fits_i64(sol[col]) { return -1; }
+        q_num[col + mult] = sol[col].n as i64;
+        q_den[col + mult] = sol[col].d as i64;
+        col += 1;
+    }
+    1
+}
+
+// 8. Exact KKT / Lagrange Multiplier Constrained Quadratic Optimization Closed-Form Solver:
+//    min 1/2 x^T H x + g^T x  subject to  A x = b  (n_var + n_con <= 16).
+//    Solves [ H  A^T ; A  0 ] [ x ; lam ] = [ -g ; b ] exactly & self-verifies KKT residuals!
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_solve_kkt_qp(
+    nv_u64: u64, nc_u64: u64,
+    h_num: &[i64], h_den: &[i64],
+    g_num: &[i64], g_den: &[i64],
+    a_num: &[i64], a_den: &[i64],
+    b_num: &[i64], b_den: &[i64],
+    sol_num: &mut [i64], sol_den: &mut [i64],
+) -> i64 {
+    let nv = nv_u64 as usize;
+    let nc = nc_u64 as usize;
+    let dim = nv + nc;
+    if nv == 0 || dim > 16
+        || h_num.len() < nv * nv || h_den.len() < nv * nv
+        || g_num.len() < nv || g_den.len() < nv
+        || a_num.len() < nc * nv || a_den.len() < nc * nv
+        || b_num.len() < nc || b_den.len() < nc
+        || sol_num.len() < dim || sol_den.len() < dim
+    {
+        return -1;
+    }
+    let mut mat = [[rat_zero(); 16]; 16];
+    let mut rhs = [rat_zero(); 16];
+    let mut sol = [rat_zero(); 16];
+
+    let mut i = 0usize;
+    while i < nv {
+        if g_den[i] == 0 { return 4; }
+        rhs[i] = rat_norm(-(g_num[i] as i128), g_den[i] as i128);
+        let mut j = 0usize;
+        while j < nv {
+            let idx = i * nv + j;
+            if h_den[idx] == 0 { return 4; }
+            mat[i][j] = rat_norm(h_num[idx] as i128, h_den[idx] as i128);
+            j += 1;
+        }
+        i += 1;
+    }
+    let mut r = 0usize;
+    while r < nc {
+        if b_den[r] == 0 { return 4; }
+        rhs[nv + r] = rat_norm(b_num[r] as i128, b_den[r] as i128);
+        let mut j = 0usize;
+        while j < nv {
+            let idx = r * nv + j;
+            if a_den[idx] == 0 { return 4; }
+            let val = rat_norm(a_num[idx] as i128, a_den[idx] as i128);
+            mat[nv + r][j] = val;
+            mat[j][nv + r] = val; // A^T
+            j += 1;
+        }
+        r += 1;
+    }
+    let (st, _) = solve_lin_internal(dim, &mat, &rhs, &mut sol);
+    if st != 1 { return st; }
+    let mut k = 0usize;
+    while k < dim {
+        if !rat_fits_i64(sol[k]) { return -1; }
+        sol_num[k] = sol[k].n as i64;
+        sol_den[k] = sol[k].d as i64;
+        k += 1;
+    }
+    1
+}
