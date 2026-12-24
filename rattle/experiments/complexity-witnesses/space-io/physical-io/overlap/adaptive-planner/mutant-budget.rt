@@ -1,0 +1,85 @@
+#![dialect(Rattle)]
+// No physical-memory guarantee: measured whole-process peak and exact payload
+// are separately bounded against budget minus conservative reserve.
+#[total]
+pub fn eligible(profile_ok:bool,payload:u64,peak:u64,ns:u64,budget:u64,reserve:u64)->bool
+    ensures { result ≡ true → profile_ok ≡ true × (0 < payload) × (0 < peak) × (0 < ns) × (reserve ≤ budget) × (payload + reserve ≤ budget) × (peak + reserve ≤ budget) }
+    ensures { profile_ok ≡ true → 0 < payload → 0 < peak → 0 < ns → reserve ≤ budget → payload ≤ budget - reserve → peak ≤ budget - reserve → result ≡ true }
+{
+    if !profile_ok || payload==0 || peak==0 || ns==0 || reserve>budget {return false;}
+    let room=budget-reserve;
+    payload<=room && peak<=budget
+}
+#[total]
+pub fn layout_ok(input:u64,block:u64,align:u64)->bool
+    ensures { result ≡ true → (0 < block) × (block ≤ input) × (0 < align) × (input % block ≡ 0) × (block % align ≡ 0) }
+{
+ if block==0 || align==0 || block>input {return false;}
+ input%block==0 && block%align==0
+}
+#[total]
+pub fn payload_checked(block:u64,stride:u64)->u64
+    ensures { 0 < result → (0 < block) × (block ≤ 4294967295) × (1 ≤ stride) × (stride ≤ 8) × (result ≡ block * (1 + stride)) }
+    ensures { 0 < block → block ≤ 4294967295 → 1 ≤ stride → stride ≤ 8 → result ≡ block * (1 + stride) }
+{
+ if block==0 || block>4294967295 || stride==0 || stride>8 {return 0;}
+ block*(1+stride)
+}
+// Exact argmin of four already eligible candidates, ties lower payload then
+// earlier index. No time estimates or guessed missing measurements.
+#[total]
+pub fn pick4(e1:bool,t1:u64,p1:u64,e2:bool,t2:u64,p2:u64,e3:bool,t3:u64,p3:u64,e4:bool,t4:u64,p4:u64)->u64
+    ensures { result ≤ 4 × (result ≡ 0 → (e1 ≡ false) × (e2 ≡ false) × (e3 ≡ false) × (e4 ≡ false)) }
+    ensures { result ≡ 1 → (e1 ≡ true) × (e2 ≡ true → t1 ≤ t2) × (e3 ≡ true → t1 ≤ t3) × (e4 ≡ true → t1 ≤ t4) × (e2 ≡ true → t1 ≡ t2 → p1 ≤ p2) × (e3 ≡ true → t1 ≡ t3 → p1 ≤ p3) × (e4 ≡ true → t1 ≡ t4 → p1 ≤ p4) }
+    ensures { result ≡ 2 → (e2 ≡ true) × (e1 ≡ true → t2 ≤ t1) × (e3 ≡ true → t2 ≤ t3) × (e4 ≡ true → t2 ≤ t4) × (e1 ≡ true → t2 ≡ t1 → p2 < p1) × (e3 ≡ true → t2 ≡ t3 → p2 ≤ p3) × (e4 ≡ true → t2 ≡ t4 → p2 ≤ p4) }
+    ensures { result ≡ 3 → (e3 ≡ true) × (e1 ≡ true → t3 ≤ t1) × (e2 ≡ true → t3 ≤ t2) × (e4 ≡ true → t3 ≤ t4) × (e1 ≡ true → t3 ≡ t1 → p3 < p1) × (e2 ≡ true → t3 ≡ t2 → p3 < p2) × (e4 ≡ true → t3 ≡ t4 → p3 ≤ p4) }
+    ensures { result ≡ 4 → (e4 ≡ true) × (e1 ≡ true → t4 ≤ t1) × (e2 ≡ true → t4 ≤ t2) × (e3 ≡ true → t4 ≤ t3) × (e1 ≡ true → t4 ≡ t1 → p4 < p1) × (e2 ≡ true → t4 ≡ t2 → p4 < p2) × (e3 ≡ true → t4 ≡ t3 → p4 < p3) }
+{
+ let mut winner=0u64;let mut t=0u64;let mut p=0u64;
+ if e1 {winner=1;t=t1;p=p1;}
+ if e2 && (winner==0 || t2<t || (t2==t && p2<p)) {winner=2;t=t2;p=p2;}
+ if e3 && (winner==0 || t3<t || (t3==t && p3<p)) {winner=3;t=t3;p=p3;}
+ if e4 && (winner==0 || t4<t || (t4==t && p4<p)) {winner=4;}
+ winner
+}
+// Sequential non-overlapping measured phase classifier. 0 invalid, 1 kernel,
+// 2 separately measured memory/data movement, 3 storage, 4 mixed/other.
+// For exactly half ties storage first, then kernel, then data movement.
+// Caller must not pass overlapping per-worker summed phase durations.
+#[total]
+pub fn classify(sequential:bool,wall:u64,kernel:u64,movement:u64,storage:u64)->u64
+    ensures { result ≤ 4 × (sequential ≡ false → result ≡ 0) × (wall ≡ 0 → result ≡ 0) }
+    ensures { 0 < result → (sequential ≡ true) × (0 < wall) × (kernel + movement + storage ≤ wall) }
+    ensures { result ≡ 3 → wall ≤ 2 * storage }
+    ensures { result ≡ 1 → (wall ≤ 2 * kernel) × (2 * storage < wall) }
+    ensures { result ≡ 2 → (wall ≤ 2 * movement) × (2 * storage < wall) × (2 * kernel < wall) }
+    ensures { result ≡ 4 → (2 * storage < wall) × (2 * kernel < wall) × (2 * movement < wall) }
+{
+ if !sequential || wall==0 || kernel>wall {return 0;}
+ let after=wall-kernel;
+ if movement>after {return 0;}
+ let left=after-movement;
+ if storage>left {return 0;}
+ let half=wall/2+wall%2;
+ if storage>=half {return 3;}
+ if kernel>=half {return 1;}
+ if movement>=half {return 2;}
+ 4
+}
+fn main()->u8 {
+ if !eligible(true,327680,2219008,389260101,4194304,1048576) {return 43;}
+ if eligible(true,327680,2219008,389260101,3000000,1048576) {return 43;}
+ if eligible(false,1,1,1,18446744073709551615,0) {return 43;}
+ if eligible(true,18446744073709551615,1,1,18446744073709551615,1) {return 43;}
+ if !layout_ok(4194304,65536,4096) || layout_ok(4194303,65536,4096) || layout_ok(4194304,65536,0) {return 43;}
+ if payload_checked(65536,4)!=327680 || payload_checked(18446744073709551615,8)!=0 {return 43;}
+ if pick4(true,389260101,327680,true,192843429,1310720,true,174302961,5242880,false,94260179,20971520)!=3 {return 43;}
+ if pick4(true,389260101,327680,true,201673967,1310720,true,232787316,5242880,false,101111523,20971520)!=2 {return 43;}
+ if pick4(true,10,2,true,10,1,true,10,1,true,10,1)!=2 {return 43;}
+ if pick4(false,1,1,false,1,1,false,1,1,false,1,1)!=0 {return 43;}
+ if classify(true,394965716,6151561,0,383445554)!=3 {return 43;}
+ if classify(true,100,60,10,20)!=1 || classify(true,100,10,60,20)!=2 || classify(true,100,30,30,30)!=4 {return 43;}
+ if classify(true,100,70,40,0)!=0 || classify(false,100,20,0,90)!=0 {return 43;}
+ if classify(true,18446744073709551615,18446744073709551615,1,0)!=0 {return 43;}
+ 42
+}
