@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Bounded arithmetic for the sm75 encoding subset. No GPU/driver semantics theorem.
+#![dialect(Rattle)]
+
+#[total]
+pub fn imm_word(op:u64,rd:u64,rs:u64,imm:u64)->u64
+ requires { op < 65536 × rd < 4 × rs < 4 × imm < 4294967296 }
+ ensures opcode { result % 65536 ≡ op }
+ ensures dest { (result / 65536) % 256 ≡ rd }
+ ensures source { (result / 16777216) % 256 ≡ rs }
+ ensures imm { result / 4294967296 ≡ imm }
+{ op + rd * 65536 + rs * 16777216 + imm * 4294967296 }
+
+#[total]
+pub fn const_word(op:u64,rd:u64,rs:u64,bytes:u64)->u64
+ requires { op < 65536 × rd < 8 × rs < 256 × bytes < 1024 × bytes % 4 ≡ 0 }
+ ensures opcode { result % 65536 ≡ op }
+ ensures dest { (result / 65536) % 256 ≡ rd }
+ ensures source { (result / 16777216) % 256 ≡ rs }
+ ensures address { (result / 1099511627776) * 4 ≡ bytes }
+ ensures reserved { (result / 4294967296) % 256 ≡ 0 }
+{ op + rd * 65536 + rs * 16777216 + (bytes / 4) * 1099511627776 }
+
+#[total]
+pub fn top_word(control:u64,body:u64)->u64
+ requires { control < 1048576 × body < 1099511627776 }
+ ensures control { result / 1099511627776 ≡ control }
+ ensures body { result % 1099511627776 ≡ body }
+{ control * 1099511627776 + body }
+
+#[total]
+pub fn insn_offset(i:u64)->u64
+ requires { i < 8 }
+ ensures exact { result ≡ i * 16 }
+ ensures aligned { result % 16 ≡ 0 × result + 16 ≤ 128 }
+{ i * 16 }
+
+// Trailing BRA is unreachable after EXIT; target is its own instruction slot.
+#[total]
+pub fn trailing_branch_target(i:u64)->u64
+ requires { 5 ≤ i × i ≤ 6 }
+ ensures exact { result ≡ i * 16 }
+ ensures bounded { 80 ≤ result × result ≤ 96 }
+{ (i + 1) * 16 - 16 }
+
+// Only one scalar lane is permitted: one aligned 4-byte destination.
+#[total]
+pub fn launch_allowed(blocks:u64,threads:u64,bytes:u64,addr:u64)->bool
+ ensures yes { result ≡ true → blocks ≡ 1 × threads ≡ 1 × 4 ≤ bytes × 0 < addr × addr % 4 ≡ 0 × addr ≤ 18446744073709551611 }
+ ensures no { result ≡ false → (¬ (blocks ≡ 1)) ⊎ (¬ (threads ≡ 1)) ⊎ (bytes < 4) ⊎ (addr ≡ 0) ⊎ (¬ (addr % 4 ≡ 0)) ⊎ (18446744073709551611 < addr) }
+{ blocks==1 && threads==1 && bytes>=4 && addr>0 && addr%4==0 && addr<=18446744073709551611 }

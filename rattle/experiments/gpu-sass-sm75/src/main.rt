@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Rattle native sm75 word emitter. Two bounded scalar kernel lowering patterns.
+#![dialect(Rust)]
+use sass_encoding::{imm_word,const_word,top_word, insn_offset,trailing_branch_target,launch_allowed};
+fn emit(i:u64,lo:u64,hi:u64) { println!("{} {} {}",insn_offset(i),lo,hi); }
+fn parse_u64(s:&str)->Option<u64> {
+ let mut n:u64=0;let mut seen=false;
+ for b in s.as_bytes() {
+  if *b<48 || *b>57{return None;}
+  let d=(*b-48) as u64;
+  if n>(18446744073709551615-d)/10{return None;}
+  n=n*10+d;seen=true;
+ }
+ if seen{Some(n)}else{None}
+}
+fn main()->u8 {
+ let mut a=std::env::args(); let _=a.next();
+ let mode=match a.next(){Some(x)=>x,None=>return 2};
+ if mode.as_str()=="guard" {
+  let blocks=match a.next(){Some(x)=>match parse_u64(x.as_str()){Some(n)=>n,None=>return 2},None=>return 2};
+  let threads=match a.next(){Some(x)=>match parse_u64(x.as_str()){Some(n)=>n,None=>return 2},None=>return 2};
+  let bytes=match a.next(){Some(x)=>match parse_u64(x.as_str()){Some(n)=>n,None=>return 2},None=>return 2};
+  let addr=match a.next(){Some(x)=>match parse_u64(x.as_str()){Some(n)=>n,None=>return 2},None=>return 2};
+  if a.next().is_some(){return 2;}
+  return if launch_allowed(blocks,threads,bytes,addr){0}else{2};
+ }
+ let value=match a.next(){Some(x)=>x,None=>return 2};
+ if a.next().is_some(){return 2;}
+ let mut imm:u64=0;
+ let mut seen=false;
+ for b in value.as_bytes() {
+  if *b<48 || *b>57 {return 2;}
+  imm=imm*10+(*b-48) as u64; seen=true;
+  if imm>=4294967296 {return 2;}
+ }
+ // Nonzero immediate avoids alternate oracle optimization of zero.
+ if !seen || imm==0 {return 2;}
+ // Fixed protocol: all registers/parameter offsets plus control fields are ABI.
+ if mode.as_str()=="store" {
+  emit(0,const_word(0x7a02,1,0,40),top_word(0xfe4,0x00000f00));
+  emit(1,imm_word(0x7802,0,0,imm),top_word(0xfe2,0x00000f00));
+  emit(2,const_word(0x7ab9,4,0,352),top_word(0xfce,0x00000a00));
+  emit(3,0xff007986,top_word(0xfe2,0x0c10e904));
+  emit(4,0x794d,top_word(0xfea,0x03800000));
+  if trailing_branch_target(5)!=80{return 3;}
+  emit(5,0xfffffff000007947,top_word(0xfc0,0x0383ffff));
+  emit(6,0x7918,top_word(0xfc0,0));
+  emit(7,0x7918,top_word(0xfc0,0));
+ } else if mode.as_str()=="add" {
+  emit(0,const_word(0x7624,1,255,40),top_word(0xfe4,0x078e00ff));
+  emit(1,const_word(0x7a02,0,0,360),top_word(0xfe2,0x00000f00));
+  emit(2,const_word(0x7ab9,4,0,352),top_word(0xfc6,0x00000a00));
+  emit(3,imm_word(0x7810,0,0,imm),top_word(0xfd0,0x07ffe0ff));
+  emit(4,0xff007986,top_word(0xfe2,0x0c10e904));
+  emit(5,0x794d,top_word(0xfea,0x03800000));
+  if trailing_branch_target(6)!=96{return 3;}
+  emit(6,0xfffffff000007947,top_word(0xfc0,0x0383ffff));
+  emit(7,0x7918,top_word(0xfc0,0));
+ } else {return 2;}
+ 0
+}
