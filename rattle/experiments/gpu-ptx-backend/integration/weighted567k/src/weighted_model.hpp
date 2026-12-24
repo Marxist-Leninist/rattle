@@ -59,17 +59,58 @@ inline void req(bool b, const char* msg) {
 
 inline int layer_base(int l) { return E_SZ + l * LAYER_STRIDE; }
 
-// 4-bit layer attention mask: bit l == 0 => Rattle Gated Dyadic, bit l == 1 => 4-head Causal Attention
-inline bool layer_is_dyadic(int attn_mask, int l) { return ((attn_mask >> l) & 1) == 0; }
+// Bits 0..3: layer attention mask (0 = Rattle Weighted Dyadic, 1 = Causal Attention)
+// Bit 4 (16): use_rope (apply RoPE to Q/K in Attention layers, zero additive pos)
+inline bool layer_is_dyadic(int mode, int l) { return ((mode >> l) & 1) == 0; }
+inline bool mode_uses_rope(int mode) { return (mode & 16) != 0; }
+inline int mode_attn_mask(int mode) { return mode & 15; }
 
 inline int parse_mode_mask(const std::string& s) {
-    if (s == "dyadic")      return 0;   // D-D-D-D (0b0000)
-    if (s == "transformer") return 15;  // A-A-A-A (0b1111)
-    if (s == "hybrid_ddad") return 4;   // D-D-A-D (0b0100)
-    if (s == "hybrid_dadd") return 2;   // D-A-D-D (0b0010)
-    if (s == "hybrid_ddda") return 8;   // D-D-D-A (0b1000)
-    if (s == "hybrid_dada") return 10;  // D-A-D-A (0b1010)
+    if (s == "dyadic")           return 0;   // WD-WD-WD-WD
+    if (s == "transformer")      return 15;  // A-A-A-A (additive sinusoidal PE)
+    if (s == "hybrid_ddad")      return 4;   // WD-WD-A-WD (additive PE)
+    if (s == "hybrid_dadd")      return 2;
+    if (s == "hybrid_ddda")      return 8;
+    if (s == "hybrid_dada")      return 10;
+    if (s == "rope_transformer") return 31;  // A_rope-A_rope-A_rope-A_rope (pure Llama-style RoPE)
+    if (s == "rope_hybrid_ddad") return 20;  // WD-WD-A_rope-WD (3 Rattle WD + 1 RoPE Attn)
+    if (s == "rope_hybrid_dada") return 26;  // WD-A_rope-WD-A_rope (2 Rattle WD + 2 RoPE Attn)
     return -1;
+}
+
+inline void make_rope_tables(Vec& rcos, Vec& rsin) {
+    int half = HD / 2;
+    rcos.assign(T * half, 0.f);
+    rsin.assign(T * half, 0.f);
+    for (int t = 0; t < T; ++t) {
+        for (int i = 0; i < half; ++i) {
+            double freq = std::pow(10000.0, -2.0 * i / (double)HD);
+            double ang = (double)t * freq;
+            rcos[t * half + i] = (float)std::cos(ang);
+            rsin[t * half + i] = (float)std::sin(ang);
+        }
+    }
+}
+
+inline void cpu_rope_qk(float* mix3, const Vec& rcos, const Vec& rsin, int B, bool inverse) {
+    int half = HD / 2;
+    for (int b = 0; b < B; ++b) {
+        for (int t = 0; t < T; ++t) {
+            int r = b * T + t;
+            for (int h = 0; h < NH; ++h) {
+                for (int i = 0; i < half; ++i) {
+                    float c = rcos[t * half + i];
+                    float s = inverse ? -rsin[t * half + i] : rsin[t * half + i];
+                    int qo = r * 3 * W + h * HD + 2 * i;
+                    float q0 = mix3[qo], q1 = mix3[qo + 1];
+                    mix3[qo] = q0 * c - q1 * s; mix3[qo + 1] = q0 * s + q1 * c;
+                    int ko = r * 3 * W + W + h * HD + 2 * i;
+                    float k0 = mix3[ko], k1 = mix3[ko + 1];
+                    mix3[ko] = k0 * c - k1 * s; mix3[ko + 1] = k0 * s + k1 * c;
+                }
+            }
+        }
+    }
 }
 
 inline Vec make_pos() {
@@ -201,11 +242,14 @@ inline CPURefResult cpu_ref_step(
     std::vector<Vec> z_mid(L, Vec(R * W)), ln2_y(L, Vec(R * W)), ln2_xh(L, Vec(R * W)), ln2_inv(L, Vec(R));
     std::vector<Vec> ff_pre(L, Vec(R * H)), ff_act(L, Vec(R * H));
 
+    Vec rcos, rsin;
+    make_rope_tables(rcos, rsin);
+    bool use_rope = mode_uses_rope(mode);
     Vec z(R * W, 0.f);
     for (int b = 0; b < B; ++b)
         for (int t = 0; t < T; ++t) {
             int tok = x[b * (T + 1) + t];
-            for (int c = 0; c < W; ++c) z[(b * T + t) * W + c] = p[E_OFF + tok * W + c] + pos[t * W + c];
+            for (int c = 0; c < W; ++c) z[(b * T + t) * W + c] = p[E_OFF + tok * W + c] + (use_rope ? 0.f : pos[t * W + c]);
         }
 
     for (int l = 0; l < L; ++l) {
@@ -235,6 +279,7 @@ inline CPURefResult cpu_ref_step(
                         u[l][idx] = loc[l][idx] * (1.f - g) + far * g;
                     }
         } else {
+            if (use_rope) cpu_rope_qk(mix3[l].data(), rcos, rsin, B, false);
             attn[l].assign(B * NH * T * T, 0.f);
             float scale = 1.f / std::sqrt((float)HD);
             for (int b = 0; b < B; ++b)
@@ -412,6 +457,7 @@ inline CPURefResult cpu_ref_step(
                 }
         }
 
+        if (!layer_is_dyadic(mode, l) && use_rope) cpu_rope_qk(dmix3.data(), rcos, rsin, B, true);
         Vec dln1_y(R * W, 0.f);
         cpu_linear_bwd(ln1_y[l].data(), dmix3.data(), p.data() + lb + L_MIX_W, dln1_y.data(), dp.data() + lb + L_MIX_W, dp.data() + lb + L_MIX_B, R, W, 3 * W, false);
         Vec dz_prev(R * W, 0.f);

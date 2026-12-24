@@ -215,7 +215,7 @@ class ScaledGPUEngine {
     Handle fn_ln_f = nullptr, fn_ln_dx = nullptr, fn_ln_dp = nullptr;
     Handle fn_gelu_f = nullptr, fn_gelu_b = nullptr;
     Handle fn_dsplit = nullptr, fn_dmerge = nullptr;
-    Handle fn_attn_f = nullptr, fn_attn_b1 = nullptr, fn_attn_b2 = nullptr;
+    Handle fn_attn_f = nullptr, fn_attn_b1 = nullptr, fn_attn_b2 = nullptr, fn_rope = nullptr;
     Handle fn_ce = nullptr, fn_gnorm = nullptr, fn_scale = nullptr, fn_vadam = nullptr;
 
     std::vector<ptr> owned;
@@ -227,7 +227,7 @@ class ScaledGPUEngine {
     ptr z_out = 0, fln_y = 0, fln_xh = 0, fln_inv = 0, logits = 0;
     ptr dlogits = 0, row_nll = 0, row_acc = 0;
     ptr dz = 0, dz_tmp = 0, du = 0, dl = 0, dv = 0, dg = 0, dmix3 = 0, dff_act = 0, dff_pre = 0, prj_tmp = 0;
-    ptr attn_dS = 0, partial_norm = 0, bad_flag = 0;
+    ptr attn_dS = 0, d_rcos = 0, d_rsin = 0, partial_norm = 0, bad_flag = 0;
 
     ptr alloc_bytes(size_t bytes) {
         ptr q = 0;
@@ -307,7 +307,7 @@ public:
         CudaDriver::check(d.getfun(&fn_rtg, mod_rtg, "dyadic_tap_grad_f32_t256_w128"), "sym rattle wtg");
         CudaDriver::check(d.modload(&mod_ra, (sep + "adamw_weighted_sm75.cubin").c_str()), "load rattle wadamw");
         CudaDriver::check(d.getfun(&fn_ra, mod_ra, "adamw_step_f32_n567040"), "sym rattle wadamw");
-        CudaDriver::check(d.modload(&mod_nn, (sep + "neural_scaled_sm75.cubin").c_str()), "load neural");
+        CudaDriver::check(d.modload(&mod_nn, (sep + "neural_rope_sm75.cubin").c_str()), "load neural");
 
         fn_gemm_nt = sym_nn("gemm_nt_bias"); fn_gemm_nn = sym_nn("gemm_nn");
         fn_gemm_tn = sym_nn("gemm_tn_acc"); fn_bias_g = sym_nn("bias_grad_acc");
@@ -317,7 +317,7 @@ public:
         fn_ln_f = sym_nn("layernorm_fwd"); fn_ln_dx = sym_nn("layernorm_dx"); fn_ln_dp = sym_nn("layernorm_dp");
         fn_gelu_f = sym_nn("gelu_fwd"); fn_gelu_b = sym_nn("gelu_bwd");
         fn_dsplit = sym_nn("dyadic_split"); fn_dmerge = sym_nn("dyadic_merge_grad");
-        fn_attn_f = sym_nn("attn_fwd"); fn_attn_b1 = sym_nn("attn_bwd_ds_dq"); fn_attn_b2 = sym_nn("attn_bwd_dk_dv");
+        fn_attn_f = sym_nn("attn_fwd"); fn_attn_b1 = sym_nn("attn_bwd_ds_dq"); fn_attn_b2 = sym_nn("attn_bwd_dk_dv"); fn_rope = sym_nn("rope_qk_apply");
         fn_ce = sym_nn("ce_loss_grad"); fn_gnorm = sym_nn("grad_norm_sq_blocks");
         fn_scale = sym_nn("scale_f32"); fn_vadam = sym_nn("verify_adam");
 
@@ -357,10 +357,10 @@ public:
         row_nll = alloc_bytes(maxR * 4); row_acc = alloc_bytes(maxR * 4);
         dz = alloc_bytes(maxR * W * 4); dz_tmp = alloc_bytes(maxR * W * 4);
         du = alloc_bytes(maxR * W * 4);
-        if (mode != 15) {
+        if (mode_attn_mask(mode) != 15) {
             dl = alloc_bytes(maxR * W * 4); dv = alloc_bytes(maxR * W * 4); dg = alloc_bytes(maxR * W * 4);
         }
-        if (mode != 0) {
+        if (mode_attn_mask(mode) != 0) {
             attn_dS = alloc_bytes((size_t)maxB * NH * T * T * 4);
         }
         dmix3 = alloc_bytes(maxR * 3 * W * 4);
@@ -369,8 +369,14 @@ public:
         partial_norm = alloc_bytes(2215 * 4);
         bad_flag = alloc_bytes(4);
 
-        Vec pos_h = make_pos();
+        Vec pos_h = mode_uses_rope(mode) ? Vec(T * W, 0.f) : make_pos();
         put(pos, pos_h.data(), pos_h.size() * 4);
+        Vec rcos_h, rsin_h;
+        make_rope_tables(rcos_h, rsin_h);
+        d_rcos = alloc_bytes(rcos_h.size() * 4);
+        d_rsin = alloc_bytes(rsin_h.size() * 4);
+        put(d_rcos, rcos_h.data(), rcos_h.size() * 4);
+        put(d_rsin, rsin_h.data(), rsin_h.size() * 4);
     }
 
     ~ScaledGPUEngine() {
@@ -436,6 +442,11 @@ public:
                 launch1d(fn_rf, RW, a_rf, 256);
                 rattle_fwd_calls++;
             } else {
+                if (mode_uses_rope(mode)) {
+                    unsigned inv0 = 0u;
+                    void* a_rp[] = {&mix3[l], &d_rcos, &d_rsin, &R, &uT, &uW, &uNH, &uHD, &inv0};
+                    launch1d(fn_rope, R * uNH * (uHD / 2), a_rp);
+                }
                 void* a_af[] = {&mix3[l], &attn[l], &u_buf[l], &uB, &uT, &uNH, &uHD};
                 launch_blocks(fn_attn_f, uB * uNH * uT, 32, a_af);
             }
@@ -544,6 +555,11 @@ public:
                     launch_blocks(fn_attn_b1, uB * uNH * uT, 32, a_ab1);
                     void* a_ab2[] = {&mix3[l], &attn[l], &attn_dS, &du, &dmix3, &uB, &uT, &uNH, &uHD};
                     launch_blocks(fn_attn_b2, uB * uNH * uT, 32, a_ab2);
+                    if (mode_uses_rope(mode)) {
+                        unsigned inv1 = 1u;
+                        void* a_rpb[] = {&dmix3, &d_rcos, &d_rsin, &R, &uT, &uW, &uNH, &uHD, &inv1};
+                        launch1d(fn_rope, R * uNH * (uHD / 2), a_rpb);
+                    }
                 }
 
                 // Mix linear backward

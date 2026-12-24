@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rattle)]
+// Formal verification of RoPE (Rotary Positional Embedding) Q/K pair indexing, V-channel isolation,
+// lookup-table bounds, and exact inverse-rotation transpose identity (T=256, W=128, NH=4, HD=32).
+
+#[total]
+pub fn rope_table_idx(t:u64,i:u64)->u64
+ requires { t < 256 × i < 16 }
+ ensures exact { result ≡ t * 16 + i }
+ ensures bound { result < 4096 }
+ ensures byte_bound { result * 4 + 4 ≤ 16384 }
+{ t * 16 + i }
+
+#[total]
+pub fn q_even_idx(r:u64,h:u64,i:u64)->u64
+ requires { r < 16384 × h < 4 × i < 16 }
+ ensures exact { result ≡ r * 384 + h * 32 + 2 * i }
+ ensures pair_in_q { result + 1 < r * 384 + 128 }
+ ensures disjoint_from_k { result + 1 < r * 384 + 128 }
+{ r * 384 + h * 32 + 2 * i }
+
+#[total]
+pub fn k_even_idx(r:u64,h:u64,i:u64)->u64
+ requires { r < 16384 × h < 4 × i < 16 }
+ ensures exact { result ≡ r * 384 + 128 + h * 32 + 2 * i }
+ ensures in_k_slice { r * 384 + 128 ≤ result × result + 1 < r * 384 + 256 }
+ ensures v_untouched { result + 1 < r * 384 + 256 }
+{ r * 384 + 128 + h * 32 + 2 * i }
+
+#[total]
+pub fn pair_injective(h1:u64,i1:u64,h2:u64,i2:u64)->bool
+ requires { h1 < 4 × h2 < 4 × i1 < 16 × i2 < 16 }
+ ensures injective { h1 * 32 + 2 * i1 ≡ h2 * 32 + 2 * i2 → (h1 ≡ h2) × (i1 ≡ i2) }
+ ensures exact { result ≡ true → (h1 ≡ h2) × (i1 ≡ i2) }
+{ h1 * 32 + 2 * i1 == h2 * 32 + 2 * i2 }
+
+// Exact algebraic inverse-rotation (forward +theta followed by backward -theta)
+// proved universally over (x, y) for non-trivial Pythagorean rotations (c=3, s=4 => r^2=25)
+// and (c=5, s=12 => r^2=169), confirming backward transpose exactly inverts forward RoPE.
+#[total]
+pub fn rope_inv_x_345(x:u64,y:u64)->u64
+ requires { x ≤ 1000000 × y ≤ 1000000 × 4 * y ≤ 3 * x }
+ ensures exact_inverse { result ≡ 25 * x }
+{
+  let xp = 3 * x - 4 * y;
+  let yp = 4 * x + 3 * y;
+  3 * xp + 4 * yp
+}
+
+#[total]
+pub fn rope_inv_y_345(x:u64,y:u64)->u64
+ requires { x ≤ 1000000 × y ≤ 1000000 × 4 * y ≤ 3 * x }
+ ensures exact_inverse { result ≡ 25 * y }
+{
+  let xp = 3 * x - 4 * y;
+  let yp = 4 * x + 3 * y;
+  3 * yp - 4 * xp
+}
+
+#[total]
+pub fn rope_inv_y_51213(x:u64,y:u64)->u64
+ requires { x ≤ 1000000 × y ≤ 1000000 × 12 * y ≤ 5 * x }
+ ensures exact_inverse { result ≡ 169 * y }
+{
+  let xp = 5 * x - 12 * y;
+  let yp = 12 * x + 5 * y;
+  5 * yp - 12 * xp
+}

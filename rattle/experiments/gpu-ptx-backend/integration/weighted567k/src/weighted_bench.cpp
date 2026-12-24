@@ -175,7 +175,7 @@ int main(int argc, char** argv) {
             std::cout << std::setprecision(9);
             std::cout << "{\"cmd\":\"verify-parity\",\"params\":" << P << ",\"B\":" << B << ",\"T\":" << T << ",\"modes\":{";
             const std::vector<std::pair<std::string, int>> parity_modes = {
-                {"dyadic", 0}, {"transformer", 15}, {"hybrid_ddad", 4}, {"hybrid_dada", 10}
+                {"dyadic", 0}, {"rope_transformer", 31}, {"rope_hybrid_ddad", 20}, {"rope_hybrid_dada", 26}
             };
             for (size_t mi = 0; mi < parity_modes.size(); ++mi) {
                 std::string mname = parity_modes[mi].first;
