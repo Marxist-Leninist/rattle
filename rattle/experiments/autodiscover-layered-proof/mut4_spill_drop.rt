@@ -1,0 +1,339 @@
+#![dialect(Rattle)]
+// 6-Layer Connected Verification & Assumption-Tracking Calculus for Rattle.
+// Layers:
+//   1 = Pure Mathematical / Unbounded Arithmetic
+//   2 = Floating-Point / Outward-Interval Rounding & Overflow
+//   3 = Compiler Lowering & Register Allocation
+//   4 = CPU/GPU Machine Instruction Semantics
+//   5 = Memory Hierarchy, Alignment, Disjointness & Concurrency
+//   6 = OS, Allocator, Storage I/O & Empirical Runtime Telemetry
+//
+// Trust lattice:
+//   0 = UNPROVED     (finite screen only, heuristic, or counterexample found)
+//   1 = CONDITIONAL  (machine-checked universal proof with declared unverified axioms > 0)
+//   2 = PROVED       (machine-checked universal proof with 0 unverified axioms)
+
+#[total]
+pub fn layer_valid(layer: u64) -> bool
+  ensures exact { result ≡ true → (1 ≤ layer) × (layer ≤ 6) }
+  ensures complete { 1 ≤ layer → layer ≤ 6 → result ≡ true }
+{
+  layer >= 1 && layer <= 6
+}
+
+#[total]
+pub fn stack_max_layer(l_a: u64, l_b: u64) -> u64
+  requires { 1 ≤ l_a × l_a ≤ 6 × 1 ≤ l_b × l_b ≤ 6 }
+  ensures covers_a { l_a ≤ result }
+  ensures covers_b { l_b ≤ result }
+  ensures valid { 1 ≤ result × result ≤ 6 }
+{
+  if l_a >= l_b { l_a } else { l_b }
+}
+
+#[total]
+pub fn trust_compose(t1: u64, t2: u64, extra_axioms: u64) -> u64
+  requires { t1 ≤ 2 × t2 ≤ 2 × extra_axioms ≤ 1000000 }
+  ensures bounded { result ≤ 2 }
+  ensures unproved_dom_1 { t1 ≡ 0 → result ≡ 0 }
+  ensures unproved_dom_2 { t2 ≡ 0 → result ≡ 0 }
+  ensures no_axiom_laundering { 0 < extra_axioms → result < 2 }
+  ensures cond_prop_1 { t1 ≡ 1 → result < 2 }
+  ensures cond_prop_2 { t2 ≡ 1 → result < 2 }
+  ensures pure_proved_only { result ≡ 2 → (t1 ≡ 2) × (t2 ≡ 2) × (extra_axioms ≡ 0) }
+  ensures pure_proved_iff { t1 ≡ 2 → t2 ≡ 2 → extra_axioms ≡ 0 → result ≡ 2 }
+{
+  if t1 == 0 || t2 == 0 {
+    0
+  } else if extra_axioms > 0 || t1 == 1 || t2 == 1 {
+    1
+  } else {
+    2
+  }
+}
+
+#[total]
+pub fn finite_screen_is_not_proof(
+  samples_checked: u64,
+  counterexamples_found: u64,
+  theorem_rc_zero: bool,
+  typing_rc_zero: bool,
+  verdict_ok: bool
+) -> u64
+  requires { samples_checked ≤ 1000000000000 × counterexamples_found ≤ samples_checked }
+  ensures bounded { result ≤ 2 }
+  ensures counterexample_refutes { 0 < counterexamples_found → result ≡ 0 }
+  ensures finite_only_never_proved { theorem_rc_zero ≡ false → result ≡ 0 }
+  ensures requires_typing { typing_rc_zero ≡ false → result ≡ 0 }
+  ensures requires_verdict { verdict_ok ≡ false → result ≡ 0 }
+  ensures proved_requires_all { result ≡ 2 → (counterexamples_found ≡ 0) × (theorem_rc_zero ≡ true) × (typing_rc_zero ≡ true) × (verdict_ok ≡ true) }
+{
+  if counterexamples_found == 0 && theorem_rc_zero && typing_rc_zero && verdict_ok { 2 } else { 0 }
+}
+
+#[total]
+pub fn library_admit_discovered(
+  finite_survived: bool,
+  theorem_rc_zero: bool,
+  typing_rc_zero: bool,
+  verdict_ok: bool,
+  mutant_rejected: bool,
+  layer: u64,
+  unverified_axioms: u64
+) -> u64
+  requires { unverified_axioms ≤ 1000000 }
+  ensures bounded { result ≤ 2 }
+  ensures rejects_invalid_layer_lo { layer < 1 → result ≡ 0 }
+  ensures rejects_invalid_layer_hi { 6 < layer → result ≡ 0 }
+  ensures rejects_finite_only { theorem_rc_zero ≡ false → result ≡ 0 }
+  ensures rejects_untyped { typing_rc_zero ≡ false → result ≡ 0 }
+  ensures rejects_no_verdict { verdict_ok ≡ false → result ≡ 0 }
+  ensures rejects_no_mutant_check { mutant_rejected ≡ false → result ≡ 0 }
+  ensures never_launders_axioms { 0 < unverified_axioms → result < 2 }
+  ensures proved_iff { result ≡ 2 → (finite_survived ≡ true) × (theorem_rc_zero ≡ true) × (typing_rc_zero ≡ true) × (verdict_ok ≡ true) × (mutant_rejected ≡ true) × (1 ≤ layer) × (layer ≤ 6) × (unverified_axioms ≡ 0) }
+{
+  if !(finite_survived && theorem_rc_zero && typing_rc_zero && verdict_ok && mutant_rejected && layer >= 1 && layer <= 6) {
+    0
+  } else if unverified_axioms > 0 {
+    1
+  } else {
+    2
+  }
+}
+
+#[total]
+pub fn end_to_end_stack_trust(
+  t_math: u64,
+  t_fp: u64,
+  t_comp: u64,
+  t_isa: u64,
+  t_mem: u64,
+  t_os: u64,
+  empirical_axioms: u64
+) -> u64
+  requires { t_math ≤ 2 × t_fp ≤ 2 × t_comp ≤ 2 × t_isa ≤ 2 × t_mem ≤ 2 × t_os ≤ 2 × empirical_axioms ≤ 1000000 }
+  ensures bounded { result ≤ 2 }
+  ensures zero_if_math_unproved { t_math ≡ 0 → result ≡ 0 }
+  ensures zero_if_fp_unproved { t_fp ≡ 0 → result ≡ 0 }
+  ensures zero_if_comp_unproved { t_comp ≡ 0 → result ≡ 0 }
+  ensures zero_if_isa_unproved { t_isa ≡ 0 → result ≡ 0 }
+  ensures zero_if_mem_unproved { t_mem ≡ 0 → result ≡ 0 }
+  ensures zero_if_os_unproved { t_os ≡ 0 → result ≡ 0 }
+  ensures empirical_never_pure { 0 < empirical_axioms → result < 2 }
+  ensures pure_requires_all { result ≡ 2 → (t_math ≡ 2) × (t_fp ≡ 2) × (t_comp ≡ 2) × (t_isa ≡ 2) × (t_mem ≡ 2) × (t_os ≡ 2) × (empirical_axioms ≡ 0) }
+{
+  let t12 = trust_compose(t_math, t_fp, 0);
+  let t34 = trust_compose(t_comp, t_isa, 0);
+  let t56 = trust_compose(t_mem, t_os, empirical_axioms);
+  let t14 = trust_compose(t12, t34, 0);
+  trust_compose(t14, t56, 0)
+}
+
+#[total]
+pub fn assumption_budget_add(a1: u64, a2: u64) -> u64
+  requires { a1 ≤ 1000000 × a2 ≤ 1000000 }
+  ensures exact { result ≡ a1 + a2 }
+  ensures ge_1 { a1 ≤ result }
+  ensures ge_2 { a2 ≤ result }
+  ensures nonzero_1 { 0 < a1 → 0 < result }
+  ensures nonzero_2 { 0 < a2 → 0 < result }
+{
+  a1 + a2
+}
+
+// Non-quadratic L-smooth descent lemma: for f(x - eta*g) <= f(x) - eta*(1 - eta*L/2)*||g||^2,
+// strict decrease holds whenever ||g||^2 > 0, eta > 0, and eta*L < 2 (scaled by Q = 10^6).
+#[total]
+pub fn non_quadratic_lsmooth_descent(grad_sq_q: u64, lr_q: u64, lip_q: u64) -> bool
+  requires { grad_sq_q ≤ 1000000000 × lr_q ≤ 10000000 × lip_q ≤ 10000000 }
+  ensures sound { result ≡ true → (0 < grad_sq_q) × (0 < lr_q) × (lr_q * lip_q < 2000000000000) }
+  ensures complete { 0 < grad_sq_q → 0 < lr_q → lr_q * lip_q < 2000000000000 → result ≡ true }
+{
+  grad_sq_q > 0 && lr_q > 0 && lr_q * lip_q < 2000000000000
+}
+
+// Layer 2 adaptive AdamW per-coordinate update magnitude safety bound:
+// |step * m| / (sqrt(v) + eps) <= |step * m| / eps for all sqrt(v) >= 0, eps > 0.
+#[total]
+pub fn adamw_safe_step_bound(step_q: u64, m_abs_q: u64, v_sqrt_q: u64, eps_q: u64) -> u64
+  requires { step_q ≤ 10000000 × m_abs_q ≤ 10000000 × v_sqrt_q ≤ 1000000000 × 0 < eps_q × eps_q ≤ 1000000000 }
+  ensures denom_pos { 0 < v_sqrt_q + eps_q }
+  ensures bounded_by_eps_cap { result ≤ (step_q * m_abs_q) / eps_q }
+  ensures exact { result ≡ (step_q * m_abs_q) / (v_sqrt_q + eps_q) }
+{
+  (step_q * m_abs_q) / (v_sqrt_q + eps_q)
+}
+
+// Layer 3/4 compiler register-allocation spill count model.
+#[total]
+pub fn register_spill_count(live_regs: u64, arch_regs: u64) -> u64
+  requires { live_regs ≤ 1024 × 1 ≤ arch_regs × arch_regs ≤ 1024 }
+  ensures zero_iff_fits { result ≡ 0 → live_regs ≤ arch_regs }
+  ensures fits_zero { live_regs ≤ arch_regs → result ≡ 0 }
+  ensures exact_spill { arch_regs < live_regs → result ≡ live_regs - arch_regs }
+  ensures monotone { result ≤ live_regs }
+{
+  0
+}
+
+// === AUTO-DISCOVERED UNIVERSALLY PROVED THEOREMS ===
+
+// Auto-discovered & universally proved (L1_math_interval_contraction, Layer 1, axioms=0)
+#[total]
+pub fn d1_max_endpoint(q: u64, lo: u64, g: u64, hi: u64) -> u64
+  requires { 1 ≤ q × q ≤ 1000000 × 0 < lo × lo ≤ q × q ≤ hi × hi < 2 * q × lo ≤ g × g ≤ hi }
+  ensures covers_left { g ≤ q → q - g ≤ result }
+  ensures covers_right { q < g → g - q ≤ result }
+  ensures strictly_sub_q { result ≤ q }
+{
+  if q - lo >= hi - q { q - lo } else { hi - q }
+}
+
+// Auto-discovered & universally proved (L1_math_interval_contraction, Layer 1, axioms=0)
+#[total]
+pub fn d1_q_minus_1(q: u64, lo: u64, g: u64, hi: u64) -> u64
+  requires { 1 ≤ q × q ≤ 1000000 × 0 < lo × lo ≤ q × q ≤ hi × hi < 2 * q × lo ≤ g × g ≤ hi }
+  ensures covers_left { g ≤ q → q - g ≤ result }
+  ensures covers_right { q < g → g - q ≤ result }
+  ensures strictly_sub_q { result ≤ q }
+{
+  q - 1
+}
+
+// Auto-discovered & universally proved (L1_math_interval_contraction, Layer 1, axioms=0)
+#[total]
+pub fn d1_constant_q(q: u64, lo: u64, g: u64, hi: u64) -> u64
+  requires { 1 ≤ q × q ≤ 1000000 × 0 < lo × lo ≤ q × q ≤ hi × hi < 2 * q × lo ≤ g × g ≤ hi }
+  ensures covers_left { g ≤ q → q - g ≤ result }
+  ensures covers_right { q < g → g - q ≤ result }
+  ensures strictly_sub_q { result ≤ q }
+{
+  q
+}
+
+// Auto-synthesized dominance/auxiliary lemma (L1_math_interval_contraction, Layer 1)
+#[total]
+pub fn d1_dominance_max_is_tightest(q: u64, lo: u64, hi: u64) -> u64
+  requires { 1 ≤ q × q ≤ 1000000 × 0 < lo × lo ≤ q × q ≤ hi × hi < 2 * q }
+  ensures covers_left_end { q - lo ≤ result }
+  ensures covers_right_end { hi - q ≤ result }
+  ensures tighter_than_width { result ≤ hi - lo }
+  ensures tighter_than_q_minus_1 { result ≤ q - 1 }
+  ensures tighter_than_q { result < q }
+{
+  if q - lo >= hi - q { q - lo } else { hi - q }
+}
+
+// Auto-discovered & universally proved (L2_fp_outward_rounding_envelope, Layer 2, axioms=0)
+#[total]
+pub fn d2_exact_ku(k: u64, u: u64) -> u64
+  requires { 1 ≤ k × k ≤ 1000 × 1 ≤ u × u ≤ 1000000 }
+  ensures covers_drift { k * u ≤ result }
+  ensures bounded { result ≤ (k + 1) * u }
+{
+  k * u
+}
+
+// Auto-discovered & universally proved (L2_fp_outward_rounding_envelope, Layer 2, axioms=0)
+#[total]
+pub fn d2_loose_k1_u(k: u64, u: u64) -> u64
+  requires { 1 ≤ k × k ≤ 1000 × 1 ≤ u × u ≤ 1000000 }
+  ensures covers_drift { k * u ≤ result }
+  ensures bounded { result ≤ (k + 1) * u }
+{
+  (k + 1) * u
+}
+
+// Auto-synthesized dominance/auxiliary lemma (L2_fp_outward_rounding_envelope, Layer 2)
+#[total]
+pub fn d2_fusion_strictly_tighter_drift(k_fused: u64, k_unfused: u64, u: u64) -> bool
+  requires { 1 ≤ k_fused × k_fused < k_unfused × k_unfused ≤ 1000 × 1 ≤ u × u ≤ 1000000 }
+  ensures strict_win { k_fused * u < k_unfused * u }
+  ensures tightest_exact { k_fused * u < (k_fused + 1) * u }
+  ensures sound { result ≡ true }
+{
+  k_fused * u < k_unfused * u
+}
+
+// Auto-discovered & universally proved (L3_L4_compiler_hoist_spill_savings, Layer 3, axioms=0)
+#[total]
+pub fn d3_exact_hoist_spill(h: u64, d: u64, l_old: u64, l_new: u64, r: u64, s: u64) -> u64
+  requires { h ≤ 16 × d ≤ 100 × l_new ≤ l_old × l_old ≤ 128 × 1 ≤ r × r ≤ 64 × s ≤ 100 }
+  ensures ge_div_savings { h * d ≤ result }
+  ensures exact_when_no_old_spill { l_old ≤ r → result ≡ h * d }
+  ensures exact_when_all_spills_eliminated { r < l_old → l_new ≤ r → result ≡ h * d + (l_old - r) * s }
+{
+  let s1 = if l_old > r { l_old - r } else { 0 }; let s2 = if l_new > r { l_new - r } else { 0 }; h * d + (s1 - s2) * s
+}
+
+// Auto-discovered & universally proved (L5_memory_streaming_io_requests, Layer 5, axioms=0)
+#[total]
+pub fn d4_exact_ceil_reqs(n: u64, b: u64) -> u64
+  requires { 1 ≤ n × n ≤ 1000000000 × 1 ≤ b × b ≤ 1000000 }
+  ensures covers { n ≤ result * b }
+  ensures tight { (result - 1) * b < n }
+  ensures positive { 0 < result }
+{
+  (n + b - 1) / b
+}
+
+// Auto-synthesized dominance/auxiliary lemma (L5_memory_streaming_io_requests, Layer 5)
+#[total]
+pub fn d4_roofline_bandwidth_dominates(bytes_old: u64, bytes_new: u64, ops: u64, peak_ops: u64, bw_bytes: u64) -> bool
+  requires { bytes_new < bytes_old × bytes_old ≤ 1000000 × ops ≤ 1000000 × 1 ≤ peak_ops × peak_ops ≤ 1000000 × 1 ≤ bw_bytes × bw_bytes ≤ 1000000 × ops * bw_bytes < bytes_old * peak_ops }
+  ensures strict_traffic_reduction { bytes_new * peak_ops < bytes_old * peak_ops }
+  ensures sound { result ≡ true }
+{
+  bytes_new * peak_ops < bytes_old * peak_ops
+}
+
+// Auto-discovered & universally proved (L1_L2_adamw_tstep_norm_envelope, Layer 2, axioms=0)
+#[total]
+pub fn d5_exact_envelope(w0: u64, t: u64, delta: u64) -> u64
+  requires { w0 ≤ 1000000 × 1 ≤ t × t ≤ 10000 × 1 ≤ delta × delta ≤ 10000 }
+  ensures covers_worst_case { w0 + t * delta ≤ result }
+  ensures tight_bound { result ≤ w0 + t * delta }
+  ensures preserves_init { w0 ≤ result }
+{
+  w0 + t * delta
+}
+
+// Auto-synthesized dominance/auxiliary lemma (L1_L2_adamw_tstep_norm_envelope, Layer 2)
+#[total]
+pub fn d5_decoupled_wd_strict_shrink(w: u64, r: u64) -> u64
+  requires { 1 ≤ w × w ≤ 1000000000 × 1 ≤ r × r < 1000000 }
+  ensures strict_shrink { result < w }
+  ensures exact { result ≡ (r * w) / 1000000 }
+{
+  (r * w) / 1000000
+}
+
+#[total]
+pub fn d5_finite_screen_unchecked_gap(checked: u64, domain_size: u64) -> u64
+  requires { checked < domain_size × domain_size ≤ 1000000000000 }
+  ensures non_zero_gap { 0 < result }
+  ensures exact_gap { result ≡ domain_size - checked }
+{
+  domain_size - checked
+}
+
+fn main() -> u8 {
+  // 6-layer assumption & no-finite-screen-promotion checks
+  if trust_compose(2, 2, 0) != 2 || trust_compose(2, 2, 1) != 1 || trust_compose(2, 0, 0) != 0 { return 43; }
+  if finite_screen_is_not_proof(40000, 0, false, true, true) != 0 { return 43; }
+  if library_admit_discovered(true, false, true, true, true, 1, 0) != 0 { return 43; }
+  if library_admit_discovered(true, true, true, true, true, 6, 1) != 1 { return 43; }
+  if library_admit_discovered(true, true, true, true, true, 1, 0) != 2 { return 43; }
+  if end_to_end_stack_trust(2, 2, 2, 2, 2, 2, 1) != 1 { return 43; }
+  // Auto-discovered theorem runtime sanity checks
+  if d1_max_endpoint(1000000, 400000, 400000, 1200000) != 600000 { return 43; }
+  if d2_exact_ku(15, 100) != 1500 { return 43; }
+  if d3_exact_hoist_spill(2, 12, 19, 11, 16, 4) != 36 { return 43; }
+  if d4_exact_ceil_reqs(4194304, 65536) != 64 || d4_exact_ceil_reqs(4194305, 65536) != 65 { return 43; }
+  if d5_exact_envelope(100000, 1024, 60) != 161440 { return 43; }
+  if d1_dominance_max_is_tightest(1000000, 400000, 1200000) != 600000 { return 43; }
+  if !d2_fusion_strictly_tighter_drift(1, 15, 100) { return 43; }
+  if !d4_roofline_bandwidth_dominates(140, 28, 15, 1000, 100) { return 43; }
+  if d5_decoupled_wd_strict_shrink(100000, 999940) >= 100000 || d5_finite_screen_unchecked_gap(40000, 1000000) == 0 { return 43; }
+  42
+}

@@ -1,0 +1,196 @@
+#![dialect(Rattle)]
+// 6-Layer Connected Verification & Assumption-Tracking Calculus for Rattle.
+// Layers:
+//   1 = Pure Mathematical / Unbounded Arithmetic
+//   2 = Floating-Point / Outward-Interval Rounding & Overflow
+//   3 = Compiler Lowering & Register Allocation
+//   4 = CPU/GPU Machine Instruction Semantics
+//   5 = Memory Hierarchy, Alignment, Disjointness & Concurrency
+//   6 = OS, Allocator, Storage I/O & Empirical Runtime Telemetry
+//
+// Trust lattice:
+//   0 = UNPROVED     (finite screen only, heuristic, or counterexample found)
+//   1 = CONDITIONAL  (machine-checked universal proof with declared unverified axioms > 0)
+//   2 = PROVED       (machine-checked universal proof with 0 unverified axioms)
+
+#[total]
+pub fn layer_valid(layer: u64) -> bool
+  ensures exact { result ≡ true → (1 ≤ layer) × (layer ≤ 6) }
+  ensures complete { 1 ≤ layer → layer ≤ 6 → result ≡ true }
+{
+  layer >= 1 && layer <= 6
+}
+
+#[total]
+pub fn stack_max_layer(l_a: u64, l_b: u64) -> u64
+  requires { 1 ≤ l_a × l_a ≤ 6 × 1 ≤ l_b × l_b ≤ 6 }
+  ensures covers_a { l_a ≤ result }
+  ensures covers_b { l_b ≤ result }
+  ensures valid { 1 ≤ result × result ≤ 6 }
+{
+  if l_a >= l_b { l_a } else { l_b }
+}
+
+#[total]
+pub fn trust_compose(t1: u64, t2: u64, extra_axioms: u64) -> u64
+  requires { t1 ≤ 2 × t2 ≤ 2 × extra_axioms ≤ 1000000 }
+  ensures bounded { result ≤ 2 }
+  ensures unproved_dom_1 { t1 ≡ 0 → result ≡ 0 }
+  ensures unproved_dom_2 { t2 ≡ 0 → result ≡ 0 }
+  ensures no_axiom_laundering { 0 < extra_axioms → result < 2 }
+  ensures cond_prop_1 { t1 ≡ 1 → result < 2 }
+  ensures cond_prop_2 { t2 ≡ 1 → result < 2 }
+  ensures pure_proved_only { result ≡ 2 → (t1 ≡ 2) × (t2 ≡ 2) × (extra_axioms ≡ 0) }
+  ensures pure_proved_iff { t1 ≡ 2 → t2 ≡ 2 → extra_axioms ≡ 0 → result ≡ 2 }
+{
+  if t1 == 0 || t2 == 0 {
+    0
+  } else if extra_axioms > 0 || t1 == 1 || t2 == 1 {
+    1
+  } else {
+    2
+  }
+}
+
+#[total]
+pub fn finite_screen_is_not_proof(
+  samples_checked: u64,
+  counterexamples_found: u64,
+  theorem_rc_zero: bool,
+  typing_rc_zero: bool,
+  verdict_ok: bool
+) -> u64
+  requires { samples_checked ≤ 1000000000000 × counterexamples_found ≤ samples_checked }
+  ensures bounded { result ≤ 2 }
+  ensures counterexample_refutes { 0 < counterexamples_found → result ≡ 0 }
+  ensures finite_only_never_proved { theorem_rc_zero ≡ false → result ≡ 0 }
+  ensures requires_typing { typing_rc_zero ≡ false → result ≡ 0 }
+  ensures requires_verdict { verdict_ok ≡ false → result ≡ 0 }
+  ensures proved_requires_all { result ≡ 2 → (counterexamples_found ≡ 0) × (theorem_rc_zero ≡ true) × (typing_rc_zero ≡ true) × (verdict_ok ≡ true) }
+{
+  if counterexamples_found == 0 && theorem_rc_zero && typing_rc_zero && verdict_ok { 2 } else { 0 }
+}
+
+#[total]
+pub fn library_admit_discovered(
+  finite_survived: bool,
+  theorem_rc_zero: bool,
+  typing_rc_zero: bool,
+  verdict_ok: bool,
+  mutant_rejected: bool,
+  layer: u64,
+  unverified_axioms: u64
+) -> u64
+  requires { unverified_axioms ≤ 1000000 }
+  ensures bounded { result ≤ 2 }
+  ensures rejects_invalid_layer_lo { layer < 1 → result ≡ 0 }
+  ensures rejects_invalid_layer_hi { 6 < layer → result ≡ 0 }
+  ensures rejects_finite_only { theorem_rc_zero ≡ false → result ≡ 0 }
+  ensures rejects_untyped { typing_rc_zero ≡ false → result ≡ 0 }
+  ensures rejects_no_verdict { verdict_ok ≡ false → result ≡ 0 }
+  ensures rejects_no_mutant_check { mutant_rejected ≡ false → result ≡ 0 }
+  ensures never_launders_axioms { 0 < unverified_axioms → result < 2 }
+  ensures proved_iff { result ≡ 2 → (finite_survived ≡ true) × (theorem_rc_zero ≡ true) × (typing_rc_zero ≡ true) × (verdict_ok ≡ true) × (mutant_rejected ≡ true) × (1 ≤ layer) × (layer ≤ 6) × (unverified_axioms ≡ 0) }
+{
+  if !(finite_survived && theorem_rc_zero && typing_rc_zero && verdict_ok && mutant_rejected && layer >= 1 && layer <= 6) {
+    0
+  } else if unverified_axioms > 0 {
+    1
+  } else {
+    2
+  }
+}
+
+#[total]
+pub fn end_to_end_stack_trust(
+  t_math: u64,
+  t_fp: u64,
+  t_comp: u64,
+  t_isa: u64,
+  t_mem: u64,
+  t_os: u64,
+  empirical_axioms: u64
+) -> u64
+  requires { t_math ≤ 2 × t_fp ≤ 2 × t_comp ≤ 2 × t_isa ≤ 2 × t_mem ≤ 2 × t_os ≤ 2 × empirical_axioms ≤ 1000000 }
+  ensures bounded { result ≤ 2 }
+  ensures zero_if_math_unproved { t_math ≡ 0 → result ≡ 0 }
+  ensures zero_if_fp_unproved { t_fp ≡ 0 → result ≡ 0 }
+  ensures zero_if_comp_unproved { t_comp ≡ 0 → result ≡ 0 }
+  ensures zero_if_isa_unproved { t_isa ≡ 0 → result ≡ 0 }
+  ensures zero_if_mem_unproved { t_mem ≡ 0 → result ≡ 0 }
+  ensures zero_if_os_unproved { t_os ≡ 0 → result ≡ 0 }
+  ensures empirical_never_pure { 0 < empirical_axioms → result < 2 }
+  ensures pure_requires_all { result ≡ 2 → (t_math ≡ 2) × (t_fp ≡ 2) × (t_comp ≡ 2) × (t_isa ≡ 2) × (t_mem ≡ 2) × (t_os ≡ 2) × (empirical_axioms ≡ 0) }
+{
+  let t12 = trust_compose(t_math, t_fp, 0);
+  let t34 = trust_compose(t_comp, t_isa, 0);
+  let t56 = trust_compose(t_mem, t_os, empirical_axioms);
+  let t14 = trust_compose(t12, t34, 0);
+  trust_compose(t14, t56, 0)
+}
+
+#[total]
+pub fn assumption_budget_add(a1: u64, a2: u64) -> u64
+  requires { a1 ≤ 1000000 × a2 ≤ 1000000 }
+  ensures exact { result ≡ a1 + a2 }
+  ensures ge_1 { a1 ≤ result }
+  ensures ge_2 { a2 ≤ result }
+  ensures nonzero_1 { 0 < a1 → 0 < result }
+  ensures nonzero_2 { 0 < a2 → 0 < result }
+{
+  a1 + a2
+}
+
+// Non-quadratic L-smooth descent lemma: for f(x - eta*g) <= f(x) - eta*(1 - eta*L/2)*||g||^2,
+// strict decrease holds whenever ||g||^2 > 0, eta > 0, and eta*L < 2 (scaled by Q = 10^6).
+#[total]
+pub fn non_quadratic_lsmooth_descent(grad_sq_q: u64, lr_q: u64, lip_q: u64) -> bool
+  requires { grad_sq_q ≤ 1000000000 × lr_q ≤ 10000000 × lip_q ≤ 10000000 }
+  ensures sound { result ≡ true → (0 < grad_sq_q) × (0 < lr_q) × (lr_q * lip_q < 2000000000000) }
+  ensures complete { 0 < grad_sq_q → 0 < lr_q → lr_q * lip_q < 2000000000000 → result ≡ true }
+{
+  grad_sq_q > 0 && lr_q > 0 && lr_q * lip_q < 2000000000000
+}
+
+// Layer 2 adaptive AdamW per-coordinate update magnitude safety bound:
+// |step * m| / (sqrt(v) + eps) <= |step * m| / eps for all sqrt(v) >= 0, eps > 0.
+#[total]
+pub fn adamw_safe_step_bound(step_q: u64, m_abs_q: u64, v_sqrt_q: u64, eps_q: u64) -> u64
+  requires { step_q ≤ 10000000 × m_abs_q ≤ 10000000 × v_sqrt_q ≤ 1000000000 × 0 < eps_q × eps_q ≤ 1000000000 }
+  ensures denom_pos { 0 < v_sqrt_q + eps_q }
+  ensures bounded_by_eps_cap { result ≤ (step_q * m_abs_q) / eps_q }
+  ensures exact { result ≡ (step_q * m_abs_q) / (v_sqrt_q + eps_q) }
+{
+  (step_q * m_abs_q) / (v_sqrt_q + eps_q)
+}
+
+// Layer 3/4 compiler register-allocation spill count model.
+#[total]
+pub fn register_spill_count(live_regs: u64, arch_regs: u64) -> u64
+  requires { live_regs ≤ 1024 × 1 ≤ arch_regs × arch_regs ≤ 1024 }
+  ensures zero_iff_fits { result ≡ 0 → live_regs ≤ arch_regs }
+  ensures fits_zero { live_regs ≤ arch_regs → result ≡ 0 }
+  ensures exact_spill { arch_regs < live_regs → result ≡ live_regs - arch_regs }
+  ensures monotone { result ≤ live_regs }
+{
+  if live_regs <= arch_regs { 0 } else { live_regs - arch_regs }
+}
+
+fn main() -> u8 {
+  if !layer_valid(1) || !layer_valid(6) || layer_valid(0) || layer_valid(7) { return 43; }
+  if stack_max_layer(1, 6) != 6 || stack_max_layer(4, 2) != 4 { return 43; }
+  if trust_compose(2, 2, 0) != 2 || trust_compose(2, 2, 1) != 1 || trust_compose(2, 0, 0) != 0 { return 43; }
+  if finite_screen_is_not_proof(1000000, 0, false, true, true) != 0 { return 43; }
+  if finite_screen_is_not_proof(40000, 0, true, true, true) != 2 { return 43; }
+  if library_admit_discovered(true, false, true, true, true, 1, 0) != 0 { return 43; }
+  if library_admit_discovered(true, true, true, true, true, 6, 1) != 1 { return 43; }
+  if library_admit_discovered(true, true, true, true, true, 1, 0) != 2 { return 43; }
+  if end_to_end_stack_trust(2, 2, 2, 2, 2, 2, 1) != 1 { return 43; }
+  if end_to_end_stack_trust(2, 2, 2, 0, 2, 2, 0) != 0 { return 43; }
+  if end_to_end_stack_trust(2, 2, 2, 2, 2, 2, 0) != 2 { return 43; }
+  if assumption_budget_add(2, 3) != 5 { return 43; }
+  if !non_quadratic_lsmooth_descent(1000, 6000, 100000000 / 1000) { return 43; }
+  if adamw_safe_step_bound(6000, 10000, 50000, 10) > (6000 * 10000) / 10 { return 43; }
+  if register_spill_count(11, 16) != 0 || register_spill_count(19, 16) != 3 { return 43; }
+  42
+}
