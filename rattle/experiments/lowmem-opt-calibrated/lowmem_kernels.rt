@@ -1,0 +1,338 @@
+#![targets("x86_64-linux")]
+mod policy;
+
+#[inline(always)]
+fn sqrt_f32_2nr(x: f32) -> f32 {
+    let xp: f32 = x + 1.0e-30f32;
+    let hx: f32 = 0.5f32 * xp;
+    let mut y: f32 = f32::from_bits(0x5f375a86u32 - (xp.to_bits() >> 1));
+    y = y * (1.5f32 - hx * (y * y));
+    y = y * (1.5f32 - hx * (y * y));
+    x * y
+}
+
+#[inline(never)]
+fn adamw_fp32_noalias(
+    w: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32],
+    decay: f32, b1: f32, o1: f32, b2: f32, o2: f32, step_scaled: f32, eps_scaled: f32
+) {
+    let n = w.len();
+    for i in 0..n {
+        unsafe {
+            let gi = *g.get_unchecked(i);
+            let mi = b1 * (*m.get_unchecked(i)) + o1 * gi;
+            let vi = b2 * (*v.get_unchecked(i)) + o2 * (gi * gi);
+            *m.get_unchecked_mut(i) = mi;
+            *v.get_unchecked_mut(i) = vi;
+            let denom = sqrt_f32_2nr(vi) + eps_scaled;
+            *w.get_unchecked_mut(i) = (*w.get_unchecked(i)) * decay - (step_scaled * mi) / denom;
+        }
+    }
+}
+
+// EvoLved Sign Momentum (Lion): 1 FP32 state buffer (4N bytes = 50% of AdamW), ZERO sqrt, ZERO divisions.
+//   u = beta1 * m + (1 - beta1) * g
+//   w = w * (1 - lr * wd) - lr * sign(u)
+//   m = beta2 * m + (1 - beta2) * g
+#[inline(never)]
+fn lion_fp32_noalias(
+    w: &mut [f32], g: &[f32], m: &mut [f32],
+    lr: f32, decay: f32, b1: f32, o1: f32, b2: f32, o2: f32
+) {
+    let n = w.len();
+    for i in 0..n {
+        unsafe {
+            let gi = *g.get_unchecked(i);
+            let mi_old = *m.get_unchecked(i);
+            let u = b1 * mi_old + o1 * gi;
+            let s: f32 = if u > 0.0f32 { 1.0f32 } else if u < 0.0f32 { -1.0f32 } else { 0.0f32 };
+            *w.get_unchecked_mut(i) = (*w.get_unchecked(i)) * decay - lr * s;
+            *m.get_unchecked_mut(i) = b2 * mi_old + o2 * gi;
+        }
+    }
+}
+
+// Blockwise 8-bit Quantized AdamW (blk = 256):
+//   State per param = 1 byte i8 (m_q) + 1 byte u8 (sqrt(v)_q) + 8 bytes/256 (sm, sv) = 2.03125 B/param
+//   (3.94x smaller optimizer state than FP32 AdamW's 8 B/param!).
+#[inline(never)]
+fn adamw_q8_block256_noalias(
+    w: &mut [f32], g: &[f32], mq: &mut [i8], vq: &mut [u8], sm: &mut [f32], sv: &mut [f32],
+    decay: f32, b1: f32, o1: f32, b2: f32, o2: f32, step_scaled: f32, eps_scaled: f32
+) {
+    let n = w.len();
+    let n_blocks = (n + 255) / 256;
+    let mut m_buf: [f32; 256] = [0.0f32; 256];
+    let mut vs_buf: [f32; 256] = [0.0f32; 256];
+    let inv127: f32 = 1.0f32 / 127.0f32;
+    let inv255: f32 = 1.0f32 / 255.0f32;
+
+    for b in 0..n_blocks {
+        let base = b * 256;
+        let rem = n - base;
+        let len = if rem < 256 { rem } else { 256 };
+        let scale_m = unsafe { *sm.get_unchecked(b) } * inv127;
+        let scale_v = unsafe { *sv.get_unchecked(b) } * inv255;
+
+        let mut max_m: f32 = 0.0f32;
+        let mut max_vs: f32 = 0.0f32;
+
+        // Pass 1: dequantize, FP32 AdamW update, compute block dynamic ranges (branchless abs/max)
+        for j in 0..len {
+            let idx = base + j;
+            unsafe {
+                let gi = *g.get_unchecked(idx);
+                let mi_old = (*mq.get_unchecked(idx) as f32) * scale_m;
+                let vs_old = (*vq.get_unchecked(idx) as f32) * scale_v;
+                let vi_old = vs_old * vs_old;
+
+                let mi = b1 * mi_old + o1 * gi;
+                let vi = b2 * vi_old + o2 * (gi * gi);
+                let vs = sqrt_f32_2nr(vi);
+
+                *w.get_unchecked_mut(idx) = (*w.get_unchecked(idx)) * decay - (step_scaled * mi) / (vs + eps_scaled);
+
+                *m_buf.get_unchecked_mut(j) = mi;
+                *vs_buf.get_unchecked_mut(j) = vs;
+
+                let am = f32::from_bits(mi.to_bits() & 0x7fff_ffffu32);
+                if am > max_m { max_m = am; }
+                if vs > max_vs { max_vs = vs; }
+            }
+        }
+
+        unsafe {
+            *sm.get_unchecked_mut(b) = max_m;
+            *sv.get_unchecked_mut(b) = max_vs;
+        }
+
+        // Branchless symmetric quantization: since |mi| <= max_m and 0 <= vs <= max_vs,
+        // mi * (126.999 / max_m) + 127.5 lies strictly inside [0.5, 254.5] -> zero-branch u8 round!
+        let qm_mul: f32 = if max_m > 1.0e-30f32 { 126.999f32 / max_m } else { 0.0f32 };
+        let qv_mul: f32 = if max_vs > 1.0e-30f32 { 254.999f32 / max_vs } else { 0.0f32 };
+
+        for j in 0..len {
+            let idx = base + j;
+            unsafe {
+                let qm_u = ((*m_buf.get_unchecked(j)) * qm_mul + 127.5f32) as u8;
+                *mq.get_unchecked_mut(idx) = (qm_u as i32 - 127i32) as i8;
+                *vq.get_unchecked_mut(idx) = ((*vs_buf.get_unchecked(j)) * qv_mul + 0.5f32) as u8;
+            }
+        }
+    }
+}
+
+// 2D Row/Col Factored Second-Moment Adafactor-Style Optimizer (No Momentum):
+//   State = 4*(rows + cols) bytes instead of 8*rows*cols bytes (up to 96%-99% less state!).
+#[inline(never)]
+fn factored_nomom_2d_noalias(
+    w: &mut [f32], g: &[f32], rv: &mut [f32], cv: &mut [f32],
+    rows: usize, cols: usize, lr: f32, decay: f32, b2: f32, o2: f32, eps_sq: f32, bc2_sqrt_inv: f32, eps: f32
+) {
+    let inv_cols: f32 = 1.0f32 / (cols as f32);
+    let inv_rows: f32 = 1.0f32 / (rows as f32);
+
+    // Decay cv in place first so we can accumulate row-by-row in cache-friendly row-major order!
+    for c in 0..cols {
+        unsafe { *cv.get_unchecked_mut(c) = b2 * (*cv.get_unchecked(c)); }
+    }
+    let o2_inv_rows: f32 = o2 * inv_rows;
+
+    let mut rv_sum: f32 = 0.0f32;
+    for r in 0..rows {
+        let row_off = r * cols;
+        let mut r_acc: f32 = 0.0f32;
+        for c in 0..cols {
+            unsafe {
+                let gi = *g.get_unchecked(row_off + c);
+                let g2 = gi * gi + eps_sq;
+                r_acc += g2;
+                *cv.get_unchecked_mut(c) += o2_inv_rows * g2;
+            }
+        }
+        let r_new = unsafe { b2 * (*rv.get_unchecked(r)) + o2 * (r_acc * inv_cols) };
+        unsafe { *rv.get_unchecked_mut(r) = r_new; }
+        rv_sum += r_new;
+    }
+
+    let rv_mean = rv_sum * inv_rows;
+    let inv_rv_mean: f32 = if rv_mean > 1.0e-30f32 { 1.0f32 / rv_mean } else { 1.0f32 };
+    let step_scaled: f32 = lr / bc2_sqrt_inv;
+    let eps_scaled: f32 = eps / bc2_sqrt_inv;
+
+    for r in 0..rows {
+        let row_off = r * cols;
+        let r_scale = unsafe { (*rv.get_unchecked(r)) * inv_rv_mean };
+        for c in 0..cols {
+            unsafe {
+                let idx = row_off + c;
+                let v_hat = r_scale * (*cv.get_unchecked(c));
+                let denom = sqrt_f32_2nr(v_hat) + eps_scaled;
+                let gi = *g.get_unchecked(idx);
+                *w.get_unchecked_mut(idx) = (*w.get_unchecked(idx)) * decay - (step_scaled * gi) / denom;
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_adamw_fp32_step(
+    w: *mut f32, g: *const f32, m: *mut f32, v: *mut f32, n: u64,
+    lr: f32, b1: f32, b2: f32, eps: f32, wd: f32, bc1_inv: f32, bc2_sqrt_inv: f32
+) -> u64 {
+    let wa = w as u64; let ga = g as u64; let ma = m as u64; let va = v as u64;
+    if wa == 0 || ga == 0 || ma == 0 || va == 0 || n == 0 || n > 134217728u64 { return 0; }
+    if wa > 281474976710656u64 || ga > 281474976710656u64 || ma > 281474976710656u64 || va > 281474976710656u64 { return 0; }
+    if wa % 4 != 0 || ga % 4 != 0 || ma % 4 != 0 || va % 4 != 0 { return 0; }
+    if !(lr >= 0.0f32) || !(b1 >= 0.0f32) || !(b1 < 1.0f32) || !(b2 >= 0.0f32) || !(b2 < 1.0f32) || !(eps > 0.0f32) || !(wd >= 0.0f32) || !(bc1_inv > 0.0f32) || !(bc2_sqrt_inv > 0.0f32) { return 0; }
+    let nb = 4 * n;
+    if !(policy::span_disjoint(wa, nb, ga, nb) && policy::span_disjoint(wa, nb, ma, nb) && policy::span_disjoint(wa, nb, va, nb)
+      && policy::span_disjoint(ga, nb, ma, nb) && policy::span_disjoint(ga, nb, va, nb) && policy::span_disjoint(ma, nb, va, nb)) {
+        return 0;
+    }
+    let nu = n as usize;
+    unsafe {
+        adamw_fp32_noalias(
+            core::slice::from_raw_parts_mut(w, nu), core::slice::from_raw_parts(g, nu),
+            core::slice::from_raw_parts_mut(m, nu), core::slice::from_raw_parts_mut(v, nu),
+            1.0f32 - lr * wd, b1, 1.0f32 - b1, b2, 1.0f32 - b2, (lr * bc1_inv) / bc2_sqrt_inv, eps / bc2_sqrt_inv
+        );
+    }
+    n
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_lion_fp32_step(
+    w: *mut f32, g: *const f32, m: *mut f32, n: u64,
+    lr: f32, b1: f32, b2: f32, wd: f32
+) -> u64 {
+    let wa = w as u64; let ga = g as u64; let ma = m as u64;
+    if wa == 0 || ga == 0 || ma == 0 || n == 0 || n > 134217728u64 { return 0; }
+    if wa > 281474976710656u64 || ga > 281474976710656u64 || ma > 281474976710656u64 { return 0; }
+    if wa % 4 != 0 || ga % 4 != 0 || ma % 4 != 0 { return 0; }
+    if !(lr >= 0.0f32) || !(b1 >= 0.0f32) || !(b1 < 1.0f32) || !(b2 >= 0.0f32) || !(b2 < 1.0f32) || !(wd >= 0.0f32) { return 0; }
+    let nb = 4 * n;
+    if !(policy::span_disjoint(wa, nb, ga, nb) && policy::span_disjoint(wa, nb, ma, nb) && policy::span_disjoint(ga, nb, ma, nb)) {
+        return 0;
+    }
+    let nu = n as usize;
+    unsafe {
+        lion_fp32_noalias(
+            core::slice::from_raw_parts_mut(w, nu), core::slice::from_raw_parts(g, nu),
+            core::slice::from_raw_parts_mut(m, nu),
+            lr, 1.0f32 - lr * wd, b1, 1.0f32 - b1, b2, 1.0f32 - b2
+        );
+    }
+    n
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_adamw_q8_step(
+    w: *mut f32, g: *const f32, mq: *mut i8, vq: *mut u8, sm: *mut f32, sv: *mut f32, n: u64,
+    lr: f32, b1: f32, b2: f32, eps: f32, wd: f32, bc1_inv: f32, bc2_sqrt_inv: f32
+) -> u64 {
+    let wa = w as u64; let ga = g as u64; let mqa = mq as u64; let vqa = vq as u64; let sma = sm as u64; let sva = sv as u64;
+    if wa > 281474976710656u64 || ga > 281474976710656u64 || mqa > 281474976710656u64 || vqa > 281474976710656u64 || sma > 281474976710656u64 || sva > 281474976710656u64 || n > 134217728u64 { return 0; }
+    if !(lr >= 0.0f32) || !(b1 >= 0.0f32) || !(b1 < 1.0f32) || !(b2 >= 0.0f32) || !(b2 < 1.0f32) || !(eps > 0.0f32) || !(wd >= 0.0f32) || !(bc1_inv > 0.0f32) || !(bc2_sqrt_inv > 0.0f32) { return 0; }
+    if !policy::span_ok_q8(wa, ga, mqa, vqa, sma, sva, n) { return 0; }
+    let nu = n as usize;
+    let nb = policy::adamw_q8_blocks(n, 256) as usize;
+    unsafe {
+        adamw_q8_block256_noalias(
+            core::slice::from_raw_parts_mut(w, nu), core::slice::from_raw_parts(g, nu),
+            core::slice::from_raw_parts_mut(mq, nu), core::slice::from_raw_parts_mut(vq, nu),
+            core::slice::from_raw_parts_mut(sm, nb), core::slice::from_raw_parts_mut(sv, nb),
+            1.0f32 - lr * wd, b1, 1.0f32 - b1, b2, 1.0f32 - b2, (lr * bc1_inv) / bc2_sqrt_inv, eps / bc2_sqrt_inv
+        );
+    }
+    n
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_factored_nomom_2d_step(
+    w: *mut f32, g: *const f32, rv: *mut f32, cv: *mut f32, rows: u64, cols: u64,
+    lr: f32, b2: f32, eps: f32, wd: f32, bc2_sqrt_inv: f32
+) -> u64 {
+    let wa = w as u64; let ga = g as u64; let rva = rv as u64; let cva = cv as u64;
+    if wa > 281474976710656u64 || ga > 281474976710656u64 || rva > 281474976710656u64 || cva > 281474976710656u64 || rows > 16384u64 || cols > 16384u64 { return 0; }
+    if !(lr >= 0.0f32) || !(b2 >= 0.0f32) || !(b2 < 1.0f32) || !(eps > 0.0f32) || !(wd >= 0.0f32) || !(bc2_sqrt_inv > 0.0f32) { return 0; }
+    if !policy::span_ok_factored(wa, ga, rva, cva, rows, cols) { return 0; }
+    let r = rows as usize;
+    let c = cols as usize;
+    let n = r * c;
+    unsafe {
+        factored_nomom_2d_noalias(
+            core::slice::from_raw_parts_mut(w, n), core::slice::from_raw_parts(g, n),
+            core::slice::from_raw_parts_mut(rv, r), core::slice::from_raw_parts_mut(cv, c),
+            r, c, lr, 1.0f32 - lr * wd, b2, 1.0f32 - b2, 1.0e-30f32, bc2_sqrt_inv, eps
+        );
+    }
+    rows * cols
+}
+
+// Exported formally proved theoretical bounds & empirical calibration policy functions.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_adamw_fp32_state(n: u64) -> u64 {
+    if n < 1 || n > 268435456 { return 0; }
+    policy::adamw_fp32_state(n)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_lion_fp32_state(n: u64) -> u64 {
+    if n < 1 || n > 268435456 { return 0; }
+    policy::lion_fp32_state(n)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_adamw_q8_state(n: u64, blk: u64) -> u64 {
+    if n < 1 || n > 268435456 || blk < 16 || blk > 4096 { return 0; }
+    policy::adamw_q8_state(n, blk)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_factored_2d_v_state(rows: u64, cols: u64) -> u64 {
+    if rows < 1 || rows > 65536 || cols < 1 || cols > 65536 { return 0; }
+    policy::factored_2d_v_state(rows, cols)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_theo_traffic_bytes(mode: u64, n: u64) -> u64 {
+    if mode < 1 || mode > 4 || n < 16 || n > 268435456 { return 0; }
+    policy::theo_traffic_bytes(mode, n)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_cal_efficiency_permille(theo_saved: u64, meas_saved: u64) -> u64 {
+    if theo_saved > 17179869184 || meas_saved > 17179869184 { return 0; }
+    policy::cal_efficiency_permille(theo_saved, meas_saved)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_predict_calibrated_rss(base_rss: u64, theo_state_b: u64, scale_permille: u64) -> u64 {
+    if base_rss > 68719476736 || theo_state_b > 17179869184 || scale_permille < 1000 || scale_permille > 2000 { return 0; }
+    policy::predict_calibrated_rss(base_rss, theo_state_b, scale_permille)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_profile_fresh(hw_cur: u64, hw_saved: u64, n_cur: u64, n_saved: u64, trials: u64, min_trials: u64) -> u64 {
+    if policy::profile_fresh(hw_cur, hw_saved, n_cur, n_saved, trials, min_trials) { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_unified_eligible(
+    fresh: u64, parity_ok: u64, finite_ok: u64, loss_mbpb: u64, peak_b: u64, budget_b: u64, reserve_b: u64
+) -> u64 {
+    if fresh > 1 || parity_ok > 1 || finite_ok > 1 { return 0; }
+    if policy::unified_eligible(fresh == 1, parity_ok == 1, finite_ok == 1, loss_mbpb, peak_b, budget_b, reserve_b) { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_unified_select4(
+    e1: u64, l1: u64, p1: u64,
+    e2: u64, l2: u64, p2: u64,
+    e3: u64, l3: u64, p3: u64,
+    e4: u64, l4: u64, p4: u64,
+) -> u64 {
+    if e1 > 1 || e2 > 1 || e3 > 1 || e4 > 1 { return 0; }
+    policy::unified_select4(e1 == 1, l1, p1, e2 == 1, l2, p2, e3 == 1, l3, p3, e4 == 1, l4, p4)
+}

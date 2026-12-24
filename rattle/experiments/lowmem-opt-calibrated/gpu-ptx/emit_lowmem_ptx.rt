@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Self-contained Rattle-native PTX 7.5 / sm_75 emitter for low-memory neural network optimizers:
+//!   - rattle_lion_step_f32_sm75          (50% less state than AdamW, 0 sqrt, 0 div)
+//!   - rattle_factored_2d_apply_f32_sm75  (2D rank-1 row/col factored v_hat apply: 4*(R+C) bytes state)
+//! Geometry & bounds match the formally proved Rattle theorems in ../policy.rt.
+#![dialect(Rust)]
+
+fn emit_header(out: &mut String) {
+    out.push_str(".version 7.5\n");
+    out.push_str(".target sm_75\n");
+    out.push_str(".address_size 64\n\n");
+}
+
+fn emit_lion(out: &mut String) {
+    out.push_str(".visible .entry rattle_lion_step_f32_sm75(\n");
+    out.push_str("    .param .u64 w_ptr,\n");
+    out.push_str("    .param .u64 g_ptr,\n");
+    out.push_str("    .param .u64 m_ptr,\n");
+    out.push_str("    .param .u32 n,\n");
+    out.push_str("    .param .f32 lr,\n");
+    out.push_str("    .param .f32 decay,\n");
+    out.push_str("    .param .f32 beta1,\n");
+    out.push_str("    .param .f32 one_b1,\n");
+    out.push_str("    .param .f32 beta2,\n");
+    out.push_str("    .param .f32 one_b2\n");
+    out.push_str(")\n.reqntid 256, 1, 1\n{\n");
+    out.push_str("    .reg .pred %p<2>;\n");
+    out.push_str("    .reg .u32 %r<4>;\n");
+    out.push_str("    .reg .u64 %rd<7>;\n");
+    out.push_str("    .reg .f32 %f<18>;\n");
+    // Geometry & bounds guard (1 <= n <= 134,217,728, ctaid < 524,288, idx < n)
+    out.push_str("    ld.param.u32 %r0, [n];\n");
+    out.push_str("    setp.eq.u32 %p0, %r0, 0;\n");
+    out.push_str("    @%p0 bra EXIT;\n");
+    out.push_str("    setp.gt.u32 %p0, %r0, 134217728;\n");
+    out.push_str("    @%p0 bra EXIT;\n");
+    out.push_str("    mov.u32 %r1, %ctaid.x;\n");
+    out.push_str("    setp.ge.u32 %p0, %r1, 524288;\n");
+    out.push_str("    @%p0 bra EXIT;\n");
+    out.push_str("    mov.u32 %r2, %tid.x;\n");
+    out.push_str("    mad.lo.u32 %r3, %r1, 256, %r2;\n");
+    out.push_str("    setp.ge.u32 %p0, %r3, %r0;\n");
+    out.push_str("    @%p0 bra EXIT;\n");
+    // Ordered scalar constants & range guards (reject NaN, Inf, out-of-range hyperparams)
+    out.push_str("    mov.f32 %f10, 0f00000000;\n");
+    out.push_str("    mov.f32 %f11, 0f3f800000;\n");
+    out.push_str("    mov.f32 %f12, 0fbf800000;\n");
+    out.push_str("    mov.f32 %f13, 0f7f7fffff;\n");
+    out.push_str("    mov.f32 %f14, 0fff7fffff;\n");
+    out.push_str("    ld.param.f32 %f0, [lr];\n");
+    out.push_str("    ld.param.f32 %f1, [decay];\n");
+    out.push_str("    ld.param.f32 %f2, [beta1];\n");
+    out.push_str("    ld.param.f32 %f3, [one_b1];\n");
+    out.push_str("    ld.param.f32 %f4, [beta2];\n");
+    out.push_str("    ld.param.f32 %f5, [one_b2];\n");
+    out.push_str("    setp.ge.f32 %p0, %f0, %f10;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.le.f32 %p0, %f0, %f13;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.gt.f32 %p0, %f1, %f10;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.le.f32 %p0, %f1, %f11;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.ge.f32 %p0, %f2, %f10;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.lt.f32 %p0, %f2, %f11;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.gt.f32 %p0, %f3, %f10;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.le.f32 %p0, %f3, %f11;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.ge.f32 %p0, %f4, %f10;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.lt.f32 %p0, %f4, %f11;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.gt.f32 %p0, %f5, %f10;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.le.f32 %p0, %f5, %f11;\n    @!%p0 bra EXIT;\n");
+    // Load w[i], g[i], m[i]
+    out.push_str("    ld.param.u64 %rd0, [w_ptr];\n");
+    out.push_str("    ld.param.u64 %rd1, [g_ptr];\n");
+    out.push_str("    ld.param.u64 %rd2, [m_ptr];\n");
+    out.push_str("    mul.wide.u32 %rd3, %r3, 4;\n");
+    out.push_str("    add.u64 %rd4, %rd0, %rd3;\n");
+    out.push_str("    add.u64 %rd5, %rd1, %rd3;\n");
+    out.push_str("    add.u64 %rd6, %rd2, %rd3;\n");
+    out.push_str("    ld.global.f32 %f6, [%rd4];\n");
+    out.push_str("    ld.global.f32 %f7, [%rd5];\n");
+    out.push_str("    ld.global.f32 %f8, [%rd6];\n");
+    // u = beta1 * m_old + one_b1 * g
+    out.push_str("    mul.rn.f32 %f9, %f2, %f8;\n");
+    out.push_str("    mul.rn.f32 %f15, %f3, %f7;\n");
+    out.push_str("    add.rn.f32 %f9, %f9, %f15;\n");
+    // Reject non-finite u before computing sign(u)
+    out.push_str("    setp.le.f32 %p0, %f9, %f13;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.ge.f32 %p0, %f9, %f14;\n    @!%p0 bra EXIT;\n");
+    // s = sign(u) in {-1.0, 0.0, +1.0}
+    out.push_str("    setp.gt.f32 %p1, %f9, %f10;\n");
+    out.push_str("    selp.f32 %f15, %f11, %f10, %p1;\n");
+    out.push_str("    setp.lt.f32 %p1, %f9, %f10;\n");
+    out.push_str("    selp.f32 %f15, %f12, %f15, %p1;\n");
+    // w_new = w * decay - lr * s
+    out.push_str("    mul.rn.f32 %f6, %f6, %f1;\n");
+    out.push_str("    mul.rn.f32 %f16, %f0, %f15;\n");
+    out.push_str("    sub.rn.f32 %f6, %f6, %f16;\n");
+    // m_new = beta2 * m_old + one_b2 * g
+    out.push_str("    mul.rn.f32 %f8, %f4, %f8;\n");
+    out.push_str("    mul.rn.f32 %f17, %f5, %f7;\n");
+    out.push_str("    add.rn.f32 %f8, %f8, %f17;\n");
+    // Finite output guards before storing
+    out.push_str("    setp.le.f32 %p0, %f6, %f13;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.ge.f32 %p0, %f6, %f14;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.le.f32 %p0, %f8, %f13;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.ge.f32 %p0, %f8, %f14;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    st.global.f32 [%rd4], %f6;\n");
+    out.push_str("    st.global.f32 [%rd6], %f8;\n");
+    out.push_str("EXIT:\n    ret;\n}\n\n");
+}
+
+fn emit_factored_2d_apply(out: &mut String) {
+    out.push_str(".visible .entry rattle_factored_2d_apply_f32_sm75(\n");
+    out.push_str("    .param .u64 w_ptr,\n");
+    out.push_str("    .param .u64 g_ptr,\n");
+    out.push_str("    .param .u64 rv_ptr,\n");
+    out.push_str("    .param .u64 cv_ptr,\n");
+    out.push_str("    .param .u32 rows,\n");
+    out.push_str("    .param .u32 cols,\n");
+    out.push_str("    .param .f32 decay,\n");
+    out.push_str("    .param .f32 inv_rv_mean,\n");
+    out.push_str("    .param .f32 step_scaled,\n");
+    out.push_str("    .param .f32 eps_scaled\n");
+    out.push_str(")\n.reqntid 256, 1, 1\n{\n");
+    out.push_str("    .reg .pred %p<2>;\n");
+    out.push_str("    .reg .u32 %r<8>;\n");
+    out.push_str("    .reg .u64 %rd<11>;\n");
+    out.push_str("    .reg .f32 %f<14>;\n");
+    // 2D matrix bounds guard matching policy::factored_2d_v_state (3 <= rows, cols <= 16384, n <= 134,217,728)
+    out.push_str("    ld.param.u32 %r0, [rows];\n");
+    out.push_str("    ld.param.u32 %r1, [cols];\n");
+    out.push_str("    setp.lt.u32 %p0, %r0, 3;\n    @%p0 bra EXIT;\n");
+    out.push_str("    setp.gt.u32 %p0, %r0, 16384;\n    @%p0 bra EXIT;\n");
+    out.push_str("    setp.lt.u32 %p0, %r1, 3;\n    @%p0 bra EXIT;\n");
+    out.push_str("    setp.gt.u32 %p0, %r1, 16384;\n    @%p0 bra EXIT;\n");
+    out.push_str("    mul.lo.u32 %r2, %r0, %r1;\n");
+    out.push_str("    setp.gt.u32 %p0, %r2, 134217728;\n    @%p0 bra EXIT;\n");
+    out.push_str("    mov.u32 %r3, %ctaid.x;\n");
+    out.push_str("    setp.ge.u32 %p0, %r3, 524288;\n    @%p0 bra EXIT;\n");
+    out.push_str("    mov.u32 %r4, %tid.x;\n");
+    out.push_str("    mad.lo.u32 %r5, %r3, 256, %r4;\n");
+    out.push_str("    setp.ge.u32 %p0, %r5, %r2;\n    @%p0 bra EXIT;\n");
+    out.push_str("    div.u32 %r6, %r5, %r1;\n");
+    out.push_str("    rem.u32 %r7, %r5, %r1;\n");
+    // Scalar constants & ordered finite/range guards
+    out.push_str("    mov.f32 %f10, 0f00000000;\n");
+    out.push_str("    mov.f32 %f11, 0f3f800000;\n");
+    out.push_str("    mov.f32 %f12, 0f7f7fffff;\n");
+    out.push_str("    mov.f32 %f13, 0fff7fffff;\n");
+    out.push_str("    ld.param.f32 %f0, [decay];\n");
+    out.push_str("    ld.param.f32 %f1, [inv_rv_mean];\n");
+    out.push_str("    ld.param.f32 %f2, [step_scaled];\n");
+    out.push_str("    ld.param.f32 %f3, [eps_scaled];\n");
+    out.push_str("    setp.gt.f32 %p0, %f0, %f10;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.le.f32 %p0, %f0, %f11;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.gt.f32 %p0, %f1, %f10;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.le.f32 %p0, %f1, %f12;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.ge.f32 %p0, %f2, %f10;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.le.f32 %p0, %f2, %f12;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.gt.f32 %p0, %f3, %f10;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.le.f32 %p0, %f3, %f12;\n    @!%p0 bra EXIT;\n");
+    // Address computation & global loads: w[idx], g[idx], rv[r], cv[c]
+    out.push_str("    ld.param.u64 %rd0, [w_ptr];\n");
+    out.push_str("    ld.param.u64 %rd1, [g_ptr];\n");
+    out.push_str("    ld.param.u64 %rd2, [rv_ptr];\n");
+    out.push_str("    ld.param.u64 %rd3, [cv_ptr];\n");
+    out.push_str("    mul.wide.u32 %rd4, %r5, 4;\n");
+    out.push_str("    mul.wide.u32 %rd5, %r6, 4;\n");
+    out.push_str("    mul.wide.u32 %rd6, %r7, 4;\n");
+    out.push_str("    add.u64 %rd7, %rd0, %rd4;\n");
+    out.push_str("    add.u64 %rd8, %rd1, %rd4;\n");
+    out.push_str("    add.u64 %rd9, %rd2, %rd5;\n");
+    out.push_str("    add.u64 %rd10, %rd3, %rd6;\n");
+    out.push_str("    ld.global.f32 %f4, [%rd7];\n");
+    out.push_str("    ld.global.f32 %f5, [%rd8];\n");
+    out.push_str("    ld.global.f32 %f6, [%rd9];\n");
+    out.push_str("    ld.global.f32 %f7, [%rd10];\n");
+    // Non-negativity guards on rv[r] and cv[c] (rejects NaN & negative factors)
+    out.push_str("    setp.ge.f32 %p0, %f6, %f10;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.ge.f32 %p0, %f7, %f10;\n    @!%p0 bra EXIT;\n");
+    // v_hat = (rv[r] * inv_rv_mean) * cv[c], denom = sqrt.rn.f32(v_hat) + eps_scaled
+    out.push_str("    mul.rn.f32 %f8, %f6, %f1;\n");
+    out.push_str("    mul.rn.f32 %f8, %f8, %f7;\n");
+    out.push_str("    setp.ge.f32 %p0, %f8, %f10;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    sqrt.rn.f32 %f8, %f8;\n");
+    out.push_str("    add.rn.f32 %f8, %f8, %f3;\n");
+    out.push_str("    setp.gt.f32 %p0, %f8, %f10;\n    @!%p0 bra EXIT;\n");
+    // w_new = w * decay - (step_scaled * g) / denom
+    out.push_str("    mul.rn.f32 %f4, %f4, %f0;\n");
+    out.push_str("    mul.rn.f32 %f9, %f2, %f5;\n");
+    out.push_str("    div.rn.f32 %f9, %f9, %f8;\n");
+    out.push_str("    sub.rn.f32 %f4, %f4, %f9;\n");
+    // Finite output guard before store
+    out.push_str("    setp.le.f32 %p0, %f4, %f12;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    setp.ge.f32 %p0, %f4, %f13;\n    @!%p0 bra EXIT;\n");
+    out.push_str("    st.global.f32 [%rd7], %f4;\n");
+    out.push_str("EXIT:\n    ret;\n}\n");
+}
+
+fn main() -> u8 {
+    let mut out = String::new();
+    emit_header(&mut out);
+    emit_lion(&mut out);
+    emit_factored_2d_apply(&mut out);
+    print!("{}", out);
+    0
+}
