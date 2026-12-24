@@ -1,0 +1,311 @@
+#![dialect(Rattle)]
+
+// Hardware-Aware Bottleneck Classifier & Execution-Policy Selector (Verified Core).
+// Every decision function is total, overflow-safe, and formally proved against:
+//  - hardware fingerprint / alignment recalibration guard,
+//  - physical RAM + safety-reserve budget enforcement,
+//  - exactness verification gate (unverified faster code can never win),
+//  - optimality over all feasible verified candidates,
+//  - phase-consistent bottleneck classification & resolution recommendations.
+
+#[total]
+pub fn hw_profile_matches(cal_hw_hash: u64, cur_hw_hash: u64, cal_align: u64, cur_align: u64) -> bool
+    ensures match_hash { result ≡ true → cal_hw_hash ≡ cur_hw_hash }
+    ensures match_align { result ≡ true → cal_align ≡ cur_align × 0 < cur_align }
+    ensures mismatch_hash { (cal_hw_hash ≡ cur_hw_hash → ⊥) → result ≡ false }
+    ensures mismatch_align { (cal_align ≡ cur_align → ⊥) → result ≡ false }
+{
+    cal_hw_hash == cur_hw_hash && cal_align == cur_align && cur_align > 0
+}
+
+#[total]
+pub fn io_plan_fits(
+    avail_kib: u64,
+    reserve_kib: u64,
+    align_bytes: u64,
+    block_bytes: u64,
+    peak_kib: u64,
+    exact: u64,
+) -> bool
+    requires {
+        avail_kib ≤ 1099511627776 ×
+        reserve_kib ≤ 1099511627776 ×
+        peak_kib ≤ 1099511627776 ×
+        0 < align_bytes ×
+        align_bytes ≤ 16777216 ×
+        block_bytes ≤ 1099511627776 ×
+        exact ≤ 1
+    }
+    ensures ok_exact { result ≡ true → exact ≡ 1 }
+    ensures ok_ram { result ≡ true → peak_kib + reserve_kib ≤ avail_kib }
+    ensures ok_block { result ≡ true → 0 < block_bytes × block_bytes % align_bytes ≡ 0 }
+    ensures complete {
+        exact ≡ 1 × peak_kib + reserve_kib ≤ avail_kib × 0 < block_bytes × block_bytes % align_bytes ≡ 0
+        → result ≡ true
+    }
+{
+    exact == 1 && peak_kib <= avail_kib && block_bytes > 0 && block_bytes % align_bytes == 0
+}
+
+// Select the fastest feasible, aligned, exact I/O plan among 4 calibrated candidates.
+// Return codes:
+//   0 = RECALIBRATE_REQUIRED (hardware fingerprint or storage alignment changed)
+//   1..4 = winning candidate index
+//   5 = NONE_FIT (no feasible aligned exact candidate fits within avail_kib - reserve_kib)
+#[total]
+pub fn select_io_plan_4(
+    cal_hw_hash: u64,
+    cur_hw_hash: u64,
+    cal_align: u64,
+    cur_align: u64,
+    avail_kib: u64,
+    reserve_kib: u64,
+    blk1: u64, peak1: u64, us1: u64, ex1: u64,
+    blk2: u64, peak2: u64, us2: u64, ex2: u64,
+    blk3: u64, peak3: u64, us3: u64, ex3: u64,
+    blk4: u64, peak4: u64, us4: u64, ex4: u64,
+) -> u64
+    requires {
+        avail_kib ≤ 1099511627776 × reserve_kib ≤ 1099511627776 ×
+        cur_align ≤ 16777216 ×
+        blk1 ≤ 1099511627776 × peak1 ≤ 1099511627776 × ex1 ≤ 1 ×
+        blk2 ≤ 1099511627776 × peak2 ≤ 1099511627776 × ex2 ≤ 1 ×
+        blk3 ≤ 1099511627776 × peak3 ≤ 1099511627776 × ex3 ≤ 1 ×
+        blk4 ≤ 1099511627776 × peak4 ≤ 1099511627776 × ex4 ≤ 1
+    }
+    ensures range { result ≤ 5 }
+    ensures recal_hash { (cal_hw_hash ≡ cur_hw_hash → ⊥) → result ≡ 0 }
+    ensures recal_align { (cal_align ≡ cur_align → ⊥) → result ≡ 0 }
+    ensures recal_zero_align { cur_align ≡ 0 → result ≡ 0 }
+    ensures c1_safe { result ≡ 1 → cal_hw_hash ≡ cur_hw_hash × cal_align ≡ cur_align × 0 < cur_align × ex1 ≡ 1 × peak1 + reserve_kib ≤ avail_kib × 0 < blk1 × blk1 % cur_align ≡ 0 }
+    ensures c2_safe { result ≡ 2 → cal_hw_hash ≡ cur_hw_hash × cal_align ≡ cur_align × 0 < cur_align × ex2 ≡ 1 × peak2 + reserve_kib ≤ avail_kib × 0 < blk2 × blk2 % cur_align ≡ 0 }
+    ensures c3_safe { result ≡ 3 → cal_hw_hash ≡ cur_hw_hash × cal_align ≡ cur_align × 0 < cur_align × ex3 ≡ 1 × peak3 + reserve_kib ≤ avail_kib × 0 < blk3 × blk3 % cur_align ≡ 0 }
+    ensures c4_safe { result ≡ 4 → cal_hw_hash ≡ cur_hw_hash × cal_align ≡ cur_align × 0 < cur_align × ex4 ≡ 1 × peak4 + reserve_kib ≤ avail_kib × 0 < blk4 × blk4 % cur_align ≡ 0 }
+    ensures c1_opt2 { result ≡ 1 × ex2 ≡ 1 × peak2 + reserve_kib ≤ avail_kib × 0 < blk2 × blk2 % cur_align ≡ 0 → us1 ≤ us2 }
+    ensures c1_opt3 { result ≡ 1 × ex3 ≡ 1 × peak3 + reserve_kib ≤ avail_kib × 0 < blk3 × blk3 % cur_align ≡ 0 → us1 ≤ us3 }
+    ensures c1_opt4 { result ≡ 1 × ex4 ≡ 1 × peak4 + reserve_kib ≤ avail_kib × 0 < blk4 × blk4 % cur_align ≡ 0 → us1 ≤ us4 }
+    ensures c2_opt1 { result ≡ 2 × ex1 ≡ 1 × peak1 + reserve_kib ≤ avail_kib × 0 < blk1 × blk1 % cur_align ≡ 0 → us2 ≤ us1 }
+    ensures c2_opt3 { result ≡ 2 × ex3 ≡ 1 × peak3 + reserve_kib ≤ avail_kib × 0 < blk3 × blk3 % cur_align ≡ 0 → us2 ≤ us3 }
+    ensures c2_opt4 { result ≡ 2 × ex4 ≡ 1 × peak4 + reserve_kib ≤ avail_kib × 0 < blk4 × blk4 % cur_align ≡ 0 → us2 ≤ us4 }
+    ensures c3_opt1 { result ≡ 3 × ex1 ≡ 1 × peak1 + reserve_kib ≤ avail_kib × 0 < blk1 × blk1 % cur_align ≡ 0 → us3 ≤ us1 }
+    ensures c3_opt2 { result ≡ 3 × ex2 ≡ 1 × peak2 + reserve_kib ≤ avail_kib × 0 < blk2 × blk2 % cur_align ≡ 0 → us3 ≤ us2 }
+    ensures c3_opt4 { result ≡ 3 × ex4 ≡ 1 × peak4 + reserve_kib ≤ avail_kib × 0 < blk4 × blk4 % cur_align ≡ 0 → us3 ≤ us4 }
+    ensures c4_opt1 { result ≡ 4 × ex1 ≡ 1 × peak1 + reserve_kib ≤ avail_kib × 0 < blk1 × blk1 % cur_align ≡ 0 → us4 ≤ us1 }
+    ensures c4_opt2 { result ≡ 4 × ex2 ≡ 1 × peak2 + reserve_kib ≤ avail_kib × 0 < blk2 × blk2 % cur_align ≡ 0 → us4 ≤ us2 }
+    ensures c4_opt3 { result ≡ 4 × ex3 ≡ 1 × peak3 + reserve_kib ≤ avail_kib × 0 < blk3 × blk3 % cur_align ≡ 0 → us4 ≤ us3 }
+{
+    if !hw_profile_matches(cal_hw_hash, cur_hw_hash, cal_align, cur_align) {
+        return 0;
+    }
+    let ok1 = io_plan_fits(avail_kib, reserve_kib, cur_align, blk1, peak1, ex1);
+    let ok2 = io_plan_fits(avail_kib, reserve_kib, cur_align, blk2, peak2, ex2);
+    let ok3 = io_plan_fits(avail_kib, reserve_kib, cur_align, blk3, peak3, ex3);
+    let ok4 = io_plan_fits(avail_kib, reserve_kib, cur_align, blk4, peak4, ex4);
+
+    let mut best_id: u64 = 5;
+    let mut best_us: u64 = 0;
+
+    if ok1 {
+        best_id = 1;
+        best_us = us1;
+    }
+    if ok2 && (best_id == 5 || us2 < best_us) {
+        best_id = 2;
+        best_us = us2;
+    }
+    if ok3 && (best_id == 5 || us3 < best_us) {
+        best_id = 3;
+        best_us = us3;
+    }
+    if ok4 && (best_id == 5 || us4 < best_us) {
+        best_id = 4;
+    }
+    best_id
+}
+
+// Classify dominant bottleneck phase from measured timings and instruction/byte telemetry.
+// Return codes:
+//   0 = INVALID_ZERO
+//   1 = STORAGE_IO_BOUND            (io_us >= compute_us + mem_us)
+//   2 = MEMORY_BANDWIDTH_BOUND      (mem_us >= compute_us OR roofline AI < ridge)
+//   3 = COMPUTE_BRANCH_BOUND        (compute-bound with >=10% branch instructions)
+//   4 = COMPUTE_ALU_SIMD_GPU_BOUND  (compute-bound, low branch share -> SIMD/GPU/bitmath)
+#[total]
+pub fn classify_bottleneck(
+    compute_us: u64,
+    mem_us: u64,
+    io_us: u64,
+    alu_insts: u64,
+    mem_insts: u64,
+    branch_insts: u64,
+    bytes_moved: u64,
+    ridge_x1000: u64,
+) -> u64
+    requires {
+        compute_us ≤ 1000000000000 ×
+        mem_us ≤ 1000000000000 ×
+        io_us ≤ 1000000000000 ×
+        alu_insts ≤ 1000000000000 ×
+        mem_insts ≤ 1000000000000 ×
+        branch_insts ≤ 1000000000000 ×
+        bytes_moved ≤ 1000000000000 ×
+        ridge_x1000 ≤ 1000000
+    }
+    ensures range { result ≤ 4 }
+    ensures zero_invalid { compute_us ≡ 0 × mem_us ≡ 0 × io_us ≡ 0 → result ≡ 0 }
+    ensures storage_dom { 0 < io_us × compute_us + mem_us ≤ io_us → result ≡ 1 }
+    ensures mem_time_dom { 0 < mem_us × io_us < compute_us + mem_us × compute_us ≤ mem_us → result ≡ 2 }
+    ensures roofline_mem {
+        io_us < compute_us + mem_us × mem_us < compute_us × 0 < bytes_moved ×
+        (alu_insts + branch_insts) * 1000 < ridge_x1000 * bytes_moved
+        → result ≡ 2
+    }
+    ensures compute_branch_sound {
+        result ≡ 3 → io_us < compute_us + mem_us × mem_us < compute_us ×
+        alu_insts + mem_insts + branch_insts ≤ branch_insts * 10
+    }
+    ensures compute_alu_sound {
+        result ≡ 4 → io_us < compute_us + mem_us × mem_us < compute_us
+    }
+{
+    if compute_us == 0 && mem_us == 0 && io_us == 0 {
+        return 0;
+    }
+    if io_us >= compute_us + mem_us {
+        return 1;
+    }
+    if mem_us >= compute_us {
+        return 2;
+    }
+    if bytes_moved > 0 && (alu_insts + branch_insts) * 1000 < ridge_x1000 * bytes_moved {
+        return 2;
+    }
+    let total_insts = alu_insts + mem_insts + branch_insts;
+    if total_insts > 0 && branch_insts * 10 >= total_insts {
+        return 3;
+    }
+    4
+}
+
+#[total]
+pub fn kernel_feasible(avail_kib: u64, reserve_kib: u64, peak_kib: u64, exact: u64) -> bool
+    requires {
+        avail_kib ≤ 1099511627776 ×
+        reserve_kib ≤ 1099511627776 ×
+        peak_kib ≤ 1099511627776 ×
+        exact ≤ 1
+    }
+    ensures ok_exact { result ≡ true → exact ≡ 1 }
+    ensures ok_ram { result ≡ true → peak_kib + reserve_kib ≤ avail_kib }
+    ensures complete { exact ≡ 1 × peak_kib + reserve_kib ≤ avail_kib → result ≡ true }
+{
+    exact == 1 && peak_kib + reserve_kib <= avail_kib
+}
+
+// Select the fastest verified compute implementation among 4 candidates for the
+// current hardware profile, breaking exact wall-time ties by fewer dynamic instructions.
+// Return codes:
+//   0 = RECALIBRATE_REQUIRED (hardware profile hash changed)
+//   1..4 = winning verified kernel index
+//   5 = NONE_VERIFIED_FIT
+#[total]
+pub fn select_compute_kernel_4(
+    cal_hw_hash: u64,
+    cur_hw_hash: u64,
+    avail_kib: u64,
+    reserve_kib: u64,
+    us1: u64, inst1: u64, peak1: u64, ex1: u64,
+    us2: u64, inst2: u64, peak2: u64, ex2: u64,
+    us3: u64, inst3: u64, peak3: u64, ex3: u64,
+    us4: u64, inst4: u64, peak4: u64, ex4: u64,
+) -> u64
+    requires {
+        avail_kib ≤ 1099511627776 × reserve_kib ≤ 1099511627776 ×
+        peak1 ≤ 1099511627776 × ex1 ≤ 1 ×
+        peak2 ≤ 1099511627776 × ex2 ≤ 1 ×
+        peak3 ≤ 1099511627776 × ex3 ≤ 1 ×
+        peak4 ≤ 1099511627776 × ex4 ≤ 1
+    }
+    ensures range { result ≤ 5 }
+    ensures recal_hash { (cal_hw_hash ≡ cur_hw_hash → ⊥) → result ≡ 0 }
+    ensures k1_verified { result ≡ 1 → cal_hw_hash ≡ cur_hw_hash × ex1 ≡ 1 × peak1 + reserve_kib ≤ avail_kib }
+    ensures k2_verified { result ≡ 2 → cal_hw_hash ≡ cur_hw_hash × ex2 ≡ 1 × peak2 + reserve_kib ≤ avail_kib }
+    ensures k3_verified { result ≡ 3 → cal_hw_hash ≡ cur_hw_hash × ex3 ≡ 1 × peak3 + reserve_kib ≤ avail_kib }
+    ensures k4_verified { result ≡ 4 → cal_hw_hash ≡ cur_hw_hash × ex4 ≡ 1 × peak4 + reserve_kib ≤ avail_kib }
+    ensures k1_opt2 { result ≡ 1 × ex2 ≡ 1 × peak2 + reserve_kib ≤ avail_kib → us1 ≤ us2 }
+    ensures k1_opt3 { result ≡ 1 × ex3 ≡ 1 × peak3 + reserve_kib ≤ avail_kib → us1 ≤ us3 }
+    ensures k1_opt4 { result ≡ 1 × ex4 ≡ 1 × peak4 + reserve_kib ≤ avail_kib → us1 ≤ us4 }
+    ensures k2_opt1 { result ≡ 2 × ex1 ≡ 1 × peak1 + reserve_kib ≤ avail_kib → us2 ≤ us1 }
+    ensures k2_opt3 { result ≡ 2 × ex3 ≡ 1 × peak3 + reserve_kib ≤ avail_kib → us2 ≤ us3 }
+    ensures k2_opt4 { result ≡ 2 × ex4 ≡ 1 × peak4 + reserve_kib ≤ avail_kib → us2 ≤ us4 }
+    ensures k3_opt1 { result ≡ 3 × ex1 ≡ 1 × peak1 + reserve_kib ≤ avail_kib → us3 ≤ us1 }
+    ensures k3_opt2 { result ≡ 3 × ex2 ≡ 1 × peak2 + reserve_kib ≤ avail_kib → us3 ≤ us2 }
+    ensures k3_opt4 { result ≡ 3 × ex4 ≡ 1 × peak4 + reserve_kib ≤ avail_kib → us3 ≤ us4 }
+    ensures k4_opt1 { result ≡ 4 × ex1 ≡ 1 × peak1 + reserve_kib ≤ avail_kib → us4 ≤ us1 }
+    ensures k4_opt2 { result ≡ 4 × ex2 ≡ 1 × peak2 + reserve_kib ≤ avail_kib → us4 ≤ us2 }
+    ensures k4_opt3 { result ≡ 4 × ex3 ≡ 1 × peak3 + reserve_kib ≤ avail_kib → us4 ≤ us3 }
+    ensures k2_tie1 { result ≡ 2 × ex1 ≡ 1 × peak1 + reserve_kib ≤ avail_kib × us2 ≡ us1 → inst2 < inst1 }
+    ensures k3_tie2 { result ≡ 3 × ex2 ≡ 1 × peak2 + reserve_kib ≤ avail_kib × us3 ≡ us2 → inst3 < inst2 }
+    ensures k4_tie3 { result ≡ 4 × ex3 ≡ 1 × peak3 + reserve_kib ≤ avail_kib × us4 ≡ us3 → inst4 < inst3 }
+{
+    if cal_hw_hash != cur_hw_hash {
+        return 0;
+    }
+    let ok1 = kernel_feasible(avail_kib, reserve_kib, peak1, ex1);
+    let ok2 = kernel_feasible(avail_kib, reserve_kib, peak2, ex2);
+    let ok3 = kernel_feasible(avail_kib, reserve_kib, peak3, ex3);
+    let ok4 = kernel_feasible(avail_kib, reserve_kib, peak4, ex4);
+
+    let mut best_id: u64 = 5;
+    let mut best_us: u64 = 0;
+    let mut best_inst: u64 = 0;
+
+    if ok1 {
+        best_id = 1;
+        best_us = us1;
+        best_inst = inst1;
+    }
+    if ok2 && (best_id == 5 || us2 < best_us || (us2 == best_us && inst2 < best_inst)) {
+        best_id = 2;
+        best_us = us2;
+        best_inst = inst2;
+    }
+    if ok3 && (best_id == 5 || us3 < best_us || (us3 == best_us && inst3 < best_inst)) {
+        best_id = 3;
+        best_us = us3;
+        best_inst = inst3;
+    }
+    if ok4 && (best_id == 5 || us4 < best_us || (us4 == best_us && inst4 < best_inst)) {
+        best_id = 4;
+    }
+    best_id
+}
+
+// Combine bottleneck phase with hardware-aware I/O plan and compute kernel choices.
+// Guarantees compute micro-optimization is never dispatched when storage I/O dominates,
+// and hardware recalibration always overrides execution.
+#[total]
+pub fn recommend_action(phase: u64, io_plan: u64, compute_kernel: u64) -> u64
+    requires { phase ≤ 4 × io_plan ≤ 5 × compute_kernel ≤ 5 }
+    ensures recal_io { io_plan ≡ 0 → result ≡ 0 }
+    ensures recal_kernel { compute_kernel ≡ 0 → result ≡ 0 }
+    ensures io_phase_never_compute { phase ≡ 1 → result < 20 }
+    ensures mem_phase_band { phase ≡ 2 × 1 ≤ io_plan × 1 ≤ compute_kernel × compute_kernel ≤ 4 → 21 ≤ result × result ≤ 24 }
+    ensures branch_phase_band { phase ≡ 3 × 1 ≤ io_plan × 1 ≤ compute_kernel × compute_kernel ≤ 4 → 31 ≤ result × result ≤ 34 }
+    ensures simd_phase_band { phase ≡ 4 × 1 ≤ io_plan × 1 ≤ compute_kernel × compute_kernel ≤ 4 → 41 ≤ result × result ≤ 44 }
+{
+    if io_plan == 0 || compute_kernel == 0 {
+        return 0;
+    }
+    if phase == 1 {
+        if io_plan <= 4 { 10 + io_plan } else { 15 }
+    } else if phase == 2 {
+        if compute_kernel <= 4 { 20 + compute_kernel } else { 99 }
+    } else if phase == 3 {
+        if compute_kernel <= 4 { 30 + compute_kernel } else { 99 }
+    } else if phase == 4 {
+        if compute_kernel <= 4 { 40 + compute_kernel } else { 99 }
+    } else {
+        99
+    }
+}

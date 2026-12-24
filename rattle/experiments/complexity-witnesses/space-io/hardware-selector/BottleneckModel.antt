@@ -1,0 +1,74 @@
+-- Unbounded formal bottleneck and hardware-budget model over natural numbers.
+-- Establishes why optimizing a non-dominant phase cannot bypass a dominant floor,
+-- why small-chunk per-request I/O overhead grows linearly with chunk count,
+-- and why hybrid H2D/D2H transfer overhead can forbid beating GPU-resident runs.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.hw_selector.crate.proofs.Asymptotic use BigO, BigTheta, identity, constant
+
+abbrev pub total-cost : ℕ → ℕ → ℕ → ℕ
+total-cost t_comp t_mem t_io = t_comp + t_mem + t_io
+
+-- 1. Storage I/O floor: even eliminating 100% of compute time (t_comp' = 0)
+-- cannot reduce total time below the storage I/O floor t_io.
+pub compute-opt-bounded-by-io :
+  (t_comp t_mem t_io t_comp' : ℕ) →
+  t_comp + t_mem ≤ t_io →
+  t_io ≤ total-cost t_comp' t_mem t_io
+compute-opt-bounded-by-io t_comp t_mem t_io t_comp' dom = omega
+
+-- 2. Amdahl 2x ceiling: whenever storage I/O dominates (t_comp + t_mem <= t_io),
+-- any pure compute speedup leaves total wall time at least half the original.
+pub io-dominant-caps-compute-speedup :
+  (t_comp t_mem t_io t_comp' : ℕ) →
+  t_comp + t_mem ≤ t_io →
+  total-cost t_comp t_mem t_io ≤ 2 * total-cost t_comp' t_mem t_io
+io-dominant-caps-compute-speedup t_comp t_mem t_io t_comp' dom = omega
+
+-- 3. Targeting the dominant I/O phase strictly beats infinite compute speedup
+-- once I/O is cut below half (minus compute).
+pub io-opt-beats-zero-compute :
+  (t_comp t_mem t_io t_io' : ℕ) →
+  t_comp + t_io' < t_io →
+  total-cost t_comp t_mem t_io' < total-cost 0 t_mem t_io
+io-opt-beats-zero-compute t_comp t_mem t_io t_io' cut = omega
+
+-- 4. Compute-dominant phase: when compute exceeds memory + I/O, cutting compute
+-- strictly lowers total wall time regardless of unchanged memory/I/O phases.
+pub compute-opt-reduces-total :
+  (t_comp t_comp' t_mem t_io : ℕ) →
+  t_comp' < t_comp →
+  total-cost t_comp' t_mem t_io < total-cost t_comp t_mem t_io
+compute-opt-reduces-total t_comp t_comp' t_mem t_io faster = omega
+
+-- 5. Chunked I/O request count scaling: k chunks incur 2*k read/write syscalls
+-- (Theta(k)), whereas coalesced full-buffer I/O incurs 2 syscalls (Theta(1)).
+abbrev pub chunked-requests : ℕ → ℕ
+chunked-requests k = 2 * k
+
+abbrev pub coalesced-requests : ℕ → ℕ
+coalesced-requests k = 2
+
+pub chunked-requests-linear : BigTheta chunked-requests identity
+chunked-requests-linear = ((2, 1, omega, λ k h. omega), (1, 1, omega, λ k h. omega))
+
+pub coalesced-requests-constant : BigTheta coalesced-requests constant
+coalesced-requests-constant = ((2, 0, omega, λ k h. omega), (1, 0, omega, λ k h. omega))
+
+pub chunked-requests-not-constant : BigO chunked-requests constant → ⊥
+chunked-requests-not-constant (c, n0, pos, bound) = omega (bound (c + n0 + 1) omega)
+
+-- 6. Memory-reserve monotonicity: a plan safe at avail stays safe if avail grows.
+pub reserve-safety-monotone :
+  (peak reserve avail avail' : ℕ) →
+  peak + reserve ≤ avail →
+  avail ≤ avail' →
+  peak + reserve ≤ avail'
+reserve-safety-monotone peak reserve avail avail' fits more = omega
+
+-- 7. Hybrid PCIe transfer floor: if H2D/D2H transfer time alone exceeds GPU-only
+-- total time, no hybrid split paying that transfer can beat GPU-only execution.
+pub hybrid-transfer-cannot-beat-gpu :
+  (t_gpu t_cpu t_xfer : ℕ) →
+  t_gpu < t_xfer →
+  t_gpu < t_cpu + t_xfer
+hybrid-transfer-cannot-beat-gpu t_gpu t_cpu t_xfer xfer_slow = omega
