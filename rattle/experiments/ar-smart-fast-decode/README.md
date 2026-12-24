@@ -29,3 +29,10 @@ Pure-Rattle (`#![dialect(Rattle)]`, `#[total]`) upgrade fixing the three failure
 
 - `python3 prove.py`: native `rattle theorem` (`RC=0`), `rattle typing` (`RC=0`), **6/6 negative mutants rejected (`RC=1`)**.
 - `./build.sh && ./out/ar-smart-fast-decode`: pure-Rattle CPU binary verified (`RC=0`).
+
+4. **Paragraph-Level / Long-Block Repetition Detector & Penalty**
+   - `block_jaccard_permille`: bounded integer Jaccard/shingle overlap score in `[0, 1000]`.
+   - `block_is_recall_exempt`: exempts legitimate long-range recall — short factual recall (`block_len < min_block_len`), distant single citations (`gap_blocks > max_loop_gap`), or low-overlap paragraphs (`overlap_permille < min_overlap_permille`).
+   - `block_loop_detected`: flags degenerate paragraph loops **only** when non-exempt AND `repeat_count >= min_repeat_count`.
+   - `block_candidate_blocked` / `block_remaining_candidates`: masks repeated block continuations only when `valid_candidates >= 2` (always preserves `>= 1` fallback).
+   - `block_escalating_penalty_apply` / `block_penalty_escalates_monotone`: leaves recall-exempt scores untouched; monotonically escalates penalty per repeated block with a safe floor (`max_penalty_bps <= 9000`).

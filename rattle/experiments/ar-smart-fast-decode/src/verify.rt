@@ -415,3 +415,229 @@ pub fn ar_smart_fast_906b_witness() -> bool
 
     rep_ok && align_ok && be_ok
 }
+
+// ============================================================================
+// Part 4: Paragraph-Level / Long-Block Repetition Detector & Penalty
+// ============================================================================
+
+/// Bounded integer Jaccard/shingle overlap score in `[0, 1000]` permille.
+#[total]
+pub fn block_jaccard_permille(shared_shingles: u64, union_shingles: u64) -> u64
+    requires {
+        (shared_shingles ≤ union_shingles)
+        × (union_shingles ≤ 1000000)
+    }
+    ensures bounded_permille { result ≤ 1000 }
+    ensures empty_union_zero { union_shingles ≡ 0 → result ≡ 0 }
+    ensures exact_ratio { 1 ≤ union_shingles → result ≡ (shared_shingles * 1000) / union_shingles }
+{
+    if union_shingles == 0 {
+        0
+    } else {
+        (shared_shingles * 1000) / union_shingles
+    }
+}
+
+/// Recall-exemption guard distinguishing legitimate long-range recall from paragraph loops.
+/// Exempts short factual recall (`block_len < min_block_len`), distant single citations
+/// (`gap_blocks > max_loop_gap`), or low-overlap paragraphs (`overlap_permille < min_overlap_permille`).
+#[total]
+pub fn block_is_recall_exempt(
+    block_len: u64,
+    min_block_len: u64,
+    gap_blocks: u64,
+    max_loop_gap: u64,
+    overlap_permille: u64,
+    min_overlap_permille: u64,
+) -> bool
+    requires {
+        (block_len ≤ 100000)
+        × (min_block_len ≤ 100000)
+        × (gap_blocks ≤ 100000)
+        × (max_loop_gap ≤ 100000)
+        × (overlap_permille ≤ 1000)
+        × (min_overlap_permille ≤ 1000)
+    }
+    ensures short_recall_exempt { block_len < min_block_len → result ≡ true }
+    ensures distant_citation_exempt { max_loop_gap < gap_blocks → result ≡ true }
+    ensures low_overlap_exempt { overlap_permille < min_overlap_permille → result ≡ true }
+    ensures true_loop_not_exempt {
+        ((min_block_len ≤ block_len)
+            × (gap_blocks ≤ max_loop_gap)
+            × (min_overlap_permille ≤ overlap_permille)) → result ≡ false
+    }
+{
+    block_len < min_block_len
+        || gap_blocks > max_loop_gap
+        || overlap_permille < min_overlap_permille
+}
+
+/// Flags a degenerate paragraph/block loop only when NOT recall-exempt AND `repeat_count >= min_repeat_count`.
+#[total]
+pub fn block_loop_detected(
+    block_len: u64,
+    min_block_len: u64,
+    gap_blocks: u64,
+    max_loop_gap: u64,
+    overlap_permille: u64,
+    min_overlap_permille: u64,
+    repeat_count: u64,
+    min_repeat_count: u64,
+) -> bool
+    requires {
+        (block_len ≤ 100000)
+        × (min_block_len ≤ 100000)
+        × (gap_blocks ≤ 100000)
+        × (max_loop_gap ≤ 100000)
+        × (overlap_permille ≤ 1000)
+        × (min_overlap_permille ≤ 1000)
+        × (repeat_count ≤ 1000)
+        × (1 ≤ min_repeat_count)
+        × (min_repeat_count ≤ 1000)
+    }
+    ensures exempt_short_never_blocked { block_len < min_block_len → result ≡ false }
+    ensures exempt_distant_never_blocked { max_loop_gap < gap_blocks → result ≡ false }
+    ensures exempt_low_overlap_never_blocked { overlap_permille < min_overlap_permille → result ≡ false }
+    ensures below_repeat_allowed { repeat_count < min_repeat_count → result ≡ false }
+    ensures repeated_long_block_flagged {
+        ((min_block_len ≤ block_len)
+            × (gap_blocks ≤ max_loop_gap)
+            × (min_overlap_permille ≤ overlap_permille)
+            × (min_repeat_count ≤ repeat_count)) → result ≡ true
+    }
+{
+    block_len >= min_block_len
+        && gap_blocks <= max_loop_gap
+        && overlap_permille >= min_overlap_permille
+        && repeat_count >= min_repeat_count
+}
+
+/// Progress-safe block masking gate: never masks the last remaining valid candidate.
+#[total]
+pub fn block_candidate_blocked(loop_detected: bool, valid_candidates: u64) -> bool
+    requires {
+        (1 ≤ valid_candidates)
+        × (valid_candidates ≤ 1000000)
+    }
+    ensures blocks_when_safe { ((loop_detected ≡ true) × (2 ≤ valid_candidates)) → result ≡ true }
+    ensures never_blocks_last_candidate { valid_candidates ≡ 1 → result ≡ false }
+    ensures never_blocks_non_loop { loop_detected ≡ false → result ≡ false }
+{
+    loop_detected && valid_candidates >= 2
+}
+
+/// Remaining valid candidates after optional long-block loop masking (always >= 1).
+#[total]
+pub fn block_remaining_candidates(loop_detected: bool, valid_candidates: u64) -> u64
+    requires {
+        (1 ≤ valid_candidates)
+        × (valid_candidates ≤ 1000000)
+    }
+    ensures always_progress { 1 ≤ result }
+    ensures bounded_above { result ≤ valid_candidates }
+    ensures reduces_when_blocked {
+        ((loop_detected ≡ true) × (2 ≤ valid_candidates)) → result ≡ valid_candidates - 1
+    }
+{
+    if loop_detected && valid_candidates >= 2 {
+        valid_candidates - 1
+    } else {
+        valid_candidates
+    }
+}
+
+/// Escalating penalty for repeated paragraph/block continuations with safe floor.
+/// Leaves `raw_score` untouched when `recall_exempt` is true.
+#[total]
+pub fn block_escalating_penalty_apply(
+    raw_score: u64,
+    repeat_count: u64,
+    base_step_bps: u64,
+    max_penalty_bps: u64,
+    recall_exempt: bool,
+) -> u64
+    requires {
+        (raw_score ≤ 1000000000)
+        × (repeat_count ≤ 1000)
+        × (base_step_bps ≤ 10000)
+        × (max_penalty_bps ≤ 9000)
+    }
+    ensures exempt_untouched { recall_exempt ≡ true → result ≡ raw_score }
+    ensures zero_repeat_untouched { repeat_count ≡ 0 → result ≡ raw_score }
+    ensures no_increase { result ≤ raw_score }
+    ensures positive_preserved { 1 ≤ raw_score → 1 ≤ result }
+    ensures bounded_floor { raw_score - result ≤ (raw_score * max_penalty_bps) / 10000 }
+    ensures exact_when_uncapped {
+        ((recall_exempt ≡ false) × (repeat_count * base_step_bps ≤ max_penalty_bps))
+            → result ≡ raw_score - (raw_score * (repeat_count * base_step_bps)) / 10000
+    }
+{
+    if recall_exempt {
+        raw_score
+    } else {
+        let prod = repeat_count * base_step_bps;
+        let eff_bps = if prod > max_penalty_bps { max_penalty_bps } else { prod };
+        let drop = (raw_score * eff_bps) / 10000;
+        raw_score - drop
+    }
+}
+
+/// Escalating block penalty is monotone non-increasing in `repeat_count`.
+#[total]
+pub fn block_penalty_escalates_monotone(
+    raw_score: u64,
+    rep1: u64,
+    rep2: u64,
+    base_step_bps: u64,
+    max_penalty_bps: u64,
+) -> bool
+    requires {
+        (raw_score ≤ 1000000000)
+        × (rep1 ≤ rep2)
+        × (rep2 ≤ 1000)
+        × (base_step_bps ≤ 10000)
+        × (max_penalty_bps ≤ 9000)
+    }
+    ensures always_monotone { result ≡ true }
+{
+    let p1 = rep1 * base_step_bps;
+    let e1 = if p1 > max_penalty_bps { max_penalty_bps } else { p1 };
+    let s1 = raw_score - (raw_score * e1) / 10000;
+
+    let p2 = rep2 * base_step_bps;
+    let e2 = if p2 > max_penalty_bps { max_penalty_bps } else { p2 };
+    let s2 = raw_score - (raw_score * e2) / 10000;
+    s2 <= s1
+}
+
+/// Concrete witness distinguishing degenerate long-paragraph loops from legitimate recall.
+#[total]
+pub fn long_block_906b_witness() -> bool
+    ensures witness_holds { result ≡ true }
+{
+    let ov_high = block_jaccard_permille(80, 100); // 800 permille
+    let ov_low = block_jaccard_permille(20, 100);  // 200 permille
+
+    // Degenerate repeated paragraph (len=80 >= 32, gap=1 <= 8, overlap=800 >= 600, repeat=3 >= 2)
+    let loop_flagged = block_loop_detected(80, 32, 1, 8, ov_high, 600, 3, 2);
+    let loop_blocked = block_candidate_blocked(loop_flagged, 4);
+    let loop_rem = block_remaining_candidates(loop_flagged, 4);
+    let last_safe = !block_candidate_blocked(loop_flagged, 1);
+
+    // Legitimate recall exemptions
+    let short_exempt = block_is_recall_exempt(12, 32, 1, 8, ov_high, 600)
+        && !block_loop_detected(12, 32, 1, 8, ov_high, 600, 3, 2);
+    let distant_exempt = block_is_recall_exempt(80, 32, 20, 8, ov_high, 600)
+        && !block_loop_detected(80, 32, 20, 8, ov_high, 600, 3, 2);
+    let low_ov_exempt = block_is_recall_exempt(80, 32, 1, 8, ov_low, 600)
+        && !block_loop_detected(80, 32, 1, 8, ov_low, 600, 3, 2);
+
+    // Escalating penalty leaves recall untouched and penalizes repeated loops monotonically
+    let pen_exempt = block_escalating_penalty_apply(1000, 3, 2500, 9000, true) == 1000;
+    let pen_rep2 = block_escalating_penalty_apply(1000, 2, 2500, 9000, false) == 500;
+    let pen_mono = block_penalty_escalates_monotone(1000, 2, 4, 2500, 9000);
+
+    loop_flagged && loop_blocked && loop_rem == 3 && last_safe
+        && short_exempt && distant_exempt && low_ov_exempt
+        && pen_exempt && pen_rep2 && pen_mono
+}

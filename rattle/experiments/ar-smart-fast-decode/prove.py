@@ -95,6 +95,21 @@ mutants = [
         "    if speculation_active {\n        (ar_pass_ns + draft_overhead_ns) / committed_k\n    } else {\n        ar_pass_ns\n    }",
         "    if speculation_active {\n        (ar_pass_ns + draft_overhead_ns) / committed_k\n    } else {\n        ar_pass_ns + draft_overhead_ns\n    }",
     ),
+    (
+        "block_recall_exemption_removed",
+        "    block_len < min_block_len\n        || gap_blocks > max_loop_gap\n        || overlap_permille < min_overlap_permille",
+        "    false",
+    ),
+    (
+        "block_repeat_gate_removed",
+        "    block_len >= min_block_len\n        && gap_blocks <= max_loop_gap\n        && overlap_permille >= min_overlap_permille\n        && repeat_count >= min_repeat_count",
+        "    block_len >= min_block_len\n        && gap_blocks <= max_loop_gap",
+    ),
+    (
+        "block_last_fallback_blocked",
+        "    loop_detected && valid_candidates >= 2",
+        "    loop_detected && valid_candidates >= 1",
+    ),
 ]
 
 mut_results = []

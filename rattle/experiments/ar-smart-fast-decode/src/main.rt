@@ -14,6 +14,10 @@ use ar_smart_fast_decode_verify::{
     breakeven_step_bytes, breakeven_step_latency_ns, entropy_accept_guard,
     ngram_remaining_candidates, ngram_repeat_blocked, rep_penalty_apply,
     rep_penalty_monotone,
+    block_candidate_blocked, block_escalating_penalty_apply,
+    block_is_recall_exempt, block_jaccard_permille, block_loop_detected,
+    block_penalty_escalates_monotone, block_remaining_candidates,
+    long_block_906b_witness,
 };
 
 fn main() -> u8 {
@@ -87,5 +91,38 @@ fn main() -> u8 {
     if breakeven_step_bytes(ar_mb, k3_draft_mb, 3, true) != 20300 { return 40; }
 
     if !ar_smart_fast_906b_witness() { return 41; }
+
+    // 4. Paragraph-level / long-block repetition detector & penalty
+    let ov_high = block_jaccard_permille(80, 100); // 800/1000
+    let ov_low = block_jaccard_permille(20, 100);  // 200/1000
+    if ov_high != 800 || ov_low != 200 { return 42; }
+    if block_jaccard_permille(0, 0) != 0 { return 43; }
+
+    // Degenerate repeated paragraph (len=80, gap=1, overlap=800, repeat=3) -> detected & blocked
+    let loop3 = block_loop_detected(80, 32, 1, 8, ov_high, 600, 3, 2);
+    if !loop3 { return 44; }
+    if !block_candidate_blocked(loop3, 4) { return 45; }
+    if block_remaining_candidates(loop3, 4) != 3 { return 46; }
+    // Never deadlock when only 1 valid fallback remains
+    if block_candidate_blocked(loop3, 1) { return 47; }
+    if block_remaining_candidates(loop3, 1) != 1 { return 48; }
+
+    // Legitimate recall exemptions: short recall, distant citation, low overlap, single occurrence
+    if !block_is_recall_exempt(12, 32, 1, 8, ov_high, 600) { return 49; }
+    if block_loop_detected(12, 32, 1, 8, ov_high, 600, 3, 2) { return 50; }
+    if !block_is_recall_exempt(80, 32, 20, 8, ov_high, 600) { return 51; }
+    if block_loop_detected(80, 32, 20, 8, ov_high, 600, 3, 2) { return 52; }
+    if !block_is_recall_exempt(80, 32, 1, 8, ov_low, 600) { return 53; }
+    if block_loop_detected(80, 32, 1, 8, ov_low, 600, 3, 2) { return 54; }
+    if block_loop_detected(80, 32, 1, 8, ov_high, 600, 1, 2) { return 55; }
+
+    // Escalating penalty leaves exempt recall untouched & drops repeated blocks to safe floor
+    if block_escalating_penalty_apply(1000, 3, 2500, 9000, true) != 1000 { return 56; }
+    if block_escalating_penalty_apply(1000, 0, 2500, 9000, false) != 1000 { return 57; }
+    if block_escalating_penalty_apply(1000, 2, 2500, 9000, false) != 500 { return 58; }
+    if block_escalating_penalty_apply(1000, 3, 2500, 9000, false) != 250 { return 59; }
+    if block_escalating_penalty_apply(1000, 5, 2500, 9000, false) != 100 { return 60; } // capped floor
+    if !block_penalty_escalates_monotone(1000, 2, 5, 2500, 9000) { return 61; }
+    if !long_block_906b_witness() { return 62; }
     0
 }
