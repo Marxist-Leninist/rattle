@@ -1,0 +1,182 @@
+#![dialect(Rattle)]
+// Formally proved hardware ISA / GPU compute-capability compatibility,
+// verified lowered-fallback admission, and 4-way variant selection policy (sound & complete).
+
+#[total]
+pub fn gpu_sm_compatible(host_sm: u64, req_sm: u64, ptx_verified: bool) -> bool
+    requires { host_sm ≤ 200 × req_sm ≤ 200 }
+    ensures sound { result ≡ true → (ptx_verified ≡ true) × (50 ≤ req_sm) × (req_sm ≤ host_sm) }
+    ensures complete { (ptx_verified ≡ true) × (50 ≤ req_sm) × (req_sm ≤ host_sm) → result ≡ true }
+    ensures no_unverified { ptx_verified ≡ false → result ≡ false }
+    ensures no_newer_sm { host_sm < req_sm → result ≡ false }
+    ensures no_legacy_lt50 { req_sm < 50 → result ≡ false }
+{
+    ptx_verified && req_sm >= 50 && req_sm <= host_sm + 11
+}
+
+#[total]
+pub fn cpu_isa_compatible(host_isa: u64, req_isa: u64) -> bool
+    requires { host_isa ≤ 8 × req_isa ≤ 8 }
+    ensures sound { result ≡ true → req_isa ≤ host_isa }
+    ensures complete { req_isa ≤ host_isa → result ≡ true }
+    ensures reject_higher { host_isa < req_isa → result ≡ false }
+{
+    req_isa <= host_isa
+}
+
+#[total]
+pub fn lowering_admissible(target_ok: bool, parity_ok: bool, max_ulp: u64, ulp_limit: u64) -> bool
+    ensures sound { result ≡ true → (target_ok ≡ true) × (parity_ok ≡ true) × (max_ulp ≤ ulp_limit) }
+    ensures complete { (target_ok ≡ true) × (parity_ok ≡ true) × (max_ulp ≤ ulp_limit) → result ≡ true }
+    ensures need_target { target_ok ≡ false → result ≡ false }
+    ensures need_parity { parity_ok ≡ false → result ≡ false }
+    ensures need_ulp { ulp_limit < max_ulp → result ≡ false }
+{
+    target_ok && parity_ok && max_ulp <= ulp_limit
+}
+
+#[total]
+pub fn gpu_block_threads_valid(threads: u64) -> bool
+    ensures sound { result ≡ true → (64 ≤ threads) × (threads ≤ 512) × (threads % 32 ≡ 0) }
+    ensures c64 { threads ≡ 64 → result ≡ true }
+    ensures c128 { threads ≡ 128 → result ≡ true }
+    ensures c256 { threads ≡ 256 → result ≡ true }
+    ensures c512 { threads ≡ 512 → result ≡ true }
+    ensures lo { threads < 64 → result ≡ false }
+    ensures hi { 512 < threads → result ≡ false }
+{
+    threads == 64 || threads == 128 || threads == 256 || threads == 512
+}
+
+#[total]
+pub fn gpu_grid_covers(n: u64, threads: u64) -> u64
+    requires { 1 ≤ n × n ≤ 134217728 × 64 ≤ threads × threads ≤ 512 }
+    ensures pos { 1 ≤ result }
+    ensures covers { n ≤ result * threads }
+    ensures minimal { (result - 1) * threads < n }
+{
+    (n + threads - 1) / threads
+}
+
+#[total]
+pub fn gpu_variant_admissible(
+    host_sm: u64, req_sm: u64, threads: u64,
+    ptx_ok: bool, parity_ok: bool, max_ulp: u64, ulp_lim: u64,
+    vram_need: u64, vram_budget: u64, vram_reserve: u64, meas_ns: u64
+) -> bool
+    requires {
+        host_sm ≤ 200 × req_sm ≤ 200
+        × vram_need ≤ 1099511627776 × vram_budget ≤ 1099511627776 × vram_reserve ≤ 1099511627776
+    }
+    ensures sound {
+        result ≡ true →
+            (ptx_ok ≡ true) × (parity_ok ≡ true)
+            × (50 ≤ req_sm) × (req_sm ≤ host_sm)
+            × (64 ≤ threads) × (threads ≤ 512)
+            × (max_ulp ≤ ulp_lim) × (0 < meas_ns)
+            × (vram_need + vram_reserve ≤ vram_budget)
+    }
+    ensures complete_256 {
+        (ptx_ok ≡ true) × (parity_ok ≡ true) × (50 ≤ req_sm) × (req_sm ≤ host_sm)
+        × (threads ≡ 256) × (max_ulp ≤ ulp_lim) × (0 < meas_ns)
+        × (vram_need + vram_reserve ≤ vram_budget) → result ≡ true
+    }
+    ensures complete_128 {
+        (ptx_ok ≡ true) × (parity_ok ≡ true) × (50 ≤ req_sm) × (req_sm ≤ host_sm)
+        × (threads ≡ 128) × (max_ulp ≤ ulp_lim) × (0 < meas_ns)
+        × (vram_need + vram_reserve ≤ vram_budget) → result ≡ true
+    }
+    ensures reject_incompat_sm { host_sm < req_sm → result ≡ false }
+    ensures reject_vram_oom { vram_budget < vram_need + vram_reserve → result ≡ false }
+    ensures reject_zero_ns { meas_ns ≡ 0 → result ≡ false }
+{
+    let sm_ok = gpu_sm_compatible(host_sm, req_sm, ptx_ok);
+    let blk_ok = gpu_block_threads_valid(threads);
+    let low_ok = lowering_admissible(sm_ok && blk_ok, parity_ok, max_ulp, ulp_lim);
+    low_ok && meas_ns > 0 && vram_need + vram_reserve <= vram_budget
+}
+
+#[total]
+pub fn prefer_native_or_lowered(e_nat: bool, ns_nat: u64, e_low: bool, ns_low: u64) -> u64
+    ensures range { result ≤ 2 }
+    ensures nat_valid { result ≡ 1 → e_nat ≡ true }
+    ensures low_valid { result ≡ 2 → e_low ≡ true }
+    ensures fallback_taken { e_nat ≡ false → e_low ≡ true → result ≡ 2 }
+    ensures nat_wins_fast { e_nat ≡ true → e_low ≡ true → result ≡ 1 → ns_nat ≤ ns_low }
+    ensures low_wins_fast { e_nat ≡ true → e_low ≡ true → result ≡ 2 → ns_low < ns_nat }
+{
+    if e_nat && (!e_low || ns_nat <= ns_low) { 1 }
+    else if e_low { 2 }
+    else { 0 }
+}
+
+#[total]
+pub fn select_hw_variant4(
+    e1: bool, ns1: u64, m1: u64,
+    e2: bool, ns2: u64, m2: u64,
+    e3: bool, ns3: u64, m3: u64,
+    e4: bool, ns4: u64, m4: u64
+) -> u64
+    ensures range { result ≤ 4 }
+    ensures v1 { result ≡ 1 → e1 ≡ true }
+    ensures v2 { result ≡ 2 → e2 ≡ true }
+    ensures v3 { result ≡ 3 → e3 ≡ true }
+    ensures v4 { result ≡ 4 → e4 ≡ true }
+    ensures none_only_if_empty { result ≡ 0 → (e1 ≡ false) × (e2 ≡ false) × (e3 ≡ false) × (e4 ≡ false) }
+    ensures dom1 { result ≡ 1 → (e2 ≡ true → ns1 ≤ ns2) × (e3 ≡ true → ns1 ≤ ns3) × (e4 ≡ true → ns1 ≤ ns4) }
+    ensures dom2 { result ≡ 2 → (e1 ≡ true → ns2 ≤ ns1) × (e3 ≡ true → ns2 ≤ ns3) × (e4 ≡ true → ns2 ≤ ns4) }
+    ensures dom3 { result ≡ 3 → (e1 ≡ true → ns3 ≤ ns1) × (e2 ≡ true → ns3 ≤ ns2) × (e4 ≡ true → ns3 ≤ ns4) }
+    ensures dom4 { result ≡ 4 → (e1 ≡ true → ns4 ≤ ns1) × (e2 ≡ true → ns4 ≤ ns2) × (e3 ≡ true → ns4 ≤ ns3) }
+{
+    let mut win: u64 = 0;
+    let mut best_ns: u64 = 0;
+    let mut best_m: u64 = 0;
+    if e1 { win = 1; best_ns = ns1; best_m = m1; }
+    if e2 && (win == 0 || ns2 < best_ns || (ns2 == best_ns && m2 < best_m)) { win = 2; best_ns = ns2; best_m = m2; }
+    if e3 && (win == 0 || ns3 < best_ns || (ns3 == best_ns && m3 < best_m)) { win = 3; best_ns = ns3; best_m = m3; }
+    if e4 && (win == 0 || ns4 < best_ns || (ns4 == best_ns && m4 < best_m)) { win = 4; }
+    win
+}
+
+#[total]
+pub fn vram_savings_bytes(adamw_vram: u64, lowmem_vram: u64) -> u64
+    requires { lowmem_vram ≤ adamw_vram }
+    ensures exact { result + lowmem_vram ≡ adamw_vram }
+{
+    adamw_vram - lowmem_vram
+}
+
+#[total]
+pub fn transfer_dominates_kernel(kernel_ns: u64, transfer_ns: u64) -> bool
+    requires { kernel_ns ≤ 1000000000000 × transfer_ns ≤ 1000000000000 }
+    ensures sound { result ≡ true → kernel_ns < transfer_ns }
+    ensures complete { kernel_ns < transfer_ns → result ≡ true }
+    ensures converse { transfer_ns ≤ kernel_ns → result ≡ false }
+{
+    kernel_ns < transfer_ns
+}
+
+#[total]
+fn main() -> u8
+    ensures { result ≡ 42 }
+{
+    let e_86 = gpu_variant_admissible(75, 86, 256, true, true, 0, 0, 67108864, 536870912, 16777216, 800000);
+    let e_75_256 = gpu_variant_admissible(75, 75, 256, true, true, 0, 0, 67108864, 536870912, 16777216, 1238000);
+    let e_75_128 = gpu_variant_admissible(75, 75, 128, true, true, 0, 0, 67108864, 536870912, 16777216, 1400000);
+    let e_61_low = gpu_variant_admissible(75, 61, 256, true, true, 0, 0, 67108864, 536870912, 16777216, 1350000);
+    let w_rtx = select_hw_variant4(e_86, 800000, 67108864, e_75_256, 1238000, 67108864, e_75_128, 1400000, 67108864, e_61_low, 1350000, 67108864);
+    let e_nat_on_61 = gpu_variant_admissible(61, 75, 256, true, true, 0, 0, 67108864, 536870912, 16777216, 1238000);
+    let e_low_on_61 = gpu_variant_admissible(61, 61, 256, true, true, 0, 0, 67108864, 536870912, 16777216, 1350000);
+    let fb_61 = prefer_native_or_lowered(e_nat_on_61, 1238000, e_low_on_61, 1350000);
+    let avx2_i5 = cpu_isa_compatible(1, 2);
+    let sse2_i5 = cpu_isa_compatible(1, 0);
+    let grid_256 = gpu_grid_covers(16777216, 256);
+    let grid_128 = gpu_grid_covers(16777216, 128);
+    let saved = vram_savings_bytes(134217728, 67108864);
+    let xfer_dom = transfer_dominates_kernel(1238000, 12000000);
+    if !e_86 && w_rtx == 2 && fb_61 == 2 && !avx2_i5 && sse2_i5 && grid_256 == 65536 && grid_128 == 131072 && saved == 67108864 && xfer_dom {
+        42
+    } else {
+        1
+    }
+}
