@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Formally verified CPU/GPU hybrid partitioning, 4 KiB page-alignment snapping,
+//! residency cost modeling (with measured fixed overheads and host memory-bus
+//! contention), PCIe transfer-amplification lower bounds, and optimal mode selection
+//! for packed-sign4 weight expansion (`rattle/experiments/gpu-ptx-backend`).
+//!
+//! Checked by `rattle theorem` + `rattle typing`. Scope: pure integer arithmetic over
+//! byte counts, aligned split boundaries, and measured per-byte picosecond rates;
+//! physical PCIe/CPU/GPU timings are measured separately on real hardware.
+#![dialect(Rattle)]
+
+#[total]
+pub fn hybrid_snap_split(n:u64,k:u64,align:u64)->u64
+ requires { 0 < n × n ≤ 134217728 × k ≤ n × 0 < align × align ≤ 4096 }
+ ensures aligned { result % align ≡ 0 }
+ ensures le_k { result ≤ k }
+ ensures le_n { result ≤ n }
+ ensures exact_partition { result + (n - result) ≡ n }
+{ (k / align) * align }
+
+#[total]
+pub fn hybrid_prefix_out_bytes(k:u64,byte_stride:u64)->u64
+ requires { k ≤ 134217728 × 0 < byte_stride × byte_stride ≤ 8 }
+ ensures exact { result ≡ k * byte_stride }
+ ensures bound { result ≤ 1073741824 }
+{ k * byte_stride }
+
+#[total]
+pub fn hybrid_suffix_out_bytes(n:u64,k:u64,byte_stride:u64)->u64
+ requires { 0 < n × n ≤ 134217728 × k ≤ n × 0 < byte_stride × byte_stride ≤ 8 }
+ ensures exact { result ≡ (n - k) * byte_stride }
+ ensures exact_cover { k * byte_stride + result ≡ n * byte_stride }
+ ensures in_total { result ≤ n * byte_stride }
+{ (n - k) * byte_stride }
+
+#[total]
+pub fn hybrid_h2d_total_bytes(n:u64,k:u64,byte_stride:u64)->u64
+ requires { 0 < n × n ≤ 134217728 × k ≤ n × 4 ≤ byte_stride × byte_stride ≤ 8 }
+ ensures exact { result ≡ (n - k) + k * byte_stride }
+ ensures amplified { result ≡ n + k * (byte_stride - 1) }
+ ensures strictly_more_when_k_pos { 0 < k → n < result }
+{ (n - k) + k * byte_stride }
+
+#[total]
+pub fn max_u64(a:u64,b:u64)->u64
+ requires { a ≤ 1000000000000000 × b ≤ 1000000000000000 }
+ ensures ge_a { a ≤ result }
+ ensures ge_b { b ≤ result }
+ ensures pick_b { a ≤ b → result ≡ b }
+ ensures pick_a { b ≤ a → result ≡ a }
+{ if a >= b { a } else { b } }
+
+#[total]
+pub fn cost_gpu_only(n:u64,byte_stride:u64,h2d_ps:u64,gpu_ps:u64,d2h_ps:u64,overhead_ps:u64,src_on_gpu:u64,dst_on_gpu:u64)->u64
+ requires {
+  0 < n × n ≤ 134217728 × 0 < byte_stride × byte_stride ≤ 8 ×
+  h2d_ps ≤ 10000 × gpu_ps ≤ 10000 × d2h_ps ≤ 10000 × overhead_ps ≤ 100000000000 ×
+  src_on_gpu ≤ 1 × dst_on_gpu ≤ 1
+ }
+ ensures host_to_gpu { src_on_gpu ≡ 0 × dst_on_gpu ≡ 1 → result ≡ n * h2d_ps + n * gpu_ps + overhead_ps }
+ ensures host_to_host { src_on_gpu ≡ 0 × dst_on_gpu ≡ 0 → result ≡ n * h2d_ps + n * gpu_ps + n * byte_stride * d2h_ps + overhead_ps }
+ ensures gpu_to_gpu { src_on_gpu ≡ 1 × dst_on_gpu ≡ 1 → result ≡ n * gpu_ps + overhead_ps }
+{
+ let h2d = if src_on_gpu == 0 { n * h2d_ps } else { 0 };
+ let d2h = if dst_on_gpu == 0 { n * byte_stride * d2h_ps } else { 0 };
+ h2d + n * gpu_ps + d2h + overhead_ps
+}
+
+#[total]
+pub fn cost_cpu_only(n:u64,byte_stride:u64,cpu_ps:u64,h2d_ps:u64,d2h_ps:u64,overhead_ps:u64,src_on_gpu:u64,dst_on_gpu:u64)->u64
+ requires {
+  0 < n × n ≤ 134217728 × 0 < byte_stride × byte_stride ≤ 8 ×
+  cpu_ps ≤ 10000 × h2d_ps ≤ 10000 × d2h_ps ≤ 10000 × overhead_ps ≤ 100000000000 ×
+  src_on_gpu ≤ 1 × dst_on_gpu ≤ 1
+ }
+ ensures host_to_gpu { src_on_gpu ≡ 0 × dst_on_gpu ≡ 1 → result ≡ n * cpu_ps + n * byte_stride * h2d_ps + overhead_ps }
+ ensures host_to_host { src_on_gpu ≡ 0 × dst_on_gpu ≡ 0 → result ≡ n * cpu_ps + overhead_ps }
+ ensures gpu_to_gpu { src_on_gpu ≡ 1 × dst_on_gpu ≡ 1 → result ≡ n * d2h_ps + n * cpu_ps + n * byte_stride * h2d_ps + overhead_ps }
+{
+ let d2h = if src_on_gpu == 1 { n * d2h_ps } else { 0 };
+ let h2d = if dst_on_gpu == 1 { n * byte_stride * h2d_ps } else { 0 };
+ d2h + n * cpu_ps + h2d + overhead_ps
+}
+
+#[total]
+pub fn cost_hybrid_host_to_gpu(n:u64,k:u64,byte_stride:u64,cpu_ps:u64,gpu_ps:u64,h2d_ps:u64,sync_overhead_ps:u64)->u64
+ requires {
+  0 < n × n ≤ 134217728 × k ≤ n × 4 ≤ byte_stride × byte_stride ≤ 8 ×
+  cpu_ps ≤ 10000 × gpu_ps ≤ 10000 × h2d_ps ≤ 10000 × sync_overhead_ps ≤ 100000000000
+ }
+ ensures ge_cpu_branch { k * cpu_ps + k * byte_stride * h2d_ps + sync_overhead_ps ≤ result }
+ ensures ge_gpu_branch { (n - k) * h2d_ps + (n - k) * gpu_ps + sync_overhead_ps ≤ result }
+ ensures ge_shared_pcie { (n + k * (byte_stride - 1)) * h2d_ps + sync_overhead_ps ≤ result }
+{
+ let cpu_branch = k * cpu_ps + k * byte_stride * h2d_ps;
+ let gpu_branch = (n - k) * h2d_ps + (n - k) * gpu_ps;
+ let shared_pcie = ((n - k) + k * byte_stride) * h2d_ps;
+ let par = max_u64(cpu_branch, gpu_branch);
+ max_u64(par, shared_pcie) + sync_overhead_ps
+}
+
+#[total]
+pub fn scale_pct(v:u64,pct:u64)->u64
+ requires { v ≤ 100000000000000 × 100 ≤ pct × pct ≤ 200 }
+ ensures exact { result ≡ (v * pct) / 100 }
+ ensures monotone { v ≤ result }
+ ensures bound { result ≤ 200000000000000 }
+{ (v * pct) / 100 }
+
+#[total]
+pub fn cost_hybrid_host_to_host(n:u64,k:u64,byte_stride:u64,cpu_ps:u64,gpu_ps:u64,h2d_ps:u64,d2h_ps:u64,contention_pct:u64,dram_shared_pct:u64,sync_overhead_ps:u64)->u64
+ requires {
+  0 < n × n ≤ 134217728 × k ≤ n × 4 ≤ byte_stride × byte_stride ≤ 8 ×
+  cpu_ps ≤ 10000 × gpu_ps ≤ 10000 × h2d_ps ≤ 10000 × d2h_ps ≤ 10000 ×
+  100 ≤ contention_pct × contention_pct ≤ 200 ×
+  dram_shared_pct ≤ 100 × sync_overhead_ps ≤ 100000000000
+ }
+ ensures ge_cpu_base { k * cpu_ps + sync_overhead_ps ≤ result }
+ ensures ge_gpu_base { (n - k) * (h2d_ps + gpu_ps + byte_stride * d2h_ps) + sync_overhead_ps ≤ result }
+ ensures ge_shared_dram { ((k * cpu_ps + (n - k) * byte_stride * d2h_ps) * dram_shared_pct) / 100 + sync_overhead_ps ≤ result }
+{
+ let cpu_base = k * cpu_ps;
+ let gpu_base = (n - k) * (h2d_ps + gpu_ps + byte_stride * d2h_ps);
+ let cpu_branch = scale_pct(cpu_base, contention_pct);
+ let gpu_branch = scale_pct(gpu_base, contention_pct);
+ let dram_sum = cpu_base + (n - k) * byte_stride * d2h_ps;
+ let shared_dram = (dram_sum * dram_shared_pct) / 100;
+ let par = max_u64(cpu_branch, gpu_branch);
+ max_u64(par, shared_dram) + sync_overhead_ps
+}
+
+#[total]
+pub fn select_best_mode(t_gpu:u64,t_cpu:u64,t_hyb:u64)->u64
+ requires { t_gpu ≤ 1000000000000000 × t_cpu ≤ 1000000000000000 × t_hyb ≤ 1000000000000000 }
+ ensures valid_mode { result ≤ 2 }
+ ensures gpu_opt { result ≡ 0 → t_gpu ≤ t_cpu × t_gpu ≤ t_hyb }
+ ensures cpu_opt { result ≡ 1 → t_cpu < t_gpu × t_cpu ≤ t_hyb }
+ ensures hyb_opt { result ≡ 2 → t_hyb < t_gpu × t_hyb < t_cpu }
+ ensures pick_gpu { t_gpu ≤ t_cpu × t_gpu ≤ t_hyb → result ≡ 0 }
+ ensures pick_cpu { t_cpu < t_gpu × t_cpu ≤ t_hyb → result ≡ 1 }
+ ensures pick_hyb { t_hyb < t_gpu × t_hyb < t_cpu → result ≡ 2 }
+{
+ if t_gpu <= t_cpu && t_gpu <= t_hyb {
+  0
+ } else if t_cpu <= t_hyb {
+  1
+ } else {
+  2
+ }
+}
+
+#[total]
+pub fn optimal_h2h_split_aligned(n:u64,cpu_ps:u64,gpu_rt_ps:u64,align:u64)->u64
+ requires { 0 < n × n ≤ 134217728 × 0 < cpu_ps × cpu_ps ≤ 100000 × 0 < gpu_rt_ps × gpu_rt_ps ≤ 100000 × 0 < align × align ≤ 4096 }
+ ensures aligned { result % align ≡ 0 }
+ ensures in_range { result ≤ n }
+{
+ let raw = (n * gpu_rt_ps) / (cpu_ps + gpu_rt_ps);
+ (raw / align) * align
+}

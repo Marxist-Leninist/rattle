@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Native x86_64 C-ABI shared library exporting BOTH:
+//!   1. `rattle_bink_sign4` (verified Rattle CPU packed-sign4 kernel from packed-sign4-cpu)
+//!   2. Proved Rattle hybrid partition & mode-selection functions (`rattle_hybrid_*`)
+#![targets("x86_64-linux")]
+mod pairpolicy;
+mod sign4_hybrid_verify;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_bink_sign4(src:*const u8,n:u64,dst:*mut u8,out:u64,kind:u64)->u64{
+ let stride=if kind==0 {8u64} else if kind<=2 {4u64} else {return 0;};
+ let s=src as u64;let d=dst as u64;
+ if s>281474976710656 || d>281474976710656 || n>134217728 || out>1073741824 || d%stride!=0 {return 0;}
+ if !pairpolicy::span_ok(s,d,n,out,stride){return 0;}
+ if kind==0 {
+  let mut table=[0u64;256];
+  for q in 0..256 {table[q]=pairpolicy::word_f32(q as u64);}
+  let target=dst as *mut u64;
+  for i in 0..n as usize {unsafe { *target.add(i)=table[*src.add(i) as usize]; }}
+ } else {
+  let mut table=[0u32;256];
+  for q in 0..256 {
+   table[q]=if kind==1 {pairpolicy::word_bf16(q as u64) as u32} else {pairpolicy::word_f16(q as u64) as u32};
+  }
+  let target=dst as *mut u32;
+  for i in 0..n as usize {unsafe { *target.add(i)=table[*src.add(i) as usize]; }}
+ }
+ n
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_hybrid_snap_split(n:u64,k:u64,align:u64)->u64{
+ if n==0 || n>134217728 || k>n || align==0 || align>4096 {return 0;}
+ sign4_hybrid_verify::hybrid_snap_split(n,k,align)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_hybrid_select_mode(t_gpu:u64,t_cpu:u64,t_hyb:u64)->u64{
+ if t_gpu>1000000000000000 || t_cpu>1000000000000000 || t_hyb>1000000000000000 {return 99;}
+ sign4_hybrid_verify::select_best_mode(t_gpu,t_cpu,t_hyb)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_hybrid_cost_gpu(n:u64,byte_stride:u64,h2d_ps:u64,gpu_ps:u64,d2h_ps:u64,overhead_ps:u64,src_on_gpu:u64,dst_on_gpu:u64)->u64{
+ if n==0 || n>134217728 || byte_stride==0 || byte_stride>8 || h2d_ps>10000 || gpu_ps>10000 || d2h_ps>10000 || overhead_ps>100000000000 || src_on_gpu>1 || dst_on_gpu>1 {return 0;}
+ sign4_hybrid_verify::cost_gpu_only(n,byte_stride,h2d_ps,gpu_ps,d2h_ps,overhead_ps,src_on_gpu,dst_on_gpu)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_hybrid_cost_cpu(n:u64,byte_stride:u64,cpu_ps:u64,h2d_ps:u64,d2h_ps:u64,overhead_ps:u64,src_on_gpu:u64,dst_on_gpu:u64)->u64{
+ if n==0 || n>134217728 || byte_stride==0 || byte_stride>8 || cpu_ps>10000 || h2d_ps>10000 || d2h_ps>10000 || overhead_ps>100000000000 || src_on_gpu>1 || dst_on_gpu>1 {return 0;}
+ sign4_hybrid_verify::cost_cpu_only(n,byte_stride,cpu_ps,h2d_ps,d2h_ps,overhead_ps,src_on_gpu,dst_on_gpu)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_hybrid_cost_h2g(n:u64,k:u64,byte_stride:u64,cpu_ps:u64,gpu_ps:u64,h2d_ps:u64,sync_overhead_ps:u64)->u64{
+ if n==0 || n>134217728 || k>n || byte_stride<4 || byte_stride>8 || cpu_ps>10000 || gpu_ps>10000 || h2d_ps>10000 || sync_overhead_ps>100000000000 {return 0;}
+ sign4_hybrid_verify::cost_hybrid_host_to_gpu(n,k,byte_stride,cpu_ps,gpu_ps,h2d_ps,sync_overhead_ps)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_hybrid_cost_h2h(n:u64,k:u64,byte_stride:u64,cpu_ps:u64,gpu_ps:u64,h2d_ps:u64,d2h_ps:u64,contention_pct:u64,dram_shared_pct:u64,sync_overhead_ps:u64)->u64{
+ if n==0 || n>134217728 || k>n || byte_stride<4 || byte_stride>8 || cpu_ps>10000 || gpu_ps>10000 || h2d_ps>10000 || d2h_ps>10000 || contention_pct<100 || contention_pct>200 || dram_shared_pct>100 || sync_overhead_ps>100000000000 {return 0;}
+ sign4_hybrid_verify::cost_hybrid_host_to_host(n,k,byte_stride,cpu_ps,gpu_ps,h2d_ps,d2h_ps,contention_pct,dram_shared_pct,sync_overhead_ps)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_hybrid_optimal_h2h_split(n:u64,cpu_ps:u64,gpu_rt_ps:u64,align:u64)->u64{
+ if n==0 || n>134217728 || cpu_ps==0 || cpu_ps>100000 || gpu_rt_ps==0 || gpu_rt_ps>100000 || align==0 || align>4096 {return 0;}
+ sign4_hybrid_verify::optimal_h2h_split_aligned(n,cpu_ps,gpu_rt_ps,align)
+}
