@@ -1,0 +1,7 @@
+# Factored optimizer: cache-cost model and measured alternatives
+
+The Rattle bounded arithmetic model proves logical primary bytes 24*N for both modeled schedules, full array footprint 12*N+4*rows+8*columns, and a row-wise source division count. It excludes all physical cache traffic, vectorization, write allocations, prefetch and stack effects. Exact theorem/MIR/verdict and three negative controls passed; progress.json records the verified outputs.
+
+The nine-size benchmark used five deterministic randomized paired trials for each of three exact pinned libraries, 32x32 through 2048x2048. All final arrays agreed by SHA-256, covering 256,426,560 word-equivalents. Hoist median CPU speedup range 0.978–1.040, neither alternative won all five trials at any size. Baseline retained. Peak RSS 178160 KiB; CPU affinity one core. Hardware PMU counters were not supported: no physical traffic or dynamic instruction count claim. No production training result.
+
+New alternatives hoist.rt and firstpass.rt accompany the baseline source in the parent experiment. Build each variant in a separate directory using build-factor.sh and reference.c, naming the chosen Rattle file factor.rt. Supply RATTLE_COMPILER and RATTLE_CORE_DIR; the benchmark uses BASELINE_LIBRARY, HOIST_LIBRARY, FIRSTPASS_LIBRARY with exact historical library SHA pins. The portable path adaptation is not itself rerun. The link uses an explicitly unproved ABI; the scalar cost theorem is separate. Results are unchanged; no weights or training data included.
