@@ -1,0 +1,71 @@
+#![dialect(Rattle)]
+
+#[inline(always)]
+fn mul3_wide_store(
+    a0: u64, a1: u64, a2: u64,
+    b0: u64, b1: u64, b2: u64,
+    outputs: &mut [u64], j: usize,
+) {
+    // Pack 3x32-bit limbs into (64-bit lo, 32-bit hi):
+    //   A = alo + 2^64 * a2,  B = blo + 2^64 * b2
+    // Product = alo*blo + 2^64*(alo*b2 + a2*blo) + 2^128*(a2*b2)
+    // Uses 4 multiplies (3x 64x64->128 mulq + 1x 32x32->64 imul) instead of 9 schoolbook multiplies!
+    let alo = a0 | (a1 << 32);
+    let blo = b0 | (b1 << 32);
+
+    let p0 = (alo as u128) * (blo as u128);
+    let p1 = (alo as u128) * (b2 as u128);
+    let p2 = (a2 as u128) * (blo as u128);
+    let p3 = a2 * b2;
+
+    let lo64 = p0 as u64;
+    let mid = (p0 >> 64) + p1 + p2;
+    let mid64 = mid as u64;
+    let hi64 = ((mid >> 64) as u64) + p3;
+
+    outputs[j]     = lo64 & 0xFFFF_FFFFu64;
+    outputs[j + 1] = lo64 >> 32;
+    outputs[j + 2] = mid64 & 0xFFFF_FFFFu64;
+    outputs[j + 3] = mid64 >> 32;
+    outputs[j + 4] = hi64 & 0xFFFF_FFFFu64;
+    outputs[j + 5] = hi64 >> 32;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sg_mul3(inputs: &[u64], outputs: &mut [u64], rows: u64) -> i64 {
+    if rows == 1 {
+        if inputs.len() != 6 || outputs.len() != 6 { return -1; }
+        let a0 = inputs[0];
+        let a1 = inputs[1];
+        let a2 = inputs[2];
+        let b0 = inputs[3];
+        let b1 = inputs[4];
+        let b2 = inputs[5];
+        if ((a0 | a1 | a2 | b0 | b1 | b2) >> 32) != 0 { return -2; }
+        mul3_wide_store(a0, a1, a2, b0, b1, b2, outputs, 0);
+        return 0;
+    }
+    if rows < 1 || rows > 100000 { return -1; }
+    let n = (rows * 6) as usize;
+    if inputs.len() != n || outputs.len() != n { return -1; }
+
+    // Branchless AVX2-vectorizable OR-reduction range validation: all inputs < 2^32 iff (OR inputs) < 2^32
+    let mut acc = 0u64;
+    let mut i = 0usize;
+    while i < n {
+        acc |= inputs[i];
+        i += 1;
+    }
+    if (acc >> 32) != 0 { return -2; }
+
+    let mut j = 0usize;
+    while j < n {
+        mul3_wide_store(
+            inputs[j], inputs[j + 1], inputs[j + 2],
+            inputs[j + 3], inputs[j + 4], inputs[j + 5],
+            outputs, j,
+        );
+        j += 6;
+    }
+    0
+}

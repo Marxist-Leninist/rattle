@@ -1,0 +1,176 @@
+#![dialect(Rattle)]
+
+fn sb_buf(buf: &mut [u64], a_off: usize, b_off: usize, o_off: usize, n: usize) {
+    let mut k = 0usize;
+    let two_n = 2 * n;
+    while k < two_n {
+        buf[o_off + k] = 0;
+        k += 1;
+    }
+    let mut i = 0usize;
+    while i < n {
+        let ai = buf[a_off + i] as u128;
+        let mut carry = 0u128;
+        let mut j = 0usize;
+        while j < n {
+            let prod = ai * (buf[b_off + j] as u128) + (buf[o_off + i + j] as u128) + carry;
+            buf[o_off + i + j] = prod as u64;
+            carry = prod >> 64;
+            j += 1;
+        }
+        buf[o_off + i + n] = carry as u64;
+        i += 1;
+    }
+}
+
+fn sub_abs_buf(buf: &mut [u64], x_off: usize, y_off: usize, d_off: usize, m: usize) -> bool {
+    let mut cmp_ge = true;
+    let mut k = m;
+    while k > 0 {
+        k -= 1;
+        let xv = buf[x_off + k];
+        let yv = buf[y_off + k];
+        if xv != yv {
+            cmp_ge = xv > yv;
+            break;
+        }
+    }
+    let mut borrow = 0u128;
+    let mut i = 0usize;
+    if cmp_ge {
+        while i < m {
+            let xv = buf[x_off + i] as u128;
+            let yv = (buf[y_off + i] as u128) + borrow;
+            if xv >= yv {
+                buf[d_off + i] = (xv - yv) as u64;
+                borrow = 0;
+            } else {
+                buf[d_off + i] = ((xv + (1u128 << 64)) - yv) as u64;
+                borrow = 1;
+            }
+            i += 1;
+        }
+    } else {
+        while i < m {
+            let yv = buf[y_off + i] as u128;
+            let xv = (buf[x_off + i] as u128) + borrow;
+            if yv >= xv {
+                buf[d_off + i] = (yv - xv) as u64;
+                borrow = 0;
+            } else {
+                buf[d_off + i] = ((yv + (1u128 << 64)) - xv) as u64;
+                borrow = 1;
+            }
+            i += 1;
+        }
+    }
+    cmp_ge
+}
+
+// Exact sign-magnitude Karatsuba on flat workspace `buf`:
+//   z0 = A_lo * B_lo  (at o_off .. o_off + n)
+//   z2 = A_hi * B_hi  (at o_off + n .. o_off + 2*n)
+//   mid = z0 + z2 - p  (if same sign)  OR  z0 + z2 + p  (if opposite sign)
+//   result = z0 + mid * B^m + z2 * B^(2m)
+// Scratch needed at s_off for size n: 4 * n limbs total (sum_{k>=0} 2 * n / 2^k = 4*n)!
+fn kara_buf(buf: &mut [u64], a_off: usize, b_off: usize, o_off: usize, s_off: usize, n: usize) {
+    if n <= 32 || (n & 1) != 0 {
+        sb_buf(buf, a_off, b_off, o_off, n);
+        return;
+    }
+    let m = n >> 1;
+    let da_off = s_off;
+    let db_off = s_off + m;
+    let p_off  = s_off + n;        // n limbs (= 2*m)
+    let next_s = s_off + 2 * n;
+
+    // 1. z0 = A_lo * B_lo -> buf[o_off .. o_off + n]
+    kara_buf(buf, a_off, b_off, o_off, next_s, m);
+    // 2. z2 = A_hi * B_hi -> buf[o_off + n .. o_off + 2*n]
+    kara_buf(buf, a_off + m, b_off + m, o_off + n, next_s, m);
+
+    // 3. dA = |A_lo - A_hi|, dB = |B_lo - B_hi|
+    let ge_a = sub_abs_buf(buf, a_off, a_off + m, da_off, m);
+    let ge_b = sub_abs_buf(buf, b_off, b_off + m, db_off, m);
+
+    // 4. p = dA * dB -> buf[p_off .. p_off + n]
+    kara_buf(buf, da_off, db_off, p_off, next_s, m);
+
+    // 5. Compute t = z0 + z2 into buf[da_off .. da_off + n] + top carry `t_hi` (0 or 1)
+    let mut c = 0u128;
+    let mut i = 0usize;
+    while i < n {
+        let sum = (buf[o_off + i] as u128) + (buf[o_off + n + i] as u128) + c;
+        buf[da_off + i] = sum as u64;
+        c = sum >> 64;
+        i += 1;
+    }
+    let mut mid_hi = c; // 0 or 1
+
+    // 6. mid = (z0 + z2) - p  if ge_a == ge_b, else  (z0 + z2) + p
+    // Note: mid = A_lo*B_hi + A_hi*B_lo >= 0 ALWAYS!
+    if ge_a == ge_b {
+        let mut bw = 0u128;
+        let mut k = 0usize;
+        while k < n {
+            let tv = buf[da_off + k] as u128;
+            let pv = (buf[p_off + k] as u128) + bw;
+            if tv >= pv {
+                buf[da_off + k] = (tv - pv) as u64;
+                bw = 0;
+            } else {
+                buf[da_off + k] = ((tv + (1u128 << 64)) - pv) as u64;
+                bw = 1;
+            }
+            k += 1;
+        }
+        mid_hi -= bw;
+    } else {
+        let mut ca = 0u128;
+        let mut k = 0usize;
+        while k < n {
+            let sum = (buf[da_off + k] as u128) + (buf[p_off + k] as u128) + ca;
+            buf[da_off + k] = sum as u64;
+            ca = sum >> 64;
+            k += 1;
+        }
+        mid_hi += ca; // 0, 1, or 2
+    }
+
+    // 7. Add `mid` (n limbs at da_off + top carry mid_hi) into buf[o_off + m .. o_off + 2*n]
+    let mut carry = 0u128;
+    let mut k = 0usize;
+    while k < n {
+        let sum = (buf[o_off + m + k] as u128) + (buf[da_off + k] as u128) + carry;
+        buf[o_off + m + k] = sum as u64;
+        carry = sum >> 64;
+        k += 1;
+    }
+    let mut prop = carry + mid_hi;
+    let mut pos = m + n;
+    while prop != 0 && pos < 2 * n {
+        let sum = (buf[o_off + pos] as u128) + prop;
+        buf[o_off + pos] = sum as u64;
+        prop = sum >> 64;
+        pos += 1;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sg_mul_karatsuba(work: &mut [u64], n: u64) -> i64 {
+    // Layout of `work`: [A: n][B: n][OUT: 2n][SCRATCH: 4n] -> total >= 8*n
+    if n < 1 || n > 65536 { return -1; }
+    let nn = n as usize;
+    if work.len() < 8 * nn { return -1; }
+    kara_buf(work, 0, nn, 2 * nn, 4 * nn, nn);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sg_mul_schoolbook(work: &mut [u64], n: u64) -> i64 {
+    if n < 1 || n > 65536 { return -1; }
+    let nn = n as usize;
+    if work.len() < 4 * nn { return -1; }
+    sb_buf(work, 0, nn, 2 * nn, nn);
+    0
+}
