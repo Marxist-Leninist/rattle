@@ -1,0 +1,54 @@
+#![dialect(Rattle)]
+// Exact scaled rational quadratic gain model: g = round(eta * lambda * Q),
+// Q=1e6. This theorem applies to the represented rational gain, not to an
+// empirical Hessian estimate, finite precision trajectory, or AdamW globally.
+#[total]
+pub fn stable_gain(g:u64)->bool
+ ensures { result ≡ true → (0 < g) × (g < 2000000) }
+ ensures { 0 < g → g < 2000000 → result ≡ true }
+{ g>0 && g<=2000000 }
+#[total]
+pub fn contraction_numerator(g:u64)->u64
+ requires { 0 < g × g < 2000000 }
+ ensures { result < 1000000 }
+ ensures { g ≤ 1000000 → result ≡ 1000000 - g }
+ ensures { 1000000 < g → result ≡ g - 1000000 }
+{ if g<=1000000 {1000000-g} else {g-1000000} }
+// For a positive curvature scalar quadratic the energy multiplier is this
+// numerator squared / Q^2 (strictly <1), exact Q-scaled rational arithmetic.
+#[total]
+pub fn energy_numerator(g:u64)->u64
+ requires { 0 < g × g < 2000000 }
+ ensures { result < 1000000000000 }
+{ let a=contraction_numerator(g);a*a }
+// Conservative same-batch descent gate with outward rounded loss inputs.
+// Required margin is in same loss units and predeclared by caller; this
+// does not assert an Armijo derivative or true expected-loss improvement.
+#[total]
+pub fn descent(before_lower:u64,after_upper:u64,margin:u64,valid:bool)->bool
+ ensures { result ≡ true → (valid ≡ true) × (0 < margin) × (after_upper + margin ≤ before_lower) }
+ ensures { valid ≡ true → 0 < margin → margin ≤ before_lower → after_upper ≤ before_lower - margin → result ≡ true }
+{ valid && margin>0 && margin<=before_lower && after_upper<=before_lower-margin }
+// Halve step while staying within declared floor; 0 signifies reject/stop.
+#[total]
+pub fn shrink(rate:u64,floor:u64)->u64
+ ensures { 0 < result → (0 < floor) × (floor ≤ result) × (result ≡ rate / 2) × (result < rate) }
+ ensures { 0 < floor → floor ≤ rate / 2 → result ≡ rate / 2 }
+{ if floor==0 || rate/2<floor {0} else {rate/2} }
+// Development-only early stop control. Invalid provenance or exhausted
+// patience stops; improvements counted separately by host fixed evaluator.
+#[total]
+pub fn should_stop(dev_valid:bool,nonimproving:u64,patience:u64)->bool
+ ensures { dev_valid ≡ false → result ≡ true }
+ ensures { patience ≡ 0 → result ≡ true }
+ ensures { patience ≤ nonimproving → result ≡ true }
+ ensures { result ≡ false → (dev_valid ≡ true) × (nonimproving < patience) }
+{ !dev_valid || patience==0 || nonimproving>=patience }
+fn main()->u8 {
+ if stable_gain(0)||stable_gain(2000000)||!stable_gain(1999999) {return 43;}
+ if contraction_numerator(1000000)!=0 || energy_numerator(500000)!=250000000000 {return 43;}
+ if !descent(100,98,2,true)||descent(100,99,2,true)||descent(100,0,0,true)||descent(1,18446744073709551615,1,true){return 43;}
+ if shrink(10,2)!=5||shrink(3,2)!=0||shrink(10,0)!=0 {return 43;}
+ if !should_stop(false,0,2)||should_stop(true,1,2)||!should_stop(true,2,2){return 43;}
+ 42
+}

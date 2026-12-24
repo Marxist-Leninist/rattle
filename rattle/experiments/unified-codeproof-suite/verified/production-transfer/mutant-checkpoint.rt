@@ -1,0 +1,45 @@
+#![dialect(Rattle)]
+// LR stored in picounits (1e-12); schedule factor in millionths.
+// Transfer dimensionless shape only. Base is the exact approved production
+// value, not the toy pilot's absolute LR. Upward changes are excluded here.
+#[total]
+pub fn scaled_rate(base:u64,factor:u64)->u64
+ requires { base ≤ 1000000000 × factor ≤ 1000000 }
+ ensures { result ≡ base * factor / 1000000 × result ≤ base }
+{ base*factor/1000000 }
+// Trust-region cap: in the caller's common fixed-point scaling,
+// rate*direction <= radius*Q. Direction must be positive and rounded UP,
+// radius rounded DOWN. This is a mathematical cap on the represented update,
+// not proof that the host correctly measured the AdamW direction.
+#[total]
+pub fn trust_cap(radius:u64,direction:u64)->u64
+ requires { radius ≤ 1000000000 × 0 < direction × direction ≤ 1000000000 }
+ ensures { result ≡ radius * 1000000 / direction }
+ ensures { result * direction ≤ radius * 1000000 }
+{ radius*1000000/direction }
+// Conservative combined policy. Curvature cap comes from the separately
+// proved sufficient descent inequality only when a genuine upper bound exists.
+// Candidate 0 means no promotion, NOT live LR=0. Host preserves existing
+// moments, inner sign optimizer, objective schedule and checkpoint boundary.
+#[total]
+pub fn propose(base:u64,factor:u64,trust:u64,curvature:u64,valid:bool,matched:bool,checkpoint:bool,quality:bool)->u64
+ requires { base ≤ 1000000000 × factor ≤ 1000000 × trust ≤ 1000000000 × curvature ≤ 1000000000 }
+ ensures { 0 < result → valid ≡ true × matched ≡ true × checkpoint ≡ true × quality ≡ true }
+ ensures { result ≤ base × result ≤ trust × result ≤ curvature }
+ ensures { valid ≡ false → result ≡ 0 }
+ ensures { matched ≡ false → result ≡ 0 }
+ ensures { checkpoint ≡ false → result ≡ 0 }
+ ensures { quality ≡ false → result ≡ 0 }
+{
+ if !valid||!matched||!quality{return 0;}
+ let r=scaled_rate(base,factor);
+ let t=if r<trust{r}else{trust};
+ if t<curvature{t}else{curvature}
+}
+fn main()->u8 {
+ if scaled_rate(31250000,500000)!=15625000 || scaled_rate(31250000,1000000)!=31250000{return 43;}
+ if trust_cap(100,2)!=50000000{return 43;}
+ if propose(31250000,500000,20000000,10000000,true,true,true,true)!=10000000{return 43;}
+ if propose(31250000,500000,20000000,10000000,true,true,false,true)!=0{return 43;}
+ 42
+}
