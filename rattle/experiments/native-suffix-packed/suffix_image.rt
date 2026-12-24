@@ -1,0 +1,141 @@
+#![dialect(Rattle)]
+#[total]
+pub fn follower(i:u64)->u64
+    requires { 36 ≤ i × i < 96 }
+    ensures { result + 32 ≡ i × 4 ≤ result × result ≤ 63 }
+{ i - 32 }
+#[total]
+pub fn suffix_start(i:u64)->u64
+    requires { 36 ≤ i × i < 96 }
+    ensures { result + 36 ≡ i × result ≤ 59 }
+{ i - 36 }
+#[total]
+pub fn near_start(i:u64)->u64
+    requires { 3 ≤ i × i < 96 }
+    ensures { result + 3 ≡ i × result ≤ 92 }
+{ i - 3 }
+#[total]
+pub fn probe(z:u64)->u64
+    requires { z < 256 }
+    ensures { result ≡ (z + 1) % 256 × result < 256 }
+{ (z + 1) % 256 }
+#[total]
+pub fn perturb(b:u64)->u64
+    requires { b < 256 }
+    ensures { result ≡ (73 * b + 41) % 256 × result < 256 }
+{ (73 * b + 41) % 256 }
+#[total]
+pub fn add_count(n:u64)->u64
+    requires { n < 60 }
+    ensures { result ≡ n + 1 × result ≤ 60 }
+{ n + 1 }
+
+
+#[total]
+pub fn encode_link(j:u64)->u64
+ requires { 4 ≤ j × j ≤ 63 }
+ ensures { result ≡ j + 1 × 5 ≤ result × result ≤ 64 }
+{ j + 1 }
+#[total]
+pub fn decode_link(p:u64)->u64
+ requires { 5 ≤ p × p ≤ 64 }
+ ensures { result + 1 ≡ p × 4 ≤ result × result ≤ 63 }
+{ p - 1 }
+#[total]
+pub fn row_slot(flat:u64,lane:u64)->u64
+ requires { flat < 393216 × lane < 4 }
+ ensures { result ≡ 4 * flat + lane × result < 1572864 }
+{ 4 * flat + lane }
+
+// The exact bounded dictionary, same insertion age/follower ordering as C.
+// Foreign slice ABI and loop invariants not covered by helper theorem.
+fn ident(c:i64)->bool {
+    (c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==95
+}
+fn key(x:&[i64],base:usize,end:usize)->u32 {
+    ((x[base+end-3] as u32)<<24) | ((x[base+end-2] as u32)<<16) |
+    ((x[base+end-1] as u32)<<8) | (x[base+end] as u32)
+}
+fn bucket(k:u32)->usize { (k.wrapping_mul(2654435761u32)>>24) as usize }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sg_suffix(x:&[i64],y:&[i64],b:u64,t:u64,out:&mut [i64])->i64 {
+    if b<1 || b>4096 || t<1 || t>96 {return -1;}
+    let total=(b*t) as usize;
+    if x.len()!=total || y.len()!=total || out.len()!=4*total {return -1;}
+    let mut k=0usize;
+    while k<total {
+        if x[k]<0 || x[k]>255 || y[k]<0 || y[k]>255 {return -2;}
+        k+=1;
+    }
+    let tt=t as usize;
+    let mut r=0usize;
+    while r<(b as usize) {
+        let base=r*tt;
+        let mut keys=[0u32;256];
+        let mut heads=[0u8;256]; // follower position+1; zero empty
+        let mut next=[0u8;96];
+        let mut counts=[0u8;256];
+        let mut low=[256i16;256];
+        let mut high=[-1i16;256];
+        let mut i=0usize;
+        while i<tt {
+            let mut n=0u64;
+            let mut hit=0i64;
+            let mut bad=0i64;
+            let mut cl=0i64;
+            if i>=36 {
+                let j=follower(i as u64) as usize;
+                let k=key(x,base,j-1);
+                let mut z=bucket(k);
+                let mut tries=0usize;
+                while heads[z]!=0 && keys[z]!=k {
+                    if tries>=255 {return -3;}
+                    z=probe(z as u64) as usize;
+                    tries+=1;
+                }
+                if heads[z]==0 {keys[z]=k;}
+                next[j]=heads[z];
+                heads[z]=encode_link(j as u64) as u8;
+                counts[z]=add_count(counts[z] as u64) as u8;
+                let v=x[base+j] as i16;
+                if v<low[z] {low[z]=v;}
+                if v>high[z] {high[z]=v;}
+            }
+            if i>=3 {
+                let k=key(x,base,i);
+                let mut z=bucket(k);
+                let mut tries=0usize;
+                while heads[z]!=0 && keys[z]!=k {
+                    if tries>=255 {return -4;}
+                    z=probe(z as u64) as usize;
+                    tries+=1;
+                }
+                if heads[z]!=0 {
+                    n=counts[z] as u64;
+                    let mut p=heads[z];
+                    let mut visits=0u64;
+                    while p!=0 {
+                        if p<5 || p>64 {return -5;}
+                        let j=decode_link(p as u64) as usize;
+                        if i<36 || j<4 || j>i-32 || visits>=n {return -5;}
+                        let v=x[base+j];let tar=y[base+i];
+                        if v==tar {hit+=1;}
+                        if perturb(v as u64) as i64==tar {bad+=1;}
+                        p=next[j];
+                        visits+=1;
+                    }
+                    if visits!=n {return -5;}
+                    cl=if n==1 {1} else if low[z]==high[z] {2} else {3};
+                    if ident(x[base+i]) && ident(x[base+i-1]) &&
+                       ident(x[base+i-2]) && ident(x[base+i-3]) {cl+=3;}
+                }
+            }
+            let o=row_slot((base+i) as u64,0) as usize;
+            out[o]=hit;out[o+1]=bad;out[o+2]=cl;out[o+3]=n as i64;
+            i+=1;
+        }
+        r+=1;
+    }
+    0
+}
