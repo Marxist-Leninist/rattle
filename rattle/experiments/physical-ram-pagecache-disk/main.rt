@@ -1,0 +1,90 @@
+#![dialect(Rattle)]
+
+// 1. Exact 4096-byte O_DIRECT page-alignment proof
+#[total]
+pub fn align_4k_up(bytes: u64) -> u64
+    requires { bytes ≤ 1000000000000 }
+    ensures {
+        result % 4096 ≡ 0
+        × bytes ≤ result
+        × result < bytes + 4096
+    }
+{
+    ((bytes + 4095) / 4096) * 4096
+}
+
+pub struct SpillSplit { ram_segs: u64, disk_segs: u64, ram_bytes: u64, disk_bytes: u64 }
+
+// 2. Exact hybrid RAM vs O_DIRECT physical-disk split conservation law
+#[total]
+pub fn hybrid_spill_physical_budget(segments: u64, seg_bytes: u64, ram_slots: u64) -> SpillSplit
+    requires {
+        segments ≤ 10000
+        × ram_slots ≤ 10000
+        × 4096 ≤ seg_bytes
+        × seg_bytes ≤ 1073741824
+        × seg_bytes % 4096 ≡ 0
+    }
+    ensures {
+        result.ram_segs + result.disk_segs ≡ segments
+        × result.ram_segs ≤ ram_slots
+        × result.ram_bytes + result.disk_bytes ≡ segments * seg_bytes
+        × result.disk_bytes % 4096 ≡ 0
+    }
+{
+    let ram_segs = if segments <= ram_slots { segments } else { ram_slots };
+    let disk_segs = segments - ram_segs;
+    let ram_bytes = ram_segs * seg_bytes;
+    let disk_bytes = disk_segs * seg_bytes;
+    SpillSplit { ram_segs, disk_segs, ram_bytes, disk_bytes }
+}
+
+pub struct WearStats { fused_disk: u64, unfused_disk: u64, saved_disk: u64 }
+
+// 3. Exact physical SSD wear reduction: fused ReLU^2->RMSNorm spills 1 buffer vs 3 unfused
+#[total]
+pub fn spill_wear_savings(rows: u64, ff: u64) -> WearStats
+    requires { 1 ≤ rows × rows ≤ 1000000 × 1 ≤ ff × ff ≤ 1000000 }
+    ensures {
+        result.fused_disk ≡ 4 * (rows * ff)
+        × result.unfused_disk ≡ 12 * (rows * ff)
+        × result.fused_disk + result.saved_disk ≡ result.unfused_disk
+        × result.saved_disk ≡ 2 * result.fused_disk
+        × result.fused_disk < result.unfused_disk
+    }
+{
+    let fused_disk = 4 * (rows * ff);
+    let unfused_disk = 12 * (rows * ff);
+    let saved_disk = unfused_disk - fused_disk;
+    WearStats { fused_disk, unfused_disk, saved_disk }
+}
+
+// 4. Exact 4 KiB sector count for O_DIRECT pread/pwrite
+#[total]
+pub fn direct_sector_count(bytes: u64) -> u64
+    requires { 1 ≤ bytes × bytes ≤ 1000000000000 }
+    ensures {
+        bytes ≤ result * 4096
+        × (result - 1) * 4096 < bytes
+    }
+{
+    (bytes + 4095) / 4096
+}
+
+fn main() -> u8 {
+    let a = align_4k_up(67108865u64);
+    let SpillSplit { ram_segs, disk_segs, ram_bytes, disk_bytes } =
+        hybrid_spill_physical_budget(140, 536870912, 16);
+    let WearStats { fused_disk, unfused_disk, saved_disk } = spill_wear_savings(512, 32768);
+    let secs = direct_sector_count(268435456u64);
+    if a == 67112960u64
+        && ram_segs == 16 && disk_segs == 124
+        && ram_bytes == 8589934592u64 && disk_bytes == 66571993088u64
+        && fused_disk == 67108864u64 && unfused_disk == 201326592u64 && saved_disk == 134217728u64
+        && secs == 65536u64
+    {
+        42
+    } else {
+        1
+    }
+}
