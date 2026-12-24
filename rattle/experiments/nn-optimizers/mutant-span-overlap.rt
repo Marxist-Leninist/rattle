@@ -1,0 +1,258 @@
+#![dialect(Rattle)]
+// Formal verification policy for Rattle neural-network optimizers:
+// 1. Exact persistent optimizer state & total working-set memory footprints
+// 2. Exact buffer alignment & pairwise non-overlap guards for FP32 FFI kernels
+// 3. L-smooth convex quadratic descent, stability threshold (0 < eta*L < 2),
+//    exact 1-step optimum (eta*L = 1), divergence boundary (eta*L >= 2), and
+//    quadratic Lyapunov energy drop
+// 4. Decoupled weight decay contraction & AdamW second-moment denominator safety
+// 5. General-N CUDA grid coverage, tightness & collision-free thread indexing
+// 6. Hardware-budget & convergence-per-second optimizer selector
+
+// Mode encoding: 1 = SGD / Full-Batch GD (0 state), 2 = SGD+Momentum (1x state), 3 = AdamW (2x state).
+#[total]
+pub fn opt_state_bytes(mode:u64,n:u64,elem_bytes:u64)->u64
+ requires { 1 ≤ mode × mode ≤ 3 × 1 ≤ n × n ≤ 4294967295 × 1 ≤ elem_bytes × elem_bytes ≤ 8 }
+ ensures sgd { mode ≡ 1 → result ≡ 0 }
+ ensures mom { mode ≡ 2 → result ≡ n * elem_bytes }
+ ensures adamw { mode ≡ 3 → result ≡ 2 * n * elem_bytes }
+ ensures bound { result ≤ 68719476720 }
+{
+ if mode==1 {0} else if mode==2 {n*elem_bytes} else {2*n*elem_bytes}
+}
+
+#[total]
+pub fn opt_total_working_bytes(mode:u64,n:u64,param_b:u64,grad_b:u64,state_b:u64)->u64
+ requires { 1 ≤ mode × mode ≤ 3 × 1 ≤ n × n ≤ 4294967295 × 1 ≤ param_b × param_b ≤ 8 × 1 ≤ grad_b × grad_b ≤ 8 × 1 ≤ state_b × state_b ≤ 8 }
+ ensures sgd { mode ≡ 1 → result ≡ n * param_b + n * grad_b }
+ ensures mom { mode ≡ 2 → result ≡ n * param_b + n * grad_b + n * state_b }
+ ensures adamw { mode ≡ 3 → result ≡ n * param_b + n * grad_b + 2 * n * state_b }
+ ensures strict_mom_gt_sgd { mode ≡ 2 → n * param_b + n * grad_b < result }
+ ensures strict_adamw_gt_mom { mode ≡ 3 → n * param_b + n * grad_b + n * state_b < result }
+{
+ n*param_b + n*grad_b + opt_state_bytes(mode,n,state_b)
+}
+
+// Pairwise non-overlap & 4-byte alignment checks for FP32 tensor spans (n elements = 4*n bytes).
+#[total]
+pub fn span_disjoint(a:u64,b:u64,bytes:u64)->bool
+ requires { a ≤ 281474976710656 × b ≤ 281474976710656 × bytes ≤ 536870912 }
+ ensures sep_ab { result ≡ true × a ≤ b → a + bytes ≤ b }
+ ensures sep_ba { result ≡ true × b ≤ a → b + bytes ≤ a }
+ ensures exact_ab { a + bytes ≤ b → result ≡ true }
+ ensures exact_ba { b + bytes ≤ a → result ≡ true }
+{
+ a+bytes<=b || b+bytes<=a
+}
+
+#[total]
+#[inline(never)]
+pub fn opt_span_ok2(w:u64,g:u64,n:u64)->bool
+ requires { w ≤ 281474976710656 × g ≤ 281474976710656 × n ≤ 134217728 }
+ ensures valid { result ≡ true → 0 < w × 0 < g × 0 < n × w % 4 ≡ 0 × g % 4 ≡ 0 }
+ ensures sep_wg { result ≡ true × w ≤ g → w + 4 * n ≤ g }
+ ensures sep_gw { result ≡ true × g ≤ w → g + 4 * n ≤ w }
+{
+ if w==0 || g==0 || n==0 || w%4!=0 || g%4!=0 {return false;}
+ true
+}
+
+#[total]
+#[inline(never)]
+pub fn opt_span_ok3(w:u64,g:u64,v:u64,n:u64)->bool
+ requires { w ≤ 281474976710656 × g ≤ 281474976710656 × v ≤ 281474976710656 × n ≤ 134217728 }
+ ensures valid { result ≡ true → 0 < w × 0 < g × 0 < v × 0 < n × w % 4 ≡ 0 × g % 4 ≡ 0 × v % 4 ≡ 0 }
+ ensures sep_wg { result ≡ true × w ≤ g → w + 4 * n ≤ g }
+ ensures sep_gw { result ≡ true × g ≤ w → g + 4 * n ≤ w }
+ ensures sep_wv { result ≡ true × w ≤ v → w + 4 * n ≤ v }
+ ensures sep_vw { result ≡ true × v ≤ w → v + 4 * n ≤ w }
+ ensures sep_gv { result ≡ true × g ≤ v → g + 4 * n ≤ v }
+ ensures sep_vg { result ≡ true × v ≤ g → v + 4 * n ≤ g }
+{
+ if w==0 || g==0 || v==0 || n==0 || w%4!=0 || g%4!=0 || v%4!=0 {return false;}
+ let bytes=4*n;
+ span_disjoint(w,g,bytes) && span_disjoint(w,v,bytes) && span_disjoint(g,v,bytes)
+}
+
+#[total]
+#[inline(never)]
+pub fn opt_span_ok4(w:u64,g:u64,m:u64,v:u64,n:u64)->bool
+ requires { w ≤ 281474976710656 × g ≤ 281474976710656 × m ≤ 281474976710656 × v ≤ 281474976710656 × n ≤ 134217728 }
+ ensures valid { result ≡ true → 0 < w × 0 < g × 0 < m × 0 < v × 0 < n × w % 4 ≡ 0 × g % 4 ≡ 0 × m % 4 ≡ 0 × v % 4 ≡ 0 }
+ ensures sep_wg { result ≡ true × w ≤ g → w + 4 * n ≤ g }
+ ensures sep_wm { result ≡ true × w ≤ m → w + 4 * n ≤ m }
+ ensures sep_wv { result ≡ true × w ≤ v → w + 4 * n ≤ v }
+ ensures sep_gm { result ≡ true × g ≤ m → g + 4 * n ≤ m }
+ ensures sep_gv { result ≡ true × g ≤ v → g + 4 * n ≤ v }
+ ensures sep_mv { result ≡ true × m ≤ v → m + 4 * n ≤ v }
+{
+ if w==0 || g==0 || m==0 || v==0 || n==0 || w%4!=0 || g%4!=0 || m%4!=0 || v%4!=0 {return false;}
+ let bytes=4*n;
+ span_disjoint(w,g,bytes) && span_disjoint(w,m,bytes) && span_disjoint(w,v,bytes)
+  && span_disjoint(g,m,bytes) && span_disjoint(g,v,bytes) && span_disjoint(m,v,bytes)
+}
+
+// L-smooth convex quadratic gradient descent:
+// f(w) = (L/2)*(w - w*)^2, g = L*(w - w*), w' - w* = (1 - eta*L)*(w - w*).
+// Using exact milli-scale alpha = round(1000 * eta * L) so 1000 == 1/L and 2000 == 2/L.
+// Returns exact scaled residual 1000 * |w' - w*| = |1000 - alpha| * err.
+#[total]
+pub fn quad_scaled_next_err(err:u64,alpha_milli:u64)->u64
+ requires { err ≤ 1000000 × alpha_milli ≤ 4000 }
+ ensures zero_err { err ≡ 0 → result ≡ 0 }
+ ensures bound { result ≤ 3000000000 }
+ ensures zero_step { alpha_milli ≡ 0 → result ≡ 1000 * err }
+ ensures exact_newton { alpha_milli ≡ 1000 → result ≡ 0 }
+ ensures strict_contract { 0 < err → 0 < alpha_milli → alpha_milli < 2000 → result < 1000 * err }
+ ensures boundary_no_contract { 0 < err → 2000 ≤ alpha_milli → 1000 * err ≤ result }
+ ensures strict_diverge { 0 < err → 2000 < alpha_milli → 1000 * err < result }
+{
+ let factor=if alpha_milli<=1000 {1000-alpha_milli} else {alpha_milli-1000};
+ err*factor
+}
+
+// Exact quadratic Lyapunov energy witness:
+// Since f(w) proportional to err^2, scaled energy E' = (1000 * |w'-w*|)^2 < (1000 * |w-w*|)^2 = E
+// iff |w'-w*| < |w-w*|, witnessed algebraically via E - E' = (cur_s - next_s)*(cur_s + next_s) > 0.
+#[total]
+pub fn quad_lyapunov_drop(err:u64,alpha_milli:u64)->bool
+ requires { err ≤ 1000000 × alpha_milli ≤ 4000 }
+ ensures iff_strict { (0 < err × 0 < alpha_milli × alpha_milli < 2000) → result ≡ true }
+ ensures fail_err0 { err ≡ 0 → result ≡ false }
+ ensures fail_zero { alpha_milli ≡ 0 → result ≡ false }
+ ensures fail_bound { 2000 ≤ alpha_milli → result ≡ false }
+{
+ let next_s=quad_scaled_next_err(err,alpha_milli);
+ let cur_s=1000*err;
+ if next_s<cur_s {
+  let drop=(cur_s-next_s)*(cur_s+next_s);
+  let cur_sq=cur_s*cur_s;
+  let next_sq=next_s*next_s;
+  drop>0 && next_sq + drop == cur_sq && next_sq < cur_sq
+ } else {
+  next_s*next_s < cur_s*cur_s
+ }
+}
+
+// AdamW decoupled weight decay contraction (ppm scale: 1_000_000 == 1.0):
+// |w_decayed| * 10^6 = |w| * (10^6 - lr*wd*10^6).
+#[total]
+pub fn decoupled_wd_scaled(mag:u64,decay_ppm:u64)->u64
+ requires { mag ≤ 1000000000 × decay_ppm ≤ 1000000 }
+ ensures identity { decay_ppm ≡ 0 → result ≡ 1000000 * mag }
+ ensures strict_shrink { 0 < mag → 0 < decay_ppm → decay_ppm < 1000000 → result < 1000000 * mag }
+ ensures positive_keep { 0 < mag → decay_ppm < 1000000 → 0 < result }
+ ensures zero_wipe { decay_ppm ≡ 1000000 → result ≡ 0 }
+{
+ mag*(1000000-decay_ppm)
+}
+
+// AdamW second moment non-negativity & strictly positive denominator lower bound:
+// v_next_milli = beta2_milli * v_prev + (1000 - beta2_milli) * g_sq >= 0.
+// Adding eps > 0 guarantees strictly positive denominator (division-by-zero freedom).
+#[total]
+pub fn adamw_denom_lb(v_prev:u64,g_sq:u64,beta2_milli:u64,eps:u64)->u64
+ requires { v_prev ≤ 1000000000000 × g_sq ≤ 1000000000000 × 1 ≤ beta2_milli × beta2_milli ≤ 999 × 1 ≤ eps × eps ≤ 1000000000 }
+ ensures ge_eps { eps ≤ result }
+ ensures strict_pos { 0 < result }
+ ensures monotone_v { beta2_milli * v_prev + eps ≤ result }
+ ensures monotone_g { (1000 - beta2_milli) * g_sq + eps ≤ result }
+{
+ beta2_milli*v_prev + (1000-beta2_milli)*g_sq + eps
+}
+
+// General-N CUDA 1D optimizer launch geometry (blockDim.x = 256):
+// Coverage (n <= blocks*256), tightness ((blocks-1)*256 < n), injective thread indexing,
+// and in-bounds FP32 byte offset proof for any 1 <= n <= 134,217,728.
+#[total]
+pub fn gpu_grid_blocks(n:u64)->u64
+ requires { 1 ≤ n × n ≤ 134217728 }
+ ensures cover { n ≤ result * 256 }
+ ensures tight { (result - 1) * 256 < n }
+ ensures pos { 1 ≤ result × result ≤ 524288 }
+{
+ (n+255)/256
+}
+
+#[total]
+pub fn gpu_thread_idx(cta:u64,tid:u64)->u64
+ requires { cta < 524288 × tid < 256 }
+ ensures exact { result ≡ cta * 256 + tid }
+ ensures bound { result < 134217728 }
+{
+ cta*256+tid
+}
+
+#[total]
+pub fn gpu_unique_write(c1:u64,t1:u64,c2:u64,t2:u64)->bool
+ requires { c1 < 524288 × c2 < 524288 × t1 < 256 × t2 < 256 }
+ ensures injective { result ≡ true → c1 ≡ c2 × t1 ≡ t2 }
+{
+ gpu_thread_idx(c1,t1)==gpu_thread_idx(c2,t2)
+}
+
+#[total]
+pub fn gpu_byte_offset(i:u64,n:u64)->u64
+ requires { i < n × n ≤ 134217728 }
+ ensures exact { result ≡ i * 4 }
+ ensures in_bounds { result + 4 ≤ n * 4 }
+{
+ i*4
+}
+
+// Hardware-budget & parity admissibility gate for measured neural optimizers.
+#[total]
+pub fn opt_eligible(parity_ok:bool,finite_ok:bool,loss_mbpb:u64,wall_ms:u64,peak_b:u64,state_b:u64,budget_b:u64,reserve_b:u64)->bool
+ ensures sound { result ≡ true → (parity_ok ≡ true) × (finite_ok ≡ true) × (0 < loss_mbpb) × (0 < wall_ms) × (0 < peak_b) × (reserve_b ≤ budget_b) × (peak_b + reserve_b ≤ budget_b) × (state_b + reserve_b ≤ budget_b) }
+ ensures complete { parity_ok ≡ true → finite_ok ≡ true → 0 < loss_mbpb → 0 < wall_ms → 0 < peak_b → reserve_b ≤ budget_b → peak_b ≤ budget_b - reserve_b → state_b ≤ budget_b - reserve_b → result ≡ true }
+{
+ if !parity_ok || !finite_ok || loss_mbpb==0 || wall_ms==0 || peak_b==0 || reserve_b>budget_b {return false;}
+ let room=budget_b-reserve_b;
+ peak_b<=room && state_b<=room
+}
+
+// Exact convergence-per-second argmin over 4 measured optimizers (at matched wall-clock budget):
+// Primary key: minimum held-out loss (millibits/byte).
+// Tie-breaker 1: lower physical peak memory (bytes).
+// Tie-breaker 2: earlier candidate index (1..=4). Returns 0 iff none eligible.
+#[total]
+pub fn opt_select4(e1:bool,l1:u64,p1:u64,e2:bool,l2:u64,p2:u64,e3:bool,l3:u64,p3:u64,e4:bool,l4:u64,p4:u64)->u64
+ ensures range { result ≤ 4 × (result ≡ 0 → (e1 ≡ false) × (e2 ≡ false) × (e3 ≡ false) × (e4 ≡ false)) }
+ ensures win1 { result ≡ 1 → (e1 ≡ true) × (e2 ≡ true → l1 ≤ l2) × (e3 ≡ true → l1 ≤ l3) × (e4 ≡ true → l1 ≤ l4) × (e2 ≡ true → l1 ≡ l2 → p1 ≤ p2) × (e3 ≡ true → l1 ≡ l3 → p1 ≤ p3) × (e4 ≡ true → l1 ≡ l4 → p1 ≤ p4) }
+ ensures win2 { result ≡ 2 → (e2 ≡ true) × (e1 ≡ true → l2 ≤ l1) × (e3 ≡ true → l2 ≤ l3) × (e4 ≡ true → l2 ≤ l4) × (e1 ≡ true → l2 ≡ l1 → p2 < p1) × (e3 ≡ true → l2 ≡ l3 → p2 ≤ p3) × (e4 ≡ true → l2 ≡ l4 → p2 ≤ p4) }
+ ensures win3 { result ≡ 3 → (e3 ≡ true) × (e1 ≡ true → l3 ≤ l1) × (e2 ≡ true → l3 ≤ l2) × (e4 ≡ true → l3 ≤ l4) × (e1 ≡ true → l3 ≡ l1 → p3 < p1) × (e2 ≡ true → l3 ≡ l2 → p3 < p2) × (e4 ≡ true → l3 ≡ l4 → p3 ≤ p4) }
+ ensures win4 { result ≡ 4 → (e4 ≡ true) × (e1 ≡ true → l4 ≤ l1) × (e2 ≡ true → l4 ≤ l2) × (e3 ≡ true → l4 ≤ l3) × (e1 ≡ true → l4 ≡ l1 → p4 < p1) × (e2 ≡ true → l4 ≡ l2 → p4 < p2) × (e3 ≡ true → l4 ≡ l3 → p4 < p3) }
+{
+ let mut best=0u64; let mut bl=0u64; let mut bp=0u64;
+ if e1 { best=1; bl=l1; bp=p1; }
+ if e2 && (best==0 || l2<bl || (l2==bl && p2<bp)) { best=2; bl=l2; bp=p2; }
+ if e3 && (best==0 || l3<bl || (l3==bl && p3<bp)) { best=3; bl=l3; bp=p3; }
+ if e4 && (best==0 || l4<bl || (l4==bl && p4<bp)) { best=4; }
+ best
+}
+
+fn main()->u8 {
+ // 1. State & working-set bytes
+ if opt_state_bytes(1,1000000,4)!=0 || opt_state_bytes(2,1000000,4)!=4000000 || opt_state_bytes(3,1000000,4)!=8000000 {return 1;}
+ if opt_total_working_bytes(1,1000,4,4,4)!=8000 || opt_total_working_bytes(2,1000,4,4,4)!=12000 || opt_total_working_bytes(3,1000,4,4,4)!=16000 {return 2;}
+ // 2. Disjoint aligned FP32 spans
+ if !opt_span_ok2(4096,8192,1024) || opt_span_ok2(4096,4096,1024) || opt_span_ok2(4098,8192,1024) {return 3;}
+ if !opt_span_ok3(4096,8192,12288,1024) || opt_span_ok3(4096,8192,8192,1024) {return 4;}
+ if !opt_span_ok4(4096,8192,12288,16384,1024) || opt_span_ok4(4096,8192,12288,12288,1024) {return 5;}
+ // 3. L-smooth quadratic contraction & boundary
+ if quad_scaled_next_err(500,0)!=500000 || quad_scaled_next_err(500,1000)!=0 || quad_scaled_next_err(500,1999)!=499500 || quad_scaled_next_err(500,2000)!=500000 || quad_scaled_next_err(500,2500)!=750000 {return 6;}
+ if !quad_lyapunov_drop(500,1) || !quad_lyapunov_drop(500,1000) || !quad_lyapunov_drop(500,1999) || quad_lyapunov_drop(500,0) || quad_lyapunov_drop(500,2000) || quad_lyapunov_drop(0,1000) {return 7;}
+ // 4. Decoupled weight decay & AdamW denominator safety
+ if decoupled_wd_scaled(1000,0)!=1000000000 || decoupled_wd_scaled(1000,100)!=999900000 || decoupled_wd_scaled(1000,1000000)!=0 {return 8;}
+ if adamw_denom_lb(0,0,999,1)!=1 || adamw_denom_lb(100,400,999,10)!=100310 {return 9;}
+ // 5. General-N CUDA grid & unique indexing
+ if gpu_grid_blocks(1)!=1 || gpu_grid_blocks(256)!=1 || gpu_grid_blocks(257)!=2 || gpu_grid_blocks(16800)!=66 {return 10;}
+ if !gpu_unique_write(3,7,3,7) || gpu_unique_write(3,7,3,8) || gpu_byte_offset(10,16)!=40 {return 11;}
+ // 6. Hardware-aware selector
+ if !opt_eligible(true,true,3800,5000,500000000,8000000,1000000000,100000000) {return 12;}
+ if opt_eligible(true,true,3800,5000,950000000,8000000,1000000000,100000000) {return 13;}
+ if opt_select4(true,4500,100,true,4100,100,true,3950,140,true,3820,180)!=4 {return 14;}
+ if opt_select4(true,4500,100,true,4100,100,true,3950,140,false,3820,180)!=3 {return 15;}
+ if opt_select4(false,4500,100,false,4100,100,false,3950,140,false,3820,180)!=0 {return 16;}
+ 42
+}
