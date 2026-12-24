@@ -1,0 +1,145 @@
+#![dialect(Rattle)]
+// Formal Rattle stability, regularization, overfitting-guard, buffer-safety,
+// and 3-seed promotion policy for the 393,472-parameter attention model.
+// All fixed-point rates/losses use Q = 1_000_000 (1e6).
+
+#[total]
+pub fn lr_warmup_step(step: u64, warmup: u64, lr_max: u64) -> u64
+  requires { 0 < warmup × warmup ≤ 1000000 × step ≤ warmup × lr_max ≤ 1000000 }
+  ensures zero_start { step ≡ 0 → result ≡ 0 }
+  ensures peak_end { step ≡ warmup → result ≡ lr_max }
+  ensures bounded { result ≤ lr_max }
+{
+  (lr_max * step) / warmup
+}
+
+#[total]
+pub fn lr_cosine_interp(lr_min: u64, lr_max: u64, cos_num: u64) -> u64
+  requires { lr_min ≤ lr_max × lr_max ≤ 1000000 × cos_num ≤ 1000000 }
+  ensures lower { lr_min ≤ result }
+  ensures upper { result ≤ lr_max }
+  ensures at_zero { cos_num ≡ 0 → result ≡ lr_min }
+  ensures at_one { cos_num ≡ 1000000 → result ≡ lr_max }
+  ensures exact { result ≡ lr_min + ((lr_max - lr_min) * cos_num) / 1000000 }
+{
+  lr_min + ((lr_max - lr_min) * cos_num) / 1000000
+}
+
+#[total]
+pub fn lr_cosine_monotone(lr_min: u64, lr_max: u64, c_hi: u64, c_lo: u64) -> bool
+  requires { lr_min ≤ lr_max × lr_max ≤ 1000000 × c_lo ≤ c_hi × c_hi ≤ 1000000 }
+  ensures ordered { lr_min + ((lr_max - lr_min) * c_lo) / 1000000 ≤ lr_min + ((lr_max - lr_min) * c_hi) / 1000000 }
+  ensures sound { result ≡ true }
+{
+  lr_cosine_interp(lr_min, lr_max, c_lo) <= lr_cosine_interp(lr_min, lr_max, c_hi)
+}
+
+#[total]
+pub fn wd_retention_q(lr_q: u64, wd_q: u64) -> u64
+  requires { lr_q ≤ 1000000 × wd_q ≤ 1000000 × lr_q * wd_q < 1000000000000 }
+  ensures positive { 0 < result }
+  ensures contractive { result ≤ 1000000 }
+  ensures exact { result ≡ 1000000 - (lr_q * wd_q) / 1000000 }
+{
+  1000000 - (lr_q * wd_q) / 1000000
+}
+
+#[total]
+pub fn grad_clip_scale_q(grad_norm_q: u64, clip_q: u64) -> u64
+  requires { 0 < clip_q × clip_q ≤ 100000000 × grad_norm_q ≤ 10000000000 }
+  ensures bounded { result ≤ 1000000 }
+  ensures no_clip { grad_norm_q ≤ clip_q → result ≡ 1000000 }
+  ensures clip_bound { clip_q < grad_norm_q → result * grad_norm_q ≤ clip_q * 1000000 }
+{
+  if grad_norm_q <= clip_q { 1000000 } else { (clip_q * 1000000) / grad_norm_q }
+}
+
+#[total]
+pub fn best_dev_next(best_q: u64, cur_q: u64, dev_valid: bool) -> u64
+  ensures monotone { result ≤ best_q }
+  ensures invalid_keeps { dev_valid ≡ false → result ≡ best_q }
+  ensures improves { dev_valid ≡ true → cur_q < best_q → result ≡ cur_q }
+  ensures no_worse { dev_valid ≡ true → best_q ≤ cur_q → result ≡ best_q }
+{
+  if dev_valid && cur_q < best_q { cur_q } else { best_q }
+}
+
+#[total]
+pub fn overfit_stop(dev_valid: bool, cur_dev_q: u64, best_dev_q: u64, nonimproving: u64, patience: u64, max_regress_q: u64) -> bool
+  requires { best_dev_q ≤ 1000000000 × max_regress_q ≤ 1000000000 }
+  ensures invalid_stops { dev_valid ≡ false → result ≡ true }
+  ensures zero_patience_stops { patience ≡ 0 → result ≡ true }
+  ensures patience_stops { patience ≤ nonimproving → result ≡ true }
+  ensures blowup_stops { best_dev_q + max_regress_q < cur_dev_q → result ≡ true }
+  ensures continue_safe { result ≡ false → (dev_valid ≡ true) × (0 < patience) × (nonimproving < patience) × (cur_dev_q ≤ best_dev_q + max_regress_q) }
+{
+  !dev_valid || patience == 0 || nonimproving >= patience || cur_dev_q > best_dev_q + max_regress_q
+}
+
+#[total]
+pub fn span_bytes_f32(n: u64) -> u64
+  requires { n ≤ 1073741824 }
+  ensures exact { result ≡ n * 4 }
+  ensures bound { result ≤ 4294967296 }
+{
+  n * 4
+}
+
+#[total]
+pub fn disjoint_pair(a: u64, b: u64, len: u64) -> bool
+  requires { a ≤ 281474976710656 × b ≤ 281474976710656 × len ≤ 4294967296 }
+  ensures nonzero { result ≡ true → (0 < a) × (0 < b) × (0 < len) }
+  ensures sep_ab { result ≡ true → a ≤ b → a + len ≤ b }
+  ensures sep_ba { result ≡ true → b ≤ a → b + len ≤ a }
+{
+  a > 0 && b > 0 && len > 0 && ((a <= b && a + len <= b) || (b <= a && b + len <= a))
+}
+
+#[total]
+pub fn disjoint_adamw4(p: u64, g: u64, m: u64, v: u64, n: u64) -> bool
+  requires { p ≤ 281474976710656 × g ≤ 281474976710656 × m ≤ 281474976710656 × v ≤ 281474976710656 × 0 < n × n ≤ 1073741824 }
+  ensures sep_pg { result ≡ true → (p ≤ g → p + n * 4 ≤ g) × (g ≤ p → g + n * 4 ≤ p) }
+  ensures sep_pm { result ≡ true → (p ≤ m → p + n * 4 ≤ m) × (m ≤ p → m + n * 4 ≤ p) }
+  ensures sep_pv { result ≡ true → (p ≤ v → p + n * 4 ≤ v) × (v ≤ p → v + n * 4 ≤ p) }
+  ensures sep_mv { result ≡ true → (m ≤ v → m + n * 4 ≤ v) × (v ≤ m → v + n * 4 ≤ m) }
+{
+  let len = span_bytes_f32(n);
+  disjoint_pair(p, g, len) && disjoint_pair(p, m, len) && disjoint_pair(p, v, len) &&
+  disjoint_pair(g, m, len) && disjoint_pair(g, v, len) && disjoint_pair(m, v, len)
+}
+
+#[total]
+pub fn adamw_state_bytes(params: u64) -> u64
+  requires { params ≤ 1073741824 }
+  ensures exact { result ≡ params * 8 }
+  ensures includes_mv { result ≡ params * 4 + params * 4 }
+{
+  params * 8
+}
+
+#[total]
+pub fn promote_3seed_gate(
+  seeds_done: u64,
+  seeds_parity_ok: u64,
+  seeds_improved: u64,
+  max_regress_q: u64,
+  max_allowed_regress_q: u64,
+  opt_us_rattle: u64,
+  opt_us_numpy: u64,
+  ckpt_reload_ok: bool
+) -> bool
+  ensures requires_three_seeds { result ≡ true → 3 ≤ seeds_done }
+  ensures requires_full_parity { result ≡ true → seeds_parity_ok ≡ seeds_done }
+  ensures requires_all_improved { result ≡ true → seeds_improved ≡ seeds_done }
+  ensures requires_no_overfit { result ≡ true → max_regress_q ≤ max_allowed_regress_q }
+  ensures requires_speedup { result ≡ true → (0 < opt_us_rattle) × (opt_us_rattle < opt_us_numpy) }
+  ensures requires_ckpt_reload { result ≡ true → ckpt_reload_ok ≡ true }
+{
+  seeds_done >= 3 &&
+  seeds_parity_ok == seeds_done &&
+  seeds_improved == seeds_done &&
+  max_regress_q <= max_allowed_regress_q &&
+  opt_us_rattle > 0 &&
+  opt_us_rattle < opt_us_numpy &&
+  ckpt_reload_ok
+}

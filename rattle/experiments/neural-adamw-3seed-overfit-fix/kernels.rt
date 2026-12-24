@@ -1,0 +1,93 @@
+#![targets("x86_64-linux")]
+mod policy;
+
+// Exact IEEE-754 evaluation order matching NumPy and reference C bit-for-bit.
+// Caller owns n initialized, 4-byte aligned disjoint f32 arrays.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_adamw_exact(
+    p: *mut f32, g: *const f32, m: *mut f32, v: *mut f32,
+    n: u64, lr: f32, decay: f32, b1: f32, b2: f32, c1: f32, c2: f32, eps: f32
+) -> u64 {
+    if n == 0 || n > 1073741824 { return 0; }
+    let a = p as u64; let b = g as u64; let c = m as u64; let d = v as u64;
+    if a > 281474976710656 || b > 281474976710656 || c > 281474976710656 || d > 281474976710656
+       || a % 4 != 0 || b % 4 != 0 || c % 4 != 0 || d % 4 != 0 { return 0; }
+    if !policy::disjoint_adamw4(a, b, c, d, n) { return 0; }
+    if !(lr >= 0.0 && decay >= 0.0 && b1 >= 0.0 && b1 < 1.0 && b2 >= 0.0 && b2 < 1.0 && c1 > 0.0 && c2 > 0.0 && eps > 0.0) { return 0; }
+    let w = 1.0 - lr * decay;
+    let om1 = 1.0 - b1;
+    let om2 = 1.0 - b2;
+    for i in 0..n as usize {
+        unsafe {
+            let x = *g.add(i);
+            let mm = b1 * (*m.add(i)) + om1 * x;
+            *m.add(i) = mm;
+            let vv = b2 * (*v.add(i)) + om2 * (x * x);
+            *v.add(i) = vv;
+            let denom = (vv / c2).sqrt() + eps;
+            *p.add(i) = w * (*p.add(i)) - lr * (mm / c1) / denom;
+        }
+    }
+    n
+}
+
+// Algebraically hoisted, single-division, spill-free Rattle AdamW kernel
+// with zero-extra-pass fused gradient clipping scale `g_scale` in (0, 1].
+// Eliminates 2 of 3 per-element vdivps via:
+//   sc2   = sqrt(c2)
+//   step  = (lr * sc2) / c1
+//   eps_s = eps * sc2
+//   om1   = (1.0 - b1) * g_scale
+//   om2   = (1.0 - b2) * (g_scale * g_scale)
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_adamw_hoisted(
+    p: *mut f32, g: *const f32, m: *mut f32, v: *mut f32,
+    n: u64, lr: f32, decay: f32, b1: f32, b2: f32, c1: f32, c2: f32, eps: f32, g_scale: f32
+) -> u64 {
+    if n == 0 || n > 1073741824 { return 0; }
+    let a = p as u64; let b = g as u64; let c = m as u64; let d = v as u64;
+    if a > 281474976710656 || b > 281474976710656 || c > 281474976710656 || d > 281474976710656
+       || a % 4 != 0 || b % 4 != 0 || c % 4 != 0 || d % 4 != 0 { return 0; }
+    if !policy::disjoint_adamw4(a, b, c, d, n) { return 0; }
+    if !(lr >= 0.0 && decay >= 0.0 && b1 >= 0.0 && b1 < 1.0 && b2 >= 0.0 && b2 < 1.0
+         && c1 > 0.0 && c2 > 0.0 && eps > 0.0 && g_scale > 0.0 && g_scale <= 1.0) { return 0; }
+    let w = 1.0 - lr * decay;
+    let sc2 = c2.sqrt();
+    let step = (lr * sc2) / c1;
+    let eps_s = eps * sc2;
+    let om1 = (1.0 - b1) * g_scale;
+    let om2 = (1.0 - b2) * (g_scale * g_scale);
+    for i in 0..n as usize {
+        unsafe {
+            let x = *g.add(i);
+            let mm = b1 * (*m.add(i)) + om1 * x;
+            *m.add(i) = mm;
+            let vv = b2 * (*v.add(i)) + om2 * (x * x);
+            *v.add(i) = vv;
+            *p.add(i) = w * (*p.add(i)) - (step * mm) / (vv.sqrt() + eps_s);
+        }
+    }
+    n
+}
+
+// Native C-ABI bridge to proved Rattle overfitting stop & 3-seed promotion gates.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_policy_overfit_stop(
+    dev_valid: u64, cur_dev_q: u64, best_dev_q: u64, nonimproving: u64, patience: u64, max_regress_q: u64
+) -> u64 {
+    if best_dev_q > 1000000000 || max_regress_q > 1000000000 { return 1; }
+    if policy::overfit_stop(dev_valid != 0, cur_dev_q, best_dev_q, nonimproving, patience, max_regress_q) { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_policy_promote_3seed(
+    seeds_done: u64, seeds_parity_ok: u64, seeds_improved: u64,
+    max_regress_q: u64, max_allowed_regress_q: u64,
+    opt_us_rattle: u64, opt_us_numpy: u64, ckpt_reload_ok: u64
+) -> u64 {
+    if policy::promote_3seed_gate(
+        seeds_done, seeds_parity_ok, seeds_improved,
+        max_regress_q, max_allowed_regress_q,
+        opt_us_rattle, opt_us_numpy, ckpt_reload_ok != 0
+    ) { 1 } else { 0 }
+}
