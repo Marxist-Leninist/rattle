@@ -1,0 +1,7 @@
+# Bounded non-monic quadratic common-root classification
+
+Two quadratic polynomials have positive integral leading coefficients in 1..4 and signed middle/constant coefficients in -8..8, encoded with offset 8. Cross-scaling preserves common roots and normalizes the positive leading coefficient. The Rattle code uses offset 32 after scaling and classifies identical/proportional polynomials, a shared rational root, or coprime cases via an exact cross-multiplied equation.
+
+The theorem checks encoding bounds, equality predicates and the bounded classification contract (not a proof of arbitrary-degree GCD). The same source passed MIR typing and native verdict exit 42. Three deliberately altered scale, resultant and proportional branches were rejected. Independent Fraction Euclidean GCD and encoded-arithmetic differential checks each cover the same 30,000 cases (do not add them as unique pairs): 29,045 degree zero, 790 degree one, 165 degree two. All 790 altered root certificates rejected.
+
+No claim of a universal solver. The finite oracle is independent from proof and does not establish any unrepresented coefficients, zero leading coefficients, complex branch handling outside this exact GCD classification, or arbitrary polynomial degree.
