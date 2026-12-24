@@ -1,0 +1,7 @@
+# Factored optimizer row-pair scratch fusion
+
+Compute two adjacent rows at once, preserving exact per-row reduction order and per-column (s+z0)+z1 order; preserve total row-update order and handle odd tail. The bounded Rattle pair geometry proof verifies second-row/odd-tail index and logical scratch traffic count, not actual cache traffic or full FP32/ABI semantics. The three false properties were rejected in actual theorem checking. Native kernel still uses an explicitly unproved FFI boundary.
+
+Actual C reference 3,397,992 matching FP32 words, 5,760 independent scalar comparisons, 6 malformed inputs rejected. Additional 20 zero/tiny/odd-shape fixtures matched 559,700 words. Seven paired timing trials per size over fixed native kernels, identical final state across 23,510,592 words. Median speedup 1.139x/1.240x/1.221x at 64x64/256x256/1024x1024, 20 of 21 comparisons faster. One 256 trial lost; this is an isolated CPU kernel, not production trainer throughput. Broader held-out shapes and actual training qualification remain pending.
+
+Source and measured results are included unchanged except portable paths in benchmark harnesses. Build baseline from parent factored training experiment and candidate using build-factor.sh with RATTLE_COMPILER and RATTLE_CORE_DIR. Set BASELINE_LIBRARY to exact baseline library path. Receipts retain original binary pins and benchmark results. No model weights or private data included.
