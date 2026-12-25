@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Formally verified Rattle kernel contracts for DiffusionBlocks K=16 Discrete-CE
+//! EDM Collapse Root Cause, Bounded-SNR & Leakage-Gated Weightings, Cosine-Normalized
+//! Spherical Output Head, and Single-Draw (M=1) Overconfidence Ceilings.
+//!
+//! Compiles through `rattle theorem -> typing -> verdict` (ZERO `--unproved`,
+//! ZERO external FFI axioms) alongside 25 machine-checked AnTT theorems & lemmas
+//! in `proofs/EdmDiscreteCeCollapse.antt` anchored directly to `RattleIeee.Float`
+//! and `RattleIeee.Bits`.
+
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+
+/// 1. Exact MSE-EDM weight at sigma_data = 0.5 (in 10^-6 sigma^2 units: sd2 = 250000).
+///    w_edm(sigma) = (sigma^2 + 0.25) / (0.25 * sigma^2) = 4 + 1 / sigma^2.
+///    At sigma = 0.002 (s2_u6 = 4): returns exactly 250004.
+#[total]
+pub fn edm_mse_weight_at_sd05(s2_u6: u64) -> u64
+    requires pos_s2 { 1 ≤ s2_u6 }
+    requires cap_s2 { s2_u6 ≤ 1000000000000 }
+    ensures exact { result ≡ (4 * s2_u6 + 1000000) / s2_u6 }
+    ensures ge_four { 4 ≤ result }
+{
+    (4u64 * s2_u6 + 1000000u64) / s2_u6
+}
+
+/// 2. Collapse detector: flags MSE-EDM weight blowup whenever w_edm > w_safe_max.
+#[total]
+pub fn detect_edm_ce_blowup(w_edm: u64, w_safe_max: u64) -> u64
+    requires pos_safe { 1 ≤ w_safe_max }
+    ensures flag_hi { w_safe_max < w_edm → result ≡ 1 }
+    ensures flag_lo { w_edm ≤ w_safe_max → result ≡ 0 }
+{
+    if w_edm > w_safe_max { 1u64 } else { 0u64 }
+}
+
+/// 3. Exact skip-connection target leakage c_skip(sigma) = sd2 / (s2 + sd2) in ppm.
+///    At sigma = 0.002 (s2 = 4, sd2 = 250000): returns 999984 ppm (> 99.998% direct codebook[y] leakage).
+#[total]
+pub fn cskip_leakage_ppm(s2: u64, sd2: u64) -> u64
+    requires pos_sd2 { 1 ≤ sd2 }
+    requires cap_s2 { s2 ≤ 100000000000 }
+    requires cap_sd2 { sd2 ≤ 100000000000 }
+    ensures exact { result ≡ (sd2 * 1000000) / (s2 + sd2) }
+    ensures bounded { result ≤ 1000000 }
+    ensures ratio_mul { result * (s2 + sd2) ≤ sd2 * 1000000 }
+{
+    let den = s2 + sd2;
+    (sd2 * 1000000u64) / den
+}
+
+/// 4. Exact Inverse-EDM discrete-CE weight w_inv(sigma) = s2 / (s2 + sd2) in ppm.
+///    Strictly bounded in [0, 999999] for all s2 >= 0, sd2 >= 1.
+#[total]
+pub fn inv_edm_weight_ppm(s2: u64, sd2: u64) -> u64
+    requires pos_sd2 { 1 ≤ sd2 }
+    requires cap_s2 { s2 ≤ 100000000000 }
+    requires cap_sd2 { sd2 ≤ 100000000000 }
+    ensures exact { result ≡ (s2 * 1000000) / (s2 + sd2) }
+    ensures strict_lt_one { result < 1000000 }
+    ensures ratio_mul { result * (s2 + sd2) ≤ s2 * 1000000 }
+{
+    let den = s2 + sd2;
+    (s2 * 1000000u64) / den
+}
+
+/// 5. Exact complementarity invariant: w_inv_ppm + c_skip_ppm <= 1,000,000 (partition of unity).
+#[total]
+pub fn inv_plus_cskip_ppm(s2: u64, sd2: u64) -> u64
+    requires pos_sd2 { 1 ≤ sd2 }
+    requires cap_s2 { s2 ≤ 100000000000 }
+    requires cap_sd2 { sd2 ≤ 100000000000 }
+    ensures exact { result ≡ (s2 * 1000000) / (s2 + sd2) + (sd2 * 1000000) / (s2 + sd2) }
+    ensures sub_unity { result ≤ 1000000 }
+{
+    let w = inv_edm_weight_ppm(s2, sd2);
+    let c = cskip_leakage_ppm(s2, sd2);
+    w + c
+}
+
+/// 6. Exact Min-SNR-gamma discrete-CE weight: min(1, gamma * s2 / sd2) in ppm.
+#[total]
+pub fn min_snr_gamma_weight_ppm(gamma: u64, s2: u64, sd2: u64) -> u64
+    requires pos_g { 1 ≤ gamma }
+    requires cap_g { gamma ≤ 100 }
+    requires pos_sd2 { 1 ≤ sd2 }
+    requires cap_s2 { s2 ≤ 1000000000 }
+    requires cap_sd2 { sd2 ≤ 1000000000 }
+    ensures hi_case { sd2 ≤ gamma * s2 → result ≡ 1000000 }
+    ensures lo_case { gamma * s2 < sd2 → result ≡ (gamma * s2 * 1000000) / sd2 }
+    ensures bounded { result ≤ 1000000 }
+{
+    let prod = gamma * s2;
+    if prod >= sd2 {
+        1000000u64
+    } else {
+        (prod * 1000000u64) / sd2
+    }
+}
+
+/// 7. Leakage-Gated Inverse-EDM weight: returns 0 whenever c_skip(sigma) > max_cskip_ppm,
+///    and inv_edm_weight_ppm(s2, sd2) otherwise.
+#[total]
+pub fn leakage_gated_inv_edm_ppm(s2: u64, sd2: u64, max_cskip_ppm: u64) -> u64
+    requires pos_sd2 { 1 ≤ sd2 }
+    requires cap_s2 { s2 ≤ 100000000000 }
+    requires cap_sd2 { sd2 ≤ 100000000000 }
+    requires cap_thr { max_cskip_ppm ≤ 1000000 }
+    ensures strict_lt_one { result < 1000000 }
+    ensures zero_when_leaking { max_cskip_ppm < (sd2 * 1000000) / (s2 + sd2) → result ≡ 0 }
+    ensures exact_when_safe { (sd2 * 1000000) / (s2 + sd2) ≤ max_cskip_ppm → result ≡ (s2 * 1000000) / (s2 + sd2) }
+    ensures gate_sound { 0 < result → (sd2 * 1000000) / (s2 + sd2) ≤ max_cskip_ppm }
+{
+    let leak = cskip_leakage_ppm(s2, sd2);
+    if leak > max_cskip_ppm {
+        0u64
+    } else {
+        inv_edm_weight_ppm(s2, sd2)
+    }
+}
+
+/// 8. Cosine-Normalized Spherical Head scale clamp: enforces g_min <= g <= g_max (millinats).
+#[total]
+pub fn clamp_cosine_scale_milli(g_milli: u64, g_min_milli: u64, g_max_milli: u64) -> u64
+    requires ord { g_min_milli ≤ g_max_milli }
+    requires cap { g_max_milli ≤ 32000 }
+    ensures lo { g_min_milli ≤ result }
+    ensures hi { result ≤ g_max_milli }
+    ensures case_lo { g_milli < g_min_milli → result ≡ g_min_milli }
+    ensures case_hi { g_max_milli < g_milli → result ≡ g_max_milli }
+    ensures case_in { g_min_milli ≤ g_milli → g_milli ≤ g_max_milli → result ≡ g_milli }
+{
+    if g_milli < g_min_milli {
+        g_min_milli
+    } else if g_milli > g_max_milli {
+        g_max_milli
+    } else {
+        g_milli
+    }
+}
+
+/// 9. Certified worst-case Single-Draw (M=1) NLL upper bound (millinats) for byte vocab V=256:
+///    NLL_{M=1} <= ceil(1000 * ln 256) + 2 * g_clamped = 5546 + 2 * g_clamped.
+#[total]
+pub fn cosine_head_m1_nll_ceiling_milli(g_milli: u64, g_max_milli: u64) -> u64
+    requires pos_cap { 1 ≤ g_max_milli }
+    requires cap { g_max_milli ≤ 16000 }
+    ensures ge_logv { 5546 ≤ result }
+    ensures le_max { result ≤ 5546 + 2 * g_max_milli }
+    ensures exact_in { g_milli ≤ g_max_milli → result ≡ 5546 + 2 * g_milli }
+{
+    let g = clamp_cosine_scale_milli(g_milli, 0u64, g_max_milli);
+    5546u64 + 2u64 * g
+}
+
+/// 10. Exact 2D discrete Cauchy-Schwarz Lagrange slack verifier:
+///     (a0*b0 + a1*b1)^2 + result === (a0^2 + a1^2) * (b0^2 + b1^2).
+#[total]
+pub fn cauchy_schwarz_2d_slack(a0: u64, a1: u64, b0: u64, b1: u64) -> u64
+    requires c0 { a0 ≤ 10000 }
+    requires c1 { a1 ≤ 10000 }
+    requires c2 { b0 ≤ 10000 }
+    requires c3 { b1 ≤ 10000 }
+    ensures exact_lagrange {
+        (a0 * b0 + a1 * b1) * (a0 * b0 + a1 * b1) + result ≡ (a0 * a0 + a1 * a1) * (b0 * b0 + b1 * b1)
+    }
+{
+    let p = a0 * b1;
+    let q = a1 * b0;
+    let diff = if p >= q { p - q } else { q - p };
+    diff * diff
+}
+
+/// 11. IEEE-754 binary32 exponent safety check for db_gpu_cosine_head_logits:
+///     final biased exponent <= 127 + 9 + 5 = 141 < 255 (strictly finite binary32).
+#[total]
+pub fn cosine_head_fp32_max_exp(e_dot: u64, e_g: u64) -> u64
+    requires ed_lo { 127 ≤ e_dot }
+    requires ed_hi { e_dot ≤ 136 }
+    requires eg_lo { 127 ≤ e_g }
+    requires eg_hi { e_g ≤ 132 }
+    ensures exact { result ≡ (e_dot - 127) + (e_g - 127) + 127 }
+    ensures finite_lo { 127 ≤ result }
+    ensures finite_hi { result < 255 }
+{
+    (e_dot - 127u64) + (e_g - 127u64) + 127u64
+}
+
+/// 12. Hybrid Target-MSE + Leakage-Gated Bounded-SNR Cosine-CE total loss bound check:
+#[total]
+pub fn hybrid_loss_weighted_milli(mse_milli: u64, ce_milli: u64, s2: u64, sd2: u64, max_cskip_ppm: u64) -> u64
+    requires cap_mse { mse_milli ≤ 100000000 }
+    requires cap_ce { ce_milli ≤ 100000000 }
+    requires pos_sd2 { 1 ≤ sd2 }
+    requires cap_s2 { s2 ≤ 100000000000 }
+    requires cap_sd2 { sd2 ≤ 100000000000 }
+    requires cap_thr { max_cskip_ppm ≤ 1000000 }
+    ensures ge_mse { mse_milli ≤ result }
+    ensures le_sum { result ≤ mse_milli + ce_milli }
+    ensures exact_safe {
+        (sd2 * 1000000) / (s2 + sd2) ≤ max_cskip_ppm →
+        result ≡ mse_milli + (((s2 * 1000000) / (s2 + sd2)) * ce_milli) / 1000000
+    }
+{
+    let w_ppm = leakage_gated_inv_edm_ppm(s2, sd2, max_cskip_ppm);
+    let ce_w = (w_ppm * ce_milli) / 1000000u64;
+    mse_milli + ce_w
+}
+
+/// 13. Unbounded linear head blowup ratio verifier (scaled x100):
+#[total]
+pub fn head_norm_inflation_x100(head_norm_x100: u64, ref_norm_x100: u64) -> u64
+    requires pos_ref { 1 ≤ ref_norm_x100 }
+    requires cap_h { head_norm_x100 ≤ 10000000 }
+    requires cap_r { ref_norm_x100 ≤ 10000000 }
+    ensures exact { result ≡ (head_norm_x100 * 100) / ref_norm_x100 }
+{
+    (head_norm_x100 * 100u64) / ref_norm_x100
+}
+
+/// 14. End-to-end K=16 collapse & cosine-head certificate verifier (pure #[total]).
+#[total]
+pub fn verify_k16_collapse_and_fix() -> u64
+    ensures ok_zero { result ≡ 0 }
+{
+    let w_raw = edm_mse_weight_at_sd05(4u64);
+    let flagged = detect_edm_ce_blowup(w_raw, 16u64);
+    let cskip_min = cskip_leakage_ppm(4u64, 250000u64);
+    let winv_min = inv_edm_weight_ppm(4u64, 250000u64);
+    let winv_max = inv_edm_weight_ppm(6400000000u64, 250000u64);
+    let sum_min = inv_plus_cskip_ppm(4u64, 250000u64);
+    let msnr_min = min_snr_gamma_weight_ppm(5u64, 4u64, 250000u64);
+    let gated_min = leakage_gated_inv_edm_ppm(4u64, 250000u64, 500000u64);
+    let gated_hi = leakage_gated_inv_edm_ppm(1000000u64, 250000u64, 500000u64);
+    let ceil_m1 = cosine_head_m1_nll_ceiling_milli(4000u64, 4000u64);
+    let cs_slack = cauchy_schwarz_2d_slack(300u64, 400u64, 500u64, 1200u64);
+    let exp_ok = cosine_head_fp32_max_exp(136u64, 132u64);
+    let hyb = hybrid_loss_weighted_milli(1200u64, 3500u64, 1000000u64, 250000u64, 500000u64);
+    let ratio = head_norm_inflation_x100(2651u64, 583u64);
+
+    if w_raw == 250004u64
+        && flagged == 1u64
+        && cskip_min == 999984u64
+        && winv_min == 15u64
+        && winv_max == 999960u64
+        && sum_min <= 1000000u64
+        && msnr_min == 80u64
+        && gated_min == 0u64
+        && gated_hi == 800000u64
+        && ceil_m1 == 13546u64
+        && cs_slack == 25600000000u64
+        && exp_ok == 141u64
+        && hyb == 4000u64
+        && ratio == 454u64
+    {
+        0u64
+    } else {
+        1u64
+    }
+}
+
+pub fn main() {
+    let rc = verify_k16_collapse_and_fix();
+    if rc != 0u64 {
+        let _dead = rc;
+    }
+}

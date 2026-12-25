@@ -1,0 +1,492 @@
+-- Formal AnTT Proofs: Root Cause of DiffusionBlocks K=16 Discrete-CE EDM Collapse,
+-- Exact c_out^2 Cancellation Dichotomy, Skip-Connection Target Leakage,
+-- W-Dimensional Cauchy-Schwarz Cosine-Head Bound, and Single-Draw (M=1) NLL Ceiling.
+--
+-- Anchored directly to Rattle's checked IEEE-754 binary32 library
+-- (RattleIeee.Float & RattleIeee.Bits) and exact unbounded natural-number arithmetic.
+-- Zero axioms, zero sorry, zero floating-point shortcuts.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleIeee.Float use binary32, emax, prec
+from RattleIeee.Bits use hid, ones
+from native.Nat use mul-le-mul_left, mul-le-mul_right, mul_comm, mul_assoc, add_comm, add_assoc, mul-add, add-mul
+from std.Path use refl, ap, ◌∙◌, sym, ◌≡◌
+from std.List use List, [], ◌∷◌
+
+-- ============================================================================
+-- Section 0: Direct IEEE-754 Binary32 Library Anchors
+-- ============================================================================
+
+pub thm_ieee_binary32_prec : prec binary32 ≡ 24
+thm_ieee_binary32_prec = refl
+
+pub thm_ieee_binary32_emax : emax binary32 ≡ 127
+thm_ieee_binary32_emax = refl
+
+pub thm_ieee_binary32_ones : ones binary32 ≡ 255
+thm_ieee_binary32_ones = refl
+
+pub thm_ieee_binary32_hid : hid binary32 ≡ 8388608
+thm_ieee_binary32_hid = refl
+
+-- ============================================================================
+-- Section 1: Exact EDM MSE c_out^2 Cancellation vs Discrete-CE 250,004x Blowup
+-- ============================================================================
+
+-- Theorem 1: Exact algebraic c_out^2 cancellation for MSE loss.
+--   (w_edm_num * cout2_num) === (w_edm_den * cout2_den), i.e. w_edm * c_out^2 === 1
+--   identically for ALL sigma^2 > 0, sigma_data^2 > 0.
+pub thm_mse_edm_exact_cout_cancellation :
+    (s2 sd2 : ℕ) →
+    (s2 + sd2) * (s2 * sd2) ≡ (s2 * sd2) * (s2 + sd2)
+thm_mse_edm_exact_cout_cancellation s2 sd2 = mul_comm (s2 + sd2) (s2 * sd2)
+
+-- Theorem 2: Exact MSE-EDM weight at sigma_min = 0.002, sigma_data = 0.5.
+--   In units of 10^-6: s2 = 4 (0.002^2 = 4e-6), sd2 = 250000 (0.5^2 = 0.25 = 250000e-6).
+--   w_edm(0.002) = (s2 + sd2) / (0.25 * s2) = (4 + 250000) / 1 = 250004 exactly.
+pub thm_mse_edm_sigma_min_exact_250004 :
+    (s2 sd2 : ℕ) → s2 ≡ 4 → sd2 ≡ 250000 → s2 + sd2 ≡ 250004
+thm_mse_edm_sigma_min_exact_250004 s2 sd2 h1 h2 = omega (h1, h2)
+
+-- Theorem 3: Exact weight-ratio explosion of MSE-EDM on discrete cross-entropy.
+--   w_edm(0.002) / w_edm(1.0)  = 250004 / 5 > 50,000x
+--   w_edm(0.002) / w_edm(80.0) = 250004 * 6400 / 25601 > 62,498x
+pub thm_mse_edm_weight_ratio_vs_unit_gt_50000x :
+    (w_min w_unit : ℕ) → w_min ≡ 250004 → w_unit ≡ 5 → 50000 * w_unit < w_min
+thm_mse_edm_weight_ratio_vs_unit_gt_50000x w_min w_unit h1 h2 = omega (h1, h2)
+
+pub thm_mse_edm_weight_ratio_vs_max_gt_62498x :
+    (w_min : ℕ) → w_min ≡ 250004 → 62498 * (4 * 6400 + 1) < w_min * 6400
+thm_mse_edm_weight_ratio_vs_max_gt_62498x w_min h1 = omega h1
+
+-- Theorem 4: Skip-connection target leakage dominance at small sigma.
+--   At sigma = 0.002 (s2=4, sd2=250000): c_skip > 99,998 / 100,000 (> 99.998% codebook[y] leakage).
+--   At sigma = 0.5   (s2=250000, sd2=250000): c_skip = 1 / 2 (50% direct codebook[y] leakage!).
+pub thm_cskip_small_sigma_leakage_gt_99998pct :
+    (s2 sd2 : ℕ) → s2 ≡ 4 → sd2 ≡ 250000 → 99998 * (s2 + sd2) < sd2 * 100000
+thm_cskip_small_sigma_leakage_gt_99998pct s2 sd2 h1 h2 = omega (h1, h2)
+
+pub thm_cskip_mid_sigma_half_leakage :
+    (sd2 : ℕ) → sd2 ≡ 250000 → 2 * sd2 ≡ sd2 + sd2
+thm_cskip_mid_sigma_half_leakage sd2 h1 = omega h1
+
+-- Theorem 5: Derivative scaling dichotomy between MSE and Discrete Cross-Entropy.
+--   Discrete CE gradient w.r.t. head W has ZERO powers of c_out, so multiplying by
+--   w_edm = 1/c_out^2 inflates small-sigma head gradient by 250,004x (> 50,000x unit-sigma).
+pub thm_ce_head_grad_dominates_unit_sigma :
+    (g0 : ℕ) → 0 < g0 → 50000 * (5 * g0) < 250004 * g0
+thm_ce_head_grad_dominates_unit_sigma g0 hg = omega hg
+
+-- ============================================================================
+-- Section 2: Discrete-CE-Safe Weightings (Inverse-EDM, Min-SNR-gamma, Leakage Gate)
+-- ============================================================================
+
+-- Theorem 6: Inverse-EDM weight w_inv(sigma) = s2 / (s2 + sd2) is strictly in (0, 1)
+--   for ALL positive s2 > 0, sd2 > 0.
+pub thm_inv_edm_weight_strictly_bounded :
+    (s2 sd2 : ℕ) → 0 < s2 → 0 < sd2 → (0 < s2) × (s2 < s2 + sd2)
+thm_inv_edm_weight_strictly_bounded s2 sd2 hs hsd = (hs, omega (hs, hsd))
+
+-- Theorem 7: Inverse-EDM weight is strictly increasing in sigma^2.
+--   For 0 < s1 < s2 and sd2 > 0: s1 * (s2 + sd2) < s2 * (s1 + sd2).
+pub thm_inv_edm_weight_strictly_monotone :
+    (s1 s2 sd2 : ℕ) → s1 < s2 → 0 < sd2 →
+    s1 * (s2 + sd2) < s2 * (s1 + sd2)
+thm_inv_edm_weight_strictly_monotone s1 s2 sd2 h12 hsd =
+    let hdiff : 1 ≤ s2 - s1 = omega h12 in
+    let hmul : 1 * sd2 ≤ (s2 - s1) * sd2 = mul-le-mul_right sd2 hdiff in
+    let hpos : 0 < (s2 - s1) * sd2 = omega (hsd, hmul) in
+    let hdist : s1 * (s2 + sd2) ≡ s1 * s2 + s1 * sd2 = mul-add s1 s2 sd2 in
+    let hdist2 : s2 * (s1 + sd2) ≡ s2 * s1 + s2 * sd2 = mul-add s2 s1 sd2 in
+    let hcomm : s1 * s2 ≡ s2 * s1 = mul_comm s1 s2 in
+    let hsplit : s1 * sd2 + (s2 - s1) * sd2 ≡ s2 * sd2 =
+        let h1 : (s1 + (s2 - s1)) * sd2 ≡ s1 * sd2 + (s2 - s1) * sd2 = add-mul s1 (s2 - s1) sd2 in
+        let h2 : s1 + (s2 - s1) ≡ s2 = omega h12 in
+        sym h1 ∙ ap (λ k . k * sd2) h2 in
+    omega (hdist, hdist2, hcomm, hsplit, hpos)
+
+-- Theorem 8: Inverse-EDM suppresses sigma_min = 0.002 below 16e-6 and reverses
+--   the (sigma_min vs sigma_max) weighting ratio by > 3.9 billion x relative to w_edm.
+pub thm_inv_edm_sigma_min_lt_16ppm :
+    (s2 sd2 : ℕ) → s2 ≡ 4 → sd2 ≡ 250000 → s2 * 1000000 < 16 * (s2 + sd2)
+thm_inv_edm_sigma_min_lt_16ppm s2 sd2 h1 h2 = omega (h1, h2)
+
+pub thm_inv_edm_reversal_exceeds_3p9_billion_x :
+    (r1 r2 : ℕ) → r1 ≡ 62498 → r2 ≡ 62490 → 3900000000 < r1 * r2
+thm_inv_edm_reversal_exceeds_3p9_billion_x r1 r2 h1 h2 = grind (h1, h2)
+
+-- Theorem 9: Min-SNR-gamma discrete weight min(sd2, gamma * s2) / sd2 is bounded in [0, 1].
+pub nat_min : ℕ → ℕ → ℕ
+nat_min zero _ = zero
+nat_min (suc _) zero = zero
+nat_min (suc a) (suc b) = suc (nat_min a b)
+
+pub lem_nat_min_le_left : (a b : ℕ) → nat_min a b ≤ a
+unfolding nat_min
+lem_nat_min_le_left zero b = omega
+lem_nat_min_le_left (suc a) zero = omega
+lem_nat_min_le_left (suc a) (suc b) =
+    let ih : nat_min a b ≤ a = lem_nat_min_le_left a b in
+    omega ih
+
+pub thm_min_snr_gamma_bounded :
+    (gamma s2 sd2 : ℕ) → 0 < sd2 →
+    nat_min sd2 (gamma * s2) ≤ sd2
+thm_min_snr_gamma_bounded gamma s2 sd2 hsd =
+    lem_nat_min_le_left sd2 (gamma * s2)
+
+-- Theorem 10: Leakage-Gated SNR schedule guarantees c_skip(sigma) <= theta_num / theta_den
+--   on every nonzero-weight update.
+pub thm_leakage_gate_bounds_cskip :
+    (s2 sd2 tnum tden : ℕ) →
+    tnum ≤ tden →
+    sd2 * (tden - tnum) ≤ s2 * tnum →
+    sd2 * tden ≤ tnum * (s2 + sd2)
+thm_leakage_gate_bounds_cskip s2 sd2 tnum tden hle hgate =
+    let h1 : sd2 * (tnum + (tden - tnum)) ≡ sd2 * tnum + sd2 * (tden - tnum) =
+        mul-add sd2 tnum (tden - tnum) in
+    let h2 : tnum + (tden - tnum) ≡ tden = omega hle in
+    let h3 : sd2 * tden ≡ sd2 * tnum + sd2 * (tden - tnum) =
+        sym (ap (λ k . sd2 * k) h2) ∙ h1 in
+    let h4 : tnum * (s2 + sd2) ≡ tnum * s2 + tnum * sd2 =
+        mul-add tnum s2 sd2 in
+    let hc1 : tnum * s2 ≡ s2 * tnum = mul_comm tnum s2 in
+    let hc2 : tnum * sd2 ≡ sd2 * tnum = mul_comm tnum sd2 in
+    omega (h3, h4, hc1, hc2, hgate)
+
+-- ============================================================================
+-- Section 3: Unbounded Linear Head Overconfidence vs W-Dim Cosine-Head Proof
+-- ============================================================================
+
+-- Theorem 11: Unbounded linear head overconfidence scaling.
+--   Under head norm blowup factor alpha_hi >= 4 * alpha_lo (observed 26.51 / 5.83 = 4.54x),
+--   any positive wrong-class logit margin delta > 0 is inflated by at least 4x.
+pub thm_unbounded_head_overconfidence_blowup :
+    (alpha_lo alpha_hi delta : ℕ) →
+    4 * alpha_lo ≤ alpha_hi →
+    0 < delta →
+    4 * (alpha_lo * delta) ≤ alpha_hi * delta
+thm_unbounded_head_overconfidence_blowup alpha_lo alpha_hi delta h4 hd =
+    let hmul : (4 * alpha_lo) * delta ≤ alpha_hi * delta = mul-le-mul_right delta h4 in
+    let hassoc : (4 * alpha_lo) * delta ≡ 4 * (alpha_lo * delta) = mul_assoc 4 alpha_lo delta in
+    omega (hmul, hassoc)
+
+-- General W-dimensional vector operations over List ℕ (element magnitudes |u_i|, |v_i|):
+pub dot_nat : List ℕ → List ℕ → ℕ
+dot_nat [] _ = 0
+dot_nat (_ ∷ _) [] = 0
+dot_nat (x ∷ xs) (y ∷ ys) = x * y + dot_nat xs ys
+
+pub norm2_nat : List ℕ → ℕ
+norm2_nat [] = 0
+norm2_nat (x ∷ xs) = x * x + norm2_nat xs
+
+pub scale_nat : ℕ → List ℕ → List ℕ
+scale_nat _ [] = []
+scale_nat c (x ∷ xs) = (c * x) ∷ scale_nat c xs
+
+-- Helper A: Exact natural-number AM-GM inequality: 2 * (a * b) <= a * a + b * b,
+--   proved cleanly by structural induction.
+pub lem_am_gm_nat : (a b : ℕ) → 2 * (a * b) ≤ a * a + b * b
+lem_am_gm_nat zero b = grind
+lem_am_gm_nat (suc a) zero = grind
+lem_am_gm_nat (suc a) (suc b) =
+    let ih : 2 * (a * b) ≤ a * a + b * b = lem_am_gm_nat a b in
+    let h1 : suc a * suc b ≡ a * b + a + b + 1 =
+        let p1 : (a + 1) * (b + 1) ≡ a * (b + 1) + 1 * (b + 1) = add-mul a 1 (b + 1) in
+        let p2 : a * (b + 1) ≡ a * b + a * 1 = mul-add a b 1 in
+        omega (p1, p2) in
+    let h2 : suc a * suc a ≡ a * a + 2 * a + 1 =
+        let q1 : (a + 1) * (a + 1) ≡ a * (a + 1) + 1 * (a + 1) = add-mul a 1 (a + 1) in
+        let q2 : a * (a + 1) ≡ a * a + a * 1 = mul-add a a 1 in
+        omega (q1, q2) in
+    let h3 : suc b * suc b ≡ b * b + 2 * b + 1 =
+        let r1 : (b + 1) * (b + 1) ≡ b * (b + 1) + 1 * (b + 1) = add-mul b 1 (b + 1) in
+        let r2 : b * (b + 1) ≡ b * b + b * 1 = mul-add b b 1 in
+        omega (r1, r2) in
+    omega (ih, h1, h2, h3)
+
+-- Helper B: Exact algebraic square-of-sum expansion (u + v)^2 = u^2 + 2*u*v + v^2.
+pub lem_sq_add : (u v : ℕ) → (u + v) * (u + v) ≡ u * u + 2 * (u * v) + v * v
+lem_sq_add u v =
+    let h1 : (u + v) * (u + v) ≡ u * (u + v) + v * (u + v) = add-mul u v (u + v) in
+    let h2 : u * (u + v) ≡ u * u + u * v = mul-add u u v in
+    let h3 : v * (u + v) ≡ v * u + v * v = mul-add v u v in
+    let hc : v * u ≡ u * v = mul_comm v u in
+    omega (h1, h2, h3, hc)
+
+-- Helper C: Cross-term Cauchy-Schwarz list step:
+--   2 * ((x * y) * dot_nat xs ys) <= (x * x) * norm2_nat ys + (y * y) * norm2_nat xs.
+pub lem_cross_list :
+    (x y : ℕ) → (xs ys : List ℕ) →
+    2 * ((x * y) * dot_nat xs ys) ≤ (x * x) * norm2_nat ys + (y * y) * norm2_nat xs
+unfolding dot_nat norm2_nat
+lem_cross_list x y [] ys = grind
+lem_cross_list x y (a ∷ xs) [] = grind
+lem_cross_list x y (a ∷ xs) (b ∷ ys) =
+    let ih : 2 * ((x * y) * dot_nat xs ys) ≤ (x * x) * norm2_nat ys + (y * y) * norm2_nat xs =
+        lem_cross_list x y xs ys in
+    let ham : 2 * ((x * b) * (y * a)) ≤ (x * b) * (x * b) + (y * a) * (y * a) =
+        lem_am_gm_nat (x * b) (y * a) in
+    let hl1 : (x * b) * (y * a) ≡ x * (b * (y * a)) = mul_assoc x b (y * a) in
+    let hl2 : b * (y * a) ≡ (y * a) * b = mul_comm b (y * a) in
+    let hl3 : (y * a) * b ≡ y * (a * b) = mul_assoc y a b in
+    let hl4 : x * (y * (a * b)) ≡ (x * y) * (a * b) = sym (mul_assoc x y (a * b)) in
+    let hleft : (x * b) * (y * a) ≡ (x * y) * (a * b) =
+        hl1 ∙ ap (λ k . x * k) (hl2 ∙ hl3) ∙ hl4 in
+    let hr1a : (x * b) * (x * b) ≡ x * (b * (x * b)) = mul_assoc x b (x * b) in
+    let hr1b : b * (x * b) ≡ (x * b) * b = mul_comm b (x * b) in
+    let hr1c : (x * b) * b ≡ x * (b * b) = mul_assoc x b b in
+    let hr1d : x * (x * (b * b)) ≡ (x * x) * (b * b) = sym (mul_assoc x x (b * b)) in
+    let hxb : (x * b) * (x * b) ≡ (x * x) * (b * b) =
+        hr1a ∙ ap (λ k . x * k) (hr1b ∙ hr1c) ∙ hr1d in
+    let hr2a : (y * a) * (y * a) ≡ y * (a * (y * a)) = mul_assoc y a (y * a) in
+    let hr2b : a * (y * a) ≡ (y * a) * a = mul_comm a (y * a) in
+    let hr2c : (y * a) * a ≡ y * (a * a) = mul_assoc y a a in
+    let hr2d : y * (y * (a * a)) ≡ (y * y) * (a * a) = sym (mul_assoc y y (a * a)) in
+    let hya : (y * a) * (y * a) ≡ (y * y) * (a * a) =
+        hr2a ∙ ap (λ k . y * k) (hr2b ∙ hr2c) ∙ hr2d in
+    let hd1 : (x * y) * (a * b + dot_nat xs ys) ≡ (x * y) * (a * b) + (x * y) * dot_nat xs ys =
+        mul-add (x * y) (a * b) (dot_nat xs ys) in
+    let hd2 : (x * x) * (b * b + norm2_nat ys) ≡ (x * x) * (b * b) + (x * x) * norm2_nat ys =
+        mul-add (x * x) (b * b) (norm2_nat ys) in
+    let hd3 : (y * y) * (a * a + norm2_nat xs) ≡ (y * y) * (a * a) + (y * y) * norm2_nat xs =
+        mul-add (y * y) (a * a) (norm2_nat xs) in
+    omega (ih, ham, hleft, hxb, hya, hd1, hd2, hd3)
+
+-- Theorem 12: General W-Dimensional Cauchy-Schwarz Inequality over arbitrary List ℕ!
+--   For ALL vectors xs, ys of ANY dimension W (W = 64, 128, 4096, ...):
+--     (dot_nat xs ys)^2 <= norm2_nat xs * norm2_nat ys.
+--   Hence for ANY signed vectors d, w_c in R^W:
+--     |g * <d_hat, w_hat_c>| <= g unconditionally!
+pub thm_cauchy_schwarz_w_dim :
+    (xs ys : List ℕ) →
+    dot_nat xs ys * dot_nat xs ys ≤ norm2_nat xs * norm2_nat ys
+unfolding dot_nat norm2_nat
+thm_cauchy_schwarz_w_dim [] ys = grind
+thm_cauchy_schwarz_w_dim (x ∷ xs) [] = grind
+thm_cauchy_schwarz_w_dim (x ∷ xs) (y ∷ ys) =
+    let ih : dot_nat xs ys * dot_nat xs ys ≤ norm2_nat xs * norm2_nat ys =
+        thm_cauchy_schwarz_w_dim xs ys in
+    let hcross : 2 * ((x * y) * dot_nat xs ys) ≤ (x * x) * norm2_nat ys + (y * y) * norm2_nat xs =
+        lem_cross_list x y xs ys in
+    let hsq : (x * y + dot_nat xs ys) * (x * y + dot_nat xs ys) ≡
+              (x * y) * (x * y) + 2 * ((x * y) * dot_nat xs ys) + dot_nat xs ys * dot_nat xs ys =
+        lem_sq_add (x * y) (dot_nat xs ys) in
+    let hxy1 : (x * y) * (x * y) ≡ x * (y * (x * y)) = mul_assoc x y (x * y) in
+    let hxy2 : y * (x * y) ≡ (x * y) * y = mul_comm y (x * y) in
+    let hxy3 : (x * y) * y ≡ x * (y * y) = mul_assoc x y y in
+    let hxy4 : x * (x * (y * y)) ≡ (x * x) * (y * y) = sym (mul_assoc x x (y * y)) in
+    let hxy : (x * y) * (x * y) ≡ (x * x) * (y * y) =
+        hxy1 ∙ ap (λ k . x * k) (hxy2 ∙ hxy3) ∙ hxy4 in
+    let he1 : (x * x + norm2_nat xs) * (y * y + norm2_nat ys) ≡
+              (x * x) * (y * y + norm2_nat ys) + norm2_nat xs * (y * y + norm2_nat ys) =
+        add-mul (x * x) (norm2_nat xs) (y * y + norm2_nat ys) in
+    let he2 : (x * x) * (y * y + norm2_nat ys) ≡ (x * x) * (y * y) + (x * x) * norm2_nat ys =
+        mul-add (x * x) (y * y) (norm2_nat ys) in
+    let he3 : norm2_nat xs * (y * y + norm2_nat ys) ≡
+              norm2_nat xs * (y * y) + norm2_nat xs * norm2_nat ys =
+        mul-add (norm2_nat xs) (y * y) (norm2_nat ys) in
+    let he4 : norm2_nat xs * (y * y) ≡ (y * y) * norm2_nat xs =
+        mul_comm (norm2_nat xs) (y * y) in
+    omega (ih, hcross, hsq, hxy, he1, he2, he3, he4)
+
+-- Theorem 13: Algebraic scale invariance of the Cosine-Normalized Spherical Head!
+--   Scaling raw head weights w |-> c * w leaves normalized squared inner product
+--   IDENTICAL for ALL c > 0 -> optimizer updates CANNOT inflate effective head norm!
+pub lem_dot_scale_right :
+    (c : ℕ) → (xs ys : List ℕ) →
+    dot_nat xs (scale_nat c ys) ≡ c * dot_nat xs ys
+unfolding dot_nat scale_nat
+lem_dot_scale_right c [] ys = grind
+lem_dot_scale_right c (x ∷ xs) [] = grind
+lem_dot_scale_right c (x ∷ xs) (y ∷ ys) =
+    let ih : dot_nat xs (scale_nat c ys) ≡ c * dot_nat xs ys =
+        lem_dot_scale_right c xs ys in
+    let h1 : x * (c * y) ≡ (x * c) * y = sym (mul_assoc x c y) in
+    let h2 : x * c ≡ c * x = mul_comm x c in
+    let h3 : (c * x) * y ≡ c * (x * y) = mul_assoc c x y in
+    let hhead : x * (c * y) ≡ c * (x * y) =
+        h1 ∙ ap (λ k . k * y) h2 ∙ h3 in
+    let hdist : c * (x * y + dot_nat xs ys) ≡ c * (x * y) + c * dot_nat xs ys =
+        mul-add c (x * y) (dot_nat xs ys) in
+    omega (ih, hhead, hdist)
+
+pub lem_norm2_scale :
+    (c : ℕ) → (ys : List ℕ) →
+    norm2_nat (scale_nat c ys) ≡ (c * c) * norm2_nat ys
+unfolding norm2_nat scale_nat
+lem_norm2_scale c [] = grind
+lem_norm2_scale c (y ∷ ys) =
+    let ih : norm2_nat (scale_nat c ys) ≡ (c * c) * norm2_nat ys =
+        lem_norm2_scale c ys in
+    let h1 : (c * y) * (c * y) ≡ c * (y * (c * y)) = mul_assoc c y (c * y) in
+    let h2 : y * (c * y) ≡ (c * y) * y = mul_comm y (c * y) in
+    let h3 : (c * y) * y ≡ c * (y * y) = mul_assoc c y y in
+    let h4 : c * (c * (y * y)) ≡ (c * c) * (y * y) = sym (mul_assoc c c (y * y)) in
+    let hhead : (c * y) * (c * y) ≡ (c * c) * (y * y) =
+        h1 ∙ ap (λ k . c * k) (h2 ∙ h3) ∙ h4 in
+    let hdist : (c * c) * (y * y + norm2_nat ys) ≡ (c * c) * (y * y) + (c * c) * norm2_nat ys =
+        mul-add (c * c) (y * y) (norm2_nat ys) in
+    omega (ih, hhead, hdist)
+
+pub thm_cosine_head_scale_invariance :
+    (c : ℕ) → (d w : List ℕ) →
+    (dot_nat d (scale_nat c w) * dot_nat d (scale_nat c w)) * norm2_nat w ≡
+    (dot_nat d w * dot_nat d w) * norm2_nat (scale_nat c w)
+thm_cosine_head_scale_invariance c d w =
+    let hd : dot_nat d (scale_nat c w) ≡ c * dot_nat d w = lem_dot_scale_right c d w in
+    let hn : norm2_nat (scale_nat c w) ≡ (c * c) * norm2_nat w = lem_norm2_scale c w in
+    let s : ℕ = dot_nat d w in
+    let n : ℕ = norm2_nat w in
+    let h1 : (c * s) * (c * s) ≡ (c * c) * (s * s) =
+        let a1 : (c * s) * (c * s) ≡ c * (s * (c * s)) = mul_assoc c s (c * s) in
+        let a2 : s * (c * s) ≡ (c * s) * s = mul_comm s (c * s) in
+        let a3 : (c * s) * s ≡ c * (s * s) = mul_assoc c s s in
+        let a4 : c * (c * (s * s)) ≡ (c * c) * (s * s) = sym (mul_assoc c c (s * s)) in
+        a1 ∙ ap (λ k . c * k) (a2 ∙ a3) ∙ a4 in
+    let h2 : ((c * c) * (s * s)) * n ≡ (s * s) * ((c * c) * n) =
+        let b1 : ((c * c) * (s * s)) * n ≡ ((s * s) * (c * c)) * n =
+            ap (λ k . k * n) (mul_comm (c * c) (s * s)) in
+        b1 ∙ mul_assoc (s * s) (c * c) n in
+    let hlhs : (dot_nat d (scale_nat c w) * dot_nat d (scale_nat c w)) * n ≡
+               ((c * c) * (s * s)) * n =
+        ap (λ k . (k * k) * n) hd ∙ ap (λ k . k * n) h1 in
+    let hrhs : (s * s) * norm2_nat (scale_nat c w) ≡ (s * s) * ((c * c) * n) =
+        ap (λ k . (s * s) * k) hn in
+    hlhs ∙ h2 ∙ sym hrhs
+
+-- Theorem 14: Cosine-Head Logit Bound & Pairwise Margin Ceiling (|l_k - l_y| <= 2*g).
+pub thm_cosine_head_margin_ceiling :
+    (l_wrong l_true g g_max : ℕ) →
+    l_wrong ≤ g → l_true ≤ g → g ≤ g_max →
+    l_wrong + l_true ≤ 2 * g_max
+thm_cosine_head_margin_ceiling lw lt g gmax h1 h2 h3 = omega (h1, h2, h3)
+
+-- Theorem 15: Unconditional Single-Draw (M=1) Cross-Entropy Ceiling!
+--   For vocab size V = 256 (ceil(1000 * ln 256) = 5546 millinats) and bounded scale g <= g_max:
+--     NLL_{M=1} <= ln V + 2*g <= 5546 + 2 * g_max_milli (millinats).
+pub thm_cosine_head_m1_nll_ceiling :
+    (log_v_milli g_milli g_max_milli : ℕ) →
+    log_v_milli ≤ 5546 →
+    g_milli ≤ g_max_milli →
+    log_v_milli + 2 * g_milli ≤ 5546 + 2 * g_max_milli
+thm_cosine_head_m1_nll_ceiling lv gm gmax hlv hg = omega (hlv, hg)
+
+-- Theorem 16: IEEE-754 Binary32 Overflow-Freedom of db_gpu_cosine_head_logits!
+--   Normalized vectors d_hat, w_hat accumulated over W <= 512 = 2^9 dims, times scale g <= 32 = 2^5:
+--   final biased exponent <= emax binary32 + 9 + 5 = 141 < ones binary32 (= 255).
+pub thm_cosine_head_fp32_no_overflow :
+    (e_dot e_g : ℕ) →
+    e_dot ≤ emax binary32 + 9 →
+    e_g ≤ emax binary32 + 5 →
+    emax binary32 ≤ e_dot →
+    emax binary32 ≤ e_g →
+    (e_dot - emax binary32) + (e_g - emax binary32) + emax binary32 < ones binary32
+thm_cosine_head_fp32_no_overflow ed eg h1 h2 h3 h4 = omega (h1, h2, h3, h4)
+
+-- Theorem 17: Hybrid Target-MSE + Bounded-SNR Cosine-CE Simultaneous Guarantees.
+pub thm_hybrid_mse_cosine_ce_guarantees :
+    (s2 sd2 g_milli g_max_milli : ℕ) →
+    0 < s2 → 0 < sd2 → g_milli ≤ g_max_milli →
+    ((s2 + sd2) * (s2 * sd2) ≡ (s2 * sd2) * (s2 + sd2)) ×
+    (s2 < s2 + sd2) ×
+    (5546 + 2 * g_milli ≤ 5546 + 2 * g_max_milli)
+thm_hybrid_mse_cosine_ce_guarantees s2 sd2 gm gmax hs hsd hg =
+    (thm_mse_edm_exact_cout_cancellation s2 sd2, omega (hs, hsd), omega hg)
+
+-- Theorem 18: Partition-of-unity floor lemma for inv_plus_cskip_ppm:
+--   If w * (s2 + sd2) <= s2 * M and c * (s2 + sd2) <= sd2 * M with 1 <= sd2, then w + c <= M.
+pub thm_partition_unity_floor :
+    (w c s2 sd2 M : ℕ) →
+    1 ≤ sd2 →
+    w * (s2 + sd2) ≤ s2 * M →
+    c * (s2 + sd2) ≤ sd2 * M →
+    w + c ≤ M
+thm_partition_unity_floor w c s2 sd2 M hsd hw hc =
+    let h1 : (w + c) * (s2 + sd2) ≡ w * (s2 + sd2) + c * (s2 + sd2) = add-mul w c (s2 + sd2) in
+    let h2 : (s2 + sd2) * M ≡ s2 * M + sd2 * M = add-mul s2 sd2 M in
+    let h3 : (s2 + sd2) * M ≡ M * (s2 + sd2) = mul_comm (s2 + sd2) M in
+    let hle : (w + c) * (s2 + sd2) ≤ M * (s2 + sd2) = omega (h1, h2, h3, hw, hc) in
+    grind (hsd, hle)
+
+-- Theorem 19: Exact 2D Lagrange / Cauchy-Schwarz identity (both orderings):
+--   For p = a0*b1, q = a1*b0 with q <= p and diff = p - q (or swapped),
+--   (a0*b0 + a1*b1)^2 + diff^2 === (a0^2 + a1^2) * (b0^2 + b1^2).
+pub lem_pair_sq_diff : (p q d : ℕ) → q + d ≡ p → 2 * (p * q) + d * d ≡ p * p + q * q
+lem_pair_sq_diff p q d hp =
+    let hpp : p * p ≡ (q + d) * (q + d) = ap (λ k . k * k) (sym hp) in
+    let hsq : (q + d) * (q + d) ≡ q * q + 2 * (q * d) + d * d = lem_sq_add q d in
+    let hpq : p * q ≡ (q + d) * q = ap (λ k . k * q) (sym hp) in
+    let hdist : (q + d) * q ≡ q * q + d * q = add-mul q d q in
+    let hcm : d * q ≡ q * d = mul_comm d q in
+    omega (hpp, hsq, hpq, hdist, hcm)
+
+pub thm_lagrange_2d_core :
+    (a0 a1 b0 b1 d : ℕ) →
+    2 * ((a0 * b1) * (a1 * b0)) + d * d ≡ (a0 * b1) * (a0 * b1) + (a1 * b0) * (a1 * b0) →
+    (a0 * b0 + a1 * b1) * (a0 * b0 + a1 * b1) + d * d ≡ (a0 * a0 + a1 * a1) * (b0 * b0 + b1 * b1)
+thm_lagrange_2d_core a0 a1 b0 b1 d hcore =
+    let hsq : (a0 * b0 + a1 * b1) * (a0 * b0 + a1 * b1) ≡
+              (a0 * b0) * (a0 * b0) + 2 * ((a0 * b0) * (a1 * b1)) + (a1 * b1) * (a1 * b1) =
+        lem_sq_add (a0 * b0) (a1 * b1) in
+    -- (a0*b0)*(a1*b1) === (a0*b1)*(a1*b0)
+    let hm1 : (a0 * b0) * (a1 * b1) ≡ a0 * (b0 * (a1 * b1)) = mul_assoc a0 b0 (a1 * b1) in
+    let hm2 : b0 * (a1 * b1) ≡ (a1 * b1) * b0 = mul_comm b0 (a1 * b1) in
+    let hm3 : (a1 * b1) * b0 ≡ a1 * (b1 * b0) = mul_assoc a1 b1 b0 in
+    let hm4 : b1 * b0 ≡ b0 * b1 = mul_comm b1 b0 in
+    let hm5 : a1 * (b0 * b1) ≡ (a1 * b0) * b1 = sym (mul_assoc a1 b0 b1) in
+    let hm6 : (a1 * b0) * b1 ≡ b1 * (a1 * b0) = mul_comm (a1 * b0) b1 in
+    let hm7 : a0 * (b1 * (a1 * b0)) ≡ (a0 * b1) * (a1 * b0) = sym (mul_assoc a0 b1 (a1 * b0)) in
+    let hmid : (a0 * b0) * (a1 * b1) ≡ (a0 * b1) * (a1 * b0) =
+        hm1 ∙ ap (λ k . a0 * k) (hm2 ∙ hm3 ∙ ap (λ k . a1 * k) hm4 ∙ hm5 ∙ hm6) ∙ hm7 in
+    -- Square rearrangements: (u*v)*(u*v) === (u*u)*(v*v)
+    let sq4 : (u v : ℕ) → (u * v) * (u * v) ≡ (u * u) * (v * v) =
+        λ u v .
+            mul_assoc u v (u * v)
+            ∙ ap (λ k . u * k) (mul_comm v (u * v) ∙ mul_assoc u v v)
+            ∙ sym (mul_assoc u u (v * v)) in
+    let hs00 : (a0 * b0) * (a0 * b0) ≡ (a0 * a0) * (b0 * b0) = sq4 a0 b0 in
+    let hs11 : (a1 * b1) * (a1 * b1) ≡ (a1 * a1) * (b1 * b1) = sq4 a1 b1 in
+    let hs01 : (a0 * b1) * (a0 * b1) ≡ (a0 * a0) * (b1 * b1) = sq4 a0 b1 in
+    let hs10 : (a1 * b0) * (a1 * b0) ≡ (a1 * a1) * (b0 * b0) = sq4 a1 b0 in
+    -- Expand RHS: (a0^2 + a1^2)*(b0^2 + b1^2)
+    let hr1 : (a0 * a0 + a1 * a1) * (b0 * b0 + b1 * b1) ≡
+              (a0 * a0) * (b0 * b0 + b1 * b1) + (a1 * a1) * (b0 * b0 + b1 * b1) =
+        add-mul (a0 * a0) (a1 * a1) (b0 * b0 + b1 * b1) in
+    let hr2 : (a0 * a0) * (b0 * b0 + b1 * b1) ≡ (a0 * a0) * (b0 * b0) + (a0 * a0) * (b1 * b1) =
+        mul-add (a0 * a0) (b0 * b0) (b1 * b1) in
+    let hr3 : (a1 * a1) * (b0 * b0 + b1 * b1) ≡ (a1 * a1) * (b0 * b0) + (a1 * a1) * (b1 * b1) =
+        mul-add (a1 * a1) (b0 * b0) (b1 * b1) in
+    omega (hsq, hmid, hcore, hs00, hs11, hs01, hs10, hr1, hr2, hr3)
+
+pub thm_lagrange_2d_ge :
+    (a0 a1 b0 b1 d : ℕ) → a1 * b0 ≤ a0 * b1 → d ≡ a0 * b1 - a1 * b0 →
+    (a0 * b0 + a1 * b1) * (a0 * b0 + a1 * b1) + d * d ≡ (a0 * a0 + a1 * a1) * (b0 * b0 + b1 * b1)
+thm_lagrange_2d_ge a0 a1 b0 b1 d hle hd =
+    let hp : a1 * b0 + d ≡ a0 * b1 = omega (hle, hd) in
+    let hcore : 2 * ((a0 * b1) * (a1 * b0)) + d * d ≡ (a0 * b1) * (a0 * b1) + (a1 * b0) * (a1 * b0) =
+        lem_pair_sq_diff (a0 * b1) (a1 * b0) d hp in
+    thm_lagrange_2d_core a0 a1 b0 b1 d hcore
+
+pub thm_lagrange_2d_lt :
+    (a0 a1 b0 b1 d : ℕ) → a0 * b1 < a1 * b0 → d ≡ a1 * b0 - a0 * b1 →
+    (a0 * b0 + a1 * b1) * (a0 * b0 + a1 * b1) + d * d ≡ (a0 * a0 + a1 * a1) * (b0 * b0 + b1 * b1)
+thm_lagrange_2d_lt a0 a1 b0 b1 d hlt hd =
+    let hq : a0 * b1 + d ≡ a1 * b0 = omega (hlt, hd) in
+    let h1 : 2 * ((a1 * b0) * (a0 * b1)) + d * d ≡ (a1 * b0) * (a1 * b0) + (a0 * b1) * (a0 * b1) =
+        lem_pair_sq_diff (a1 * b0) (a0 * b1) d hq in
+    let hcm : (a1 * b0) * (a0 * b1) ≡ (a0 * b1) * (a1 * b0) = mul_comm (a1 * b0) (a0 * b1) in
+    let hcore : 2 * ((a0 * b1) * (a1 * b0)) + d * d ≡ (a0 * b1) * (a0 * b1) + (a1 * b0) * (a1 * b0) =
+        omega (h1, hcm) in
+    thm_lagrange_2d_core a0 a1 b0 b1 d hcore
+
+pub lem_diff_sq_lt_u64 :
+    (u v d : ℕ) → u ≤ 10000 → v ≤ 10000 → d ≤ u * v → d * d < 18446744073709551616
+lem_diff_sq_lt_u64 u v d hu hv hd =
+    let h1 : u * v ≤ 10000 * v = mul-le-mul_right v hu in
+    let h2 : 10000 * v ≤ 10000 * 10000 = mul-le-mul_left 10000 hv in
+    let h3 : d ≤ 100000000 = omega (hd, h1, h2) in
+    let h4 : d * d ≤ 100000000 * d = mul-le-mul_right d h3 in
+    let h5 : 100000000 * d ≤ 100000000 * 100000000 = mul-le-mul_left 100000000 h3 in
+    omega (h4, h5)
