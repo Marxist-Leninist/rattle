@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: MIT
+#![targets("x86_64-linux")]
+
+fn pack8(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> u64 {
+    1 * a0 + 2 * a1 + 4 * a2 + 8 * a3 + 16 * a4 + 32 * a5 + 64 * a6 + 128 * a7
+}
+
+fn bad_bit(p: u64, c: u64) -> u64 { p * (1 - c) }
+fn iff_bit(a: u64, b: u64) -> u64 { a * b + (1 - a) * (1 - b) }
+
+fn counter_mask(a: u64, b: u64) -> u64 {
+    pack8(
+        bad_bit((a / 1) % 2, (b / 1) % 2),
+        bad_bit((a / 2) % 2, (b / 2) % 2),
+        bad_bit((a / 4) % 2, (b / 4) % 2),
+        bad_bit((a / 8) % 2, (b / 8) % 2),
+        bad_bit((a / 16) % 2, (b / 16) % 2),
+        bad_bit((a / 32) % 2, (b / 32) % 2),
+        bad_bit((a / 64) % 2, (b / 64) % 2),
+        bad_bit((a / 128) % 2, (b / 128) % 2),
+    )
+}
+
+fn iff_mask(a: u64, b: u64) -> u64 {
+    pack8(
+        iff_bit((a / 1) % 2, (b / 1) % 2),
+        iff_bit((a / 2) % 2, (b / 2) % 2),
+        iff_bit((a / 4) % 2, (b / 4) % 2),
+        iff_bit((a / 8) % 2, (b / 8) % 2),
+        iff_bit((a / 16) % 2, (b / 16) % 2),
+        iff_bit((a / 32) % 2, (b / 32) % 2),
+        iff_bit((a / 64) % 2, (b / 64) % 2),
+        iff_bit((a / 128) % 2, (b / 128) % 2),
+    )
+}
+
+fn counter_mask_4(p: u64, c: u64) -> u64 {
+    counter_mask(p % 256, c % 256) + 256 * counter_mask(p / 256, c / 256)
+}
+
+fn iff_mask_4(a: u64, b: u64) -> u64 {
+    iff_mask(a % 256, b % 256) + 256 * iff_mask(a / 256, b / 256)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn logic_pattern_receipt(p: u64, c: u64) -> u64 {
+    if p > 255 || c > 255 { return 768; }
+    let bad = counter_mask(p, c);
+    if bad != 0 { bad }
+    else if p == 0 { 512 }
+    else { 256 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn logic_pattern_receipt_4(p: u64, c: u64) -> u64 {
+    if p > 65535 || c > 65535 { return 196608; }
+    let bad = counter_mask_4(p, c);
+    if bad != 0 { bad }
+    else if p == 0 { 131072 }
+    else { 65536 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn verify_guard_entailment(guard_mask: u64, obligation_mask: u64) -> u64 {
+    logic_pattern_receipt_4(guard_mask, obligation_mask)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn verify_branch_refactor_equiv(old_cond: u64, new_cond: u64) -> u64 {
+    if old_cond > 65535 || new_cond > 65535 { return 196608; }
+    logic_pattern_receipt_4(65535, iff_mask_4(old_cond, new_cond))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn verify_auth_fail_closed(admit_mask: u64, authorized_mask: u64) -> u64 {
+    logic_pattern_receipt_4(admit_mask, authorized_mask)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unified_formal_vs_informal_verdict(p: u64, c: u64, heuristic_score: u64) -> u64 {
+    let rc = logic_pattern_receipt(p, c);
+    let capped = if heuristic_score > 100 { 100 } else { heuristic_score };
+    rc + capped * 1024
+}
