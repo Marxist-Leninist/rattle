@@ -1,0 +1,29 @@
+// Dense contiguous backward; rank 1..4 left-padded with one. One independent
+// fiber per input index, each enumerated in increasing logical output order.
+// Candidate Rattle source only: backend FP32/no FMA/FTZ qualification pending.
+#![targets("x86_64-linux")]
+fn valid(a:&[u64;4],b:&[u64;4],o:&[u64;4])->bool {
+ for k in 0..4 {if a[k]==0||b[k]==0||o[k]==0||a[k]>32||b[k]>32||o[k]>32{return false;}if a[k]!=o[k]&&a[k]!=1{return false;}if b[k]!=o[k]&&b[k]!=1{return false;}if a[k]==1&&b[k]==1&&o[k]!=1{return false;}}
+ true
+}
+fn prod(a:&[u64;4])->u64{a[0]*a[1]*a[2]*a[3]}
+fn coords(mut index:u64,shape:&[u64;4])->[u64;4]{let mut c=[0u64;4];let mut k=4usize;while k>0{k-=1;c[k]=index%shape[k];index/=shape[k];}c}
+fn flatten(c:&[u64;4],s:&[u64;4])->usize{(((c[0]*s[1]+c[1])*s[2]+c[2])*s[3]+c[3]) as usize}
+fn fiber_shape(s:&[u64;4],o:&[u64;4])->[u64;4]{let mut f=[1u64;4];for k in 0..4{if s[k]==1{f[k]=o[k];}}f}
+fn fiber_coord(c:&[u64;4],d:&[u64;4],s:&[u64;4])->[u64;4]{let mut x=[0u64;4];for k in 0..4{x[k]=if s[k]==1{d[k]}else{c[k]};}x}
+unsafe fn read_shape(p:*const u64)->[u64;4]{unsafe{[*p,*p.add(1),*p.add(2),*p.add(3)]}}
+unsafe fn gather_one(other:*const f32,dy:*const f32,da:*mut f32,s:&[u64;4],os:&[u64;4],o:&[u64;4],op:u64){
+ let f=fiber_shape(s,o);
+ unsafe {for j in 0..prod(s){let c=coords(j,s);let mut sum=0.0f32;
+  for z in 0..prod(&f){let d=coords(z,&f);let x=fiber_coord(&c,&d,s);let at=flatten(&x,o);let mut xc=x;for k in 0..4{if os[k]==1{xc[k]=0;}}
+   let term=if op==0{*dy.add(at)}else{*dy.add(at)* *other.add(flatten(&xc,os))};sum+=term;}
+  *da.add(j as usize)=sum;}}
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_broadcast_backward_gather(a:*const f32,b:*const f32,dy:*const f32,da:*mut f32,db:*mut f32,pa:*const u64,pb:*const u64,po:*const u64,na:u64,nb:u64,no:u64,op:u64)->u64 {
+ if op>1{return 0;}
+ unsafe {let aa=read_shape(pa);let bb=read_shape(pb);let oo=read_shape(po);
+ if !valid(&aa,&bb,&oo)||na!=prod(&aa)||nb!=prod(&bb)||no!=prod(&oo){return 0;}
+ gather_one(b,dy,da,&aa,&bb,&oo,op);gather_one(a,dy,db,&bb,&aa,&oo,op);}
+ 1
+}
