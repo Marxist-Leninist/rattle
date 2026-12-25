@@ -1,0 +1,1269 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Unified Formally Proved CPU + Direct-SASS GPU (sm_75) Rattle Shared Library
+//! (`rattle_dblock_unified_proved.so`)
+//!
+//! Compiled with ZERO `--unproved`, ZERO `ptxas`, ZERO `libm` calls, via:
+//!   `rattle-cdylib theorem -> typing -> imports --library -> verdict -O3 --no-fallback`
+//!
+//! Exports:
+//!   GPU Direct-SASS Turing sm_75 Compiler (8 parallel FP32 kernels, 2,984 B ELF64 .cubin):
+//!     0: rgpu_axpby_f32      out[i] = a*x[i] + b*z[i]
+//!     1: rgpu_mul_add_f32    out[i] = a*(x[i]*z[i] + b)
+//!     2: rgpu_relu_axpby_f32 out[i] = max(0, a*x[i] + b*z[i])
+//!     3: rgpu_sqdiff_f32     out[i] = a*(x[i] - z[i])^2 + b
+//!     4: rgpu_exp2_shift_f32 out[i] = exp2f(a*(x[i] - z[i]) + b)     [MUFU.EX2]
+//!     5: rgpu_log2_nll_f32   out[i] = a*log2f(x[i] + b) + z[i]       [MUFU.LG2]
+//!     6: rgpu_euler_heun_f32 out[i] = x[i] + a*(x[i] - z[i]) + b     [EDM Euler/Heun]
+//!     7: rgpu_rcp_scale_f32  out[i] = (a*x[i]) / (z[i] + b)          [MUFU.RCP]
+//!   CPU Proved IEEE-754 FP32 Solvers (zero libm, NaN/Inf/OOB-free):
+//!     - rattle_cpu_exp_f32 / rattle_cpu_ln_f32
+//!     - rattle_cpu_softmax_nll_f32
+//!     - rattle_cpu_mc_mixture_nll_f32  (Sakana §5.4 single-sample vs MC Log-Sum-Exp mixture)
+//!     - rattle_cpu_edm_heun_step       (1st-order Euler & 2nd-order deterministic Heun)
+//!     - rattle_cpu_simplex_logit_step  (calibrated log-probability simplex diffusion step)
+//!     - rattle_cpu_crossover_budget    (exact K=4 vs K=32 wall-clock & O(1) vs O(K) VRAM)
+//!     - rattle_cpu_check_2t_mask       (2T block-causal attention mask validator)
+
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+
+ghost { from RattleSep.Proofs.Ieee.Class use IsFinite, NotNan, NotZero };
+ghost { from std.Bool use true };
+
+
+// =============================================================================
+// PART 1: FORMALLY PROVED IEEE-754 FP32 FINITE ARITHMETIC & TRANSCENDENTALS
+// =============================================================================
+
+#[inline]
+#[total]
+fn is_fin(x: f32) -> bool
+    ensures { result ≡ true → IsFinite x }
+{
+    x >= -3.0e38 && x <= 3.0e38
+}
+
+#[inline]
+#[total]
+fn is_pos_fin(x: f32) -> bool
+    ensures { result ≡ true → IsFinite x × NotZero x }
+{
+    x > 0.0 && x <= 3.0e38
+}
+
+#[inline]
+#[total]
+fn fclamp_fin(x: f32) -> f32
+    ensures { IsFinite result }
+{
+    if x >= -3.0e38 && x <= 3.0e38 {
+        x
+    } else if x > 0.0 {
+        3.0e38
+    } else {
+        -3.0e38
+    }
+}
+
+#[inline]
+#[total]
+fn fadd(a: f32, b: f32) -> f32
+    requires { IsFinite a × IsFinite b }
+    ensures { IsFinite result }
+{
+    fclamp_fin(a + b)
+}
+
+#[inline]
+#[total]
+fn fsub(a: f32, b: f32) -> f32
+    requires { IsFinite a × IsFinite b }
+    ensures { IsFinite result }
+{
+    fclamp_fin(a - b)
+}
+
+#[inline]
+#[total]
+fn fmul(a: f32, b: f32) -> f32
+    requires { IsFinite a × IsFinite b }
+    ensures { IsFinite result }
+{
+    fclamp_fin(a * b)
+}
+
+#[inline]
+#[total]
+fn fdiv(a: f32, b: f32) -> f32
+    requires { IsFinite a × IsFinite b × NotZero b }
+    ensures { IsFinite result }
+{
+    fclamp_fin(a / b)
+}
+
+struct FPair {
+    a: f32,
+    b: f32,
+}
+
+#[total]
+fn exp_step(r: f32, s: f32, st: f32, neg_st: f32, p_hi: f32, p_lo: f32) -> FPair
+    requires { IsFinite r × IsFinite s × IsFinite st × IsFinite neg_st × IsFinite p_hi × IsFinite p_lo }
+    ensures { IsFinite result.a × IsFinite result.b }
+{
+    if r >= st {
+        FPair { a: fsub(r, st), b: fmul(s, p_hi) }
+    } else if r <= neg_st {
+        FPair { a: fadd(r, st), b: fmul(s, p_lo) }
+    } else {
+        FPair { a: r, b: s }
+    }
+}
+
+#[total]
+fn fexp_f32(x: f32) -> f32
+    requires { IsFinite x }
+    ensures { IsFinite result }
+{
+    if x <= -80.0 {
+        return 0.0;
+    }
+    let xc: f32 = if x > 80.0 { 80.0 } else { x };
+    let FPair { a: r0, b: s0 } = exp_step(xc, 1.0, 44.3614196, -44.3614196, 1.8446744e19, 5.4210109e-20);
+    let FPair { a: r1, b: s1 } = exp_step(r0, s0, 22.1807098, -22.1807098, 4294967296.0, 2.3283064e-10);
+    let FPair { a: r2, b: s2 } = exp_step(r1, s1, 11.0903549, -11.0903549, 65536.0, 1.5258789e-5);
+    let FPair { a: r3, b: s3 } = exp_step(r2, s2, 5.54517744, -5.54517744, 256.0, 0.00390625);
+    let FPair { a: r4, b: s4 } = exp_step(r3, s3, 2.77258872, -2.77258872, 16.0, 0.0625);
+    let FPair { a: r5, b: s5 } = exp_step(r4, s4, 1.38629436, -1.38629436, 4.0, 0.25);
+    let FPair { a: r6, b: s6 } = exp_step(r5, s5, 0.69314718, -0.69314718, 2.0, 0.5);
+    let FPair { a: r,  b: s  } = exp_step(r6, s6, 0.34657359, -0.34657359, 1.41421356, 0.70710678);
+    let t6 = fadd(0.008333334, fmul(r, 0.0013888889));
+    let t5 = fadd(0.041666668, fmul(r, t6));
+    let t4 = fadd(0.16666667, fmul(r, t5));
+    let t3 = fadd(0.5, fmul(r, t4));
+    let t2 = fadd(1.0, fmul(r, t3));
+    let poly = fadd(1.0, fmul(r, t2));
+    fmul(s, poly)
+}
+
+#[total]
+fn ln_step(v: f32, acc: f32, hi_thr: f32, lo_thr: f32, mul_dn: f32, mul_up: f32, d_ln2: f32) -> FPair
+    requires { IsFinite v × IsFinite acc × IsFinite hi_thr × IsFinite lo_thr × IsFinite mul_dn × IsFinite mul_up × IsFinite d_ln2 }
+    ensures { IsFinite result.a × IsFinite result.b }
+{
+    if v >= hi_thr {
+        FPair { a: fmul(v, mul_dn), b: fadd(acc, d_ln2) }
+    } else if v < lo_thr {
+        FPair { a: fmul(v, mul_up), b: fsub(acc, d_ln2) }
+    } else {
+        FPair { a: v, b: acc }
+    }
+}
+
+#[total]
+fn fln_pos_f32(x: f32) -> f32
+    requires { IsFinite x }
+    ensures { IsFinite result }
+{
+    if !(x > 1.0e-35) {
+        return -80.590478;
+    }
+    if x > 1.0e35 {
+        return 80.590478;
+    }
+    let FPair { a: v0, b: a0 } = ln_step(x, 0.0, 1.8446744e19, 5.4210109e-20, 5.4210109e-20, 1.8446744e19, 44.3614196);
+    let FPair { a: v1, b: a1 } = ln_step(v0, a0, 4294967296.0, 2.3283064e-10, 2.3283064e-10, 4294967296.0, 22.1807098);
+    let FPair { a: v2, b: a2 } = ln_step(v1, a1, 65536.0, 1.5258789e-5, 1.5258789e-5, 65536.0, 11.0903549);
+    let FPair { a: v3, b: a3 } = ln_step(v2, a2, 256.0, 0.00390625, 0.00390625, 256.0, 5.54517744);
+    let FPair { a: v4, b: a4 } = ln_step(v3, a3, 16.0, 0.0625, 0.0625, 16.0, 2.77258872);
+    let FPair { a: v5, b: a5 } = ln_step(v4, a4, 4.0, 0.25, 0.25, 4.0, 1.38629436);
+    let FPair { a: v6, b: a6 } = ln_step(v5, a5, 2.0, 0.5, 0.5, 2.0, 0.69314718);
+    let FPair { a: v,  b: acc} = ln_step(v6, a6, 1.41421356, 0.70710678, 0.5, 2.0, 0.69314718);
+    let den = fadd(v, 1.0);
+    if !is_pos_fin(den) {
+        return acc;
+    }
+    let num = fsub(v, 1.0);
+    let t = fdiv(num, den);
+    let t2 = fmul(t, t);
+    let u4 = fadd(0.14285715, fmul(t2, 0.11111111));
+    let u3 = fadd(0.2, fmul(t2, u4));
+    let u2 = fadd(0.33333334, fmul(t2, u3));
+    let poly = fadd(1.0, fmul(t2, u2));
+    fadd(acc, fmul(2.0, fmul(t, poly)))
+}
+
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn rattle_cpu_exp_f32(x: f32) -> f32
+    ensures { IsFinite result }
+{
+    if !is_fin(x) {
+        return 0.0;
+    }
+    fexp_f32(x)
+}
+
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn rattle_cpu_ln_f32(x: f32) -> f32
+    ensures { IsFinite result }
+{
+    if !is_fin(x) {
+        return -80.590478;
+    }
+    fln_pos_f32(x)
+}
+
+// =============================================================================
+// PART 2: FORMALLY PROVED TURING sm_75 8-KERNEL DIRECT-SASS .CUBIN COMPILER
+// =============================================================================
+
+#[total]
+pub fn imm_word(op: u64, rd: u64, rs: u64, imm: u64) -> u64
+    requires { op < 65536 × rd < 256 × rs < 256 × imm < 4294967296 }
+    ensures opcode { result % 65536 ≡ op }
+    ensures dest { (result / 65536) % 256 ≡ rd }
+    ensures source { (result / 16777216) % 256 ≡ rs }
+    ensures imm_field { result / 4294967296 ≡ imm }
+{ op + rd * 65536 + rs * 16777216 + imm * 4294967296 }
+
+#[total]
+pub fn const_word(op: u64, rd: u64, rs: u64, c_bytes: u64) -> u64
+    requires { op < 65536 × rd < 256 × rs < 256 × c_bytes < 1024 × c_bytes % 4 ≡ 0 }
+    ensures opcode { result % 65536 ≡ op }
+    ensures dest { (result / 65536) % 256 ≡ rd }
+    ensures source { (result / 16777216) % 256 ≡ rs }
+    ensures address { (result / 1099511627776) * 4 ≡ c_bytes }
+    ensures reserved_zero { (result / 4294967296) % 256 ≡ 0 }
+{ op + rd * 65536 + rs * 16777216 + (c_bytes / 4) * 1099511627776 }
+
+#[total]
+pub fn fadd_neg_word(op: u64, rd: u64, rs: u64, rs2: u64, neg_rs2: u64) -> u64
+    requires { op < 65536 × rd < 256 × rs < 256 × rs2 < 256 × neg_rs2 ≤ 1 }
+    ensures opcode { result % 65536 ≡ op }
+    ensures dest { (result / 65536) % 256 ≡ rd }
+    ensures src1 { (result / 16777216) % 256 ≡ rs }
+    ensures src2 { (result / 4294967296) % 256 ≡ rs2 }
+    ensures neg_bit { result / 9223372036854775808 ≡ neg_rs2 }
+{ op + rd * 65536 + rs * 16777216 + rs2 * 4294967296 + neg_rs2 * 9223372036854775808 }
+
+#[total]
+pub fn top_word(control: u64, body: u64) -> u64
+    requires { control < 16777216 × body < 1099511627776 }
+    ensures control_field { result / 1099511627776 ≡ control }
+    ensures body_field { result % 1099511627776 ≡ body }
+{ control * 1099511627776 + body }
+
+#[total]
+pub fn pad_len(pos: u64, align: u64) -> u64
+    requires { pos < 65536 × 0 < align × align ≤ 256 }
+    ensures aligned { (pos + result) % align ≡ 0 }
+    ensures minimal { result < align }
+{ (align - (pos % align)) % align }
+
+#[total]
+pub fn nv_constant0_off() -> u64
+    ensures exact { result ≡ 1168 }
+    ensures aligned4 { result % 4 ≡ 0 }
+{ 909 + 1 + 186 + 2 + 70 }
+
+#[total]
+pub fn nv_constant0_size() -> u64
+    ensures exact { result ≡ 388 }
+{ 352 + 36 }
+
+#[total]
+pub fn text_pad() -> u64
+    ensures exact { result ≡ 108 }
+{ pad_len(nv_constant0_off() + nv_constant0_size(), 128) }
+
+#[total]
+pub fn text_section_off() -> u64
+    ensures exact { result ≡ 1664 }
+    ensures aligned128 { result % 128 ≡ 0 }
+    ensures no_overlap_const { 1168 + 388 ≤ result }
+{ nv_constant0_off() + nv_constant0_size() + text_pad() }
+
+#[total]
+pub fn sass_text_bytes() -> u64
+    ensures exact { result ≡ 384 }
+    ensures insn_slots { result ≡ 24 * 16 }
+{ 24 * 16 }
+
+#[total]
+pub fn shoff_exact() -> u64
+    ensures exact { result ≡ 2048 }
+    ensures after_text { result ≡ 1664 + 384 }
+{ text_section_off() + sass_text_bytes() }
+
+#[total]
+pub fn phoff_exact() -> u64
+    ensures exact { result ≡ 2816 }
+    ensures after_shdrs { result ≡ 2048 + 12 * 64 }
+{ shoff_exact() + 12 * 64 }
+
+#[total]
+pub fn total_cubin_bytes() -> u64
+    ensures exact { result ≡ 2984 }
+    ensures exact_sum { result ≡ 2816 + 3 * 56 }
+{ phoff_exact() + 3 * 56 }
+
+#[total]
+pub fn exit_slot_for_mode(mode: u64) -> u64
+    requires { mode < 8 }
+    ensures range { 15 ≤ result × result ≤ 17 }
+{
+    if mode == 0 || mode == 1 { 15 }
+    else if mode == 2 || mode == 5 || mode == 6 { 16 }
+    else { 17 }
+}
+
+#[total]
+pub fn debug_frame_cfa_byte(exit_slot: u64) -> u64
+    requires { 15 ≤ exit_slot × exit_slot ≤ 17 }
+    ensures fits_u8 { result < 256 }
+    ensures exact { result ≡ exit_slot * 4 - 24 }
+{ exit_slot * 4 - 24 }
+
+#[total]
+pub fn exit_instr_offset(exit_slot: u64) -> u64
+    requires { 15 ≤ exit_slot × exit_slot ≤ 17 }
+    ensures exact { result ≡ exit_slot * 16 }
+    ensures aligned16 { result % 16 ≡ 0 }
+    ensures fits_u16 { result < 65536 }
+{ exit_slot * 16 }
+
+#[total]
+pub fn nop_pad_count(exit_slot: u64) -> u64
+    requires { 15 ≤ exit_slot × exit_slot ≤ 17 }
+    ensures total_24_insns { (exit_slot + 2) + result ≡ 24 }
+{ 22 - exit_slot }
+
+const HDR_PART1: [u8; 909] = [
+    127, 69, 76, 70, 2, 1, 1, 51, 7, 0, 0, 0, 0, 0, 0, 0,
+    2, 0, 190, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 11, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0,
+    75, 5, 75, 0, 64, 0, 56, 0, 3, 0, 64, 0, 12, 0, 1, 0,
+    0, 46, 115, 104, 115, 116, 114, 116, 97, 98, 0, 46, 115, 116, 114, 116,
+    97, 98, 0, 46, 115, 121, 109, 116, 97, 98, 0, 46, 115, 121, 109, 116,
+    97, 98, 95, 115, 104, 110, 100, 120, 0, 46, 110, 118, 46, 105, 110, 102,
+    111, 0, 46, 116, 101, 120, 116, 46, 114, 103, 112, 117, 95, 116, 101, 110,
+    115, 111, 114, 95, 102, 51, 50, 0, 46, 110, 118, 46, 105, 110, 102, 111,
+    46, 114, 103, 112, 117, 95, 116, 101, 110, 115, 111, 114, 95, 102, 51, 50,
+    0, 46, 110, 118, 46, 115, 104, 97, 114, 101, 100, 46, 114, 103, 112, 117,
+    95, 116, 101, 110, 115, 111, 114, 95, 102, 51, 50, 0, 46, 110, 118, 46,
+    99, 111, 110, 115, 116, 97, 110, 116, 48, 46, 114, 103, 112, 117, 95, 116,
+    101, 110, 115, 111, 114, 95, 102, 51, 50, 0, 46, 114, 101, 108, 46, 110,
+    118, 46, 99, 111, 110, 115, 116, 97, 110, 116, 48, 46, 114, 103, 112, 117,
+    95, 116, 101, 110, 115, 111, 114, 95, 102, 51, 50, 0, 46, 100, 101, 98,
+    117, 103, 95, 102, 114, 97, 109, 101, 0, 46, 114, 101, 108, 46, 100, 101,
+    98, 117, 103, 95, 102, 114, 97, 109, 101, 0, 46, 114, 101, 108, 97, 46,
+    100, 101, 98, 117, 103, 95, 102, 114, 97, 109, 101, 0, 46, 110, 118, 46,
+    99, 97, 108, 108, 103, 114, 97, 112, 104, 0, 46, 110, 118, 46, 112, 114,
+    111, 116, 111, 116, 121, 112, 101, 0, 46, 110, 118, 46, 114, 101, 108, 46,
+    97, 99, 116, 105, 111, 110, 0, 0, 46, 115, 104, 115, 116, 114, 116, 97,
+    98, 0, 46, 115, 116, 114, 116, 97, 98, 0, 46, 115, 121, 109, 116, 97,
+    98, 0, 46, 115, 121, 109, 116, 97, 98, 95, 115, 104, 110, 100, 120, 0,
+    46, 110, 118, 46, 105, 110, 102, 111, 0, 46, 116, 101, 120, 116, 46, 114,
+    103, 112, 117, 95, 116, 101, 110, 115, 111, 114, 95, 102, 51, 50, 0, 46,
+    110, 118, 46, 105, 110, 102, 111, 46, 114, 103, 112, 117, 95, 116, 101, 110,
+    115, 111, 114, 95, 102, 51, 50, 0, 46, 110, 118, 46, 115, 104, 97, 114,
+    101, 100, 46, 114, 103, 112, 117, 95, 116, 101, 110, 115, 111, 114, 95, 102,
+    51, 50, 0, 46, 114, 101, 108, 46, 110, 118, 46, 99, 111, 110, 115, 116,
+    97, 110, 116, 48, 46, 114, 103, 112, 117, 95, 116, 101, 110, 115, 111, 114,
+    95, 102, 51, 50, 0, 46, 110, 118, 46, 99, 111, 110, 115, 116, 97, 110,
+    116, 48, 46, 114, 103, 112, 117, 95, 116, 101, 110, 115, 111, 114, 95, 102,
+    51, 50, 0, 46, 100, 101, 98, 117, 103, 95, 102, 114, 97, 109, 101, 0,
+    46, 114, 101, 108, 46, 100, 101, 98, 117, 103, 95, 102, 114, 97, 109, 101,
+    0, 46, 114, 101, 108, 97, 46, 100, 101, 98, 117, 103, 95, 102, 114, 97,
+    109, 101, 0, 46, 110, 118, 46, 99, 97, 108, 108, 103, 114, 97, 112, 104,
+    0, 46, 110, 118, 46, 112, 114, 111, 116, 111, 116, 121, 112, 101, 0, 46,
+    110, 118, 46, 114, 101, 108, 46, 97, 99, 116, 105, 111, 110, 0, 114, 103,
+    112, 117, 95, 116, 101, 110, 115, 111, 114, 95, 102, 51, 50, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 50, 0, 0, 0, 3, 0, 11, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    158, 0, 0, 0, 3, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 188, 0, 0, 0, 3, 0, 4, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    236, 0, 0, 0, 3, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 8, 1, 0, 0, 3, 0, 8, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    23, 1, 0, 0, 18, 16, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    128, 1, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 36, 0, 0, 0,
+    0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 3, 0, 4, 124,
+    255, 255, 255, 255, 15, 12, 129, 128, 128, 40, 0, 8, 255, 129, 128, 40,
+    8, 129, 128, 128, 40, 0, 0, 0, 255, 255, 255, 255, 52, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 128, 1, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0,
+    0, 4, 20, 0, 0, 0, 12, 129, 128, 128, 40, 0, 4,
+];
+
+const HDR_PART2: [u8; 186] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 47, 8, 0, 6, 0,
+    0, 0, 12, 0, 0, 0, 4, 17, 8, 0, 6, 0, 0, 0, 0, 0,
+    0, 0, 4, 18, 8, 0, 6, 0, 0, 0, 0, 0, 0, 0, 4, 54,
+    4, 0, 1, 0, 0, 0, 4, 55, 4, 0, 128, 0, 0, 0, 4, 10,
+    8, 0, 2, 0, 0, 0, 96, 1, 36, 0, 3, 25, 36, 0, 4, 23,
+    12, 0, 0, 0, 0, 0, 5, 0, 32, 0, 0, 240, 17, 0, 4, 23,
+    12, 0, 0, 0, 0, 0, 4, 0, 28, 0, 0, 240, 17, 0, 4, 23,
+    12, 0, 0, 0, 0, 0, 3, 0, 24, 0, 0, 240, 17, 0, 4, 23,
+    12, 0, 0, 0, 0, 0, 2, 0, 16, 0, 0, 240, 33, 0, 4, 23,
+    12, 0, 0, 0, 0, 0, 1, 0, 8, 0, 0, 240, 33, 0, 4, 23,
+    12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 240, 33, 0, 3, 27,
+    255, 0, 4, 28, 8, 0, 80, 0, 0, 0,
+];
+
+const HDR_PART3: [u8; 70] = [
+    0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 254, 255,
+    255, 255, 0, 0, 0, 0, 253, 255, 255, 255, 0, 0, 0, 0, 252, 255,
+    255, 255, 0, 0, 0, 0, 115, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 17, 37, 0, 5, 54, 68, 0, 0, 0, 0, 0, 0, 0, 2, 0,
+    0, 0, 6, 0, 0, 0,
+];
+
+const ELF_SUFFIX: [u8; 936] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0,
+    23, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    11, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 87, 1, 0, 0, 0, 0, 0, 0,
+    39, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    19, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 128, 2, 0, 0, 0, 0, 0, 0,
+    168, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 6, 0, 0, 0,
+    8, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0,
+    188, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 40, 3, 0, 0, 0, 0, 0, 0,
+    112, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    41, 0, 0, 0, 0, 0, 0, 112, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 152, 3, 0, 0, 0, 0, 0, 0,
+    36, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0,
+    4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    72, 0, 0, 0, 0, 0, 0, 112, 64, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 188, 3, 0, 0, 0, 0, 0, 0,
+    144, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 11, 0, 0, 0,
+    4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    236, 0, 0, 0, 1, 0, 0, 112, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 76, 4, 0, 0, 0, 0, 0, 0,
+    32, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0,
+    4, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0,
+    8, 1, 0, 0, 11, 0, 0, 112, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 112, 4, 0, 0, 0, 0, 0, 0,
+    16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    8, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0,
+    201, 0, 0, 0, 9, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 128, 4, 0, 0, 0, 0, 0, 0,
+    16, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0,
+    8, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0,
+    124, 0, 0, 0, 1, 0, 0, 0, 66, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 144, 4, 0, 0, 0, 0, 0, 0,
+    132, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11, 0, 0, 0,
+    4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    50, 0, 0, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 128, 6, 0, 0, 0, 0, 0, 0,
+    128, 1, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 6, 0, 0, 12,
+    128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    6, 0, 0, 0, 5, 0, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    168, 0, 0, 0, 0, 0, 0, 0, 168, 0, 0, 0, 0, 0, 0, 0,
+    8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0,
+    144, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 112, 3, 0, 0, 0, 0, 0, 0,
+    112, 3, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 5, 0, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    168, 0, 0, 0, 0, 0, 0, 0, 168, 0, 0, 0, 0, 0, 0, 0,
+    8, 0, 0, 0, 0, 0, 0, 0,
+];
+
+#[total]
+fn put_u8(out: &mut [u8; 2984], pos: usize, b: u64) -> usize
+    requires { pos < 2984 × b < 256 }
+    ensures { result ≡ pos + 1 }
+{
+    out[pos] = b as u8;
+    pos + 1
+}
+
+#[total]
+fn put_u16(out: &mut [u8; 2984], pos: usize, v: u64) -> usize
+    requires { pos + 2 ≤ 2984 × v < 65536 }
+    ensures { result ≡ pos + 2 }
+{
+    let p1 = put_u8(out, pos, v % 256);
+    put_u8(out, p1, (v / 256) % 256)
+}
+
+#[total]
+fn put_u64(out: &mut [u8; 2984], pos: usize, v: u64) -> usize
+    requires { pos + 8 ≤ 2984 }
+    ensures { result ≡ pos + 8 }
+{
+    let p1 = put_u8(out, pos, v % 256);
+    let p2 = put_u8(out, p1, (v / 256) % 256);
+    let p3 = put_u8(out, p2, (v / 65536) % 256);
+    let p4 = put_u8(out, p3, (v / 16777216) % 256);
+    let p5 = put_u8(out, p4, (v / 4294967296) % 256);
+    let p6 = put_u8(out, p5, (v / 1099511627776) % 256);
+    let p7 = put_u8(out, p6, (v / 281474976710656) % 256);
+    put_u8(out, p7, v / 72057594037927936)
+}
+
+#[total]
+fn put_insn(out: &mut [u8; 2984], pos: usize, lo: u64, hi: u64) -> usize
+    requires { pos + 16 ≤ 2984 }
+    ensures { result ≡ pos + 16 }
+{
+    let p1 = put_u64(out, pos, lo);
+    put_u64(out, p1, hi)
+}
+
+#[total]
+fn put_bytes<const N: usize>(out: &mut [u8; 2984], pos: usize, s: &[u8; N]) -> usize
+    requires { pos + N ≤ 2984 }
+    ensures { result ≡ pos + N }
+{
+    let mut i: usize = 0;
+    while i < N {
+        out[pos + i] = s[i];
+        i += 1;
+    }
+    pos + N
+}
+
+#[total]
+fn put_zeros(out: &mut [u8; 2984], pos: usize, n: usize) -> usize
+    requires { pos + n ≤ 2984 }
+    ensures { result ≡ pos + n }
+{
+    let mut i: usize = 0;
+    while i < n {
+        out[pos + i] = 0;
+        i += 1;
+    }
+    pos + n
+}
+
+#[total]
+fn put_nops(out: &mut [u8; 2984], pos: usize, n: usize) -> usize
+    requires { n ≤ 24 × pos + n * 16 ≤ 2984 }
+    ensures { result ≡ pos + n * 16 }
+{
+    let nop_lo = imm_word(0x7918, 0, 0, 0);
+    let nop_hi = top_word(0x000fc0, 0);
+    let mut i: usize = 0;
+    let mut p: usize = pos;
+    while i < n {
+        p = put_insn(out, p, nop_lo, nop_hi);
+        i += 1;
+    }
+    p
+}
+
+#[total]
+fn put_parallel_prologue(out: &mut [u8; 2984], pos: usize) -> usize
+    requires { pos ≡ 1664 }
+    ensures { result ≡ 1760 }
+{
+    let p1 = put_insn(out, pos, const_word(0x7a02, 1, 0, 0x28),   top_word(0x000fe4, 0x0000000f00));
+    let p2 = put_insn(out, p1,  imm_word(0x7919, 6, 0, 0),        top_word(0x000e28, 0x0000002500));
+    let p3 = put_insn(out, p2,  imm_word(0x7919, 3, 0, 0),        top_word(0x000e24, 0x0000002100));
+    let p4 = put_insn(out, p3,  const_word(0x7a24, 6, 6, 0x00),   top_word(0x001fca, 0x00078e0203));
+    let p5 = put_insn(out, p4,  const_word(0x7a0c, 0, 6, 0x180),  top_word(0x000fd8, 0x0003f06070));
+    put_insn(out, p5,  imm_word(0x094d, 0, 0, 0),                 top_word(0x000fea, 0x0003800000))
+}
+
+#[total]
+fn put_parallel_epilogue_ctrl(out: &mut [u8; 2984], pos: usize, stg_ctrl: u64) -> usize
+    requires { pos + 48 ≤ 2984 × stg_ctrl < 16777216 }
+    ensures { result ≡ pos + 48 }
+{
+    let p1 = put_insn(out, pos, imm_word(0x7386, 0, 6, 9),          top_word(stg_ctrl, 0x000010e900));
+    let p2 = put_insn(out, p1,  imm_word(0x794d, 0, 0, 0),          top_word(0x000fea, 0x0003800000));
+    put_insn(out, p2,  imm_word(0x7947, 0, 0, 0xfffffff0),          top_word(0x000fc0, 0x000383ffff))
+}
+
+#[total]
+fn put_mode0_axpby(out: &mut [u8; 2984], pos: usize) -> usize
+    requires { pos ≡ 1760 }
+    ensures { result ≡ 1888 }
+{
+    let p1 = put_insn(out, pos, imm_word(0x7802, 7, 0, 4),        top_word(0x000fca, 0x0000000f00));
+    let p2 = put_insn(out, p1,  const_word(0x7625, 2, 6, 0x168),  top_word(0x000fc8, 0x00078e0007));
+    let p3 = put_insn(out, p2,  const_word(0x7625, 4, 6, 0x170),  top_word(0x000fc8, 0x00078e0007));
+    let p4 = put_insn(out, p3,  imm_word(0x7381, 2, 2, 0),        top_word(0x000ea8, 0x00001ee900));
+    let p5 = put_insn(out, p4,  imm_word(0x7381, 4, 4, 0),        top_word(0x000ee2, 0x00001ee900));
+    let p6 = put_insn(out, p5,  const_word(0x7625, 6, 6, 0x160),  top_word(0x000fc8, 0x00078e0007));
+    let p7 = put_insn(out, p6,  const_word(0x7a20, 9, 2, 0x178),  top_word(0x004fc8, 0x0000400000));
+    put_insn(out, p7,  const_word(0x7a23, 9, 4, 0x17c),           top_word(0x008fd0, 0x0000000009))
+}
+
+#[total]
+fn put_mode1_mul_add(out: &mut [u8; 2984], pos: usize) -> usize
+    requires { pos ≡ 1760 }
+    ensures { result ≡ 1888 }
+{
+    let p1 = put_insn(out, pos, imm_word(0x7802, 7, 0, 4),        top_word(0x000fca, 0x0000000f00));
+    let p2 = put_insn(out, p1,  const_word(0x7625, 2, 6, 0x168),  top_word(0x000fc8, 0x00078e0007));
+    let p3 = put_insn(out, p2,  const_word(0x7625, 4, 6, 0x170),  top_word(0x000fc8, 0x00078e0007));
+    let p4 = put_insn(out, p3,  imm_word(0x7381, 2, 2, 0),        top_word(0x000ea8, 0x00001ee900));
+    let p5 = put_insn(out, p4,  imm_word(0x7381, 5, 4, 0),        top_word(0x000ea2, 0x00001ee900));
+    let p6 = put_insn(out, p5,  const_word(0x7625, 6, 6, 0x160),  top_word(0x000fc8, 0x00078e0007));
+    let p7 = put_insn(out, p6,  const_word(0x7623, 0, 2, 0x17c),  top_word(0x004fc8, 0x0000000005));
+    put_insn(out, p7,  const_word(0x7a20, 9, 0, 0x178),           top_word(0x000fd0, 0x0000400000))
+}
+
+#[total]
+fn put_mode2_relu_axpby(out: &mut [u8; 2984], pos: usize) -> usize
+    requires { pos ≡ 1760 }
+    ensures { result ≡ 1904 }
+{
+    let p1 = put_insn(out, pos, imm_word(0x7802, 9, 0, 4),        top_word(0x000fca, 0x0000000f00));
+    let p2 = put_insn(out, p1,  const_word(0x7625, 2, 6, 0x168),  top_word(0x000fc8, 0x00078e0009));
+    let p3 = put_insn(out, p2,  const_word(0x7625, 4, 6, 0x170),  top_word(0x000fc8, 0x00078e0009));
+    let p4 = put_insn(out, p3,  imm_word(0x7381, 2, 2, 0),        top_word(0x000ea8, 0x00001ee900));
+    let p5 = put_insn(out, p4,  imm_word(0x7381, 4, 4, 0),        top_word(0x000ee2, 0x00001ee900));
+    let p6 = put_insn(out, p5,  const_word(0x7a20, 7, 2, 0x178),  top_word(0x004fc8, 0x0000400000));
+    let p7 = put_insn(out, p6,  const_word(0x7a23, 0, 4, 0x17c),  top_word(0x008fe4, 0x0000000007));
+    let p8 = put_insn(out, p7,  const_word(0x7625, 6, 6, 0x160),  top_word(0x000fc6, 0x00078e0009));
+    put_insn(out, p8,  imm_word(0x7209, 9, 255, 0),               top_word(0x000fd0, 0x0007800000))
+}
+
+#[total]
+fn put_mode3_sqdiff(out: &mut [u8; 2984], pos: usize) -> usize
+    requires { pos ≡ 1760 }
+    ensures { result ≡ 1920 }
+{
+    let p1 = put_insn(out, pos, imm_word(0x7802, 7, 0, 4),          top_word(0x000fca, 0x0000000f00));
+    let p2 = put_insn(out, p1,  const_word(0x7625, 2, 6, 0x168),    top_word(0x000fc8, 0x00078e0007));
+    let p3 = put_insn(out, p2,  const_word(0x7625, 4, 6, 0x170),    top_word(0x000fc8, 0x00078e0007));
+    let p4 = put_insn(out, p3,  imm_word(0x7381, 2, 2, 0),          top_word(0x000ea8, 0x00001ee900));
+    let p5 = put_insn(out, p4,  imm_word(0x7381, 5, 4, 0),          top_word(0x000ea2, 0x00001ee900));
+    let p6 = put_insn(out, p5,  const_word(0x7a02, 9, 0, 0x178),    top_word(0x000fe2, 0x0000000f00));
+    let p7 = put_insn(out, p6,  const_word(0x7625, 6, 6, 0x160),    top_word(0x000fc8, 0x00078e0007));
+    let p8 = put_insn(out, p7,  fadd_neg_word(0x7221, 0, 2, 5, 1),  top_word(0x004fc8, 0x0000000000));
+    let p9 = put_insn(out, p8,  imm_word(0x7220, 0, 0, 0),          top_word(0x000fc8, 0x0000400000));
+    put_insn(out, p9,  const_word(0x7623, 9, 0, 0x17c),             top_word(0x000fd0, 0x0000000009))
+}
+
+#[total]
+fn put_mode4_exp2_shift(out: &mut [u8; 2984], pos: usize) -> usize
+    requires { pos ≡ 1760 }
+    ensures { result ≡ 1920 }
+{
+    // rgpu_exp2_shift_f32: out[i] = exp2f(a * (x[i] - z[i]) + b) using hardware MUFU.EX2
+    let p1 = put_insn(out, pos, imm_word(0x7802, 7, 0, 4),        top_word(0x000fca, 0x0000000f00));
+    let p2 = put_insn(out, p1,  const_word(0x7625, 4, 6, 0x170),  top_word(0x000fc8, 0x00078e0007));
+    let p3 = put_insn(out, p2,  const_word(0x7625, 2, 6, 0x168),  top_word(0x000fc8, 0x00078e0007));
+    let p4 = put_insn(out, p3,  imm_word(0x7381, 4, 4, 0),        top_word(0x000ea8, 0x00001ee900));
+    let p5 = put_insn(out, p4,  imm_word(0x7381, 3, 2, 0),        top_word(0x000ea2, 0x00001ee900));
+    let p6 = put_insn(out, p5,  const_word(0x7a02, 9, 0, 0x178),  top_word(0x000fe2, 0x0000000f00));
+    let p7 = put_insn(out, p6,  const_word(0x7625, 6, 6, 0x160),  top_word(0x000fc8, 0x00078e0007));
+    let p8 = put_insn(out, p7,  imm_word(0x7221, 0, 4, 3),        top_word(0x004fc8, 0x0000010100));
+    let p9 = put_insn(out, p8,  const_word(0x7623, 0, 0, 0x17c),  top_word(0x000fcc, 0x0000010009));
+    put_insn(out, p9,  imm_word(0x7308, 9, 0, 0),                 top_word(0x000e24, 0x0000000800))
+}
+
+#[total]
+fn put_mode5_log2_nll(out: &mut [u8; 2984], pos: usize) -> usize
+    requires { pos ≡ 1760 }
+    ensures { result ≡ 1904 }
+{
+    // rgpu_log2_nll_f32: out[i] = a * log2f(x[i] + b) + z[i] using hardware MUFU.LG2
+    let p1 = put_insn(out, pos, imm_word(0x7802, 7, 0, 4),        top_word(0x000fca, 0x0000000f00));
+    let p2 = put_insn(out, p1,  const_word(0x7625, 2, 6, 0x168),  top_word(0x000fd0, 0x00078e0007));
+    let p3 = put_insn(out, p2,  imm_word(0x7381, 2, 2, 0),        top_word(0x000ea2, 0x00001ee900));
+    let p4 = put_insn(out, p3,  const_word(0x7625, 4, 6, 0x170),  top_word(0x000fd0, 0x00078e0007));
+    let p5 = put_insn(out, p4,  imm_word(0x7381, 5, 4, 0),        top_word(0x000ee2, 0x00001ee900));
+    let p6 = put_insn(out, p5,  const_word(0x7625, 6, 6, 0x160),  top_word(0x000fc8, 0x00078e0007));
+    let p7 = put_insn(out, p6,  const_word(0x7621, 0, 2, 0x17c),  top_word(0x004fcc, 0x0000010000));
+    let p8 = put_insn(out, p7,  imm_word(0x7308, 0, 0, 0),        top_word(0x000ee4, 0x0000000c00));
+    put_insn(out, p8,  const_word(0x7a23, 9, 0, 0x178),           top_word(0x008fd0, 0x0000010005))
+}
+
+#[total]
+fn put_mode6_euler_heun(out: &mut [u8; 2984], pos: usize) -> usize
+    requires { pos ≡ 1760 }
+    ensures { result ≡ 1904 }
+{
+    // rgpu_euler_heun_f32: out[i] = x[i] + a * (x[i] - z[i]) + b
+    let p1 = put_insn(out, pos, imm_word(0x7802, 7, 0, 4),        top_word(0x000fca, 0x0000000f00));
+    let p2 = put_insn(out, p1,  const_word(0x7625, 4, 6, 0x170),  top_word(0x000fc8, 0x00078e0007));
+    let p3 = put_insn(out, p2,  const_word(0x7625, 2, 6, 0x168),  top_word(0x000fc8, 0x00078e0007));
+    let p4 = put_insn(out, p3,  imm_word(0x7381, 4, 4, 0),        top_word(0x000ea8, 0x00001ee900));
+    let p5 = put_insn(out, p4,  imm_word(0x7381, 3, 2, 0),        top_word(0x000ea2, 0x00001ee900));
+    let p6 = put_insn(out, p5,  const_word(0x7625, 6, 6, 0x160),  top_word(0x000fc8, 0x00078e0007));
+    let p7 = put_insn(out, p6,  imm_word(0x7221, 0, 4, 3),        top_word(0x004fc8, 0x0000010100));
+    let p8 = put_insn(out, p7,  const_word(0x7a23, 0, 0, 0x178),  top_word(0x000fc8, 0x0000010003));
+    put_insn(out, p8,  const_word(0x7621, 9, 0, 0x17c),           top_word(0x000fd0, 0x0000010000))
+}
+
+#[total]
+fn put_mode7_rcp_scale(out: &mut [u8; 2984], pos: usize) -> usize
+    requires { pos ≡ 1760 }
+    ensures { result ≡ 1920 }
+{
+    // rgpu_rcp_scale_f32: out[i] = (a * x[i]) / (z[i] + b) using hardware MUFU.RCP
+    let p1 = put_insn(out, pos, imm_word(0x7802, 7, 0, 4),        top_word(0x000fca, 0x0000000f00));
+    let p2 = put_insn(out, p1,  const_word(0x7625, 4, 6, 0x170),  top_word(0x000fd0, 0x00078e0007));
+    let p3 = put_insn(out, p2,  imm_word(0x7381, 4, 4, 0),        top_word(0x000ea2, 0x00001ee900));
+    let p4 = put_insn(out, p3,  const_word(0x7625, 2, 6, 0x168),  top_word(0x000fd0, 0x00078e0007));
+    let p5 = put_insn(out, p4,  imm_word(0x7381, 2, 2, 0),        top_word(0x000ee2, 0x00001ee900));
+    let p6 = put_insn(out, p5,  const_word(0x7625, 6, 6, 0x160),  top_word(0x000fc8, 0x00078e0007));
+    let p7 = put_insn(out, p6,  const_word(0x7621, 8, 4, 0x17c),  top_word(0x004fcc, 0x0000010000));
+    let p8 = put_insn(out, p7,  imm_word(0x7308, 9, 0, 8),        top_word(0x000e22, 0x0000001000));
+    let p9 = put_insn(out, p8,  const_word(0x7a20, 0, 2, 0x178),  top_word(0x008fc8, 0x0000410000));
+    put_insn(out, p9,  imm_word(0x7220, 9, 0, 9),                 top_word(0x001fd0, 0x0000410000))
+}
+
+#[total]
+fn emit_sm75_cubin_checked(mode: u64, out: &mut [u8; 2984]) -> usize
+    requires { mode < 8 }
+    ensures exact_len { result ≡ 2984 }
+{
+    let exit_slot = exit_slot_for_mode(mode);
+    let _tot = total_cubin_bytes();
+    let _toff = text_section_off();
+
+    // 1. ELF64 header + metadata sections (1,168 B) with proved exit_slot fields
+    let p1 = put_bytes(out, 0, &HDR_PART1);
+    let p2 = put_u8(out, p1, debug_frame_cfa_byte(exit_slot));
+    let p3 = put_bytes(out, p2, &HDR_PART2);
+    let p4 = put_u16(out, p3, exit_instr_offset(exit_slot));
+    let p5 = put_bytes(out, p4, &HDR_PART3);
+
+    // 2. .nv.constant0 (388 B) + 128-byte alignment pad (108 B) -> .text @ 1,664
+    let p6 = put_zeros(out, p5, (nv_constant0_size() + text_pad()) as usize);
+
+    // 3. .text: 24 x 128-bit Turing sm_75 parallel FP32 SASS instructions (384 B) -> 2,048
+    let p7 = put_parallel_prologue(out, p6);
+    let p8 = if mode == 0 {
+        let b = put_mode0_axpby(out, p7);
+        let e = put_parallel_epilogue_ctrl(out, b, 0x000fe2);
+        put_nops(out, e, 7)
+    } else if mode == 1 {
+        let b = put_mode1_mul_add(out, p7);
+        let e = put_parallel_epilogue_ctrl(out, b, 0x000fe2);
+        put_nops(out, e, 7)
+    } else if mode == 2 {
+        let b = put_mode2_relu_axpby(out, p7);
+        let e = put_parallel_epilogue_ctrl(out, b, 0x000fe2);
+        put_nops(out, e, 6)
+    } else if mode == 3 {
+        let b = put_mode3_sqdiff(out, p7);
+        let e = put_parallel_epilogue_ctrl(out, b, 0x000fe2);
+        put_nops(out, e, 5)
+    } else if mode == 4 {
+        let b = put_mode4_exp2_shift(out, p7);
+        let e = put_parallel_epilogue_ctrl(out, b, 0x001fe2);
+        put_nops(out, e, 5)
+    } else if mode == 5 {
+        let b = put_mode5_log2_nll(out, p7);
+        let e = put_parallel_epilogue_ctrl(out, b, 0x000fe2);
+        put_nops(out, e, 6)
+    } else if mode == 6 {
+        let b = put_mode6_euler_heun(out, p7);
+        let e = put_parallel_epilogue_ctrl(out, b, 0x000fe2);
+        put_nops(out, e, 6)
+    } else {
+        let b = put_mode7_rcp_scale(out, p7);
+        let e = put_parallel_epilogue_ctrl(out, b, 0x000fe2);
+        put_nops(out, e, 5)
+    };
+
+    // 4. ELF64 section headers (768 B) + program headers (168 B) -> total 2,984 B
+    put_bytes(out, p8, &ELF_SUFFIX)
+}
+
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn rattle_emit_sm75_cubin(mode: u64, out: &mut [u8; 2984]) -> u64
+    ensures { (mode < 8 → result ≡ 2984) × (8 ≤ mode → result ≡ 0) }
+{
+    if mode >= 8 {
+        return 0;
+    }
+    let n = emit_sm75_cubin_checked(mode, out);
+    n as u64
+}
+
+#[total]
+pub fn parallel_launch_allowed(
+    blocks: u64,
+    threads: u64,
+    n: u64,
+    out_addr: u64,
+    x_addr: u64,
+    z_addr: u64,
+) -> bool
+    requires { blocks ≤ 65535 × threads ≤ 1024 × n ≤ 1073741824 }
+    ensures yes {
+        result ≡ true →
+            0 < blocks × 32 ≤ threads × threads % 32 ≡ 0 ×
+            0 < n × n ≤ blocks * threads ×
+            0 < out_addr × out_addr % 4 ≡ 0 × out_addr ≤ 18446744073709551615 - n * 4 ×
+            0 < x_addr × x_addr % 4 ≡ 0 × x_addr ≤ 18446744073709551615 - n * 4 ×
+            0 < z_addr × z_addr % 4 ≡ 0 × z_addr ≤ 18446744073709551615 - n * 4
+    }
+{
+    let byte_span = n * 4;
+    let max_base = 18446744073709551615 - byte_span;
+    blocks > 0
+        && threads >= 32
+        && threads % 32 == 0
+        && n > 0
+        && n <= blocks * threads
+        && out_addr > 0 && out_addr % 4 == 0 && out_addr <= max_base
+        && x_addr > 0 && x_addr % 4 == 0 && x_addr <= max_base
+        && z_addr > 0 && z_addr % 4 == 0 && z_addr <= max_base
+}
+
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn rattle_gpu_launch_allowed(
+    blocks: u64,
+    threads: u64,
+    n: u64,
+    out_addr: u64,
+    x_addr: u64,
+    z_addr: u64,
+) -> i64
+    ensures { result ≡ pos 1 ⊎ result ≡ pos 0 }
+{
+    if blocks > 65535 || threads > 1024 || n > 1073741824 {
+        return 0;
+    }
+    if parallel_launch_allowed(blocks, threads, n, out_addr, x_addr, z_addr) {
+        1
+    } else {
+        0
+    }
+}
+
+// =============================================================================
+// PART 3: FORMALLY PROVED CPU NLL / MC-MIXTURE / HEUN / SIMPLEX / CROSSOVER
+// =============================================================================
+
+#[inline]
+#[total]
+fn idx_tv(t: usize, vocab: usize, v: usize) -> usize
+    requires { t < 64 × vocab ≤ 256 × v < vocab }
+    ensures { result ≡ t * vocab + v × result < 16384 }
+{
+    t * vocab + v
+}
+
+/// Proved numerically stable softmax + byte-level NLL + entropy (in nats & bits/byte).
+/// Writes out_metrics = [mean_nll_nats, mean_nll_bpb, mean_entropy_bpb, max_sum_err].
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_cpu_softmax_nll_f32(
+    logits: &[f32; 16384],
+    targets: &[u64; 64],
+    out_probs: &mut [f32; 16384],
+    out_metrics: &mut [f32; 4],
+    n_tok: u64,
+    vocab: u64,
+) -> i64
+{
+    if n_tok == 0 || n_tok > 64 || vocab < 2 || vocab > 256 {
+        return -1;
+    }
+    let nt = n_tok as usize;
+    let nv = vocab as usize;
+    let mut sum_nll_nats: f32 = 0.0;
+    let mut sum_ent_nats: f32 = 0.0;
+    let mut max_sum_err: f32 = 0.0;
+
+    let mut t: usize = 0;
+    while t < nt {
+        let tgt = targets[t];
+        if tgt >= vocab {
+            return -2;
+        }
+        let tgt_u = tgt as usize;
+        let base0 = idx_tv(t, nv, 0);
+        let x0 = logits[base0];
+        if !is_fin(x0) {
+            return -3;
+        }
+        let mut max_l: f32 = x0;
+        let mut v: usize = 1;
+        while v < nv {
+            let xi = logits[idx_tv(t, nv, v)];
+            if !is_fin(xi) {
+                return -3;
+            }
+            if xi > max_l {
+                max_l = xi;
+            }
+            v += 1;
+        }
+        let mut denom: f32 = 0.0;
+        let mut sum_ez: f32 = 0.0;
+        let mut v2: usize = 0;
+        while v2 < nv {
+            let idx = idx_tv(t, nv, v2);
+            let xi = logits[idx];
+            if !is_fin(xi) {
+                return -3;
+            }
+            let z = fsub(xi, max_l);
+            let e = fexp_f32(z);
+            out_probs[idx] = e;
+            denom = fadd(denom, e);
+            sum_ez = fadd(sum_ez, fmul(e, z));
+            v2 += 1;
+        }
+        if !is_pos_fin(denom) {
+            return -4;
+        }
+        let mut psum: f32 = 0.0;
+        let mut v3: usize = 0;
+        while v3 < nv {
+            let idx = idx_tv(t, nv, v3);
+            let ei = out_probs[idx];
+            if !is_fin(ei) {
+                return -4;
+            }
+            let pi = fdiv(ei, denom);
+            out_probs[idx] = pi;
+            psum = fadd(psum, pi);
+            v3 += 1;
+        }
+        let err_raw = fsub(psum, 1.0);
+        let err_abs = if err_raw < 0.0 { fsub(0.0, err_raw) } else { err_raw };
+        if err_abs > max_sum_err {
+            max_sum_err = err_abs;
+        }
+        let log_z = fln_pos_f32(denom);
+        let y_logit = logits[idx_tv(t, nv, tgt_u)];
+        if !is_fin(y_logit) {
+            return -3;
+        }
+        let nll_t = fsub(log_z, fsub(y_logit, max_l));
+        let ent_t = fsub(log_z, fdiv(sum_ez, denom));
+        sum_nll_nats = fadd(sum_nll_nats, nll_t);
+        sum_ent_nats = fadd(sum_ent_nats, ent_t);
+        t += 1;
+    }
+    let nt_f = n_tok as f32;
+    if !is_pos_fin(nt_f) {
+        return -4;
+    }
+    let mean_nats = fdiv(sum_nll_nats, nt_f);
+    let mean_bpb = fmul(mean_nats, 1.44269504);
+    let mean_ent_bpb = fmul(fdiv(sum_ent_nats, nt_f), 1.44269504);
+    out_metrics[0] = mean_nats;
+    out_metrics[1] = mean_bpb;
+    out_metrics[2] = mean_ent_bpb;
+    out_metrics[3] = max_sum_err;
+    0
+}
+
+#[inline]
+#[total]
+fn idx_mtv(m: usize, n_tok: usize, t: usize, vocab: usize, v: usize) -> usize
+    requires { m < 32 × n_tok ≤ 4 × t < n_tok × vocab ≤ 256 × v < vocab }
+    ensures { result ≡ (m * n_tok + t) * vocab + v × result < 32768 }
+{
+    (m * n_tok + t) * vocab + v
+}
+
+/// Direct in-Rattle solver for Sakana §5.4 Mode-Commitment vs MC Log-Sum-Exp Mixture NLL.
+/// Input: `traj_logits` shaped (M, T, V) with M <= 32, T <= 4, V <= 256 (flat <= 32768).
+/// Writes `out_metrics` = [single_sample_mean_bpb, mc_mixture_bpb, jensen_gain_bpb, mean_traj_entropy_bpb].
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_cpu_mc_mixture_nll_f32(
+    traj_logits: &[f32; 32768],
+    targets: &[u64; 4],
+    out_metrics: &mut [f32; 4],
+    n_traj: u64,
+    n_tok: u64,
+    vocab: u64,
+) -> i64
+{
+    if n_traj == 0 || n_traj > 32 || n_tok == 0 || n_tok > 4 || vocab < 2 || vocab > 256 {
+        return -1;
+    }
+    let nm = n_traj as usize;
+    let nt = n_tok as usize;
+    let nv = vocab as usize;
+    let nm_f = n_traj as f32;
+    let nt_f = n_tok as f32;
+    if !is_pos_fin(nm_f) || !is_pos_fin(nt_f) {
+        return -1;
+    }
+    let mut tot_single_bpb: f32 = 0.0;
+    let mut tot_mix_bpb: f32 = 0.0;
+    let mut tot_ent_bpb: f32 = 0.0;
+
+    let mut t: usize = 0;
+    while t < nt {
+        let tgt = targets[t];
+        if tgt >= vocab {
+            return -2;
+        }
+        let tgt_u = tgt as usize;
+        let mut sum_single_nats_t: f32 = 0.0;
+        let mut sum_prob_y_t: f32 = 0.0;
+        let mut sum_ent_nats_t: f32 = 0.0;
+
+        let mut m: usize = 0;
+        while m < nm {
+            let x0 = traj_logits[idx_mtv(m, nt, t, nv, 0)];
+            if !is_fin(x0) {
+                return -3;
+            }
+            let mut max_l: f32 = x0;
+            let mut v: usize = 1;
+            while v < nv {
+                let xi = traj_logits[idx_mtv(m, nt, t, nv, v)];
+                if !is_fin(xi) {
+                    return -3;
+                }
+                if xi > max_l {
+                    max_l = xi;
+                }
+                v += 1;
+            }
+            let mut denom: f32 = 0.0;
+            let mut sum_ez: f32 = 0.0;
+            let mut v2: usize = 0;
+            while v2 < nv {
+                let xi = traj_logits[idx_mtv(m, nt, t, nv, v2)];
+                if !is_fin(xi) {
+                    return -3;
+                }
+                let z = fsub(xi, max_l);
+                let e = fexp_f32(z);
+                denom = fadd(denom, e);
+                sum_ez = fadd(sum_ez, fmul(e, z));
+                v2 += 1;
+            }
+            if !is_pos_fin(denom) {
+                return -4;
+            }
+            let y_logit = traj_logits[idx_mtv(m, nt, t, nv, tgt_u)];
+            if !is_fin(y_logit) {
+                return -3;
+            }
+            let zy = fsub(y_logit, max_l);
+            let ey = fexp_f32(zy);
+            let py = fdiv(ey, denom);
+            let log_z = fln_pos_f32(denom);
+            let nll_m = fsub(log_z, zy);
+            let ent_m = fsub(log_z, fdiv(sum_ez, denom));
+            sum_single_nats_t = fadd(sum_single_nats_t, nll_m);
+            sum_prob_y_t = fadd(sum_prob_y_t, py);
+            sum_ent_nats_t = fadd(sum_ent_nats_t, ent_m);
+            m += 1;
+        }
+        let single_bpb_t = fmul(fdiv(sum_single_nats_t, nm_f), 1.44269504);
+        let mean_py_raw = fdiv(sum_prob_y_t, nm_f);
+        let mean_py = if mean_py_raw > 1.0e-35 { mean_py_raw } else { 1.0e-35 };
+        let mix_bpb_t = fmul(fsub(0.0, fln_pos_f32(mean_py)), 1.44269504);
+        let ent_bpb_t = fmul(fdiv(sum_ent_nats_t, nm_f), 1.44269504);
+        tot_single_bpb = fadd(tot_single_bpb, single_bpb_t);
+        tot_mix_bpb = fadd(tot_mix_bpb, mix_bpb_t);
+        tot_ent_bpb = fadd(tot_ent_bpb, ent_bpb_t);
+        t += 1;
+    }
+    let mean_single = fdiv(tot_single_bpb, nt_f);
+    let mean_mix = fdiv(tot_mix_bpb, nt_f);
+    let jensen_gain = fsub(mean_single, mean_mix);
+    let mean_ent = fdiv(tot_ent_bpb, nt_f);
+    out_metrics[0] = mean_single;
+    out_metrics[1] = mean_mix;
+    out_metrics[2] = jensen_gain;
+    out_metrics[3] = mean_ent;
+    0
+}
+
+/// Proved EDM 1st-order Euler (`use_heun == 0`) and 2nd-order Deterministic Heun (`use_heun == 1`) ODE step.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_cpu_edm_heun_step(
+    x: &[f32; 16384],
+    pred0: &[f32; 16384],
+    pred1: &[f32; 16384],
+    out: &mut [f32; 16384],
+    t_cur: f32,
+    t_next: f32,
+    n: u64,
+    use_heun: u64,
+) -> i64
+{
+    if n == 0 || n > 16384 || !is_pos_fin(t_cur) || !is_fin(t_next) || t_next < 0.0 {
+        return -1;
+    }
+    if use_heun != 0 && !is_pos_fin(t_next) {
+        return -1;
+    }
+    let dt = fsub(t_next, t_cur);
+    let nu = n as usize;
+    let mut i: usize = 0;
+    while i < nu {
+        let xi = x[i];
+        let p0 = pred0[i];
+        let p1 = pred1[i];
+        if !is_fin(xi) || !is_fin(p0) || !is_fin(p1) {
+            return -2;
+        }
+        let d0 = fdiv(fsub(xi, p0), t_cur);
+        let x_eul = fadd(xi, fmul(dt, d0));
+        if use_heun == 0 {
+            out[i] = x_eul;
+        } else {
+            let d1 = fdiv(fsub(x_eul, p1), t_next);
+            let d_avg = fmul(0.5, fadd(d0, d1));
+            out[i] = fadd(xi, fmul(dt, d_avg));
+        }
+        i += 1;
+    }
+    0
+}
+
+/// Proved Logit-Space / Probability-Simplex DiffusionBlocks refinement step:
+/// projects `pred_logits` to zero-mean centered log-probabilities via proved `fexp_f32`/`fln_pos_f32`
+/// and integrates calibrated ODE blend `out_z = (1 - alpha)*z_cur + alpha*centered_logp`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_cpu_simplex_logit_step(
+    z_cur: &[f32; 16384],
+    pred_logits: &[f32; 16384],
+    out_z: &mut [f32; 16384],
+    alpha: f32,
+    n_tok: u64,
+    vocab: u64,
+) -> i64
+{
+    if n_tok == 0 || n_tok > 64 || vocab < 2 || vocab > 256 || !is_fin(alpha) || alpha < 0.0 || alpha > 1.0 {
+        return -1;
+    }
+    let nt = n_tok as usize;
+    let nv = vocab as usize;
+    let nv_f = vocab as f32;
+    if !is_pos_fin(nv_f) {
+        return -1;
+    }
+    let one_m_a = fsub(1.0, alpha);
+    let mut t: usize = 0;
+    while t < nt {
+        let x0 = pred_logits[idx_tv(t, nv, 0)];
+        if !is_fin(x0) {
+            return -2;
+        }
+        let mut max_l: f32 = x0;
+        let mut v: usize = 1;
+        while v < nv {
+            let xi = pred_logits[idx_tv(t, nv, v)];
+            if !is_fin(xi) {
+                return -2;
+            }
+            if xi > max_l {
+                max_l = xi;
+            }
+            v += 1;
+        }
+        let mut denom: f32 = 0.0;
+        let mut sum_l: f32 = 0.0;
+        let mut v2: usize = 0;
+        while v2 < nv {
+            let xi = pred_logits[idx_tv(t, nv, v2)];
+            if !is_fin(xi) {
+                return -2;
+            }
+            let z = fsub(xi, max_l);
+            denom = fadd(denom, fexp_f32(z));
+            sum_l = fadd(sum_l, xi);
+            v2 += 1;
+        }
+        if !is_pos_fin(denom) {
+            return -3;
+        }
+        let mean_l = fdiv(sum_l, nv_f);
+        let mut v3: usize = 0;
+        while v3 < nv {
+            let idx = idx_tv(t, nv, v3);
+            let zc = z_cur[idx];
+            let pl = pred_logits[idx];
+            if !is_fin(zc) || !is_fin(pl) {
+                return -2;
+            }
+            let centered = fsub(pl, mean_l);
+            out_z[idx] = fadd(fmul(one_m_a, zc), fmul(alpha, centered));
+            v3 += 1;
+        }
+        t += 1;
+    }
+    0
+}
+
+/// Exact Sakana DiffusionBlocks 2T block-causal attention mask validator.
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn rattle_cpu_check_2t_mask(q_pos: u64, k_pos: u64, seq_len: u64) -> i64
+    ensures { ((1 ≤ seq_len × seq_len ≤ 65536 × q_pos < seq_len × (seq_len ≤ k_pos ⊎ q_pos < k_pos) × k_pos < 2 * seq_len) → result ≡ pos 0) × ((1 ≤ seq_len × seq_len ≤ 65536 × seq_len ≤ q_pos × q_pos < 2 * seq_len × k_pos < seq_len × q_pos - seq_len ≤ k_pos) → result ≡ pos 0) × ((1 ≤ seq_len × seq_len ≤ 65536 × seq_len ≤ q_pos × q_pos < 2 * seq_len × seq_len ≤ k_pos × k_pos < 2 * seq_len × ¬ (k_pos ≡ q_pos)) → result ≡ pos 0) }
+{
+    if seq_len == 0 || seq_len > 65536 {
+        return -1;
+    }
+    let total = seq_len * 2;
+    if q_pos >= total || k_pos >= total {
+        return -1;
+    }
+    if q_pos < seq_len {
+        if k_pos <= q_pos { 1 } else { 0 }
+    } else {
+        let t = q_pos - seq_len;
+        if k_pos < t || k_pos == q_pos { 1 } else { 0 }
+    }
+}
+
+/// Exact K=4 vs K=32 wall-clock & O(1) vs O(K) activation-VRAM crossover solver
+/// linked directly to `DiffusionNllMixtureTheory.antt`.
+/// Writes `out_stats` = [bptt_work, db_work, bptt_act_bytes, db_act_bytes, db_strictly_faster, act_bytes_saved].
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn rattle_cpu_crossover_budget(
+    k: u64,
+    p: u64,
+    m: u64,
+    c_db: u64,
+    c_bptt: u64,
+    act_bytes: u64,
+    out_stats: &mut [u64; 6],
+) -> i64
+{
+    if k < 2 || k > 1024 || p == 0 || p > 64 || m == 0 || m > 1024 {
+        return -1;
+    }
+    if c_db == 0 || c_db > 1000000 || c_bptt == 0 || c_bptt > 1000000 {
+        return -1;
+    }
+    if act_bytes == 0 || act_bytes > 1000000000 {
+        return -1;
+    }
+    let bptt_work = k * c_bptt;
+    let pm = p * m;
+    let db_work = pm * c_db;
+    let bptt_act = k * act_bytes;
+    let bytes_saved = bptt_act - act_bytes;
+    let db_faster: u64 = if db_work < bptt_work { 1 } else { 0 };
+    out_stats[0] = bptt_work;
+    out_stats[1] = db_work;
+    out_stats[2] = bptt_act;
+    out_stats[3] = act_bytes;
+    out_stats[4] = db_faster;
+    out_stats[5] = bytes_saved;
+    0
+}
+
+pub fn main() {}

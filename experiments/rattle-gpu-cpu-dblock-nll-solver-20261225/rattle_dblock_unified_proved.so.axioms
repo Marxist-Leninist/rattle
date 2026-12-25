@@ -1,0 +1,469 @@
+this verdict is conditional: the program's MIR keeps `main`'s contract if these axioms hold
+
+proved C-ABI exports (unconditional safe Rattle bodies; foreign caller must uphold C ABI & pointer/slice validity)
+
+export rattle_dblock_unified_proved::rattle_cpu_exp_f32, as symbol `rattle_cpu_exp_f32`
+    // Its type is `fn(f32) -> f32`.
+    // A clause can assume more than it reads. See "With foreign code" in docs/THREAT_MODEL.md.
+    #[unsafe(no_mangle)]
+    #[total]
+    pub extern "C" fn rattle_cpu_exp_f32(x: f32) -> f32
+        ensures { IsFinite result }
+    {
+        if !is_fin(x) {
+            return 0.0;
+        }
+        fexp_f32(x)
+    }
+
+export rattle_dblock_unified_proved::rattle_cpu_ln_f32, as symbol `rattle_cpu_ln_f32`
+    // Its type is `fn(f32) -> f32`.
+    // A clause can assume more than it reads. See "With foreign code" in docs/THREAT_MODEL.md.
+    #[unsafe(no_mangle)]
+    #[total]
+    pub extern "C" fn rattle_cpu_ln_f32(x: f32) -> f32
+        ensures { IsFinite result }
+    {
+        if !is_fin(x) {
+            return -80.590478;
+        }
+        fln_pos_f32(x)
+    }
+
+export rattle_dblock_unified_proved::rattle_emit_sm75_cubin, as symbol `rattle_emit_sm75_cubin`
+    // Its type is `fn(u64, &'0 mut [u8; 2984]) -> u64`.
+    // A clause can assume more than it reads. See "With foreign code" in docs/THREAT_MODEL.md.
+    #[unsafe(no_mangle)]
+    #[total]
+    pub extern "C" fn rattle_emit_sm75_cubin(mode: u64, out: &mut [u8; 2984]) -> u64
+        ensures { (mode < 8 → result ≡ 2984) × (8 ≤ mode → result ≡ 0) }
+    {
+        if mode >= 8 {
+            return 0;
+        }
+        let n = emit_sm75_cubin_checked(mode, out);
+        n as u64
+    }
+
+export rattle_dblock_unified_proved::rattle_gpu_launch_allowed, as symbol `rattle_gpu_launch_allowed`
+    // Its type is `fn(u64, u64, u64, u64, u64, u64) -> i64`.
+    // A clause can assume more than it reads. See "With foreign code" in docs/THREAT_MODEL.md.
+    #[unsafe(no_mangle)]
+    #[total]
+    pub extern "C" fn rattle_gpu_launch_allowed(
+        blocks: u64,
+        threads: u64,
+        n: u64,
+        out_addr: u64,
+        x_addr: u64,
+        z_addr: u64,
+    ) -> i64
+        ensures { result ≡ pos 1 ⊎ result ≡ pos 0 }
+    {
+        if blocks > 65535 || threads > 1024 || n > 1073741824 {
+            return 0;
+        }
+        if parallel_launch_allowed(blocks, threads, n, out_addr, x_addr, z_addr) {
+            1
+        } else {
+            0
+        }
+    }
+
+export rattle_dblock_unified_proved::rattle_cpu_softmax_nll_f32, as symbol `rattle_cpu_softmax_nll_f32`
+    // Its type is `fn(&'0 [f32; 16384], &'1 [u64; 64], &'2 mut [f32; 16384], &'3 mut [f32; 4], u64, u64) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_cpu_softmax_nll_f32(
+        logits: &[f32; 16384],
+        targets: &[u64; 64],
+        out_probs: &mut [f32; 16384],
+        out_metrics: &mut [f32; 4],
+        n_tok: u64,
+        vocab: u64,
+    ) -> i64
+    {
+        if n_tok == 0 || n_tok > 64 || vocab < 2 || vocab > 256 {
+            return -1;
+        }
+        let nt = n_tok as usize;
+        let nv = vocab as usize;
+        let mut sum_nll_nats: f32 = 0.0;
+        let mut sum_ent_nats: f32 = 0.0;
+        let mut max_sum_err: f32 = 0.0;
+    
+        let mut t: usize = 0;
+        while t < nt {
+            let tgt = targets[t];
+            if tgt >= vocab {
+                return -2;
+            }
+            let tgt_u = tgt as usize;
+            let base0 = idx_tv(t, nv, 0);
+            let x0 = logits[base0];
+            if !is_fin(x0) {
+                return -3;
+            }
+            let mut max_l: f32 = x0;
+            let mut v: usize = 1;
+            while v < nv {
+                let xi = logits[idx_tv(t, nv, v)];
+                if !is_fin(xi) {
+                    return -3;
+                }
+                if xi > max_l {
+                    max_l = xi;
+                }
+                v += 1;
+            }
+            let mut denom: f32 = 0.0;
+            let mut sum_ez: f32 = 0.0;
+            let mut v2: usize = 0;
+            while v2 < nv {
+                let idx = idx_tv(t, nv, v2);
+                let xi = logits[idx];
+                if !is_fin(xi) {
+                    return -3;
+                }
+                let z = fsub(xi, max_l);
+                let e = fexp_f32(z);
+                out_probs[idx] = e;
+                denom = fadd(denom, e);
+                sum_ez = fadd(sum_ez, fmul(e, z));
+                v2 += 1;
+            }
+            if !is_pos_fin(denom) {
+                return -4;
+            }
+            let mut psum: f32 = 0.0;
+            let mut v3: usize = 0;
+            while v3 < nv {
+                let idx = idx_tv(t, nv, v3);
+                let ei = out_probs[idx];
+                if !is_fin(ei) {
+                    return -4;
+                }
+                let pi = fdiv(ei, denom);
+                out_probs[idx] = pi;
+                psum = fadd(psum, pi);
+                v3 += 1;
+            }
+            let err_raw = fsub(psum, 1.0);
+            let err_abs = if err_raw < 0.0 { fsub(0.0, err_raw) } else { err_raw };
+            if err_abs > max_sum_err {
+                max_sum_err = err_abs;
+            }
+            let log_z = fln_pos_f32(denom);
+            let y_logit = logits[idx_tv(t, nv, tgt_u)];
+            if !is_fin(y_logit) {
+                return -3;
+            }
+            let nll_t = fsub(log_z, fsub(y_logit, max_l));
+            let ent_t = fsub(log_z, fdiv(sum_ez, denom));
+            sum_nll_nats = fadd(sum_nll_nats, nll_t);
+            sum_ent_nats = fadd(sum_ent_nats, ent_t);
+            t += 1;
+        }
+        let nt_f = n_tok as f32;
+        if !is_pos_fin(nt_f) {
+            return -4;
+        }
+        let mean_nats = fdiv(sum_nll_nats, nt_f);
+        let mean_bpb = fmul(mean_nats, 1.44269504);
+        let mean_ent_bpb = fmul(fdiv(sum_ent_nats, nt_f), 1.44269504);
+        out_metrics[0] = mean_nats;
+        out_metrics[1] = mean_bpb;
+        out_metrics[2] = mean_ent_bpb;
+        out_metrics[3] = max_sum_err;
+        0
+    }
+
+export rattle_dblock_unified_proved::rattle_cpu_mc_mixture_nll_f32, as symbol `rattle_cpu_mc_mixture_nll_f32`
+    // Its type is `fn(&'0 [f32; 32768], &'1 [u64; 4], &'2 mut [f32; 4], u64, u64, u64) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_cpu_mc_mixture_nll_f32(
+        traj_logits: &[f32; 32768],
+        targets: &[u64; 4],
+        out_metrics: &mut [f32; 4],
+        n_traj: u64,
+        n_tok: u64,
+        vocab: u64,
+    ) -> i64
+    {
+        if n_traj == 0 || n_traj > 32 || n_tok == 0 || n_tok > 4 || vocab < 2 || vocab > 256 {
+            return -1;
+        }
+        let nm = n_traj as usize;
+        let nt = n_tok as usize;
+        let nv = vocab as usize;
+        let nm_f = n_traj as f32;
+        let nt_f = n_tok as f32;
+        if !is_pos_fin(nm_f) || !is_pos_fin(nt_f) {
+            return -1;
+        }
+        let mut tot_single_bpb: f32 = 0.0;
+        let mut tot_mix_bpb: f32 = 0.0;
+        let mut tot_ent_bpb: f32 = 0.0;
+    
+        let mut t: usize = 0;
+        while t < nt {
+            let tgt = targets[t];
+            if tgt >= vocab {
+                return -2;
+            }
+            let tgt_u = tgt as usize;
+            let mut sum_single_nats_t: f32 = 0.0;
+            let mut sum_prob_y_t: f32 = 0.0;
+            let mut sum_ent_nats_t: f32 = 0.0;
+    
+            let mut m: usize = 0;
+            while m < nm {
+                let x0 = traj_logits[idx_mtv(m, nt, t, nv, 0)];
+                if !is_fin(x0) {
+                    return -3;
+                }
+                let mut max_l: f32 = x0;
+                let mut v: usize = 1;
+                while v < nv {
+                    let xi = traj_logits[idx_mtv(m, nt, t, nv, v)];
+                    if !is_fin(xi) {
+                        return -3;
+                    }
+                    if xi > max_l {
+                        max_l = xi;
+                    }
+                    v += 1;
+                }
+                let mut denom: f32 = 0.0;
+                let mut sum_ez: f32 = 0.0;
+                let mut v2: usize = 0;
+                while v2 < nv {
+                    let xi = traj_logits[idx_mtv(m, nt, t, nv, v2)];
+                    if !is_fin(xi) {
+                        return -3;
+                    }
+                    let z = fsub(xi, max_l);
+                    let e = fexp_f32(z);
+                    denom = fadd(denom, e);
+                    sum_ez = fadd(sum_ez, fmul(e, z));
+                    v2 += 1;
+                }
+                if !is_pos_fin(denom) {
+                    return -4;
+                }
+                let y_logit = traj_logits[idx_mtv(m, nt, t, nv, tgt_u)];
+                if !is_fin(y_logit) {
+                    return -3;
+                }
+                let zy = fsub(y_logit, max_l);
+                let ey = fexp_f32(zy);
+                let py = fdiv(ey, denom);
+                let log_z = fln_pos_f32(denom);
+                let nll_m = fsub(log_z, zy);
+                let ent_m = fsub(log_z, fdiv(sum_ez, denom));
+                sum_single_nats_t = fadd(sum_single_nats_t, nll_m);
+                sum_prob_y_t = fadd(sum_prob_y_t, py);
+                sum_ent_nats_t = fadd(sum_ent_nats_t, ent_m);
+                m += 1;
+            }
+            let single_bpb_t = fmul(fdiv(sum_single_nats_t, nm_f), 1.44269504);
+            let mean_py_raw = fdiv(sum_prob_y_t, nm_f);
+            let mean_py = if mean_py_raw > 1.0e-35 { mean_py_raw } else { 1.0e-35 };
+            let mix_bpb_t = fmul(fsub(0.0, fln_pos_f32(mean_py)), 1.44269504);
+            let ent_bpb_t = fmul(fdiv(sum_ent_nats_t, nm_f), 1.44269504);
+            tot_single_bpb = fadd(tot_single_bpb, single_bpb_t);
+            tot_mix_bpb = fadd(tot_mix_bpb, mix_bpb_t);
+            tot_ent_bpb = fadd(tot_ent_bpb, ent_bpb_t);
+            t += 1;
+        }
+        let mean_single = fdiv(tot_single_bpb, nt_f);
+        let mean_mix = fdiv(tot_mix_bpb, nt_f);
+        let jensen_gain = fsub(mean_single, mean_mix);
+        let mean_ent = fdiv(tot_ent_bpb, nt_f);
+        out_metrics[0] = mean_single;
+        out_metrics[1] = mean_mix;
+        out_metrics[2] = jensen_gain;
+        out_metrics[3] = mean_ent;
+        0
+    }
+
+export rattle_dblock_unified_proved::rattle_cpu_edm_heun_step, as symbol `rattle_cpu_edm_heun_step`
+    // Its type is `fn(&'0 [f32; 16384], &'1 [f32; 16384], &'2 [f32; 16384], &'3 mut [f32; 16384], f32, f32, u64, u64) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_cpu_edm_heun_step(
+        x: &[f32; 16384],
+        pred0: &[f32; 16384],
+        pred1: &[f32; 16384],
+        out: &mut [f32; 16384],
+        t_cur: f32,
+        t_next: f32,
+        n: u64,
+        use_heun: u64,
+    ) -> i64
+    {
+        if n == 0 || n > 16384 || !is_pos_fin(t_cur) || !is_fin(t_next) || t_next < 0.0 {
+            return -1;
+        }
+        if use_heun != 0 && !is_pos_fin(t_next) {
+            return -1;
+        }
+        let dt = fsub(t_next, t_cur);
+        let nu = n as usize;
+        let mut i: usize = 0;
+        while i < nu {
+            let xi = x[i];
+            let p0 = pred0[i];
+            let p1 = pred1[i];
+            if !is_fin(xi) || !is_fin(p0) || !is_fin(p1) {
+                return -2;
+            }
+            let d0 = fdiv(fsub(xi, p0), t_cur);
+            let x_eul = fadd(xi, fmul(dt, d0));
+            if use_heun == 0 {
+                out[i] = x_eul;
+            } else {
+                let d1 = fdiv(fsub(x_eul, p1), t_next);
+                let d_avg = fmul(0.5, fadd(d0, d1));
+                out[i] = fadd(xi, fmul(dt, d_avg));
+            }
+            i += 1;
+        }
+        0
+    }
+
+export rattle_dblock_unified_proved::rattle_cpu_simplex_logit_step, as symbol `rattle_cpu_simplex_logit_step`
+    // Its type is `fn(&'0 [f32; 16384], &'1 [f32; 16384], &'2 mut [f32; 16384], f32, u64, u64) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_cpu_simplex_logit_step(
+        z_cur: &[f32; 16384],
+        pred_logits: &[f32; 16384],
+        out_z: &mut [f32; 16384],
+        alpha: f32,
+        n_tok: u64,
+        vocab: u64,
+    ) -> i64
+    {
+        if n_tok == 0 || n_tok > 64 || vocab < 2 || vocab > 256 || !is_fin(alpha) || alpha < 0.0 || alpha > 1.0 {
+            return -1;
+        }
+        let nt = n_tok as usize;
+        let nv = vocab as usize;
+        let nv_f = vocab as f32;
+        if !is_pos_fin(nv_f) {
+            return -1;
+        }
+        let one_m_a = fsub(1.0, alpha);
+        let mut t: usize = 0;
+        while t < nt {
+            let x0 = pred_logits[idx_tv(t, nv, 0)];
+            if !is_fin(x0) {
+                return -2;
+            }
+            let mut max_l: f32 = x0;
+            let mut v: usize = 1;
+            while v < nv {
+                let xi = pred_logits[idx_tv(t, nv, v)];
+                if !is_fin(xi) {
+                    return -2;
+                }
+                if xi > max_l {
+                    max_l = xi;
+                }
+                v += 1;
+            }
+            let mut denom: f32 = 0.0;
+            let mut sum_l: f32 = 0.0;
+            let mut v2: usize = 0;
+            while v2 < nv {
+                let xi = pred_logits[idx_tv(t, nv, v2)];
+                if !is_fin(xi) {
+                    return -2;
+                }
+                let z = fsub(xi, max_l);
+                denom = fadd(denom, fexp_f32(z));
+                sum_l = fadd(sum_l, xi);
+                v2 += 1;
+            }
+            if !is_pos_fin(denom) {
+                return -3;
+            }
+            let mean_l = fdiv(sum_l, nv_f);
+            let mut v3: usize = 0;
+            while v3 < nv {
+                let idx = idx_tv(t, nv, v3);
+                let zc = z_cur[idx];
+                let pl = pred_logits[idx];
+                if !is_fin(zc) || !is_fin(pl) {
+                    return -2;
+                }
+                let centered = fsub(pl, mean_l);
+                out_z[idx] = fadd(fmul(one_m_a, zc), fmul(alpha, centered));
+                v3 += 1;
+            }
+            t += 1;
+        }
+        0
+    }
+
+export rattle_dblock_unified_proved::rattle_cpu_check_2t_mask, as symbol `rattle_cpu_check_2t_mask`
+    // Its type is `fn(u64, u64, u64) -> i64`.
+    // A clause can assume more than it reads. See "With foreign code" in docs/THREAT_MODEL.md.
+    #[unsafe(no_mangle)]
+    #[total]
+    pub extern "C" fn rattle_cpu_check_2t_mask(q_pos: u64, k_pos: u64, seq_len: u64) -> i64
+        ensures { ((1 ≤ seq_len × seq_len ≤ 65536 × q_pos < seq_len × (seq_len ≤ k_pos ⊎ q_pos < k_pos) × k_pos < 2 * seq_len) → result ≡ pos 0) × ((1 ≤ seq_len × seq_len ≤ 65536 × seq_len ≤ q_pos × q_pos < 2 * seq_len × k_pos < seq_len × q_pos - seq_len ≤ k_pos) → result ≡ pos 0) × ((1 ≤ seq_len × seq_len ≤ 65536 × seq_len ≤ q_pos × q_pos < 2 * seq_len × seq_len ≤ k_pos × k_pos < 2 * seq_len × ¬ (k_pos ≡ q_pos)) → result ≡ pos 0) }
+    {
+        if seq_len == 0 || seq_len > 65536 {
+            return -1;
+        }
+        let total = seq_len * 2;
+        if q_pos >= total || k_pos >= total {
+            return -1;
+        }
+        if q_pos < seq_len {
+            if k_pos <= q_pos { 1 } else { 0 }
+        } else {
+            let t = q_pos - seq_len;
+            if k_pos < t || k_pos == q_pos { 1 } else { 0 }
+        }
+    }
+
+export rattle_dblock_unified_proved::rattle_cpu_crossover_budget, as symbol `rattle_cpu_crossover_budget`
+    // Its type is `fn(u64, u64, u64, u64, u64, u64, &'0 mut [u64; 6]) -> i64`.
+    #[unsafe(no_mangle)]
+    #[total]
+    pub extern "C" fn rattle_cpu_crossover_budget(
+        k: u64,
+        p: u64,
+        m: u64,
+        c_db: u64,
+        c_bptt: u64,
+        act_bytes: u64,
+        out_stats: &mut [u64; 6],
+    ) -> i64
+    {
+        if k < 2 || k > 1024 || p == 0 || p > 64 || m == 0 || m > 1024 {
+            return -1;
+        }
+        if c_db == 0 || c_db > 1000000 || c_bptt == 0 || c_bptt > 1000000 {
+            return -1;
+        }
+        if act_bytes == 0 || act_bytes > 1000000000 {
+            return -1;
+        }
+        let bptt_work = k * c_bptt;
+        let pm = p * m;
+        let db_work = pm * c_db;
+        let bptt_act = k * act_bytes;
+        let bytes_saved = bptt_act - act_bytes;
+        let db_faster: u64 = if db_work < bptt_work { 1 } else { 0 };
+        out_stats[0] = bptt_work;
+        out_stats[1] = db_work;
+        out_stats[2] = bptt_act;
+        out_stats[3] = act_bytes;
+        out_stats[4] = db_faster;
+        out_stats[5] = bytes_saved;
+        0
+    }
+
+Each also says that what it gives is valid at its type, and that it doesn't exit unless it is unconfined.
+No theorem covers the executable. It also trusts the backend, the link, libc and all other code in the image.
