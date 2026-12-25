@@ -1,0 +1,7 @@
+# Common unconditional EOS byte event regression
+
+The existing exact toy comparator and reference model are unchanged. The independent oracle enumerates every terminating token path using rational arithmetic. A's two paths assign the exact same bytes 'ab' followed by EOS masses 1/10 and 1/50; the total induced event is 3/25. Normalized B with different token vocabulary assigns that byte event mass 11/100. Both use the same unconditional EOS observable, document, dataset/split metadata and two-byte denominator.
+
+A deliberately invalid canonical-path-only point pushes the comparator to choose B; this shows why externally validated induced-byte likelihood bounds are mandatory, not a defect in interval ordering. While the [a,b] prefix remains unexpanded, known mass 1/10 plus maximum unresolved prefix mass 1/20 gives interval [1/10,3/20]; comparator correctly abstains against B. With both paths expanded A has exact 3/25 and is correctly ranked first. Reverse order correctly ranks A as second argument. Two mismatch abstentions and six malformed rejects passed.
+
+The first staged test expected the comparator's normalized dictionary to omit a zero-mass empty text; the actual comparator preserves that zero entry. The corrected test explicitly validates it, and compares positive support to independent enumeration. Existing comparator source unchanged. This is a finite synthetic regression, not formal proof or arbitrary real-model likelihood evaluation. Run python3 test_unconditional_misranking.py from this folder.
