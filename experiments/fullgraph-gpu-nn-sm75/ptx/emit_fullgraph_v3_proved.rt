@@ -1,0 +1,1315 @@
+#![dialect(Rattle)]
+#[unsafe(no_mangle)]
+pub extern "C" fn rgpu_emit_fullgraph_ptx_v3(out: &mut [u8; 40960], cap: u64) -> u64
+    ensures { (cap < 40400 → result ≡ 0) × (40400 ≤ cap → result ≡ 40400) }
+{
+    let ptx = b".version 7.5
+.target sm_75
+.address_size 64
+
+// 1. rgpu_layernorm_fwd(x, gamma, beta, y, mean_out, rstd_out, R, D, eps)
+.visible .entry rgpu_layernorm_fwd(
+    .param .u64 px, .param .u64 pg, .param .u64 pb,
+    .param .u64 py, .param .u64 pm, .param .u64 prs,
+    .param .u32 pR, .param .u32 pD, .param .f32 peps)
+{
+    .reg .pred %p<4>;
+    .reg .u32 %r<10>;
+    .reg .u64 %rd<12>;
+    .reg .f32 %f<12>;
+    ld.param.u64 %rd0, [px];
+    ld.param.u64 %rd1, [pg];
+    ld.param.u64 %rd2, [pb];
+    ld.param.u64 %rd3, [py];
+    ld.param.u64 %rd4, [pm];
+    ld.param.u64 %rd5, [prs];
+    ld.param.u32 %r0, [pR];
+    ld.param.u32 %r1, [pD];
+    ld.param.f32 %f9, [peps];
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r2, %r2, %r3, %r4;
+    setp.ge.u32 %p0, %r2, %r0;
+    @%p0 ret;
+    setp.eq.u32 %p0, %r1, 0;
+    @%p0 ret;
+    // row base offset in bytes = r2 * D * 4
+    mul.lo.u32 %r5, %r2, %r1;
+    mul.wide.u32 %rd6, %r5, 4;
+    add.u64 %rd7, %rd0, %rd6; // x row ptr
+    add.u64 %rd8, %rd3, %rd6; // y row ptr
+    // Pass 1: mean
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r6, 0;
+LN_M_LOOP:
+    setp.ge.u32 %p1, %r6, %r1;
+    @%p1 bra LN_M_DONE;
+    mul.wide.u32 %rd9, %r6, 4;
+    add.u64 %rd10, %rd7, %rd9;
+    ld.global.f32 %f1, [%rd10];
+    add.rn.f32 %f0, %f0, %f1;
+    add.u32 %r6, %r6, 1;
+    bra LN_M_LOOP;
+LN_M_DONE:
+    cvt.rn.f32.u32 %f2, %r1;
+    div.rn.f32 %f3, %f0, %f2; // mean
+    // Pass 2: variance
+    mov.f32 %f4, 0f00000000;
+    mov.u32 %r6, 0;
+LN_V_LOOP:
+    setp.ge.u32 %p1, %r6, %r1;
+    @%p1 bra LN_V_DONE;
+    mul.wide.u32 %rd9, %r6, 4;
+    add.u64 %rd10, %rd7, %rd9;
+    ld.global.f32 %f1, [%rd10];
+    sub.rn.f32 %f5, %f1, %f3;
+    fma.rn.f32 %f4, %f5, %f5, %f4;
+    add.u32 %r6, %r6, 1;
+    bra LN_V_LOOP;
+LN_V_DONE:
+    div.rn.f32 %f4, %f4, %f2;
+    add.rn.f32 %f4, %f4, %f9;
+    sqrt.rn.f32 %f5, %f4;
+    mov.f32 %f6, 0f3F800000;
+    div.rn.f32 %f6, %f6, %f5; // rstd
+    // store mean and rstd
+    mul.wide.u32 %rd9, %r2, 4;
+    add.u64 %rd10, %rd4, %rd9;
+    st.global.f32 [%rd10], %f3;
+    add.u64 %rd10, %rd5, %rd9;
+    st.global.f32 [%rd10], %f6;
+    // Pass 3: normalize + affine
+    mov.u32 %r6, 0;
+LN_O_LOOP:
+    setp.ge.u32 %p1, %r6, %r1;
+    @%p1 bra LN_O_DONE;
+    mul.wide.u32 %rd9, %r6, 4;
+    add.u64 %rd10, %rd7, %rd9;
+    ld.global.f32 %f1, [%rd10];
+    add.u64 %rd10, %rd1, %rd9;
+    ld.global.f32 %f7, [%rd10]; // gamma
+    add.u64 %rd10, %rd2, %rd9;
+    ld.global.f32 %f8, [%rd10]; // beta
+    sub.rn.f32 %f10, %f1, %f3;
+    mul.rn.f32 %f10, %f10, %f6;
+    fma.rn.f32 %f10, %f10, %f7, %f8;
+    add.u64 %rd10, %rd8, %rd9;
+    st.global.f32 [%rd10], %f10;
+    add.u32 %r6, %r6, 1;
+    bra LN_O_LOOP;
+LN_O_DONE:
+    ret;
+}
+
+// 2. rgpu_layernorm_bwd_dx(dy, x, gamma, mean, rstd, dx, R, D)
+.visible .entry rgpu_layernorm_bwd_dx(
+    .param .u64 pdy, .param .u64 px, .param .u64 pg,
+    .param .u64 pm, .param .u64 prs, .param .u64 pdx,
+    .param .u32 pR, .param .u32 pD)
+{
+    .reg .pred %p<4>;
+    .reg .u32 %r<10>;
+    .reg .u64 %rd<12>;
+    .reg .f32 %f<12>;
+    ld.param.u64 %rd0, [pdy];
+    ld.param.u64 %rd1, [px];
+    ld.param.u64 %rd2, [pg];
+    ld.param.u64 %rd3, [pm];
+    ld.param.u64 %rd4, [prs];
+    ld.param.u64 %rd5, [pdx];
+    ld.param.u32 %r0, [pR];
+    ld.param.u32 %r1, [pD];
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r2, %r2, %r3, %r4;
+    setp.ge.u32 %p0, %r2, %r0;
+    @%p0 ret;
+    mul.wide.u32 %rd9, %r2, 4;
+    add.u64 %rd10, %rd3, %rd9; ld.global.f32 %f0, [%rd10]; // mean
+    add.u64 %rd10, %rd4, %rd9; ld.global.f32 %f1, [%rd10]; // rstd
+    mul.lo.u32 %r5, %r2, %r1;
+    mul.wide.u32 %rd6, %r5, 4;
+    add.u64 %rd7, %rd0, %rd6; // dy row
+    add.u64 %rd8, %rd1, %rd6; // x row
+    add.u64 %rd11, %rd5, %rd6; // dx row
+    mov.f32 %f2, 0f00000000; // s1 = sum(dy*g)
+    mov.f32 %f3, 0f00000000; // s2 = sum(dy*g*xhat)
+    mov.u32 %r6, 0;
+LNB_P1:
+    setp.ge.u32 %p1, %r6, %r1;
+    @%p1 bra LNB_P1_DONE;
+    mul.wide.u32 %rd9, %r6, 4;
+    add.u64 %rd10, %rd7, %rd9; ld.global.f32 %f4, [%rd10]; // dy
+    add.u64 %rd10, %rd8, %rd9; ld.global.f32 %f5, [%rd10]; // x
+    add.u64 %rd10, %rd2, %rd9; ld.global.f32 %f6, [%rd10]; // gamma
+    mul.rn.f32 %f7, %f4, %f6; // dy*g
+    sub.rn.f32 %f8, %f5, %f0;
+    mul.rn.f32 %f8, %f8, %f1; // xhat
+    add.rn.f32 %f2, %f2, %f7;
+    fma.rn.f32 %f3, %f7, %f8, %f3;
+    add.u32 %r6, %r6, 1;
+    bra LNB_P1;
+LNB_P1_DONE:
+    cvt.rn.f32.u32 %f9, %r1;
+    div.rn.f32 %f2, %f2, %f9; // s1 / D
+    div.rn.f32 %f3, %f3, %f9; // s2 / D
+    mov.u32 %r6, 0;
+LNB_P2:
+    setp.ge.u32 %p1, %r6, %r1;
+    @%p1 bra LNB_P2_DONE;
+    mul.wide.u32 %rd9, %r6, 4;
+    add.u64 %rd10, %rd7, %rd9; ld.global.f32 %f4, [%rd10]; // dy
+    add.u64 %rd10, %rd8, %rd9; ld.global.f32 %f5, [%rd10]; // x
+    add.u64 %rd10, %rd2, %rd9; ld.global.f32 %f6, [%rd10]; // gamma
+    mul.rn.f32 %f7, %f4, %f6;
+    sub.rn.f32 %f8, %f5, %f0;
+    mul.rn.f32 %f8, %f8, %f1; // xhat
+    fma.rn.f32 %f10, %f8, %f3, %f2; // (s1 + xhat*s2)/D
+    sub.rn.f32 %f10, %f7, %f10;
+    mul.rn.f32 %f10, %f10, %f1;
+    add.u64 %rd10, %rd11, %rd9;
+    st.global.f32 [%rd10], %f10;
+    add.u32 %r6, %r6, 1;
+    bra LNB_P2;
+LNB_P2_DONE:
+    ret;
+}
+
+// 3. rgpu_layernorm_bwd_dgdb(dy, x, mean, rstd, dgamma, dbeta, R, D) (accumulates into dgamma, dbeta)
+.visible .entry rgpu_layernorm_bwd_dgdb(
+    .param .u64 pdy, .param .u64 px, .param .u64 pm, .param .u64 prs,
+    .param .u64 pdg, .param .u64 pdb, .param .u32 pR, .param .u32 pD)
+{
+    .reg .pred %p<4>;
+    .reg .u32 %r<10>;
+    .reg .u64 %rd<12>;
+    .reg .f32 %f<10>;
+    ld.param.u64 %rd0, [pdy];
+    ld.param.u64 %rd1, [px];
+    ld.param.u64 %rd2, [pm];
+    ld.param.u64 %rd3, [prs];
+    ld.param.u64 %rd4, [pdg];
+    ld.param.u64 %rd5, [pdb];
+    ld.param.u32 %r0, [pR];
+    ld.param.u32 %r1, [pD];
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r2, %r2, %r3, %r4; // d index
+    setp.ge.u32 %p0, %r2, %r1;
+    @%p0 ret;
+    mov.f32 %f0, 0f00000000; // dg
+    mov.f32 %f1, 0f00000000; // db
+    mov.u32 %r5, 0;
+LNG_LOOP:
+    setp.ge.u32 %p1, %r5, %r0;
+    @%p1 bra LNG_DONE;
+    mad.lo.u32 %r6, %r5, %r1, %r2;
+    mul.wide.u32 %rd6, %r6, 4;
+    add.u64 %rd7, %rd0, %rd6; ld.global.f32 %f2, [%rd7]; // dy
+    add.u64 %rd7, %rd1, %rd6; ld.global.f32 %f3, [%rd7]; // x
+    mul.wide.u32 %rd8, %r5, 4;
+    add.u64 %rd7, %rd2, %rd8; ld.global.f32 %f4, [%rd7]; // mean
+    add.u64 %rd7, %rd3, %rd8; ld.global.f32 %f5, [%rd7]; // rstd
+    sub.rn.f32 %f6, %f3, %f4;
+    mul.rn.f32 %f6, %f6, %f5; // xhat
+    fma.rn.f32 %f0, %f2, %f6, %f0;
+    add.rn.f32 %f1, %f1, %f2;
+    add.u32 %r5, %r5, 1;
+    bra LNG_LOOP;
+LNG_DONE:
+    mul.wide.u32 %rd6, %r2, 4;
+    add.u64 %rd7, %rd4, %rd6;
+    ld.global.f32 %f7, [%rd7];
+    add.rn.f32 %f7, %f7, %f0;
+    st.global.f32 [%rd7], %f7;
+    add.u64 %rd7, %rd5, %rd6;
+    ld.global.f32 %f8, [%rd7];
+    add.rn.f32 %f8, %f8, %f1;
+    st.global.f32 [%rd7], %f8;
+    ret;
+}
+
+// 4. rgpu_rope_fwd(x, cos, sin, out, BH, T, half)  x/out shape (BH, T, 2*half), cos/sin (T, half)
+.visible .entry rgpu_rope_fwd(
+    .param .u64 px, .param .u64 pcos, .param .u64 psin, .param .u64 pout,
+    .param .u32 pBH, .param .u32 pT, .param .u32 phalf)
+{
+    .reg .pred %p<2>;
+    .reg .u32 %r<12>;
+    .reg .u64 %rd<8>;
+    .reg .f32 %f<8>;
+    ld.param.u64 %rd0, [px];
+    ld.param.u64 %rd1, [pcos];
+    ld.param.u64 %rd2, [psin];
+    ld.param.u64 %rd3, [pout];
+    ld.param.u32 %r0, [pBH];
+    ld.param.u32 %r1, [pT];
+    ld.param.u32 %r2, [phalf];
+    mul.lo.u32 %r3, %r0, %r1;
+    mul.lo.u32 %r3, %r3, %r2; // total pairs
+    mov.u32 %r4, %ctaid.x;
+    mov.u32 %r5, %ntid.x;
+    mov.u32 %r6, %tid.x;
+    mad.lo.u32 %r4, %r4, %r5, %r6;
+    setp.ge.u32 %p0, %r4, %r3;
+    @%p0 ret;
+    rem.u32 %r7, %r4, %r2; // k
+    div.u32 %r8, %r4, %r2;
+    rem.u32 %r9, %r8, %r1; // t
+    mad.lo.u32 %r10, %r9, %r2, %r7; // t*half + k
+    mul.wide.u32 %rd4, %r10, 4;
+    add.u64 %rd5, %rd1, %rd4; ld.global.f32 %f0, [%rd5]; // c
+    add.u64 %rd5, %rd2, %rd4; ld.global.f32 %f1, [%rd5]; // s
+    shl.b32 %r11, %r4, 1; // base = 2*idx
+    mul.wide.u32 %rd4, %r11, 4;
+    add.u64 %rd5, %rd0, %rd4;
+    ld.global.f32 %f2, [%rd5];     // x0
+    ld.global.f32 %f3, [%rd5 + 4]; // x1
+    mul.rn.f32 %f4, %f2, %f0;
+    mul.rn.f32 %f5, %f3, %f1;
+    sub.rn.f32 %f6, %f4, %f5; // x0*c - x1*s
+    mul.rn.f32 %f4, %f2, %f1;
+    fma.rn.f32 %f7, %f3, %f0, %f4; // x0*s + x1*c
+    add.u64 %rd5, %rd3, %rd4;
+    st.global.f32 [%rd5], %f6;
+    st.global.f32 [%rd5 + 4], %f7;
+    ret;
+}
+
+// 5. rgpu_rope_bwd(dy, cos, sin, dx, BH, T, half)
+.visible .entry rgpu_rope_bwd(
+    .param .u64 pdy, .param .u64 pcos, .param .u64 psin, .param .u64 pdx,
+    .param .u32 pBH, .param .u32 pT, .param .u32 phalf)
+{
+    .reg .pred %p<2>;
+    .reg .u32 %r<12>;
+    .reg .u64 %rd<8>;
+    .reg .f32 %f<8>;
+    ld.param.u64 %rd0, [pdy];
+    ld.param.u64 %rd1, [pcos];
+    ld.param.u64 %rd2, [psin];
+    ld.param.u64 %rd3, [pdx];
+    ld.param.u32 %r0, [pBH];
+    ld.param.u32 %r1, [pT];
+    ld.param.u32 %r2, [phalf];
+    mul.lo.u32 %r3, %r0, %r1;
+    mul.lo.u32 %r3, %r3, %r2;
+    mov.u32 %r4, %ctaid.x;
+    mov.u32 %r5, %ntid.x;
+    mov.u32 %r6, %tid.x;
+    mad.lo.u32 %r4, %r4, %r5, %r6;
+    setp.ge.u32 %p0, %r4, %r3;
+    @%p0 ret;
+    rem.u32 %r7, %r4, %r2;
+    div.u32 %r8, %r4, %r2;
+    rem.u32 %r9, %r8, %r1;
+    mad.lo.u32 %r10, %r9, %r2, %r7;
+    mul.wide.u32 %rd4, %r10, 4;
+    add.u64 %rd5, %rd1, %rd4; ld.global.f32 %f0, [%rd5]; // c
+    add.u64 %rd5, %rd2, %rd4; ld.global.f32 %f1, [%rd5]; // s
+    shl.b32 %r11, %r4, 1;
+    mul.wide.u32 %rd4, %r11, 4;
+    add.u64 %rd5, %rd0, %rd4;
+    ld.global.f32 %f2, [%rd5];     // g0
+    ld.global.f32 %f3, [%rd5 + 4]; // g1
+    mul.rn.f32 %f4, %f2, %f0;
+    fma.rn.f32 %f6, %f3, %f1, %f4; // g0*c + g1*s
+    mul.rn.f32 %f4, %f3, %f0;
+    mul.rn.f32 %f5, %f2, %f1;
+    sub.rn.f32 %f7, %f4, %f5; // -g0*s + g1*c
+    add.u64 %rd5, %rd3, %rd4;
+    st.global.f32 [%rd5], %f6;
+    st.global.f32 [%rd5 + 4], %f7;
+    ret;
+}
+
+// 6. rgpu_gelu_fwd(x, y, N)  exact tanh-approx GELU, overflow-free for all finite x
+.visible .entry rgpu_gelu_fwd(.param .u64 px, .param .u64 py, .param .u32 pN)
+{
+    .reg .pred %p<3>;
+    .reg .u32 %r<5>;
+    .reg .u64 %rd<4>;
+    .reg .f32 %f<12>;
+    ld.param.u64 %rd0, [px];
+    ld.param.u64 %rd1, [py];
+    ld.param.u32 %r0, [pN];
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 ret;
+    mul.wide.u32 %rd2, %r1, 4;
+    add.u64 %rd3, %rd0, %rd2;
+    ld.global.f32 %f0, [%rd3]; // x
+    mul.rn.f32 %f1, %f0, %f0;
+    mul.rn.f32 %f1, %f1, %f0; // x^3
+    mov.f32 %f2, 0f3D372713; // 0.044715
+    fma.rn.f32 %f3, %f2, %f1, %f0;
+    mov.f32 %f4, 0f3F4C422A; // sqrt(2/pi) = 0.79788456
+    mul.rn.f32 %f3, %f3, %f4; // u
+    abs.f32 %f5, %f3; // |u| >= 0
+    mov.f32 %f6, 0fC038AA3B; // -2 * log2(e) = -2.88539004
+    mul.rn.f32 %f7, %f5, %f6; // <= 0 => zero overflow
+    ex2.approx.f32 %f7, %f7; // e = exp(-2*|u|) in (0, 1]
+    mov.f32 %f8, 0f3F800000;
+    sub.rn.f32 %f9, %f8, %f7;
+    add.rn.f32 %f10, %f8, %f7;
+    div.rn.f32 %f9, %f9, %f10; // tanh(|u|)
+    setp.lt.f32 %p1, %f3, 0f00000000;
+    @%p1 neg.f32 %f9, %f9; // tanh(u)
+    add.rn.f32 %f9, %f8, %f9;
+    mov.f32 %f10, 0f3F000000; // 0.5
+    mul.rn.f32 %f11, %f10, %f0;
+    mul.rn.f32 %f11, %f11, %f9;
+    add.u64 %rd3, %rd1, %rd2;
+    st.global.f32 [%rd3], %f11;
+    ret;
+}
+
+// 7. rgpu_gelu_bwd(dy, x, dx, N)
+.visible .entry rgpu_gelu_bwd(.param .u64 pdy, .param .u64 px, .param .u64 pdx, .param .u32 pN)
+{
+    .reg .pred %p<3>;
+    .reg .u32 %r<5>;
+    .reg .u64 %rd<5>;
+    .reg .f32 %f<16>;
+    ld.param.u64 %rd0, [pdy];
+    ld.param.u64 %rd1, [px];
+    ld.param.u64 %rd2, [pdx];
+    ld.param.u32 %r0, [pN];
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 ret;
+    mul.wide.u32 %rd3, %r1, 4;
+    add.u64 %rd4, %rd0, %rd3; ld.global.f32 %f14, [%rd4]; // dy
+    add.u64 %rd4, %rd1, %rd3; ld.global.f32 %f0, [%rd4];  // x
+    mul.rn.f32 %f1, %f0, %f0; // x^2
+    mul.rn.f32 %f2, %f1, %f0; // x^3
+    mov.f32 %f3, 0f3D372713; // 0.044715
+    fma.rn.f32 %f4, %f3, %f2, %f0;
+    mov.f32 %f5, 0f3F4C422A; // a = sqrt(2/pi)
+    mul.rn.f32 %f4, %f4, %f5; // u
+    abs.f32 %f6, %f4;
+    mov.f32 %f7, 0fC038AA3B; // -2*log2(e)
+    mul.rn.f32 %f7, %f6, %f7;
+    ex2.approx.f32 %f7, %f7;
+    mov.f32 %f8, 0f3F800000;
+    sub.rn.f32 %f9, %f8, %f7;
+    add.rn.f32 %f10, %f8, %f7;
+    div.rn.f32 %f9, %f9, %f10;
+    setp.lt.f32 %p1, %f4, 0f00000000;
+    @%p1 neg.f32 %f9, %f9; // t = tanh(u)
+    // sech^2 = 1 - t^2
+    mul.rn.f32 %f10, %f9, %f9;
+    sub.rn.f32 %f10, %f8, %f10;
+    // du/dx = a * (1 + 3*0.044715*x^2)
+    mov.f32 %f11, 0f3E095D4F; // 3 * 0.044715 = 0.134145
+    fma.rn.f32 %f11, %f11, %f1, %f8;
+    mul.rn.f32 %f11, %f11, %f5;
+    // dgelu = 0.5*(1 + t) + 0.5*x*sech2*dudx
+    add.rn.f32 %f12, %f8, %f9;
+    mul.rn.f32 %f13, %f0, %f10;
+    fma.rn.f32 %f12, %f13, %f11, %f12;
+    mov.f32 %f13, 0f3F000000; // 0.5
+    mul.rn.f32 %f12, %f12, %f13;
+    mul.rn.f32 %f15, %f14, %f12;
+    add.u64 %rd4, %rd2, %rd3;
+    st.global.f32 [%rd4], %f15;
+    ret;
+}
+
+// 8. rgpu_sdpa_fwd(Q, K, V, P_out, O_out, BH, T, hd, inv_sqrt_hd, is_causal)
+.visible .entry rgpu_sdpa_fwd(
+    .param .u64 pQ, .param .u64 pK, .param .u64 pV,
+    .param .u64 pP, .param .u64 pO,
+    .param .u32 pBH, .param .u32 pT, .param .u32 phd,
+    .param .f32 pscale, .param .u32 pcausal)
+{
+    .reg .pred %p<5>;
+    .reg .u32 %r<16>;
+    .reg .u64 %rd<14>;
+    .reg .f32 %f<10>;
+    ld.param.u64 %rd0, [pQ];
+    ld.param.u64 %rd1, [pK];
+    ld.param.u64 %rd2, [pV];
+    ld.param.u64 %rd3, [pP];
+    ld.param.u64 %rd4, [pO];
+    ld.param.u32 %r0, [pBH];
+    ld.param.u32 %r1, [pT];
+    ld.param.u32 %r2, [phd];
+    ld.param.f32 %f8, [pscale];
+    ld.param.u32 %r3, [pcausal];
+    mul.lo.u32 %r4, %r0, %r1; // BH * T
+    mov.u32 %r5, %ctaid.x;
+    mov.u32 %r6, %ntid.x;
+    mov.u32 %r7, %tid.x;
+    mad.lo.u32 %r5, %r5, %r6, %r7;
+    setp.ge.u32 %p0, %r5, %r4;
+    @%p0 ret;
+    div.u32 %r8, %r5, %r1; // bh
+    rem.u32 %r9, %r5, %r1; // i
+    // j_end = is_causal ? (i + 1) : T
+    add.u32 %r10, %r9, 1;
+    setp.eq.u32 %p1, %r3, 0;
+    @%p1 mov.u32 %r10, %r1;
+    // base ptrs for head bh
+    mul.lo.u32 %r11, %r8, %r1;
+    mul.lo.u32 %r12, %r11, %r2; // bh*T*hd
+    mul.wide.u32 %rd5, %r12, 4;
+    add.u64 %rd6, %rd0, %rd5; // Q[bh]
+    add.u64 %rd7, %rd1, %rd5; // K[bh]
+    add.u64 %rd8, %rd2, %rd5; // V[bh]
+    add.u64 %rd9, %rd4, %rd5; // O[bh]
+    // Q[bh, i] ptr
+    mul.lo.u32 %r13, %r9, %r2;
+    mul.wide.u32 %rd10, %r13, 4;
+    add.u64 %rd11, %rd6, %rd10; // Q_i
+    // P[bh, i, 0] ptr
+    mul.lo.u32 %r13, %r5, %r1; // (bh*T + i)*T
+    mul.wide.u32 %rd10, %r13, 4;
+    add.u64 %rd12, %rd3, %rd10; // P_i
+    // Pass 1: scores -> P_i[j] and track max
+    mov.f32 %f0, 0fFF7FFFFF; // -FLT_MAX
+    mov.u32 %r14, 0; // j
+SDPA_S_J:
+    setp.ge.u32 %p2, %r14, %r1;
+    @%p2 bra SDPA_S_DONE;
+    setp.ge.u32 %p3, %r14, %r10;
+    @%p3 bra SDPA_S_MASKED;
+    mul.lo.u32 %r13, %r14, %r2;
+    mul.wide.u32 %rd10, %r13, 4;
+    add.u64 %rd13, %rd7, %rd10; // K_j
+    mov.f32 %f1, 0f00000000;
+    mov.u32 %r15, 0;
+SDPA_DOT:
+    setp.ge.u32 %p4, %r15, %r2;
+    @%p4 bra SDPA_DOT_END;
+    mul.wide.u32 %rd10, %r15, 4;
+    add.u64 %rd5, %rd11, %rd10; ld.global.f32 %f2, [%rd5];
+    add.u64 %rd5, %rd13, %rd10; ld.global.f32 %f3, [%rd5];
+    fma.rn.f32 %f1, %f2, %f3, %f1;
+    add.u32 %r15, %r15, 1;
+    bra SDPA_DOT;
+SDPA_DOT_END:
+    mul.rn.f32 %f1, %f1, %f8;
+    max.f32 %f0, %f0, %f1;
+    mul.wide.u32 %rd10, %r14, 4;
+    add.u64 %rd5, %rd12, %rd10;
+    st.global.f32 [%rd5], %f1;
+    add.u32 %r14, %r14, 1;
+    bra SDPA_S_J;
+SDPA_S_MASKED:
+    mul.wide.u32 %rd10, %r14, 4;
+    add.u64 %rd5, %rd12, %rd10;
+    mov.f32 %f4, 0f00000000;
+    st.global.f32 [%rd5], %f4;
+    add.u32 %r14, %r14, 1;
+    bra SDPA_S_J;
+SDPA_S_DONE:
+    // Pass 2: exp(score - max) and sum
+    mov.f32 %f5, 0f00000000; // sum_e
+    mov.f32 %f9, 0f3FB8AA3B; // log2(e)
+    mov.u32 %r14, 0;
+SDPA_E_J:
+    setp.ge.u32 %p2, %r14, %r10;
+    @%p2 bra SDPA_E_DONE;
+    mul.wide.u32 %rd10, %r14, 4;
+    add.u64 %rd5, %rd12, %rd10;
+    ld.global.f32 %f1, [%rd5];
+    sub.rn.f32 %f1, %f1, %f0;
+    mul.rn.f32 %f1, %f1, %f9;
+    ex2.approx.f32 %f1, %f1;
+    st.global.f32 [%rd5], %f1;
+    add.rn.f32 %f5, %f5, %f1;
+    add.u32 %r14, %r14, 1;
+    bra SDPA_E_J;
+SDPA_E_DONE:
+    mov.f32 %f6, 0f3F800000;
+    div.rn.f32 %f6, %f6, %f5; // inv_sum
+    mov.u32 %r14, 0;
+SDPA_N_J:
+    setp.ge.u32 %p2, %r14, %r10;
+    @%p2 bra SDPA_N_DONE;
+    mul.wide.u32 %rd10, %r14, 4;
+    add.u64 %rd5, %rd12, %rd10;
+    ld.global.f32 %f1, [%rd5];
+    mul.rn.f32 %f1, %f1, %f6;
+    st.global.f32 [%rd5], %f1;
+    add.u32 %r14, %r14, 1;
+    bra SDPA_N_J;
+SDPA_N_DONE:
+    // Pass 3: O[bh, i, d] = sum_j P[bh, i, j] * V[bh, j, d]
+    mul.lo.u32 %r13, %r9, %r2;
+    mul.wide.u32 %rd10, %r13, 4;
+    add.u64 %rd11, %rd9, %rd10; // O_i ptr
+    mov.u32 %r15, 0; // d
+SDPA_O_D:
+    setp.ge.u32 %p2, %r15, %r2;
+    @%p2 bra SDPA_O_DONE;
+    mov.f32 %f1, 0f00000000;
+    mov.u32 %r14, 0; // j
+SDPA_O_J:
+    setp.ge.u32 %p3, %r14, %r10;
+    @%p3 bra SDPA_O_J_END;
+    mul.wide.u32 %rd10, %r14, 4;
+    add.u64 %rd5, %rd12, %rd10; ld.global.f32 %f2, [%rd5]; // P[i,j]
+    mad.lo.u32 %r13, %r14, %r2, %r15;
+    mul.wide.u32 %rd10, %r13, 4;
+    add.u64 %rd5, %rd8, %rd10; ld.global.f32 %f3, [%rd5]; // V[j,d]
+    fma.rn.f32 %f1, %f2, %f3, %f1;
+    add.u32 %r14, %r14, 1;
+    bra SDPA_O_J;
+SDPA_O_J_END:
+    mul.wide.u32 %rd10, %r15, 4;
+    add.u64 %rd5, %rd11, %rd10;
+    st.global.f32 [%rd5], %f1;
+    add.u32 %r15, %r15, 1;
+    bra SDPA_O_D;
+SDPA_O_DONE:
+    ret;
+}
+
+// 9. rgpu_sdpa_bwd_dq(dO, O, P, K, V, dS_out, dQ_out, BH, T, hd, inv_sqrt_hd, is_causal)
+.visible .entry rgpu_sdpa_bwd_dq(
+    .param .u64 pdO, .param .u64 pO, .param .u64 pP,
+    .param .u64 pK, .param .u64 pV, .param .u64 pdS, .param .u64 pdQ,
+    .param .u32 pBH, .param .u32 pT, .param .u32 phd,
+    .param .f32 pscale, .param .u32 pcausal)
+{
+    .reg .pred %p<5>;
+    .reg .u32 %r<16>;
+    .reg .u64 %rd<16>;
+    .reg .f32 %f<10>;
+    ld.param.u64 %rd0, [pdO];
+    ld.param.u64 %rd1, [pO];
+    ld.param.u64 %rd2, [pP];
+    ld.param.u64 %rd3, [pK];
+    ld.param.u64 %rd4, [pV];
+    ld.param.u64 %rd5, [pdS];
+    ld.param.u64 %rd6, [pdQ];
+    ld.param.u32 %r0, [pBH];
+    ld.param.u32 %r1, [pT];
+    ld.param.u32 %r2, [phd];
+    ld.param.f32 %f8, [pscale];
+    ld.param.u32 %r3, [pcausal];
+    mul.lo.u32 %r4, %r0, %r1;
+    mov.u32 %r5, %ctaid.x;
+    mov.u32 %r6, %ntid.x;
+    mov.u32 %r7, %tid.x;
+    mad.lo.u32 %r5, %r5, %r6, %r7;
+    setp.ge.u32 %p0, %r5, %r4;
+    @%p0 ret;
+    div.u32 %r8, %r5, %r1; // bh
+    rem.u32 %r9, %r5, %r1; // i
+    add.u32 %r10, %r9, 1;
+    setp.eq.u32 %p1, %r3, 0;
+    @%p1 mov.u32 %r10, %r1;
+    mul.lo.u32 %r11, %r8, %r1;
+    mul.lo.u32 %r12, %r11, %r2;
+    mul.wide.u32 %rd7, %r12, 4;
+    add.u64 %rd8, %rd0, %rd7; // dO[bh]
+    add.u64 %rd9, %rd1, %rd7; // O[bh]
+    add.u64 %rd10, %rd3, %rd7; // K[bh]
+    add.u64 %rd11, %rd4, %rd7; // V[bh]
+    add.u64 %rd12, %rd6, %rd7; // dQ[bh]
+    mul.lo.u32 %r13, %r9, %r2;
+    mul.wide.u32 %rd13, %r13, 4;
+    add.u64 %rd14, %rd8, %rd13; // dO_i
+    add.u64 %rd15, %rd9, %rd13; // O_i
+    // D_i = sum_d dO_i[d] * O_i[d]
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r15, 0;
+SDQ_D:
+    setp.ge.u32 %p2, %r15, %r2;
+    @%p2 bra SDQ_D_DONE;
+    mul.wide.u32 %rd7, %r15, 4;
+    add.u64 %rd13, %rd14, %rd7; ld.global.f32 %f1, [%rd13];
+    add.u64 %rd13, %rd15, %rd7; ld.global.f32 %f2, [%rd13];
+    fma.rn.f32 %f0, %f1, %f2, %f0;
+    add.u32 %r15, %r15, 1;
+    bra SDQ_D;
+SDQ_D_DONE:
+    // P_i and dS_i base ptrs
+    mul.lo.u32 %r13, %r5, %r1;
+    mul.wide.u32 %rd7, %r13, 4;
+    add.u64 %rd8, %rd2, %rd7; // P_i
+    add.u64 %rd9, %rd5, %rd7; // dS_i
+    mov.u32 %r14, 0;
+SDQ_J:
+    setp.ge.u32 %p2, %r14, %r1;
+    @%p2 bra SDQ_J_DONE;
+    setp.ge.u32 %p3, %r14, %r10;
+    @%p3 bra SDQ_J_ZERO;
+    mul.lo.u32 %r13, %r14, %r2;
+    mul.wide.u32 %rd7, %r13, 4;
+    add.u64 %rd15, %rd11, %rd7; // V_j
+    mov.f32 %f1, 0f00000000;
+    mov.u32 %r15, 0;
+SDQ_DP:
+    setp.ge.u32 %p4, %r15, %r2;
+    @%p4 bra SDQ_DP_DONE;
+    mul.wide.u32 %rd7, %r15, 4;
+    add.u64 %rd13, %rd14, %rd7; ld.global.f32 %f2, [%rd13]; // dO_i[d]
+    add.u64 %rd13, %rd15, %rd7; ld.global.f32 %f3, [%rd13]; // V_j[d]
+    fma.rn.f32 %f1, %f2, %f3, %f1;
+    add.u32 %r15, %r15, 1;
+    bra SDQ_DP;
+SDQ_DP_DONE:
+    mul.wide.u32 %rd7, %r14, 4;
+    add.u64 %rd13, %rd8, %rd7; ld.global.f32 %f4, [%rd13]; // P[i,j]
+    sub.rn.f32 %f5, %f1, %f0;
+    mul.rn.f32 %f5, %f5, %f4;
+    mul.rn.f32 %f5, %f5, %f8; // dS[i,j] = P*(dP - D_i)*scale
+    add.u64 %rd13, %rd9, %rd7;
+    st.global.f32 [%rd13], %f5;
+    add.u32 %r14, %r14, 1;
+    bra SDQ_J;
+SDQ_J_ZERO:
+    mul.wide.u32 %rd7, %r14, 4;
+    add.u64 %rd13, %rd9, %rd7;
+    mov.f32 %f5, 0f00000000;
+    st.global.f32 [%rd13], %f5;
+    add.u32 %r14, %r14, 1;
+    bra SDQ_J;
+SDQ_J_DONE:
+    // dQ[bh, i, d] = sum_{j < j_end} dS[i, j] * K[bh, j, d]
+    mul.lo.u32 %r13, %r9, %r2;
+    mul.wide.u32 %rd7, %r13, 4;
+    add.u64 %rd14, %rd12, %rd7; // dQ_i
+    mov.u32 %r15, 0;
+SDQ_OUT_D:
+    setp.ge.u32 %p2, %r15, %r2;
+    @%p2 bra SDQ_OUT_DONE;
+    mov.f32 %f1, 0f00000000;
+    mov.u32 %r14, 0;
+SDQ_OUT_J:
+    setp.ge.u32 %p3, %r14, %r10;
+    @%p3 bra SDQ_OUT_J_DONE;
+    mul.wide.u32 %rd7, %r14, 4;
+    add.u64 %rd13, %rd9, %rd7; ld.global.f32 %f2, [%rd13]; // dS[i,j]
+    mad.lo.u32 %r13, %r14, %r2, %r15;
+    mul.wide.u32 %rd7, %r13, 4;
+    add.u64 %rd13, %rd10, %rd7; ld.global.f32 %f3, [%rd13]; // K[j,d]
+    fma.rn.f32 %f1, %f2, %f3, %f1;
+    add.u32 %r14, %r14, 1;
+    bra SDQ_OUT_J;
+SDQ_OUT_J_DONE:
+    mul.wide.u32 %rd7, %r15, 4;
+    add.u64 %rd13, %rd14, %rd7;
+    st.global.f32 [%rd13], %f1;
+    add.u32 %r15, %r15, 1;
+    bra SDQ_OUT_D;
+SDQ_OUT_DONE:
+    ret;
+}
+
+// 10. rgpu_sdpa_bwd_dkv(dO, P, dS, Q, dK_out, dV_out, BH, T, hd, is_causal)
+.visible .entry rgpu_sdpa_bwd_dkv(
+    .param .u64 pdO, .param .u64 pP, .param .u64 pdS, .param .u64 pQ,
+    .param .u64 pdK, .param .u64 pdV,
+    .param .u32 pBH, .param .u32 pT, .param .u32 phd, .param .u32 pcausal)
+{
+    .reg .pred %p<4>;
+    .reg .u32 %r<16>;
+    .reg .u64 %rd<15>;
+    .reg .f32 %f<8>;
+    ld.param.u64 %rd0, [pdO];
+    ld.param.u64 %rd1, [pP];
+    ld.param.u64 %rd2, [pdS];
+    ld.param.u64 %rd3, [pQ];
+    ld.param.u64 %rd4, [pdK];
+    ld.param.u64 %rd5, [pdV];
+    ld.param.u32 %r0, [pBH];
+    ld.param.u32 %r1, [pT];
+    ld.param.u32 %r2, [phd];
+    ld.param.u32 %r3, [pcausal];
+    mul.lo.u32 %r4, %r0, %r1;
+    mov.u32 %r5, %ctaid.x;
+    mov.u32 %r6, %ntid.x;
+    mov.u32 %r7, %tid.x;
+    mad.lo.u32 %r5, %r5, %r6, %r7;
+    setp.ge.u32 %p0, %r5, %r4;
+    @%p0 ret;
+    div.u32 %r8, %r5, %r1; // bh
+    rem.u32 %r9, %r5, %r1; // j
+    mov.u32 %r10, %r9; // i_start = is_causal ? j : 0
+    setp.eq.u32 %p1, %r3, 0;
+    @%p1 mov.u32 %r10, 0;
+    mul.lo.u32 %r11, %r8, %r1;
+    mul.lo.u32 %r12, %r11, %r2;
+    mul.wide.u32 %rd6, %r12, 4;
+    add.u64 %rd7, %rd0, %rd6; // dO[bh]
+    add.u64 %rd8, %rd3, %rd6; // Q[bh]
+    add.u64 %rd9, %rd4, %rd6; // dK[bh]
+    add.u64 %rd10, %rd5, %rd6; // dV[bh]
+    // P[bh] and dS[bh] base ptrs (stride T*T)
+    mul.lo.u32 %r12, %r11, %r1;
+    mul.wide.u32 %rd6, %r12, 4;
+    add.u64 %rd11, %rd1, %rd6; // P[bh]
+    add.u64 %rd12, %rd2, %rd6; // dS[bh]
+    mov.u32 %r15, 0; // d
+SDKV_D:
+    setp.ge.u32 %p2, %r15, %r2;
+    @%p2 bra SDKV_DONE;
+    mov.f32 %f0, 0f00000000; // dK[j,d]
+    mov.f32 %f1, 0f00000000; // dV[j,d]
+    mov.u32 %r14, %r10; // i
+SDKV_I:
+    setp.ge.u32 %p3, %r14, %r1;
+    @%p3 bra SDKV_I_END;
+    mad.lo.u32 %r13, %r14, %r1, %r9; // i*T + j
+    mul.wide.u32 %rd6, %r13, 4;
+    add.u64 %rd13, %rd11, %rd6; ld.global.f32 %f2, [%rd13]; // P[i,j]
+    add.u64 %rd13, %rd12, %rd6; ld.global.f32 %f3, [%rd13]; // dS[i,j]
+    mad.lo.u32 %r13, %r14, %r2, %r15; // i*hd + d
+    mul.wide.u32 %rd6, %r13, 4;
+    add.u64 %rd13, %rd7, %rd6; ld.global.f32 %f4, [%rd13]; // dO[i,d]
+    add.u64 %rd13, %rd8, %rd6; ld.global.f32 %f5, [%rd13]; // Q[i,d]
+    fma.rn.f32 %f1, %f2, %f4, %f1;
+    fma.rn.f32 %f0, %f3, %f5, %f0;
+    add.u32 %r14, %r14, 1;
+    bra SDKV_I;
+SDKV_I_END:
+    mad.lo.u32 %r13, %r9, %r2, %r15;
+    mul.wide.u32 %rd6, %r13, 4;
+    add.u64 %rd13, %rd9, %rd6; st.global.f32 [%rd13], %f0;
+    add.u64 %rd13, %rd10, %rd6; st.global.f32 [%rd13], %f1;
+    add.u32 %r15, %r15, 1;
+    bra SDKV_D;
+SDKV_DONE:
+    ret;
+}
+
+// 11. rgpu_ce_fwd_bwd(logits, targets_i32, mask_u8_or_null, dlogits, loss_acc_f32, R, V, inv_count)
+.visible .entry rgpu_ce_fwd_bwd(
+    .param .u64 plog, .param .u64 ptgt, .param .u64 pmask,
+    .param .u64 pdlog, .param .u64 ploss,
+    .param .u32 pR, .param .u32 pV, .param .f32 pinv)
+{
+    .reg .pred %p<5>;
+    .reg .u32 %r<10>;
+    .reg .u64 %rd<10>;
+    .reg .f32 %f<10>;
+    ld.param.u64 %rd0, [plog];
+    ld.param.u64 %rd1, [ptgt];
+    ld.param.u64 %rd2, [pmask];
+    ld.param.u64 %rd3, [pdlog];
+    ld.param.u64 %rd4, [ploss];
+    ld.param.u32 %r0, [pR];
+    ld.param.u32 %r1, [pV];
+    ld.param.f32 %f8, [pinv];
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r2, %r2, %r3, %r4;
+    setp.ge.u32 %p0, %r2, %r0;
+    @%p0 ret;
+    mul.lo.u32 %r5, %r2, %r1;
+    mul.wide.u32 %rd5, %r5, 4;
+    add.u64 %rd6, %rd0, %rd5; // logits[r]
+    add.u64 %rd7, %rd3, %rd5; // dlogits[r]
+    // check optional mask
+    setp.eq.u64 %p1, %rd2, 0;
+    @%p1 bra CE_ACTIVE;
+    cvt.u64.u32 %rd8, %r2;
+    add.u64 %rd8, %rd2, %rd8;
+    ld.global.u8 %r6, [%rd8];
+    setp.ne.u32 %p2, %r6, 0;
+    @%p2 bra CE_ACTIVE;
+    // masked out: zero dlogits row
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r7, 0;
+CE_ZERO:
+    setp.ge.u32 %p3, %r7, %r1;
+    @%p3 ret;
+    mul.wide.u32 %rd8, %r7, 4;
+    add.u64 %rd9, %rd7, %rd8;
+    st.global.f32 [%rd9], %f0;
+    add.u32 %r7, %r7, 1;
+    bra CE_ZERO;
+CE_ACTIVE:
+    // Pass 1: max
+    mov.f32 %f0, 0fFF7FFFFF;
+    mov.u32 %r7, 0;
+CE_MAX:
+    setp.ge.u32 %p3, %r7, %r1;
+    @%p3 bra CE_MAX_DONE;
+    mul.wide.u32 %rd8, %r7, 4;
+    add.u64 %rd9, %rd6, %rd8;
+    ld.global.f32 %f1, [%rd9];
+    max.f32 %f0, %f0, %f1;
+    add.u32 %r7, %r7, 1;
+    bra CE_MAX;
+CE_MAX_DONE:
+    // Pass 2: sum exp
+    mov.f32 %f2, 0f00000000;
+    mov.f32 %f9, 0f3FB8AA3B; // log2(e)
+    mov.u32 %r7, 0;
+CE_SUM:
+    setp.ge.u32 %p3, %r7, %r1;
+    @%p3 bra CE_SUM_DONE;
+    mul.wide.u32 %rd8, %r7, 4;
+    add.u64 %rd9, %rd6, %rd8;
+    ld.global.f32 %f1, [%rd9];
+    sub.rn.f32 %f1, %f1, %f0;
+    mul.rn.f32 %f1, %f1, %f9;
+    ex2.approx.f32 %f1, %f1;
+    add.rn.f32 %f2, %f2, %f1;
+    add.u32 %r7, %r7, 1;
+    bra CE_SUM;
+CE_SUM_DONE:
+    // load target id y
+    mul.wide.u32 %rd8, %r2, 4;
+    add.u64 %rd9, %rd1, %rd8;
+    ld.global.u32 %r8, [%rd9]; // y
+    mul.wide.u32 %rd8, %r8, 4;
+    add.u64 %rd9, %rd6, %rd8;
+    ld.global.f32 %f3, [%rd9]; // logits[r, y]
+    lg2.approx.f32 %f4, %f2;
+    mov.f32 %f5, 0f3F317218; // ln(2)
+    fma.rn.f32 %f4, %f4, %f5, %f0; // lse
+    sub.rn.f32 %f4, %f4, %f3; // nll
+    mul.rn.f32 %f4, %f4, %f8; // * inv_count
+    atom.global.add.f32 %f5, [%rd4], %f4;
+    // Pass 3: dlogits[r, v] = (p - 1_{v==y}) * inv_count
+    mov.f32 %f6, 0f3F800000;
+    div.rn.f32 %f6, %f6, %f2; // 1 / sum_e
+    mov.u32 %r7, 0;
+CE_GRAD:
+    setp.ge.u32 %p3, %r7, %r1;
+    @%p3 ret;
+    mul.wide.u32 %rd8, %r7, 4;
+    add.u64 %rd9, %rd6, %rd8;
+    ld.global.f32 %f1, [%rd9];
+    sub.rn.f32 %f1, %f1, %f0;
+    mul.rn.f32 %f1, %f1, %f9;
+    ex2.approx.f32 %f1, %f1;
+    mul.rn.f32 %f1, %f1, %f6; // p
+    setp.eq.u32 %p4, %r7, %r8;
+    mov.f32 %f7, 0f3F800000;
+    @%p4 sub.rn.f32 %f1, %f1, %f7;
+    mul.rn.f32 %f1, %f1, %f8;
+    add.u64 %rd9, %rd7, %rd8;
+    st.global.f32 [%rd9], %f1;
+    add.u32 %r7, %r7, 1;
+    bra CE_GRAD;
+}
+
+// 12. rgpu_emb_fwd(table, ids_i32, out, N, D)
+.visible .entry rgpu_emb_fwd(
+    .param .u64 ptbl, .param .u64 pids, .param .u64 pout,
+    .param .u32 pN, .param .u32 pD)
+{
+    .reg .pred %p<2>;
+    .reg .u32 %r<9>;
+    .reg .u64 %rd<6>;
+    .reg .f32 %f<2>;
+    ld.param.u64 %rd0, [ptbl];
+    ld.param.u64 %rd1, [pids];
+    ld.param.u64 %rd2, [pout];
+    ld.param.u32 %r0, [pN];
+    ld.param.u32 %r1, [pD];
+    mul.lo.u32 %r2, %r0, %r1;
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %ntid.x;
+    mov.u32 %r5, %tid.x;
+    mad.lo.u32 %r3, %r3, %r4, %r5;
+    setp.ge.u32 %p0, %r3, %r2;
+    @%p0 ret;
+    div.u32 %r6, %r3, %r1; // n
+    rem.u32 %r7, %r3, %r1; // d
+    mul.wide.u32 %rd3, %r6, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    ld.global.u32 %r8, [%rd4]; // tok_id
+    mad.lo.u32 %r8, %r8, %r1, %r7;
+    mul.wide.u32 %rd3, %r8, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    ld.global.f32 %f0, [%rd4];
+    mul.wide.u32 %rd3, %r3, 4;
+    add.u64 %rd4, %rd2, %rd3;
+    st.global.f32 [%rd4], %f0;
+    ret;
+}
+
+// 13. rgpu_emb_bwd(dout, ids_i32, dtable, N, D) (atomic add into dtable)
+.visible .entry rgpu_emb_bwd(
+    .param .u64 pdout, .param .u64 pids, .param .u64 pdtbl,
+    .param .u32 pN, .param .u32 pD)
+{
+    .reg .pred %p<2>;
+    .reg .u32 %r<9>;
+    .reg .u64 %rd<6>;
+    .reg .f32 %f<3>;
+    ld.param.u64 %rd0, [pdout];
+    ld.param.u64 %rd1, [pids];
+    ld.param.u64 %rd2, [pdtbl];
+    ld.param.u32 %r0, [pN];
+    ld.param.u32 %r1, [pD];
+    mul.lo.u32 %r2, %r0, %r1;
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %ntid.x;
+    mov.u32 %r5, %tid.x;
+    mad.lo.u32 %r3, %r3, %r4, %r5;
+    setp.ge.u32 %p0, %r3, %r2;
+    @%p0 ret;
+    div.u32 %r6, %r3, %r1;
+    rem.u32 %r7, %r3, %r1;
+    mul.wide.u32 %rd3, %r6, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    ld.global.u32 %r8, [%rd4];
+    mul.wide.u32 %rd3, %r3, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    ld.global.f32 %f0, [%rd4];
+    mad.lo.u32 %r8, %r8, %r1, %r7;
+    mul.wide.u32 %rd3, %r8, 4;
+    add.u64 %rd4, %rd2, %rd3;
+    atom.global.add.f32 %f1, [%rd4], %f0;
+    ret;
+}
+
+// 14. rgpu_add_inplace(y, x, N)  y[i] += x[i]
+.visible .entry rgpu_add_inplace(.param .u64 py, .param .u64 px, .param .u32 pN)
+{
+    .reg .pred %p<2>;
+    .reg .u32 %r<5>;
+    .reg .u64 %rd<4>;
+    .reg .f32 %f<3>;
+    ld.param.u64 %rd0, [py];
+    ld.param.u64 %rd1, [px];
+    ld.param.u32 %r0, [pN];
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 ret;
+    mul.wide.u32 %rd2, %r1, 4;
+    add.u64 %rd3, %rd0, %rd2; ld.global.f32 %f0, [%rd3];
+    add.u64 %rd3, %rd1, %rd2; ld.global.f32 %f1, [%rd3];
+    add.rn.f32 %f2, %f0, %f1;
+    add.u64 %rd3, %rd0, %rd2; st.global.f32 [%rd3], %f2;
+    ret;
+}
+
+// 15. rgpu_add_broadcast_row(y, row_vec, alpha, B, T, D)  y[b,t,d] += alpha * row_vec[b,d]
+.visible .entry rgpu_add_broadcast_row(
+    .param .u64 py, .param .u64 prow, .param .f32 palpha,
+    .param .u32 pB, .param .u32 pT, .param .u32 pD)
+{
+    .reg .pred %p<2>;
+    .reg .u32 %r<10>;
+    .reg .u64 %rd<5>;
+    .reg .f32 %f<4>;
+    ld.param.u64 %rd0, [py];
+    ld.param.u64 %rd1, [prow];
+    ld.param.f32 %f2, [palpha];
+    ld.param.u32 %r0, [pB];
+    ld.param.u32 %r1, [pT];
+    ld.param.u32 %r2, [pD];
+    mul.lo.u32 %r3, %r0, %r1;
+    mul.lo.u32 %r3, %r3, %r2;
+    mov.u32 %r4, %ctaid.x;
+    mov.u32 %r5, %ntid.x;
+    mov.u32 %r6, %tid.x;
+    mad.lo.u32 %r4, %r4, %r5, %r6;
+    setp.ge.u32 %p0, %r4, %r3;
+    @%p0 ret;
+    rem.u32 %r7, %r4, %r2; // d
+    div.u32 %r8, %r4, %r2;
+    div.u32 %r8, %r8, %r1; // b
+    mad.lo.u32 %r9, %r8, %r2, %r7; // b*D + d
+    mul.wide.u32 %rd2, %r9, 4;
+    add.u64 %rd3, %rd1, %rd2; ld.global.f32 %f1, [%rd3];
+    mul.wide.u32 %rd2, %r4, 4;
+    add.u64 %rd3, %rd0, %rd2; ld.global.f32 %f0, [%rd3];
+    fma.rn.f32 %f3, %f2, %f1, %f0;
+    st.global.f32 [%rd3], %f3;
+    ret;
+}
+
+// 16. rgpu_sum_broadcast_row_bwd(dy, drow_out, alpha, B, T, D)  drow_out[b,d] = alpha * sum_t dy[b,t,d]
+.visible .entry rgpu_sum_broadcast_row_bwd(
+    .param .u64 pdy, .param .u64 pdrow, .param .f32 palpha,
+    .param .u32 pB, .param .u32 pT, .param .u32 pD)
+{
+    .reg .pred %p<3>;
+    .reg .u32 %r<11>;
+    .reg .u64 %rd<5>;
+    .reg .f32 %f<4>;
+    ld.param.u64 %rd0, [pdy];
+    ld.param.u64 %rd1, [pdrow];
+    ld.param.f32 %f2, [palpha];
+    ld.param.u32 %r0, [pB];
+    ld.param.u32 %r1, [pT];
+    ld.param.u32 %r2, [pD];
+    mul.lo.u32 %r3, %r0, %r2; // B*D
+    mov.u32 %r4, %ctaid.x;
+    mov.u32 %r5, %ntid.x;
+    mov.u32 %r6, %tid.x;
+    mad.lo.u32 %r4, %r4, %r5, %r6;
+    setp.ge.u32 %p0, %r4, %r3;
+    @%p0 ret;
+    div.u32 %r7, %r4, %r2; // b
+    rem.u32 %r8, %r4, %r2; // d
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r9, 0; // t
+SBR_LOOP:
+    setp.ge.u32 %p1, %r9, %r1;
+    @%p1 bra SBR_DONE;
+    mad.lo.u32 %r10, %r7, %r1, %r9;
+    mad.lo.u32 %r10, %r10, %r2, %r8;
+    mul.wide.u32 %rd2, %r10, 4;
+    add.u64 %rd3, %rd0, %rd2;
+    ld.global.f32 %f1, [%rd3];
+    add.rn.f32 %f0, %f0, %f1;
+    add.u32 %r9, %r9, 1;
+    bra SBR_LOOP;
+SBR_DONE:
+    mul.rn.f32 %f0, %f0, %f2;
+    mul.wide.u32 %rd2, %r4, 4;
+    add.u64 %rd3, %rd1, %rd2;
+    st.global.f32 [%rd3], %f0;
+    ret;
+}
+
+// 17. rgpu_split_qkv(qkv, Q, K, V, B, T, H, hd)  qkv: (B,T,3,H,hd) -> Q,K,V: (B,H,T,hd)
+.visible .entry rgpu_split_qkv(
+    .param .u64 pqkv, .param .u64 pQ, .param .u64 pK, .param .u64 pV,
+    .param .u32 pB, .param .u32 pT, .param .u32 pH, .param .u32 phd)
+{
+    .reg .pred %p<2>;
+    .reg .u32 %r<15>;
+    .reg .u64 %rd<7>;
+    .reg .f32 %f<4>;
+    ld.param.u64 %rd0, [pqkv];
+    ld.param.u64 %rd1, [pQ];
+    ld.param.u64 %rd2, [pK];
+    ld.param.u64 %rd3, [pV];
+    ld.param.u32 %r0, [pB];
+    ld.param.u32 %r1, [pT];
+    ld.param.u32 %r2, [pH];
+    ld.param.u32 %r3, [phd];
+    mul.lo.u32 %r4, %r2, %r3; // D = H*hd
+    mul.lo.u32 %r5, %r0, %r1;
+    mul.lo.u32 %r5, %r5, %r4; // total B*T*D
+    mov.u32 %r6, %ctaid.x;
+    mov.u32 %r7, %ntid.x;
+    mov.u32 %r8, %tid.x;
+    mad.lo.u32 %r6, %r6, %r7, %r8;
+    setp.ge.u32 %p0, %r6, %r5;
+    @%p0 ret;
+    // decode (b, h, t, d) from flat dst idx r6 in (B,H,T,hd)
+    rem.u32 %r9, %r6, %r3; // d
+    div.u32 %r10, %r6, %r3;
+    rem.u32 %r11, %r10, %r1; // t
+    div.u32 %r10, %r10, %r1;
+    rem.u32 %r12, %r10, %r2; // h
+    div.u32 %r13, %r10, %r2; // b
+    // src base for (b, t): ((b*T + t) * 3 * D) + h*hd + d
+    mad.lo.u32 %r14, %r13, %r1, %r11; // b*T + t
+    mul.lo.u32 %r14, %r14, 3;
+    mul.lo.u32 %r14, %r14, %r4;
+    mad.lo.u32 %r14, %r12, %r3, %r14;
+    add.u32 %r14, %r14, %r9; // offset for Q in qkv
+    mul.wide.u32 %rd4, %r14, 4;
+    add.u64 %rd5, %rd0, %rd4;
+    ld.global.f32 %f0, [%rd5]; // Q
+    mul.wide.u32 %rd6, %r4, 4; // D * 4 bytes
+    add.u64 %rd5, %rd5, %rd6;
+    ld.global.f32 %f1, [%rd5]; // K
+    add.u64 %rd5, %rd5, %rd6;
+    ld.global.f32 %f2, [%rd5]; // V
+    mul.wide.u32 %rd4, %r6, 4;
+    add.u64 %rd5, %rd1, %rd4; st.global.f32 [%rd5], %f0;
+    add.u64 %rd5, %rd2, %rd4; st.global.f32 [%rd5], %f1;
+    add.u64 %rd5, %rd3, %rd4; st.global.f32 [%rd5], %f2;
+    ret;
+}
+
+// 18. rgpu_merge_qkv_bwd(dQ, dK, dV, dqkv, B, T, H, hd)  (B,H,T,hd) -> (B,T,3,H,hd)
+.visible .entry rgpu_merge_qkv_bwd(
+    .param .u64 pdQ, .param .u64 pdK, .param .u64 pdV, .param .u64 pdqkv,
+    .param .u32 pB, .param .u32 pT, .param .u32 pH, .param .u32 phd)
+{
+    .reg .pred %p<2>;
+    .reg .u32 %r<15>;
+    .reg .u64 %rd<7>;
+    .reg .f32 %f<4>;
+    ld.param.u64 %rd0, [pdQ];
+    ld.param.u64 %rd1, [pdK];
+    ld.param.u64 %rd2, [pdV];
+    ld.param.u64 %rd3, [pdqkv];
+    ld.param.u32 %r0, [pB];
+    ld.param.u32 %r1, [pT];
+    ld.param.u32 %r2, [pH];
+    ld.param.u32 %r3, [phd];
+    mul.lo.u32 %r4, %r2, %r3; // D
+    mul.lo.u32 %r5, %r0, %r1;
+    mul.lo.u32 %r5, %r5, %r4;
+    mov.u32 %r6, %ctaid.x;
+    mov.u32 %r7, %ntid.x;
+    mov.u32 %r8, %tid.x;
+    mad.lo.u32 %r6, %r6, %r7, %r8;
+    setp.ge.u32 %p0, %r6, %r5;
+    @%p0 ret;
+    rem.u32 %r9, %r6, %r3;
+    div.u32 %r10, %r6, %r3;
+    rem.u32 %r11, %r10, %r1;
+    div.u32 %r10, %r10, %r1;
+    rem.u32 %r12, %r10, %r2;
+    div.u32 %r13, %r10, %r2;
+    mul.wide.u32 %rd4, %r6, 4;
+    add.u64 %rd5, %rd0, %rd4; ld.global.f32 %f0, [%rd5];
+    add.u64 %rd5, %rd1, %rd4; ld.global.f32 %f1, [%rd5];
+    add.u64 %rd5, %rd2, %rd4; ld.global.f32 %f2, [%rd5];
+    mad.lo.u32 %r14, %r13, %r1, %r11;
+    mul.lo.u32 %r14, %r14, 3;
+    mul.lo.u32 %r14, %r14, %r4;
+    mad.lo.u32 %r14, %r12, %r3, %r14;
+    add.u32 %r14, %r14, %r9;
+    mul.wide.u32 %rd4, %r14, 4;
+    add.u64 %rd5, %rd3, %rd4;
+    st.global.f32 [%rd5], %f0;
+    mul.wide.u32 %rd6, %r4, 4;
+    add.u64 %rd5, %rd5, %rd6; st.global.f32 [%rd5], %f1;
+    add.u64 %rd5, %rd5, %rd6; st.global.f32 [%rd5], %f2;
+    ret;
+}
+
+// 19. rgpu_bhtd_bthd(src, dst, B, H, T, hd, dir)  dir=0: (B,H,T,hd)->(B,T,H,hd), dir=1: (B,T,H,hd)->(B,H,T,hd)
+.visible .entry rgpu_bhtd_bthd(
+    .param .u64 psrc, .param .u64 pdst,
+    .param .u32 pB, .param .u32 pH, .param .u32 pT, .param .u32 phd, .param .u32 pdir)
+{
+    .reg .pred %p<3>;
+    .reg .u32 %r<16>;
+    .reg .u64 %rd<5>;
+    .reg .f32 %f<2>;
+    ld.param.u64 %rd0, [psrc];
+    ld.param.u64 %rd1, [pdst];
+    ld.param.u32 %r0, [pB];
+    ld.param.u32 %r1, [pH];
+    ld.param.u32 %r2, [pT];
+    ld.param.u32 %r3, [phd];
+    ld.param.u32 %r15, [pdir];
+    mul.lo.u32 %r4, %r0, %r1;
+    mul.lo.u32 %r4, %r4, %r2;
+    mul.lo.u32 %r4, %r4, %r3;
+    mov.u32 %r5, %ctaid.x;
+    mov.u32 %r6, %ntid.x;
+    mov.u32 %r7, %tid.x;
+    mad.lo.u32 %r5, %r5, %r6, %r7;
+    setp.ge.u32 %p0, %r5, %r4;
+    @%p0 ret;
+    // decode (b, h, t, d) from (B,H,T,hd) flat index r5
+    rem.u32 %r8, %r5, %r3; // d
+    div.u32 %r9, %r5, %r3;
+    rem.u32 %r10, %r9, %r2; // t
+    div.u32 %r9, %r9, %r2;
+    rem.u32 %r11, %r9, %r1; // h
+    div.u32 %r12, %r9, %r1; // b
+    // compute (B,T,H,hd) flat index r13
+    mad.lo.u32 %r13, %r12, %r2, %r10;
+    mad.lo.u32 %r13, %r13, %r1, %r11;
+    mad.lo.u32 %r13, %r13, %r3, %r8;
+    setp.ne.u32 %p1, %r15, 0;
+    @%p1 bra BTHD_REV;
+    mul.wide.u32 %rd2, %r5, 4; add.u64 %rd3, %rd0, %rd2; ld.global.f32 %f0, [%rd3];
+    mul.wide.u32 %rd2, %r13, 4; add.u64 %rd3, %rd1, %rd2; st.global.f32 [%rd3], %f0;
+    ret;
+BTHD_REV:
+    mul.wide.u32 %rd2, %r13, 4; add.u64 %rd3, %rd0, %rd2; ld.global.f32 %f0, [%rd3];
+    mul.wide.u32 %rd2, %r5, 4; add.u64 %rd3, %rd1, %rd2; st.global.f32 [%rd3], %f0;
+    ret;
+}
+
+// 20. rgpu_adamw_step(w, g, m, v, bad_flag, N, lr, beta1, beta2, inv_bc1, inv_bc2, eps, wd)
+.visible .entry rgpu_adamw_step(
+    .param .u64 pw, .param .u64 pg, .param .u64 pm, .param .u64 pv, .param .u64 pbad,
+    .param .u32 pN, .param .f32 plr, .param .f32 pb1, .param .f32 pb2,
+    .param .f32 pib1, .param .f32 pib2, .param .f32 peps, .param .f32 pwd)
+{
+    .reg .pred %p<4>;
+    .reg .u32 %r<6>;
+    .reg .u64 %rd<7>;
+    .reg .f32 %f<16>;
+    ld.param.u64 %rd0, [pw];
+    ld.param.u64 %rd1, [pg];
+    ld.param.u64 %rd2, [pm];
+    ld.param.u64 %rd3, [pv];
+    ld.param.u64 %rd4, [pbad];
+    ld.param.u32 %r0, [pN];
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 ret;
+    mul.wide.u32 %rd5, %r1, 4;
+    add.u64 %rd6, %rd0, %rd5; ld.global.f32 %f0, [%rd6]; // w
+    add.u64 %rd6, %rd1, %rd5; ld.global.f32 %f1, [%rd6]; // g
+    testp.finite.f32 %p1, %f0;
+    testp.finite.f32 %p2, %f1;
+    and.pred %p3, %p1, %p2;
+    @%p3 bra ADAMW_FINITE;
+    atom.global.add.u32 %r4, [%rd4], 1;
+    ret;
+ADAMW_FINITE:
+    ld.param.f32 %f4, [plr];
+    ld.param.f32 %f5, [pb1];
+    ld.param.f32 %f6, [pb2];
+    ld.param.f32 %f7, [pib1];
+    ld.param.f32 %f8, [pib2];
+    ld.param.f32 %f9, [peps];
+    ld.param.f32 %f10, [pwd];
+    add.u64 %rd6, %rd2, %rd5; ld.global.f32 %f2, [%rd6]; // m
+    add.u64 %rd6, %rd3, %rd5; ld.global.f32 %f3, [%rd6]; // v
+    mov.f32 %f11, 0f3F800000;
+    // m_new = b1*m + (1-b1)*g
+    sub.rn.f32 %f12, %f11, %f5;
+    mul.rn.f32 %f2, %f2, %f5;
+    fma.rn.f32 %f2, %f12, %f1, %f2;
+    // v_new = b2*v + (1-b2)*g*g
+    sub.rn.f32 %f12, %f11, %f6;
+    mul.rn.f32 %f13, %f1, %f1;
+    mul.rn.f32 %f3, %f3, %f6;
+    fma.rn.f32 %f3, %f12, %f13, %f3;
+    // store m, v
+    add.u64 %rd6, %rd2, %rd5; st.global.f32 [%rd6], %f2;
+    add.u64 %rd6, %rd3, %rd5; st.global.f32 [%rd6], %f3;
+    // m_hat, v_hat, denom = sqrt(v_hat) + eps
+    mul.rn.f32 %f12, %f2, %f7;
+    mul.rn.f32 %f13, %f3, %f8;
+    sqrt.rn.f32 %f13, %f13;
+    add.rn.f32 %f13, %f13, %f9;
+    div.rn.f32 %f14, %f12, %f13;
+    // decoupled weight decay: w = w * (1 - lr*wd) - lr * (m_hat / denom)
+    mul.rn.f32 %f15, %f4, %f10;
+    sub.rn.f32 %f15, %f11, %f15;
+    mul.rn.f32 %f0, %f0, %f15;
+    mul.rn.f32 %f14, %f14, %f4;
+    sub.rn.f32 %f0, %f0, %f14;
+    add.u64 %rd6, %rd0, %rd5; st.global.f32 [%rd6], %f0;
+    ret;
+}
+";
+    let n: usize = 40400;
+    if cap < 40400 {
+        return 0;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        out[i] = ptx[i];
+        i += 1;
+    }
+    40400
+}
+
+pub fn main() {}

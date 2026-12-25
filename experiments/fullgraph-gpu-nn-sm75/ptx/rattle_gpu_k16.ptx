@@ -1,0 +1,426 @@
+.version 7.5
+.target sm_75
+.address_size 64
+
+// 1) Tiled 16x16 Shared-Memory GEMM Forward: Y[R, J] = A[R, I] @ W[J, I]^T
+.visible .entry rgpu_gemm_fwd(
+    .param .u64 pA, .param .u64 pW, .param .u64 pY,
+    .param .u32 pR, .param .u32 pI, .param .u32 pJ
+)
+{
+    .shared .align 4 .b8 smA[1024];
+    .shared .align 4 .b8 smB[1024];
+    .reg .pred %p<8>;
+    .reg .u32 %r<28>;
+    .reg .u64 %rd<12>;
+    .reg .f32 %f<6>;
+
+    ld.param.u64 %rd0, [pA];
+    ld.param.u64 %rd1, [pW];
+    ld.param.u64 %rd2, [pY];
+    ld.param.u32 %r0, [pR];
+    ld.param.u32 %r1, [pI];
+    ld.param.u32 %r2, [pJ];
+
+    setp.eq.u32 %p0, %r0, 0; @%p0 ret;
+    setp.gt.u32 %p0, %r0, 4096; @%p0 ret;
+    setp.eq.u32 %p0, %r1, 0; @%p0 ret;
+    setp.gt.u32 %p0, %r1, 1024; @%p0 ret;
+    setp.eq.u32 %p0, %r2, 0; @%p0 ret;
+    setp.gt.u32 %p0, %r2, 1024; @%p0 ret;
+
+    mov.u32 %r3, %tid.x;
+    mov.u32 %r4, %tid.y;
+    mov.u32 %r5, %ctaid.x;
+    mov.u32 %r6, %ctaid.y;
+    shl.b32 %r7, %r6, 4; add.u32 %r7, %r7, %r4;
+    shl.b32 %r8, %r5, 4; add.u32 %r8, %r8, %r3;
+    shl.b32 %r9, %r4, 4; add.u32 %r9, %r9, %r3;
+    shl.b32 %r10, %r9, 2;
+
+    mov.u32 %r21, smA;
+    mov.u32 %r22, smB;
+    add.u32 %r23, %r21, %r10;
+    add.u32 %r24, %r22, %r10;
+
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r11, 0;
+
+TILE_FWD:
+    setp.ge.u32 %p0, %r11, %r1;
+    @%p0 bra DONE_FWD;
+
+    add.u32 %r12, %r11, %r3;
+    setp.lt.u32 %p1, %r7, %r0;
+    setp.lt.u32 %p2, %r12, %r1;
+    and.pred %p3, %p1, %p2;
+    mov.f32 %f1, 0f00000000;
+    @!%p3 bra SKIP_A_FWD;
+    mad.lo.u32 %r13, %r7, %r1, %r12;
+    mul.wide.u32 %rd3, %r13, 4;
+    add.u64 %rd3, %rd0, %rd3;
+    ld.global.f32 %f1, [%rd3];
+SKIP_A_FWD:
+    st.shared.f32 [%r23], %f1;
+
+    add.u32 %r14, %r11, %r4;
+    setp.lt.u32 %p4, %r8, %r2;
+    setp.lt.u32 %p5, %r14, %r1;
+    and.pred %p6, %p4, %p5;
+    mov.f32 %f2, 0f00000000;
+    @!%p6 bra SKIP_B_FWD;
+    mad.lo.u32 %r15, %r8, %r1, %r14;
+    mul.wide.u32 %rd4, %r15, 4;
+    add.u64 %rd4, %rd1, %rd4;
+    ld.global.f32 %f2, [%rd4];
+SKIP_B_FWD:
+    st.shared.f32 [%r24], %f2;
+
+    bar.sync 0;
+
+    mov.u32 %r16, 0;
+    shl.b32 %r17, %r4, 4;
+INNER_FWD:
+    setp.ge.u32 %p7, %r16, 16;
+    @%p7 bra END_INNER_FWD;
+    add.u32 %r18, %r17, %r16; shl.b32 %r18, %r18, 2; add.u32 %r25, %r21, %r18;
+    shl.b32 %r19, %r16, 4; add.u32 %r19, %r19, %r3; shl.b32 %r19, %r19, 2; add.u32 %r26, %r22, %r19;
+    ld.shared.f32 %f3, [%r25];
+    ld.shared.f32 %f4, [%r26];
+    fma.rn.f32 %f0, %f3, %f4, %f0;
+    add.u32 %r16, %r16, 1;
+    bra INNER_FWD;
+END_INNER_FWD:
+    bar.sync 0;
+    add.u32 %r11, %r11, 16;
+    bra TILE_FWD;
+
+DONE_FWD:
+    setp.lt.u32 %p1, %r7, %r0;
+    setp.lt.u32 %p2, %r8, %r2;
+    and.pred %p3, %p1, %p2;
+    @!%p3 ret;
+    mad.lo.u32 %r20, %r7, %r2, %r8;
+    mul.wide.u32 %rd5, %r20, 4;
+    add.u64 %rd5, %rd2, %rd5;
+    st.global.f32 [%rd5], %f0;
+    ret;
+}
+
+// 2) Tiled 16x16 Shared-Memory GEMM dX: dX[R, I] = dY[R, J] @ W[J, I]
+.visible .entry rgpu_gemm_dx(
+    .param .u64 pdY, .param .u64 pW, .param .u64 pdX,
+    .param .u32 pR, .param .u32 pI, .param .u32 pJ
+)
+{
+    .shared .align 4 .b8 smA[1024];
+    .shared .align 4 .b8 smB[1024];
+    .reg .pred %p<8>;
+    .reg .u32 %r<28>;
+    .reg .u64 %rd<12>;
+    .reg .f32 %f<6>;
+
+    ld.param.u64 %rd0, [pdY];
+    ld.param.u64 %rd1, [pW];
+    ld.param.u64 %rd2, [pdX];
+    ld.param.u32 %r0, [pR];
+    ld.param.u32 %r1, [pI];
+    ld.param.u32 %r2, [pJ];
+
+    setp.eq.u32 %p0, %r0, 0; @%p0 ret;
+    setp.gt.u32 %p0, %r0, 4096; @%p0 ret;
+    setp.eq.u32 %p0, %r1, 0; @%p0 ret;
+    setp.gt.u32 %p0, %r1, 1024; @%p0 ret;
+    setp.eq.u32 %p0, %r2, 0; @%p0 ret;
+    setp.gt.u32 %p0, %r2, 1024; @%p0 ret;
+
+    mov.u32 %r3, %tid.x;
+    mov.u32 %r4, %tid.y;
+    mov.u32 %r5, %ctaid.x;
+    mov.u32 %r6, %ctaid.y;
+    shl.b32 %r7, %r6, 4; add.u32 %r7, %r7, %r4;
+    shl.b32 %r8, %r5, 4; add.u32 %r8, %r8, %r3;
+    shl.b32 %r9, %r4, 4; add.u32 %r9, %r9, %r3;
+    shl.b32 %r10, %r9, 2;
+
+    mov.u32 %r21, smA;
+    mov.u32 %r22, smB;
+    add.u32 %r23, %r21, %r10;
+    add.u32 %r24, %r22, %r10;
+
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r11, 0;
+
+TILE_DX:
+    setp.ge.u32 %p0, %r11, %r2;
+    @%p0 bra DONE_DX;
+
+    add.u32 %r12, %r11, %r3;
+    setp.lt.u32 %p1, %r7, %r0;
+    setp.lt.u32 %p2, %r12, %r2;
+    and.pred %p3, %p1, %p2;
+    mov.f32 %f1, 0f00000000;
+    @!%p3 bra SKIP_A_DX;
+    mad.lo.u32 %r13, %r7, %r2, %r12;
+    mul.wide.u32 %rd3, %r13, 4;
+    add.u64 %rd3, %rd0, %rd3;
+    ld.global.f32 %f1, [%rd3];
+SKIP_A_DX:
+    st.shared.f32 [%r23], %f1;
+
+    add.u32 %r14, %r11, %r4;
+    setp.lt.u32 %p4, %r14, %r2;
+    setp.lt.u32 %p5, %r8, %r1;
+    and.pred %p6, %p4, %p5;
+    mov.f32 %f2, 0f00000000;
+    @!%p6 bra SKIP_B_DX;
+    mad.lo.u32 %r15, %r14, %r1, %r8;
+    mul.wide.u32 %rd4, %r15, 4;
+    add.u64 %rd4, %rd1, %rd4;
+    ld.global.f32 %f2, [%rd4];
+SKIP_B_DX:
+    st.shared.f32 [%r24], %f2;
+
+    bar.sync 0;
+
+    mov.u32 %r16, 0;
+    shl.b32 %r17, %r4, 4;
+INNER_DX:
+    setp.ge.u32 %p7, %r16, 16;
+    @%p7 bra END_INNER_DX;
+    add.u32 %r18, %r17, %r16; shl.b32 %r18, %r18, 2; add.u32 %r25, %r21, %r18;
+    shl.b32 %r19, %r16, 4; add.u32 %r19, %r19, %r3; shl.b32 %r19, %r19, 2; add.u32 %r26, %r22, %r19;
+    ld.shared.f32 %f3, [%r25];
+    ld.shared.f32 %f4, [%r26];
+    fma.rn.f32 %f0, %f3, %f4, %f0;
+    add.u32 %r16, %r16, 1;
+    bra INNER_DX;
+END_INNER_DX:
+    bar.sync 0;
+    add.u32 %r11, %r11, 16;
+    bra TILE_DX;
+
+DONE_DX:
+    setp.lt.u32 %p1, %r7, %r0;
+    setp.lt.u32 %p2, %r8, %r1;
+    and.pred %p3, %p1, %p2;
+    @!%p3 ret;
+    mad.lo.u32 %r20, %r7, %r1, %r8;
+    mul.wide.u32 %rd5, %r20, 4;
+    add.u64 %rd5, %rd2, %rd5;
+    st.global.f32 [%rd5], %f0;
+    ret;
+}
+
+// 3) Tiled 16x16 Shared-Memory GEMM dW: dW[J, I] = dY[R, J]^T @ A[R, I]
+.visible .entry rgpu_gemm_dw(
+    .param .u64 pdY, .param .u64 pA, .param .u64 pdW,
+    .param .u32 pR, .param .u32 pI, .param .u32 pJ
+)
+{
+    .shared .align 4 .b8 smA[1024];
+    .shared .align 4 .b8 smB[1024];
+    .reg .pred %p<8>;
+    .reg .u32 %r<28>;
+    .reg .u64 %rd<12>;
+    .reg .f32 %f<6>;
+
+    ld.param.u64 %rd0, [pdY];
+    ld.param.u64 %rd1, [pA];
+    ld.param.u64 %rd2, [pdW];
+    ld.param.u32 %r0, [pR];
+    ld.param.u32 %r1, [pI];
+    ld.param.u32 %r2, [pJ];
+
+    setp.eq.u32 %p0, %r0, 0; @%p0 ret;
+    setp.gt.u32 %p0, %r0, 4096; @%p0 ret;
+    setp.eq.u32 %p0, %r1, 0; @%p0 ret;
+    setp.gt.u32 %p0, %r1, 1024; @%p0 ret;
+    setp.eq.u32 %p0, %r2, 0; @%p0 ret;
+    setp.gt.u32 %p0, %r2, 1024; @%p0 ret;
+
+    mov.u32 %r3, %tid.x;
+    mov.u32 %r4, %tid.y;
+    mov.u32 %r5, %ctaid.x;
+    mov.u32 %r6, %ctaid.y;
+    shl.b32 %r7, %r6, 4; add.u32 %r7, %r7, %r4;
+    shl.b32 %r8, %r5, 4; add.u32 %r8, %r8, %r3;
+    shl.b32 %r9, %r4, 4; add.u32 %r9, %r9, %r3;
+    shl.b32 %r10, %r9, 2;
+
+    mov.u32 %r21, smA;
+    mov.u32 %r22, smB;
+    add.u32 %r23, %r21, %r10;
+    add.u32 %r24, %r22, %r10;
+
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r11, 0;
+
+TILE_DW:
+    setp.ge.u32 %p0, %r11, %r0;
+    @%p0 bra DONE_DW;
+
+    add.u32 %r12, %r11, %r3;
+    setp.lt.u32 %p1, %r12, %r0;
+    setp.lt.u32 %p2, %r7, %r2;
+    and.pred %p3, %p1, %p2;
+    mov.f32 %f1, 0f00000000;
+    @!%p3 bra SKIP_A_DW;
+    mad.lo.u32 %r13, %r12, %r2, %r7;
+    mul.wide.u32 %rd3, %r13, 4;
+    add.u64 %rd3, %rd0, %rd3;
+    ld.global.f32 %f1, [%rd3];
+SKIP_A_DW:
+    st.shared.f32 [%r23], %f1;
+
+    add.u32 %r14, %r11, %r4;
+    setp.lt.u32 %p4, %r14, %r0;
+    setp.lt.u32 %p5, %r8, %r1;
+    and.pred %p6, %p4, %p5;
+    mov.f32 %f2, 0f00000000;
+    @!%p6 bra SKIP_B_DW;
+    mad.lo.u32 %r15, %r14, %r1, %r8;
+    mul.wide.u32 %rd4, %r15, 4;
+    add.u64 %rd4, %rd1, %rd4;
+    ld.global.f32 %f2, [%rd4];
+SKIP_B_DW:
+    st.shared.f32 [%r24], %f2;
+
+    bar.sync 0;
+
+    mov.u32 %r16, 0;
+    shl.b32 %r17, %r4, 4;
+INNER_DW:
+    setp.ge.u32 %p7, %r16, 16;
+    @%p7 bra END_INNER_DW;
+    add.u32 %r18, %r17, %r16; shl.b32 %r18, %r18, 2; add.u32 %r25, %r21, %r18;
+    shl.b32 %r19, %r16, 4; add.u32 %r19, %r19, %r3; shl.b32 %r19, %r19, 2; add.u32 %r26, %r22, %r19;
+    ld.shared.f32 %f3, [%r25];
+    ld.shared.f32 %f4, [%r26];
+    fma.rn.f32 %f0, %f3, %f4, %f0;
+    add.u32 %r16, %r16, 1;
+    bra INNER_DW;
+END_INNER_DW:
+    bar.sync 0;
+    add.u32 %r11, %r11, 16;
+    bra TILE_DW;
+
+DONE_DW:
+    setp.lt.u32 %p1, %r7, %r2;
+    setp.lt.u32 %p2, %r8, %r1;
+    and.pred %p3, %p1, %p2;
+    @!%p3 ret;
+    mad.lo.u32 %r20, %r7, %r1, %r8;
+    mul.wide.u32 %rd5, %r20, 4;
+    add.u64 %rd5, %rd2, %rd5;
+    st.global.f32 [%rd5], %f0;
+    ret;
+}
+
+// 4) EDM Per-Batch Blend: Out[b, j] = c1[b] * A[b, j] + c2[b] * B[b, j]
+.visible .entry rgpu_edm_blend(
+    .param .u64 pA, .param .u64 pB, .param .u64 pC1, .param .u64 pC2, .param .u64 pO,
+    .param .u32 pTotal, .param .u32 pStride
+)
+{
+    .reg .pred %p0;
+    .reg .u32 %r<8>;
+    .reg .u64 %rd<10>;
+    .reg .f32 %f<6>;
+
+    ld.param.u64 %rd0, [pA];
+    ld.param.u64 %rd1, [pB];
+    ld.param.u64 %rd2, [pC1];
+    ld.param.u64 %rd3, [pC2];
+    ld.param.u64 %rd4, [pO];
+    ld.param.u32 %r0, [pTotal];
+    ld.param.u32 %r1, [pStride];
+    setp.eq.u32 %p0, %r1, 0; @%p0 ret;
+
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r5, %r2, %r3, %r4;
+    setp.ge.u32 %p0, %r5, %r0; @%p0 ret;
+
+    div.u32 %r6, %r5, %r1;
+    mul.wide.u32 %rd5, %r5, 4;
+    mul.wide.u32 %rd6, %r6, 4;
+    add.u64 %rd7, %rd0, %rd5; ld.global.f32 %f0, [%rd7];
+    add.u64 %rd7, %rd1, %rd5; ld.global.f32 %f1, [%rd7];
+    add.u64 %rd7, %rd2, %rd6; ld.global.f32 %f2, [%rd7];
+    add.u64 %rd7, %rd3, %rd6; ld.global.f32 %f3, [%rd7];
+    mul.rn.f32 %f4, %f0, %f2;
+    fma.rn.f32 %f4, %f1, %f3, %f4;
+    add.u64 %rd7, %rd4, %rd5;
+    st.global.f32 [%rd7], %f4;
+    ret;
+}
+
+// 5) EDM Descending VE Euler Step: Out[i] = Z[i] + ((Z[i] - D[i]) / s_cur) * (s_next - s_cur)
+.visible .entry rgpu_euler_step(
+    .param .u64 pZ, .param .u64 pD, .param .u64 pO,
+    .param .f32 pScur, .param .f32 pSnext, .param .u32 pN
+)
+{
+    .reg .pred %p0;
+    .reg .u32 %r<5>;
+    .reg .u64 %rd<6>;
+    .reg .f32 %f<8>;
+
+    ld.param.u64 %rd0, [pZ];
+    ld.param.u64 %rd1, [pD];
+    ld.param.u64 %rd2, [pO];
+    ld.param.f32 %f0, [pScur];
+    ld.param.f32 %f1, [pSnext];
+    ld.param.u32 %r0, [pN];
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    setp.ge.u32 %p0, %r4, %r0; @%p0 ret;
+
+    mul.wide.u32 %rd3, %r4, 4;
+    add.u64 %rd4, %rd0, %rd3; ld.global.f32 %f2, [%rd4];
+    add.u64 %rd4, %rd1, %rd3; ld.global.f32 %f3, [%rd4];
+    sub.rn.f32 %f4, %f2, %f3;
+    div.rn.f32 %f5, %f4, %f0;
+    sub.rn.f32 %f6, %f1, %f0;
+    fma.rn.f32 %f7, %f5, %f6, %f2;
+    add.u64 %rd4, %rd2, %rd3;
+    st.global.f32 [%rd4], %f7;
+    ret;
+}
+
+// 6) In-place Row Bias Add: Y[r, j] += Bias[j]
+.visible .entry rgpu_bias_add(
+    .param .u64 pY, .param .u64 pBias, .param .u32 pTotal, .param .u32 pJ
+)
+{
+    .reg .pred %p0;
+    .reg .u32 %r<7>;
+    .reg .u64 %rd<6>;
+    .reg .f32 %f<3>;
+
+    ld.param.u64 %rd0, [pY];
+    ld.param.u64 %rd1, [pBias];
+    ld.param.u32 %r0, [pTotal];
+    ld.param.u32 %r1, [pJ];
+    setp.eq.u32 %p0, %r1, 0; @%p0 ret;
+
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r5, %r2, %r3, %r4;
+    setp.ge.u32 %p0, %r5, %r0; @%p0 ret;
+
+    rem.u32 %r6, %r5, %r1;
+    mul.wide.u32 %rd2, %r5, 4;
+    mul.wide.u32 %rd3, %r6, 4;
+    add.u64 %rd4, %rd0, %rd2; ld.global.f32 %f0, [%rd4];
+    add.u64 %rd5, %rd1, %rd3; ld.global.f32 %f1, [%rd5];
+    add.rn.f32 %f2, %f0, %f1;
+    st.global.f32 [%rd4], %f2;
+    ret;
+}

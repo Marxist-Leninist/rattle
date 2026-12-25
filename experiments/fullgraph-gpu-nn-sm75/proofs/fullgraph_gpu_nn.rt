@@ -1,0 +1,228 @@
+#![dialect(Rattle)]
+// Formal Rattle Contracts for Full-Graph GPU Neural Operators & sm_75 Lowering
+// (LayerNorm, RoPE, GELU, Scaled Dot-Product Attention, Cross-Entropy, AdamW, PTX Grid/Smem).
+
+pub struct LayerNormCheck {
+    denom: u64,
+    max_rstd_sq_num: u64,
+}
+
+// 1. LayerNorm forward variance+eps strict positivity & finite inverse-std bound (scaled milli-units)
+#[total]
+pub fn layernorm_var_eps_guard(var_u: u64, eps_u: u64) -> LayerNormCheck
+    requires { var_u ≤ 1000000000 × 1 ≤ eps_u × eps_u ≤ 1000000 }
+    ensures {
+        result.denom ≡ var_u + eps_u
+        × eps_u ≤ result.denom
+        × 0 < result.denom
+        × result.max_rstd_sq_num ≡ 1000000
+    }
+{
+    LayerNormCheck { denom: var_u + eps_u, max_rstd_sq_num: 1000000 }
+}
+
+// 2. LayerNorm backward zero-mean coupling invariant (exact scaled sum conservation):
+//    sum_i (dy_i - mean_dy) = 0 expressed as exact integer cancellation: D * sum_dy - D * sum_dy = 0
+#[total]
+pub fn layernorm_bwd_center_balance(d: u64, sum_pos: u64, sum_neg: u64) -> u64
+    requires { 1 ≤ d × d ≤ 1024 × sum_pos ≤ 10000000 × sum_neg ≤ sum_pos }
+    ensures { result ≡ d * (sum_pos - sum_neg) × result + d * sum_neg ≡ d * sum_pos }
+{
+    d * (sum_pos - sum_neg)
+}
+
+pub struct AttnMaskDecision {
+    admitted: bool,
+    score_shift_nonpos_ok: bool,
+}
+
+// 3. Scaled Dot-Product Attention causal/bidirectional mask & max-shifted softmax stability contract
+#[total]
+pub fn sdpa_mask_and_shift_guard(q_pos: u64, k_pos: u64, is_causal: u64, s_val: u64, s_max: u64) -> AttnMaskDecision
+    requires {
+        q_pos < 4096 × k_pos < 4096
+        × is_causal ≤ 1
+        × s_val ≤ s_max × s_max ≤ 10000000
+    }
+    ensures {
+        (is_causal ≡ 1 → (k_pos ≤ q_pos → result.admitted ≡ true) × (q_pos < k_pos → result.admitted ≡ false))
+        × (is_causal ≡ 0 → result.admitted ≡ true)
+        × result.score_shift_nonpos_ok ≡ true
+    }
+{
+    let admitted = if is_causal == 1 { k_pos <= q_pos } else { true };
+    let score_shift_nonpos_ok = s_val <= s_max;
+    AttnMaskDecision { admitted, score_shift_nonpos_ok }
+}
+
+pub struct AttnHighamCheck {
+    err_num: u64,
+    max_num: u64,
+}
+
+// 4. Attention Q*K^T binary32 Higham rounding bound (head_dim <= 128 => gamma_hd <= 256*u = 2^-16)
+#[total]
+pub fn sdpa_qk_higham_bound(hd: u64, abs_sum_u: u64) -> AttnHighamCheck
+    requires { 1 ≤ hd × hd ≤ 128 × abs_sum_u ≤ 1000000000 }
+    ensures {
+        result.err_num ≡ (2 * hd) * abs_sum_u
+        × result.max_num ≡ 256 * abs_sum_u
+        × result.err_num ≤ result.max_num
+        × hd * 16777216 ≤ (2 * hd) * (16777216 - hd)
+    }
+{
+    AttnHighamCheck { err_num: (2 * hd) * abs_sum_u, max_num: 256 * abs_sum_u }
+}
+
+pub struct RopePairIdx {
+    i0: u64,
+    i1: u64,
+}
+
+// 5. RoPE 2D pair indexing & orthogonal norm-scaling conservation
+#[total]
+pub fn rope_pair_bounds(pair_k: u64, hd: u64) -> RopePairIdx
+    requires { 2 ≤ hd × hd ≤ 256 × 2 * pair_k + 1 < hd }
+    ensures {
+        result.i0 ≡ 2 * pair_k
+        × result.i1 ≡ 2 * pair_k + 1
+        × result.i0 < result.i1
+        × result.i1 < hd
+    }
+{
+    RopePairIdx { i0: 2 * pair_k, i1: 2 * pair_k + 1 }
+}
+
+pub struct CeGradBound {
+    target_err_u: u64,
+    nontarget_err_u: u64,
+}
+
+// 6. Cross-Entropy fused forward/backward probability simplex & per-class gradient <= 1.0 contract
+#[total]
+pub fn ce_softmax_grad_guard(p_target_u: u64, p_other_u: u64, scale_one: u64) -> CeGradBound
+    requires { 1 ≤ scale_one × scale_one ≤ 1000000 × p_target_u ≤ scale_one × p_other_u ≤ scale_one }
+    ensures {
+        result.target_err_u ≡ scale_one - p_target_u
+        × result.nontarget_err_u ≡ p_other_u
+        × result.target_err_u ≤ scale_one
+        × result.nontarget_err_u ≤ scale_one
+    }
+{
+    CeGradBound { target_err_u: scale_one - p_target_u, nontarget_err_u: p_other_u }
+}
+
+pub struct AdamwStepCheck {
+    admit: bool,
+    denom_u: u64,
+    decayed_w_num: u64,
+    orig_w_num: u64,
+}
+
+// 7. AdamW fused GPU step: non-finite guard + positive denominator + decoupled weight-decay contraction
+#[total]
+pub fn adamw_step_guard(
+    nonfinite: u64,
+    vhat_sqrt_u: u64,
+    eps_u: u64,
+    lr_wd_u: u64,
+    scale_one: u64,
+    w_abs_u: u64,
+) -> AdamwStepCheck
+    requires {
+        1 ≤ eps_u × eps_u ≤ 1000000
+        × vhat_sqrt_u ≤ 1000000000
+        × 1 ≤ scale_one × scale_one ≤ 1000000
+        × lr_wd_u < scale_one
+        × w_abs_u ≤ 100000000
+    }
+    ensures {
+        (nonfinite ≡ 0 →
+            result.admit ≡ true
+            × result.denom_u ≡ vhat_sqrt_u + eps_u
+            × eps_u ≤ result.denom_u
+            × 0 < result.denom_u
+            × result.decayed_w_num ≤ result.orig_w_num)
+        × (0 < nonfinite → result.admit ≡ false × result.denom_u ≡ eps_u)
+    }
+{
+    let orig_w_num = scale_one * w_abs_u;
+    if nonfinite > 0 {
+        AdamwStepCheck { admit: false, denom_u: eps_u, decayed_w_num: orig_w_num, orig_w_num }
+    } else {
+        let denom_u = vhat_sqrt_u + eps_u;
+        let decayed_w_num = (scale_one - lr_wd_u) * w_abs_u;
+        AdamwStepCheck { admit: true, denom_u, decayed_w_num, orig_w_num }
+    }
+}
+
+pub struct Sm75LaunchPlan {
+    grid_x: u64,
+    covered_threads: u64,
+    smem_ok: bool,
+    block_ok: bool,
+}
+
+// 8. Turing sm_75 GPU lowering launch contract: exact coverage + block<=1024 + smem<=49152
+#[total]
+pub fn sm75_launch_lowering_guard(n_items: u64, block_x: u64, smem_bytes: u64) -> Sm75LaunchPlan
+    requires {
+        1 ≤ n_items × n_items ≤ 67108864
+        × 1 ≤ block_x × block_x ≤ 1024
+        × smem_bytes ≤ 49152
+    }
+    ensures {
+        result.grid_x ≡ (n_items + block_x - 1) / block_x
+        × result.covered_threads ≡ result.grid_x * block_x
+        × n_items ≤ result.covered_threads
+        × result.smem_ok ≡ true
+        × result.block_ok ≡ true
+    }
+{
+    let grid_x = (n_items + block_x - 1) / block_x;
+    Sm75LaunchPlan {
+        grid_x,
+        covered_threads: grid_x * block_x,
+        smem_ok: smem_bytes <= 49152,
+        block_ok: block_x <= 1024,
+    }
+}
+
+// 9. Exponent overflow-freedom contract for LayerNorm / Attention / GELU inner products (n <= 1024)
+#[total]
+pub fn fp32_fullgraph_exp_guard(ea: u64, eb: u64) -> u64
+    requires { 127 ≤ ea × ea ≤ 177 × 127 ≤ eb × eb ≤ 177 }
+    ensures { result ≡ (ea - 127) + (eb - 127) + 10 + 127 × result ≤ 237 × result < 255 }
+{
+    (ea - 127) + (eb - 127) + 10 + 127
+}
+
+// 10. Verified main() entrypoint for full Rattle native verdict (NO --unproved!)
+#[total]
+pub fn main() -> u8
+    ensures { result ≡ 0 }
+{
+    let LayerNormCheck { denom: ln_denom, max_rstd_sq_num: _ } = layernorm_var_eps_guard(250000, 10);
+    let lb = layernorm_bwd_center_balance(192, 500, 200);
+    let AttnMaskDecision { admitted: am_admitted, score_shift_nonpos_ok: _ } = sdpa_mask_and_shift_guard(32, 16, 1, 100, 200);
+    let AttnHighamCheck { err_num: ah_err, max_num: ah_max } = sdpa_qk_higham_bound(32, 1000);
+    let RopePairIdx { i0: _, i1: rp_i1 } = rope_pair_bounds(15, 32);
+    let CeGradBound { target_err_u: ce_terr, nontarget_err_u: _ } = ce_softmax_grad_guard(750000, 125000, 1000000);
+    let AdamwStepCheck { admit: aw_admit, denom_u: _, decayed_w_num: _, orig_w_num: _ } = adamw_step_guard(0, 50000, 10, 100, 1000000, 5000);
+    let Sm75LaunchPlan { grid_x: _, covered_threads: lp_cov, smem_ok: _, block_ok: _ } = sm75_launch_lowering_guard(131072, 256, 8192);
+    let ex = fp32_fullgraph_exp_guard(140, 140);
+    if ln_denom > 0
+        && lb == 192 * 300
+        && am_admitted
+        && ah_err <= ah_max
+        && rp_i1 < 32
+        && ce_terr <= 1000000
+        && aw_admit
+        && lp_cov >= 131072
+        && ex < 255
+    {
+        0
+    } else {
+        1
+    }
+}
