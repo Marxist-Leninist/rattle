@@ -1,0 +1,114 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌, ap, sym, ◌∙◌
+from native.Nat use mod-add-div, add-mul-mod_self_left
+from native.Bool use ltb
+from std.Bool use cond
+from native.List use length, get_or
+
+-- Exact coefficient of X^shift times a polynomial, with zero extension.
+abbrev pub ShiftAt : List ℕ → ℕ → ℕ → ℕ
+ShiftAt poly shift k =
+ cond (ltb k shift) 0
+  (cond (ltb (k - shift) (length poly)) (get_or poly (k - shift) 0) 0)
+
+-- Cauchy coefficient, recursive in an arbitrary finite suffix of the first
+-- polynomial; i is the degree of its first remaining coefficient.
+abbrev pub ConvFrom : ℕ → List ℕ → List ℕ → ℕ → ℕ
+ConvFrom i [] b k = 0
+ConvFrom i (x ∷ rest) b k =
+ x * ShiftAt b i k + ConvFrom (i + 1) rest b k
+
+-- Exact base-65536 normalization of all Cauchy coefficients in a supplied
+-- output vector; final carry must be zero, not silently discarded.
+abbrev pub DigitsOK : ℕ → ℕ → List ℕ → List ℕ → List ℕ → Type 0
+DigitsOK carry i a b [] = carry ≡ 0
+DigitsOK carry i a b (x ∷ rest) =
+ let z = carry + ConvFrom 0 a b i in
+ (x ≡ z % 65536) × DigitsOK (z / 65536) (i + 1) a b rest
+
+abbrev pub LimbValue : List ℕ → ℕ
+LimbValue [] = 0
+LimbValue (x ∷ rest) = x + 65536 * LimbValue rest
+
+-- Exact value of the Cauchy coefficients over the output's index range,
+-- not a bounded machine sum. List is used only as the range shape.
+abbrev pub CauchyValue : ℕ → List ℕ → List ℕ → List ℕ → ℕ
+CauchyValue i a b [] = 0
+CauchyValue i a b (_ ∷ rest) =
+ ConvFrom 0 a b i + 65536 * CauchyValue (i + 1) a b rest
+
+pub digits_sound : (carry i : ℕ) (a b out : List ℕ) → DigitsOK carry i a b out →
+ LimbValue out ≡ carry + CauchyValue i a b out
+digits_sound carry i a b [] known = omega known
+digits_sound carry i a b (x ∷ rest) known =
+ let z = carry + ConvFrom 0 a b i in
+ let tail = digits_sound (z / 65536) (i + 1) a b rest known.1 in
+ omega (known.0, tail, mod-add-div z 65536)
+abbrev pub ValidDigits : List ℕ → Type 0
+ValidDigits [] = Unit
+ValidDigits (x ∷ rest) = (x < 65536) × ValidDigits rest
+
+pub digits_complete : (carry i : ℕ) (a b out : List ℕ) → ValidDigits out →
+ LimbValue out ≡ carry + CauchyValue i a b out → DigitsOK carry i a b out
+digits_complete carry i a b [] valid known = omega known
+digits_complete carry i a b (x ∷ rest) valid known =
+ let z = carry + ConvFrom 0 a b i in
+ let joined : x + 65536 * LimbValue rest ≡ z + 65536 * CauchyValue (i + 1) a b rest = omega known in
+ let low : x ≡ z % 65536 = omega (valid.0, ap (λ q. q % 65536) joined,
+   add-mul-mod_self_left x 65536 (LimbValue rest),
+   add-mul-mod_self_left z 65536 (CauchyValue (i + 1) a b rest)) in
+ let high : LimbValue rest ≡ z / 65536 + CauchyValue (i + 1) a b rest =
+  omega (joined, low, mod-add-div z 65536) in
+ (low, digits_complete (z / 65536) (i + 1) a b rest valid.1 high)
+
+abbrev pub LeftRow : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+LeftRow x y z na nb nc = (1 - na) * x + (1 - nb) * y + nc * z
+abbrev pub RightRow : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+RightRow x y z na nb nc = na * x + nb * y + (1 - nc) * z
+
+-- Each output row evaluates actual zero-extended input digits.
+abbrev pub AddOK : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → List ℕ → Type 0
+AddOK cl cr i na nb nc a b [] = cl ≡ cr
+AddOK cl cr i na nb nc a b (z ∷ rest) =
+ let l = LeftRow (ShiftAt a 0 i) (ShiftAt b 0 i) z na nb nc + cl in
+ let r = RightRow (ShiftAt a 0 i) (ShiftAt b 0 i) z na nb nc + cr in
+ ((l % 65536) ≡ (r % 65536)) × AddOK (l / 65536) (r / 65536) (i + 1) na nb nc a b rest
+
+abbrev pub LeftValue : ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → List ℕ → ℕ
+LeftValue i na nb nc a b [] = 0
+LeftValue i na nb nc a b (z ∷ rest) =
+ LeftRow (ShiftAt a 0 i) (ShiftAt b 0 i) z na nb nc + 65536 * LeftValue (i + 1) na nb nc a b rest
+abbrev pub RightValue : ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → List ℕ → ℕ
+RightValue i na nb nc a b [] = 0
+RightValue i na nb nc a b (z ∷ rest) =
+ RightRow (ShiftAt a 0 i) (ShiftAt b 0 i) z na nb nc + 65536 * RightValue (i + 1) na nb nc a b rest
+
+pub add_sound : (cl cr i na nb nc : ℕ) (a b c : List ℕ) →
+ AddOK cl cr i na nb nc a b c →
+ cl + LeftValue i na nb nc a b c ≡ cr + RightValue i na nb nc a b c
+add_sound cl cr i na nb nc a b [] known = omega known
+add_sound cl cr i na nb nc a b (z ∷ rest) known =
+ let l = LeftRow (ShiftAt a 0 i) (ShiftAt b 0 i) z na nb nc + cl in
+ let r = RightRow (ShiftAt a 0 i) (ShiftAt b 0 i) z na nb nc + cr in
+ let tail = add_sound (l / 65536) (r / 65536) (i + 1) na nb nc a b rest known.1 in
+ omega (known.0, tail, mod-add-div l 65536, mod-add-div r 65536)
+
+pub add_complete : (cl cr i na nb nc : ℕ) (a b c : List ℕ) →
+ cl + LeftValue i na nb nc a b c ≡ cr + RightValue i na nb nc a b c →
+ AddOK cl cr i na nb nc a b c
+add_complete cl cr i na nb nc a b [] known = omega known
+add_complete cl cr i na nb nc a b (z ∷ rest) known =
+ let l = LeftRow (ShiftAt a 0 i) (ShiftAt b 0 i) z na nb nc + cl in
+ let r = RightRow (ShiftAt a 0 i) (ShiftAt b 0 i) z na nb nc + cr in
+ let joined : l + 65536 * LeftValue (i + 1) na nb nc a b rest ≡ r + 65536 * RightValue (i + 1) na nb nc a b rest = omega known in
+ let low : l % 65536 ≡ r % 65536 =
+  sym (add-mul-mod_self_left l 65536 (LeftValue (i + 1) na nb nc a b rest))
+  ∙ ap (λ k. k % 65536) joined
+  ∙ add-mul-mod_self_left r 65536 (RightValue (i + 1) na nb nc a b rest) in
+ let high : l / 65536 + LeftValue (i + 1) na nb nc a b rest ≡ r / 65536 + RightValue (i + 1) na nb nc a b rest =
+  omega (joined, low, mod-add-div l 65536, mod-add-div r 65536) in
+ (low, add_complete (l / 65536) (r / 65536) (i + 1) na nb nc a b rest high)
+
+abbrev pub MulSign : ℕ → ℕ → ℕ
+MulSign na nb = (1 - na) * nb + na * (1 - nb)
