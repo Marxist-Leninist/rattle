@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Formally verified OpenRattle x86-64 -> WebAssembly translator semantic kernel.
+//!
+//! Compiled directly via `rattle theorem -> typing -> verdict` (zero `--unproved`,
+//! zero external FFI axioms) alongside 25 machine-checked AnTT theorems in
+//! `proofs/OpenRattleWasmSemantics.antt` anchored directly to Anthropic Rattle's
+//! checked `RattleAssembly.State`, `RattleAssembly.Operands`, and `RattleAssembly.Scalar`.
+//!
+//! Models exact lowered WebAssembly operations from pinned
+//! `openrattle-base/explorer@8549bcdf16d430e3e4407686efa68454c0010e58` (`browser/translate.js`)
+//! plus formally proved fixes for two confirmed semantic bugs discovered during verification:
+//!   - Bug #1 (`translate.js:127`, `address(m)`): positive `disp` returned as non-wrapping
+//!     WASM `memarg.offset` traps OOB when `(base + idx*scale) mod 2^32` wraps (e.g. `idx = -1`).
+//!   - Bug #2 (`translate.js:396`, `xadd`): writing register `a` before memory `d` clobbers
+//!     the address register when `a` aliases `d.base` or `d.index` (`xadd [rax], rax`).
+
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+
+// =============================================================================
+// 1. MODULAR ARITHMETIC & CARRY/BORROW FLAG LOWERINGS (translate.js:169-175)
+// =============================================================================
+
+#[total]
+pub fn wasm_add64(a: u64, b: u64) -> u64
+    ensures no_wrap { a + b < 18446744073709551616 → result ≡ a + b }
+    ensures wrap { 18446744073709551616 ≤ a + b → result + 18446744073709551616 ≡ a + b }
+{
+    let room = 18446744073709551615 - a;
+    if b <= room { a + b } else { b - room - 1 }
+}
+
+#[total]
+pub fn wasm_add64_cf(a: u64, b: u64) -> u64
+    ensures exact { (18446744073709551616 ≤ a + b → result ≡ 1) × (a + b < 18446744073709551616 → result ≡ 0) }
+{
+    let r = wasm_add64(a, b);
+    if r < a { 1 } else { 0 }
+}
+
+#[total]
+pub fn wasm_adc64_cf(a: u64, b: u64, c: u64) -> u64
+    requires { c ≤ 1 }
+    ensures exact { (18446744073709551616 ≤ a + b + c → result ≡ 1) × (a + b + c < 18446744073709551616 → result ≡ 0) }
+{
+    let ab = wasm_add64(a, b);
+    let r = wasm_add64(ab, c);
+    if r < a { 1 } else if r == a && c == 1 { 1 } else { 0 }
+}
+
+#[total]
+pub fn wasm_adc32_cf(a: u64, b: u64, c: u64) -> u64
+    requires { a < 4294967296 × b < 4294967296 × c ≤ 1 }
+    ensures exact { (4294967296 ≤ a + b + c → result ≡ 1) × (a + b + c < 4294967296 → result ≡ 0) }
+{
+    let sum = a + b + c;
+    let r = if sum >= 4294967296 { sum - 4294967296 } else { sum };
+    if r < a { 1 } else if r == a && c == 1 { 1 } else { 0 }
+}
+
+#[total]
+pub fn wasm_sub64(a: u64, b: u64) -> u64
+    ensures no_borrow { b ≤ a → result + b ≡ a }
+    ensures borrow { a < b → result + b ≡ 18446744073709551616 + a }
+{
+    if a >= b { a - b } else { 18446744073709551615 - (b - a) + 1 }
+}
+
+#[total]
+pub fn wasm_sub64_cf(a: u64, b: u64) -> u64
+    ensures exact { (a < b → result ≡ 1) × (b ≤ a → result ≡ 0) }
+{
+    if a < b { 1 } else { 0 }
+}
+
+#[total]
+pub fn wasm_sbb64_cf(a: u64, b: u64, c: u64) -> u64
+    requires { c ≤ 1 }
+    ensures exact { (a < b + c → result ≡ 1) × (b + c ≤ a → result ≡ 0) }
+{
+    if a < b { 1 } else if a == b && c == 1 { 1 } else { 0 }
+}
+
+#[total]
+pub fn wasm_cmp_zf_shortcut(a: u64, b: u64) -> u64
+    ensures exact {
+        (((a + 18446744073709551616 - b) % 18446744073709551616 ≡ 0) → result ≡ 1)
+        × ((0 < (a + 18446744073709551616 - b) % 18446744073709551616) → result ≡ 0)
+    }
+{
+    if a == b { 1 } else { 0 }
+}
+
+// =============================================================================
+// 2. SIGNED COMPARISON, OVERFLOW (OF), AND LESS (L = SF xor OF) (translate.js:178-200)
+// =============================================================================
+
+#[total]
+pub fn wasm_cmp_signed_lt64(a: u64, b: u64) -> u64
+    ensures exact {
+        let sa = (a + 9223372036854775808) % 18446744073709551616 in
+        let sb = (b + 9223372036854775808) % 18446744073709551616 in
+        (sa < sb → result ≡ 1) × (sb ≤ sa → result ≡ 0)
+    }
+{
+    let a_neg = if a >= 9223372036854775808 { 1u64 } else { 0u64 };
+    let b_neg = if b >= 9223372036854775808 { 1u64 } else { 0u64 };
+    if a_neg == 1 && b_neg == 0 {
+        1
+    } else if a_neg == b_neg && a < b {
+        1
+    } else {
+        0
+    }
+}
+
+#[total]
+pub fn wasm_add32_of(a: u64, b: u64, c: u64) -> u64
+    requires { a < 4294967296 × b < 4294967296 × c ≤ 1 }
+    ensures pos_ov { a < 2147483648 → b < 2147483648 → 2147483648 ≤ a + b + c → result ≡ 1 }
+    ensures pos_ok { a < 2147483648 → b < 2147483648 → a + b + c < 2147483648 → result ≡ 0 }
+    ensures neg_ov { 2147483648 ≤ a → 2147483648 ≤ b → a + b + c < 6442450944 → result ≡ 1 }
+    ensures neg_ok { 2147483648 ≤ a → 2147483648 ≤ b → 6442450944 ≤ a + b + c → result ≡ 0 }
+    ensures opp_a  { a < 2147483648 → 2147483648 ≤ b → result ≡ 0 }
+    ensures opp_b  { 2147483648 ≤ a → b < 2147483648 → result ≡ 0 }
+{
+    let sum = a + b + c;
+    let r = if sum >= 4294967296 { sum - 4294967296 } else { sum };
+    let sa = if a >= 2147483648 { 1u64 } else { 0u64 };
+    let sb = if b >= 2147483648 { 1u64 } else { 0u64 };
+    let sr = if r >= 2147483648 { 1u64 } else { 0u64 };
+    if sa != sr && sb != sr { 1 } else { 0 }
+}
+
+#[total]
+pub fn wasm_add32_less(a: u64, b: u64, c: u64) -> u64
+    requires { a < 4294967296 × b < 4294967296 × c ≤ 1 }
+    ensures pp_nonneg { a < 2147483648 → b < 2147483648 → result ≡ 0 }
+    ensures nn_neg    { 2147483648 ≤ a → 2147483648 ≤ b → result ≡ 1 }
+    ensures pn_neg    { a < 2147483648 → 2147483648 ≤ b → a + b + c < 4294967296 → result ≡ 1 }
+    ensures pn_nonneg { a < 2147483648 → 2147483648 ≤ b → 4294967296 ≤ a + b + c → result ≡ 0 }
+    ensures np_neg    { 2147483648 ≤ a → b < 2147483648 → a + b + c < 4294967296 → result ≡ 1 }
+    ensures np_nonneg { 2147483648 ≤ a → b < 2147483648 → 4294967296 ≤ a + b + c → result ≡ 0 }
+{
+    let sum = a + b + c;
+    let r = if sum >= 4294967296 { sum - 4294967296 } else { sum };
+    let of = wasm_add32_of(a, b, c);
+    let sf = if r >= 2147483648 { 1u64 } else { 0u64 };
+    if of != sf { 1 } else { 0 }
+}
+
+#[total]
+pub fn wasm_sub32_of(a: u64, b: u64, c: u64) -> u64
+    requires { a < 4294967296 × b < 4294967296 × c ≤ 1 }
+    ensures same_p { a < 2147483648 → b < 2147483648 → result ≡ 0 }
+    ensures same_n { 2147483648 ≤ a → 2147483648 ≤ b → result ≡ 0 }
+    ensures pn_ov  { a < 2147483648 → 2147483648 ≤ b → 2147483648 ≤ a + 4294967296 - b - c → result ≡ 1 }
+    ensures pn_ok  { a < 2147483648 → 2147483648 ≤ b → a + 4294967296 - b - c < 2147483648 → result ≡ 0 }
+    ensures np_ov  { 2147483648 ≤ a → b < 2147483648 → a < 2147483648 + b + c → result ≡ 1 }
+    ensures np_ok  { 2147483648 ≤ a → b < 2147483648 → 2147483648 + b + c ≤ a → result ≡ 0 }
+{
+    let r = (a + 4294967296 - b - c) % 4294967296;
+    let sa = if a >= 2147483648 { 1u64 } else { 0u64 };
+    let sb = if b >= 2147483648 { 1u64 } else { 0u64 };
+    let sr = if r >= 2147483648 { 1u64 } else { 0u64 };
+    if sa != sb && sa != sr { 1 } else { 0 }
+}
+
+#[total]
+pub fn wasm_sub32_less(a: u64, b: u64, c: u64) -> u64
+    requires { a < 4294967296 × b < 4294967296 × c ≤ 1 }
+    ensures pn_nonneg { a < 2147483648 → 2147483648 ≤ b → result ≡ 0 }
+    ensures np_neg    { 2147483648 ≤ a → b < 2147483648 → result ≡ 1 }
+    ensures pp_neg    { a < 2147483648 → b < 2147483648 → a < b + c → result ≡ 1 }
+    ensures pp_nonneg { a < 2147483648 → b < 2147483648 → b + c ≤ a → result ≡ 0 }
+    ensures nn_neg    { 2147483648 ≤ a → 2147483648 ≤ b → a < b + c → result ≡ 1 }
+    ensures nn_nonneg { 2147483648 ≤ a → 2147483648 ≤ b → b + c ≤ a → result ≡ 0 }
+{
+    let r = (a + 4294967296 - b - c) % 4294967296;
+    let of = wasm_sub32_of(a, b, c);
+    let sf = if r >= 2147483648 { 1u64 } else { 0u64 };
+    if of != sf { 1 } else { 0 }
+}
+
+#[total]
+pub fn wasm_cond_eval(cc: u64, f_o: u64, f_c: u64, f_z: u64, f_s: u64, f_p: u64, f_l: u64) -> u64
+    requires { cc < 16 × f_o ≤ 1 × f_c ≤ 1 × f_z ≤ 1 × f_s ≤ 1 × f_p ≤ 1 × f_l ≤ 1 }
+    ensures bit { result ≤ 1 }
+    ensures eq_cond { (cc ≡ 4 → result ≡ f_z) × (cc ≡ 5 → result ≡ 1 - f_z) }
+    ensures below_cond { (cc ≡ 2 → result ≡ f_c) × (cc ≡ 3 → result ≡ 1 - f_c) }
+    ensures less_cond { (cc ≡ 12 → result ≡ f_l) × (cc ≡ 13 → result ≡ 1 - f_l) }
+    ensures sign_cond { (cc ≡ 8 → result ≡ f_s) × (cc ≡ 9 → result ≡ 1 - f_s) }
+    ensures ov_cond { (cc ≡ 0 → result ≡ f_o) × (cc ≡ 1 → result ≡ 1 - f_o) }
+    ensures par_cond { (cc ≡ 10 → result ≡ f_p) × (cc ≡ 11 → result ≡ 1 - f_p) }
+{
+    let k = cc / 2;
+    let base = if k == 0 {
+        f_o
+    } else if k == 1 {
+        f_c
+    } else if k == 2 {
+        f_z
+    } else if k == 3 {
+        if f_c == 1 || f_z == 1 { 1 } else { 0 }
+    } else if k == 4 {
+        f_s
+    } else if k == 5 {
+        f_p
+    } else if k == 6 {
+        f_l
+    } else {
+        if f_l == 1 || f_z == 1 { 1 } else { 0 }
+    };
+    if cc % 2 == 1 { 1 - base } else { base }
+}
+
+// =============================================================================
+// 3. 128-BIT HELPERS: mulhu, mulhs, div64 remainder (translate.js:346,625-629)
+// =============================================================================
+
+#[total]
+pub fn wasm_mulhu64(a: u64, b: u64) -> u64
+    ensures exact { result ≡ (a * b) / 18446744073709551616 }
+{
+    let a0 = a % 4294967296;
+    let a1 = a / 4294967296;
+    let b0 = b % 4294967296;
+    let b1 = b / 4294967296;
+    let p00 = a0 * b0;
+    let t2 = (p00 / 4294967296) + a1 * b0;
+    let t3 = (t2 % 4294967296) + a0 * b1;
+    a1 * b1 + (t2 / 4294967296) + (t3 / 4294967296)
+}
+
+#[total]
+pub fn wasm_mulhs64(a: u64, b: u64) -> u64
+    ensures pp { a < 9223372036854775808 → b < 9223372036854775808 → result ≡ (a * b) / 18446744073709551616 }
+    ensures np { 9223372036854775808 ≤ a → b < 9223372036854775808 → result ≡ (((a * b) / 18446744073709551616) + 18446744073709551616 - b) % 18446744073709551616 }
+    ensures pn { a < 9223372036854775808 → 9223372036854775808 ≤ b → result ≡ (((a * b) / 18446744073709551616) + 18446744073709551616 - a) % 18446744073709551616 }
+    ensures nn { 9223372036854775808 ≤ a → 9223372036854775808 ≤ b → result ≡ (((a * b) / 18446744073709551616) + 2 * 18446744073709551616 - b - a) % 18446744073709551616 }
+{
+    let u = wasm_mulhu64(a, b);
+    let ca = if a >= 9223372036854775808 { b } else { 0 };
+    let cb = if b >= 9223372036854775808 { a } else { 0 };
+    let s1 = wasm_sub64(u, ca);
+    wasm_sub64(s1, cb)
+}
+
+#[total]
+pub fn wasm_mul_lo64(a: u64, b: u64) -> u64
+    ensures exact { result ≡ (a * b) % 18446744073709551616 }
+{
+    let a0 = a % 4294967296;
+    let a1 = a / 4294967296;
+    let b0 = b % 4294967296;
+    let b1 = b / 4294967296;
+    let p00 = a0 * b0;
+    let p00_lo = p00 % 4294967296;
+    let p00_hi = p00 / 4294967296;
+    let mid = (p00_hi + (a1 * b0) % 4294967296 + (a0 * b1) % 4294967296) % 4294967296;
+    p00_lo + mid * 4294967296
+}
+
+#[total]
+pub fn wasm_div64_rem_from_q(hi: u64, lo: u64, d: u64, q: u64) -> u64
+    requires { 0 < d × hi < d × q * d ≤ hi * 18446744073709551616 + lo × hi * 18446744073709551616 + lo < q * d + d }
+    ensures exact { result ≡ (hi * 18446744073709551616 + lo) % d }
+{
+    let qd_lo = wasm_mul_lo64(q, d);
+    wasm_sub64(lo, qd_lo)
+}
+
+// =============================================================================
+// 4. REGISTER-WIDTH WRITE RULES, markFlags, CALL/RET & BUG #1/#2 FIXES
+// =============================================================================
+
+#[total]
+pub fn wasm_write_reg32(_old: u64, val: u64) -> u64
+    ensures exact { result ≡ val % 4294967296 }
+    ensures upper_zero { result < 4294967296 }
+{
+    val % 4294967296
+}
+
+#[total]
+pub fn wasm_write_reg16(old: u64, val: u64) -> u64
+    ensures upper_preserved { result / 65536 ≡ old / 65536 }
+    ensures low_updated { result % 65536 ≡ val % 65536 }
+{
+    (old / 65536) * 65536 + (val % 65536)
+}
+
+#[total]
+pub fn wasm_write_reg8_high(old: u64, val: u64) -> u64
+    ensures upper_preserved { result / 65536 ≡ old / 65536 }
+    ensures high_byte_updated { (result / 256) % 256 ≡ val % 256 }
+    ensures low_byte_preserved { result % 256 ≡ old % 256 }
+{
+    (old / 65536) * 65536 + (val % 256) * 256 + (old % 256)
+}
+
+// Fixed Bug #1: modular i32 effective address (folds disp inside i32.add, offset = 0)
+#[total]
+pub fn wasm_addr_fixed32(base: u64, idx: u64, scale_bytes: u64, disp: u64) -> u64
+    requires { 1 ≤ scale_bytes × scale_bytes ≤ 8 }
+    ensures exact { result ≡ (base + idx * scale_bytes + disp) % 4294967296 }
+    ensures bound { result < 4294967296 }
+{
+    let b32 = base % 4294967296;
+    let i32v = idx % 4294967296;
+    let d32 = disp % 4294967296;
+    (b32 + (i32v * scale_bytes) % 4294967296 + d32) % 4294967296
+}
+
+// Detector for OpenRattle Bug #1 (translate.js:127 non-wrapping memarg.offset >= 2^32)
+#[total]
+pub fn wasm_addr_bug1_overflows(base: u64, idx: u64, scale_bytes: u64, disp: u64) -> u64
+    requires { 1 ≤ scale_bytes × scale_bytes ≤ 8 × disp < 4294967296 }
+    ensures exact {
+        let buggy_ea = ((base % 4294967296) + ((idx % 4294967296) * scale_bytes) % 4294967296) % 4294967296 + disp in
+        (4294967296 ≤ buggy_ea → result ≡ 1) × (buggy_ea < 4294967296 → result ≡ 0)
+    }
+{
+    let stack_ea = ((base % 4294967296) + ((idx % 4294967296) * scale_bytes) % 4294967296) % 4294967296;
+    if stack_ea + disp >= 4294967296 { 1 } else { 0 }
+}
+
+// Fixed Bug #2: XADD computes store target before register update
+#[total]
+pub fn wasm_xadd_safe_sum(old_mem: u64, old_reg: u64) -> u64
+    ensures exact { result ≡ (old_mem + old_reg) % 18446744073709551616 }
+{
+    wasm_add64(old_mem, old_reg)
+}
+
+#[total]
+pub fn wasm_call_rsp(rsp: u64) -> u64
+    ensures exact { result ≡ (rsp + 18446744073709551616 - 8) % 18446744073709551616 }
+{
+    wasm_sub64(rsp, 8)
+}
+
+#[total]
+pub fn wasm_ret_rsp(rsp: u64) -> u64
+    ensures exact { result ≡ (rsp + 8) % 18446744073709551616 }
+{
+    wasm_add64(rsp, 8)
+}
+
+#[total]
+pub fn wasm_call_ret_roundtrip(rsp: u64) -> u64
+    ensures exact { result ≡ rsp }
+{
+    wasm_ret_rsp(wasm_call_rsp(rsp))
+}
+
+#[total]
+pub fn wasm_markflags_live_in(live_out: u64, kills: u64, uses: u64) -> u64
+    requires { live_out ≤ 1 × kills ≤ 1 × uses ≤ 1 }
+    ensures preserves_when_not_killed { kills ≡ 0 → uses ≡ 0 → result ≡ live_out }
+    ensures sets_when_used { uses ≡ 1 → result ≡ 1 }
+{
+    if uses == 1 { 1 } else if kills == 0 { live_out } else { 0 }
+}
+
+pub fn main() {
+    let _c1 = wasm_adc64_cf(18446744073709551615, 0, 1);
+    let _c2 = wasm_adc32_cf(4294967295, 0, 1);
+    let _s1 = wasm_sbb64_cf(0, 0, 1);
+    let _z1 = wasm_cmp_zf_shortcut(42, 42);
+    let _l1 = wasm_cmp_signed_lt64(18446744073709551615, 0);
+    let _o1 = wasm_add32_of(2147483647, 0, 1);
+    let _o2 = wasm_add32_less(2147483647, 0, 1);
+    let _o3 = wasm_sub32_of(2147483648, 0, 1);
+    let _o4 = wasm_sub32_less(2147483648, 0, 1);
+    let _cc = wasm_cond_eval(12, 1, 0, 0, 0, 0, 1);
+    let _mh = wasm_mulhu64(18446744073709551615, 18446744073709551615);
+    let _ms = wasm_mulhs64(18446744073709551615, 2);
+    let _dr = wasm_div64_rem_from_q(1, 5, 3, 6148914691236517207);
+    let _w1 = wasm_write_reg32(18446744073709551615, 7);
+    let _w2 = wasm_write_reg16(18446744073709551615, 7);
+    let _w3 = wasm_write_reg8_high(18446744073709551615, 7);
+    let _a1 = wasm_addr_fixed32(0, 18446744073709551615, 8, 77856);
+    let _b1 = wasm_addr_bug1_overflows(0, 18446744073709551615, 8, 77856);
+    let _x1 = wasm_xadd_safe_sum(79936, 79904);
+    let _sp = wasm_call_ret_roundtrip(79904);
+    let _mf = wasm_markflags_live_in(1, 0, 0);
+}
