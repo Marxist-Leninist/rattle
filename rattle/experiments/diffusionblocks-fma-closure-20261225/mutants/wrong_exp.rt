@@ -1,0 +1,69 @@
+#![dialect(Rattle)]
+// Same-sign, exponent-aligned finite-normal fused multiply-add, exact integer
+// product+aligned add and one RNE. Restricted to ec=ea+eb-127 in [1,251].
+#[total]
+pub fn rne(q:u64,r:u64,half:u64)->u64
+ requires { q ≤ 16777215 × 1 ≤ half × half ≤ 16777216 × r < 2 * half }
+ ensures bounded { q ≤ result × result ≤ q + 1 × result ≤ 16777216 }
+ ensures below { r < half → result ≡ q }
+ ensures above { half < r → result ≡ q + 1 }
+ ensures tie_even { r ≡ half → q % 2 ≡ 0 → result ≡ q }
+ ensures tie_odd { r ≡ half → q % 2 ≡ 1 → result ≡ q + 1 }
+{if half<r {q+1} else {if half==r {if q%2==1 {q+1}else{q}}else{q}}}
+
+#[total]
+pub fn aligned_sum(ma:u64,mb:u64,mc:u64)->u64
+ requires { 8388608 ≤ ma × ma ≤ 16777215 × 8388608 ≤ mb × mb ≤ 16777215 × 8388608 ≤ mc × mc ≤ 16777215 }
+ ensures exact { result ≡ ma * mb + 8388608 * mc }
+ ensures bounds {140737488355328 ≤ result × result < 422212465065984}
+{ma*mb+8388608*mc}
+
+#[total]
+pub fn round_aligned_shift24(s:u64)->u64
+ requires {140737488355328 ≤ s × s < 281474976710656}
+ ensures range {8388608 ≤ result × result ≤ 16777216}
+ ensures below {s % 16777216 < 8388608 → result ≡ s / 16777216}
+ ensures above {8388608 < s % 16777216 → result ≡ s / 16777216 + 1}
+ ensures tie_even {s % 16777216 ≡ 8388608 → (s / 16777216) % 2 ≡ 0 → result ≡ s / 16777216}
+ ensures tie_odd {s % 16777216 ≡ 8388608 → (s / 16777216) % 2 ≡ 1 → result ≡ s / 16777216 + 1}
+{rne(s/16777216,s%16777216,8388608)}
+
+#[total]
+pub fn round_aligned_shift25(s:u64)->u64
+ requires {281474976710656 ≤ s × s < 422212465065984}
+ ensures range {8388608 ≤ result × result ≤ 16777216}
+ ensures below {s % 33554432 < 16777216 → result ≡ s / 33554432}
+ ensures above {16777216 < s % 33554432 → result ≡ s / 33554432 + 1}
+ ensures tie_even {s % 33554432 ≡ 16777216 → (s / 33554432) % 2 ≡ 0 → result ≡ s / 33554432}
+ ensures tie_odd {s % 33554432 ≡ 16777216 → (s / 33554432) % 2 ≡ 1 → result ≡ s / 33554432 + 1}
+{rne(s/33554432,s%33554432,16777216)}
+
+pub struct FmaState {raw:u64,rounded:u64,exp:u64,sig:u64,bits:u64}
+#[total]
+pub fn fused_aligned(sign:u64,ec:u64,ma:u64,mb:u64,mc:u64)->FmaState
+ requires { sign ≤ 1 × 1 ≤ ec × ec ≤ 251 × 8388608 ≤ ma × ma ≤ 16777215 × 8388608 ≤ mb × mb ≤ 16777215 × 8388608 ≤ mc × mc ≤ 16777215}
+ ensures exact_raw {result.raw ≡ ma * mb + 8388608 * mc}
+ ensures rounded_range {8388608 ≤ result.rounded × result.rounded ≤ 16777216}
+ ensures normal_exp {1 ≤ result.exp × result.exp ≤ 254}
+ ensures low_no_carry_exp {result.raw < 281474976710656 → result.rounded < 16777216 → result.exp ≡ ec + 1}
+ ensures low_carry_exp {result.raw < 281474976710656 → result.rounded ≡ 16777216 → result.exp ≡ ec + 2}
+ ensures high_no_carry_exp {281474976710656 ≤ result.raw → result.rounded < 16777216 → result.exp ≡ ec + 2}
+ ensures high_carry_exp {281474976710656 ≤ result.raw → result.rounded ≡ 16777216 → result.exp ≡ ec + 3}
+ ensures normal_sig {8388608 ≤ result.sig × result.sig < 16777216}
+ ensures carry {result.rounded ≡ 16777216 → result.sig ≡ 8388608}
+ ensures no_carry {result.rounded < 16777216 → result.sig ≡ result.rounded}
+ ensures bits {result.bits ≡ sign * 2147483648 + result.exp * 8388608 + (result.sig - 8388608)}
+ ensures bits_bound {result.bits < 4294967296}
+{
+ let raw=aligned_sum(ma,mb,mc);
+ let bump=if raw<281474976710656 {1}else{2};
+ let rounded=if raw<281474976710656 {round_aligned_shift24(raw)}else{round_aligned_shift25(raw)};
+ let carry=if rounded==16777216 {1}else{0};
+ let sig=if rounded==16777216 {8388608}else{rounded};
+ let exp=ec+bump+carry+1;
+ let bits=sign*2147483648+exp*8388608+(sig-8388608);
+ FmaState {raw,rounded,exp,sig,bits}
+}
+pub fn main() {
+ let FmaState {raw,rounded,exp,sig,bits}=fused_aligned(0,127,8388608,8388608,8388608);
+}
