@@ -1,0 +1,123 @@
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+
+ghost { from std.Bool use true };
+
+#[inline]
+#[total]
+fn add_wrap_u64(a: u64, b: u64) -> u64 {
+    if a <= 18446744073709551615 - b {
+        a + b
+    } else {
+        let rem = 18446744073709551615 - a;
+        b - rem - 1
+    }
+}
+
+#[inline]
+#[total]
+fn sub_wrap_u32(a: u64, b: u64) -> u64 {
+    let a32 = a % 4294967296;
+    let b32 = b % 4294967296;
+    if a32 >= b32 { a32 - b32 } else { (4294967296 - b32) + a32 }
+}
+
+#[inline]
+#[total]
+fn bpf_stack_access_safe_pred(neg_off: u64, sz: u64) -> bool
+    ensures {
+        result ≡ true →
+            1 ≤ neg_off × neg_off ≤ 512 × 1 ≤ sz × sz ≤ neg_off ×
+            (512 - neg_off) + sz ≤ 512
+    }
+{
+    if neg_off < 1 || neg_off > 512 { return false; }
+    if sz != 1 && sz != 2 && sz != 4 && sz != 8 { return false; }
+    sz <= neg_off
+}
+
+#[inline]
+#[total]
+fn bpf_map_bounds_safe_pred(umin: u64, umax: u64, sz: u64, map_sz: u64) -> bool
+    ensures {
+        result ≡ true →
+            umin ≤ umax × 1 ≤ sz × umax ≤ map_sz × sz ≤ map_sz - umax × umax + sz ≤ map_sz
+    }
+{
+    if umin > umax { return false; }
+    if sz < 1 || sz > 8 { return false; }
+    if umax > map_sz { return false; }
+    sz <= map_sz - umax
+}
+
+#[inline]
+#[total]
+fn bpf_dag_step_valid_pred(pc: u64, next_pc: u64, insn_cnt: u64) -> bool
+    ensures { result ≡ true → pc < next_pc × next_pc ≤ insn_cnt }
+{
+    pc < next_pc && next_pc <= insn_cnt
+}
+
+#[inline]
+#[total]
+fn uring_regbuf_bounds_pred(buf_len: u64, off: u64, len: u64) -> bool
+    ensures { result ≡ true → off ≤ buf_len × len ≤ buf_len - off × off + len ≤ buf_len }
+{
+    if off > buf_len { return false; }
+    len <= buf_len - off
+}
+
+#[inline]
+#[total]
+fn pte_wx_safe_pred(eff_rw: u64, eff_nx: u64) -> bool
+    ensures { result ≡ true → eff_rw ≤ 1 × eff_nx ≤ 1 × eff_rw + (1 - eff_nx) ≤ 1 }
+{
+    if eff_rw > 1 || eff_nx > 1 { return false; }
+    eff_rw + (1 - eff_nx) <= 1
+}
+
+#[inline]
+#[total]
+fn is_pow2_cap(cap: u64) -> bool
+    ensures { result ≡ true → 1 ≤ cap × cap ≤ 256 }
+{
+    if cap < 1 || cap > 256 { return false; }
+    (cap & (cap - 1)) == 0
+}
+
+/// Standalone 0-axiom Linux x86-64 ELF self-test verified under checked RattleLinuxHost.
+pub fn main() {
+    // 1. eBPF tnum_add( (2,1), (4,2) ): concrete 3+6=9 must lie in gamma(vo, mo)
+    let sm = add_wrap_u64(1, 2);
+    let sv = add_wrap_u64(2, 4);
+    let sigma = add_wrap_u64(sm, sv);
+    let chi = sigma ^ sv;
+    let mu = chi | 1 | 2;
+    let vo = sv & (!mu);
+    if (vo & mu) != 0 { loop {} }
+    if (9 & (!mu)) != vo { loop {} }
+
+    // 2. eBPF stack, map bounds & forward-DAG termination predicates
+    if !bpf_stack_access_safe_pred(8, 8) { loop {} }
+    if !bpf_stack_access_safe_pred(512, 8) { loop {} }
+    if bpf_stack_access_safe_pred(513, 8) { loop {} }
+    if bpf_stack_access_safe_pred(4, 8) { loop {} }
+    if !bpf_map_bounds_safe_pred(0, 56, 8, 64) { loop {} }
+    if bpf_map_bounds_safe_pred(0, 60, 8, 64) { loop {} }
+    if !bpf_dag_step_valid_pred(3, 7, 10) { loop {} }
+    if bpf_dag_step_valid_pred(7, 3, 10) { loop {} }
+
+    // 3. io_uring wraparound distance, pow2 cap, and fixed-buffer bounds
+    if !is_pow2_cap(8) || is_pow2_cap(6) { loop {} }
+    if sub_wrap_u32(2, 4294967294) != 4 { loop {} }
+    if !uring_regbuf_bounds_pred(4096, 3072, 1024) { loop {} }
+    if uring_regbuf_bounds_pred(4096, 3072, 1025) { loop {} }
+
+    // 4. x86-64 4-level VA PGD lower-half isolation & PTE W^X safety
+    let user_va: u64 = 140737488347136; // 0x00007fffffffe000 < TASK_SIZE_MAX
+    let pgd_idx = (user_va >> 39) & 511;
+    if pgd_idx >= 256 { loop {} }
+    if !pte_wx_safe_pred(1, 1) { loop {} } // RW + NX safe
+    if !pte_wx_safe_pred(0, 0) { loop {} } // RO + X safe
+    if pte_wx_safe_pred(1, 0) { loop {} }  // RW + X forbidden!
+}

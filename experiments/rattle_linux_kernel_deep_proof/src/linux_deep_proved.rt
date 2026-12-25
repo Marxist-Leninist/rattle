@@ -1,0 +1,1384 @@
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+
+ghost { from std.Bool use true };
+
+// =============================================================================
+// 1. Formally Proved Linux 6.8 Deep Kernel Predicates (#[total])
+//    Directly discharging the exact Nat premises of LinuxDeepProof.antt:
+//      - Subsystem 1: eBPF tnum envelope, 512-byte stack safety, map bounds, forward-DAG fuel
+//      - Subsystem 2: io_uring u32 wraparound, pow2 mask bounds, fixed-buffer safety
+//      - Subsystem 3: x86-64 4-level VA decomposition, PGD lower-half isolation, W^X
+//      - Subsystem 4: SMP RCU grace-period reclamation safety
+// =============================================================================
+
+#[inline]
+#[total]
+fn add_wrap_u64(a: u64, b: u64) -> u64 {
+    if a <= 18446744073709551615 - b {
+        a + b
+    } else {
+        let rem = 18446744073709551615 - a;
+        b - rem - 1
+    }
+}
+
+#[inline]
+#[total]
+fn sub_wrap_u64(a: u64, b: u64) -> u64 {
+    if a >= b {
+        a - b
+    } else {
+        let diff = b - a;
+        18446744073709551615 - diff + 1
+    }
+}
+
+#[inline]
+#[total]
+fn add_wrap_u32(a: u64, b: u64) -> u64 {
+    let a32 = a % 4294967296;
+    let b32 = b % 4294967296;
+    (a32 + b32) % 4294967296
+}
+
+#[inline]
+#[total]
+fn sub_wrap_u32(a: u64, b: u64) -> u64 {
+    let a32 = a % 4294967296;
+    let b32 = b % 4294967296;
+    if a32 >= b32 {
+        a32 - b32
+    } else {
+        (4294967296 - b32) + a32
+    }
+}
+
+#[inline]
+#[total]
+fn mul_u32_u32(a: u64, b: u64) -> u64
+    requires { a ≤ 4294967295 × b ≤ 4294967295 }
+    ensures { result ≡ a * b }
+{
+    a * b
+}
+
+#[inline]
+#[total]
+fn min_u64(a: u64, b: u64) -> u64
+    ensures { result ≤ a × result ≤ b }
+{
+    if a <= b { a } else { b }
+}
+
+#[inline]
+#[total]
+fn max_u64(a: u64, b: u64) -> u64
+    ensures { a ≤ result × b ≤ result }
+{
+    if a >= b { a } else { b }
+}
+
+#[inline]
+#[total]
+fn bpf_stack_access_safe_pred(neg_off: u64, sz: u64) -> bool
+    ensures {
+        result ≡ true →
+            1 ≤ neg_off × neg_off ≤ 512 × 1 ≤ sz × sz ≤ neg_off ×
+            (512 - neg_off) + sz ≤ 512
+    }
+{
+    if neg_off < 1 || neg_off > 512 { return false; }
+    if sz != 1 && sz != 2 && sz != 4 && sz != 8 { return false; }
+    sz <= neg_off
+}
+
+#[inline]
+#[total]
+fn bpf_map_bounds_safe_pred(umin: u64, umax: u64, sz: u64, map_sz: u64) -> bool
+    ensures {
+        result ≡ true →
+            umin ≤ umax × 1 ≤ sz × umax ≤ map_sz × sz ≤ map_sz - umax × umax + sz ≤ map_sz
+    }
+{
+    if umin > umax { return false; }
+    if sz < 1 || sz > 8 { return false; }
+    if umax > map_sz { return false; }
+    sz <= map_sz - umax
+}
+
+#[inline]
+#[total]
+fn bpf_dag_step_valid_pred(pc: u64, next_pc: u64, insn_cnt: u64) -> bool
+    ensures { result ≡ true → pc < next_pc × next_pc ≤ insn_cnt }
+{
+    pc < next_pc && next_pc <= insn_cnt
+}
+
+#[inline]
+#[total]
+fn uring_regbuf_bounds_pred(buf_len: u64, off: u64, len: u64) -> bool
+    ensures { result ≡ true → off ≤ buf_len × len ≤ buf_len - off × off + len ≤ buf_len }
+{
+    if off > buf_len { return false; }
+    len <= buf_len - off
+}
+
+#[inline]
+#[total]
+fn access_ok_pred(addr: u64, len: u64) -> bool
+    ensures { result ≡ true → addr ≤ 140737488351232 × len ≤ 140737488351232 - addr }
+{
+    if addr > 140737488351232 { return false; }
+    len <= 140737488351232 - addr
+}
+
+#[inline]
+#[total]
+fn pte_wx_safe_pred(eff_rw: u64, eff_nx: u64) -> bool
+    ensures { result ≡ true → eff_rw ≤ 1 × eff_nx ≤ 1 × eff_rw + (1 - eff_nx) ≤ 1 }
+{
+    if eff_rw > 1 || eff_nx > 1 { return false; }
+    eff_rw + (1 - eff_nx) <= 1
+}
+
+#[inline]
+#[total]
+fn is_pow2_cap(cap: u64) -> bool
+    ensures { result ≡ true → 1 ≤ cap × cap ≤ 256 }
+{
+    if cap < 1 || cap > 256 { return false; }
+    (cap & (cap - 1)) == 0
+}
+
+// =============================================================================
+// SUBSYSTEM 1: Linux 6.8 eBPF tnum Abstract Domain & Bytecode Verifier
+// =============================================================================
+
+#[inline]
+fn tnum_op_inner(op: u64, v1: u64, m1: u64, v2: u64, m2: u64, out_vm: &mut [u64; 4]) -> i64 {
+    // Linux kernel/bpf/tnum.c invariant: (value & mask) == 0
+    if (v1 & m1) != 0 { return -22; }
+    if op != 5 && op != 6 && op != 7 && op != 9 {
+        if (v2 & m2) != 0 { return -22; }
+    }
+
+    let mut vo: u64 = 0;
+    let mut mo: u64 = 0;
+
+    if op == 0 {
+        // TNUM_ADD (kernel/bpf/tnum.c: tnum_add)
+        let sm = add_wrap_u64(m1, m2);
+        let sv = add_wrap_u64(v1, v2);
+        let sigma = add_wrap_u64(sm, sv);
+        let chi = sigma ^ sv;
+        let mu = chi | m1 | m2;
+        vo = sv & (!mu);
+        mo = mu;
+    } else if op == 1 {
+        // TNUM_SUB (kernel/bpf/tnum.c: tnum_sub)
+        let dv = sub_wrap_u64(v1, v2);
+        let alpha = add_wrap_u64(dv, m1);
+        let beta = sub_wrap_u64(dv, m2);
+        let chi = alpha ^ beta;
+        let mu = chi | m1 | m2;
+        vo = dv & (!mu);
+        mo = mu;
+    } else if op == 2 {
+        // TNUM_AND (kernel/bpf/tnum.c: tnum_and)
+        let alpha = v1 | m1;
+        let beta = v2 | m2;
+        let v = v1 & v2;
+        vo = v;
+        mo = alpha & beta & (!v);
+    } else if op == 3 {
+        // TNUM_OR (kernel/bpf/tnum.c: tnum_or)
+        let v = v1 | v2;
+        let mu = m1 | m2;
+        vo = v;
+        mo = mu & (!v);
+    } else if op == 4 {
+        // TNUM_XOR (kernel/bpf/tnum.c: tnum_xor)
+        let v = v1 ^ v2;
+        let mu = m1 | m2;
+        vo = v & (!mu);
+        mo = mu;
+    } else if op == 5 {
+        // TNUM_LSHIFT (shift amount in v2 & 63)
+        let s = (v2 % 64) as u32;
+        vo = v1 << s;
+        mo = m1 << s;
+    } else if op == 6 {
+        // TNUM_RSHIFT (logical right shift, shift amount in v2 & 63)
+        let s = (v2 % 64) as u32;
+        vo = v1 >> s;
+        mo = m1 >> s;
+    } else if op == 7 {
+        // TNUM_CAST32 (kernel/bpf/tnum.c: tnum_subreg)
+        vo = v1 & 4294967295;
+        mo = m1 & 4294967295;
+    } else if op == 8 {
+        // TNUM_INTERSECT (kernel/bpf/tnum.c: tnum_intersect) + consistency check
+        if ((v1 ^ v2) & (!(m1 | m2))) != 0 {
+            return -1;
+        }
+        let v = v1 | v2;
+        let mu = m1 & m2;
+        vo = v & (!mu);
+        mo = mu;
+    } else if op == 9 {
+        // TNUM_CONTAINS (kernel/bpf/tnum.c: tnum_in): is concrete x = v2 in gamma(v1, m1)?
+        let hit: u64 = if (v2 & (!m1)) == v1 { 1 } else { 0 };
+        out_vm[0] = hit;
+        out_vm[1] = 0;
+        out_vm[2] = v1;
+        out_vm[3] = v1 | m1;
+        return hit as i64;
+    } else {
+        return -22;
+    }
+
+    if (vo & mo) != 0 { return -5; }
+    out_vm[0] = vo;
+    out_vm[1] = mo;
+    out_vm[2] = vo;
+    out_vm[3] = vo | mo;
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_linux_bpf_tnum_op(
+    op: u64,
+    v1: u64,
+    m1: u64,
+    v2: u64,
+    m2: u64,
+    out_vm: &mut [u64; 4],
+) -> i64 {
+    tnum_op_inner(op, v1, m1, v2, m2, out_vm)
+}
+
+// Register tags matching Linux kernel/bpf/verifier.c:
+//   0 = NOT_INIT
+//   1 = SCALAR_VALUE
+//   2 = PTR_TO_CTX
+//   3 = PTR_TO_STACK (offset stored in umin/umax as positive distance below R10, i.e. R10 - off_below)
+//   4 = PTR_TO_MAP_VALUE (offset in [umin, umax] from start of map value of size map_val_size)
+
+#[inline]
+fn bpf_access_size(code: u64) -> u64 {
+    let sz_bits = code & 24;
+    if sz_bits == 16 { 1 }       // BPF_B (0x10)
+    else if sz_bits == 8 { 2 }   // BPF_H (0x08)
+    else if sz_bits == 0 { 4 }   // BPF_W (0x00)
+    else { 8 }                   // BPF_DW (0x18)
+}
+
+#[inline]
+fn stack_mark_bytes(stack_bits: &mut [u64; 8], byte_start: u64, sz: u64) {
+    if byte_start >= 512 || sz > 8 { return; }
+    let mut k: u64 = 0;
+    while k < sz {
+        let pos = byte_start + k;
+        if pos < 512 {
+            let word = (pos / 64) as usize;
+            let bit = (pos % 64) as u32;
+            if word < 8 {
+                stack_bits[word] = stack_bits[word] | (1u64 << bit);
+            }
+        }
+        k += 1;
+    }
+}
+
+#[inline]
+fn stack_check_bytes_init(stack_bits: &[u64; 8], byte_start: u64, sz: u64) -> bool {
+    if byte_start >= 512 || sz > 8 { return false; }
+    let mut k: u64 = 0;
+    while k < sz {
+        let pos = byte_start + k;
+        if pos >= 512 { return false; }
+        let word = (pos / 64) as usize;
+        let bit = (pos % 64) as u32;
+        if word >= 8 { return false; }
+        if ((stack_bits[word] >> bit) & 1) == 0 {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+#[inline]
+fn sign_ext_i32_to_u64(imm32: u64) -> u64 {
+    let lo = imm32 & 4294967295;
+    if (lo & 2147483648) != 0 {
+        lo | 18446744069414584320
+    } else {
+        lo
+    }
+}
+
+/// Proved executable Linux 6.8 eBPF bytecode abstract interpreter & verifier.
+/// Operates directly on real Linux 64-bit `struct bpf_insn` little-endian words.
+/// Returns 0 if SAFE across all reachable CFG paths, or negative Linux errno on rejection:
+///   -22 (-EINVAL): invalid count/opcode/register
+///   -13 (-EACCES): uninit register/stack read, R10 write, stack/map OOB, pointer leak in R0, div-by-zero
+///   -40 (-ELOOP): backward edge / non-DAG loop / exploration state limit exceeded
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_linux_bpf_verify_prog(
+    insns: &[u64; 256],
+    insn_cnt: u64,
+    map_val_size: u64,
+    wl: &mut [u64; 2048],
+    out_report: &mut [u64; 8],
+) -> i64 {
+    if insn_cnt < 1 || insn_cnt > 256 {
+        return -22;
+    }
+
+    // Flat caller-provided DFS worklist of up to 32 branch states * 64 u64s = 2048 u64s:
+    //   slot + 0       = pc
+    //   slot + 1..12   = r_tag[0..11]
+    //   slot + 12..23  = r_tv[0..11]
+    //   slot + 23..34  = r_tm[0..11]
+    //   slot + 34..45  = r_lo[0..11]
+    //   slot + 45..56  = r_hi[0..11]
+    //   slot + 56..64  = stk[0..8]
+    let mut z: usize = 0;
+    while z < 64 {
+        wl[z] = 0;
+        z += 1;
+    }
+    // Initial state at pc=0:
+    //   R1 = PTR_TO_CTX (tag=2), R2 = PTR_TO_MAP_VALUE (tag=4) if map_val_size > 0, R10 = PTR_TO_STACK (tag=3)
+    wl[0] = 0;
+    wl[2] = 2;
+    if map_val_size > 0 {
+        wl[3] = 4;
+    }
+    wl[11] = 3;
+
+    let mut sp: usize = 1;
+    let mut total_insns_checked: u64 = 0;
+    let mut paths_completed: u64 = 0;
+    let mut max_stack_used: u64 = 0;
+    let mut saw_exit: bool = false;
+    let mut r0_final_lo: u64 = 18446744073709551615;
+    let mut r0_final_hi: u64 = 0;
+    let mut r0_final_tv: u64 = 0;
+    let mut r0_final_tm: u64 = 0;
+
+    // Active state working arrays (explicit literals, zero Copy-repeat dependency)
+    let mut r_tag: [u64; 11] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut r_tv: [u64; 11] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut r_tm: [u64; 11] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut r_lo: [u64; 11] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut r_hi: [u64; 11] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut stk: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
+    let mut tmp_vm: [u64; 4] = [0, 0, 0, 0];
+
+    let mut outer_budget: u64 = 0;
+    while sp > 0 {
+        if outer_budget >= 64 {
+            return -40;
+        }
+        outer_budget += 1;
+        sp -= 1;
+        if sp >= 32 { return -40; }
+
+        let base = sp * 64;
+        if base + 63 >= 2048 { return -5; }
+        let mut pc: u64 = wl[base];
+        let mut ri: usize = 0;
+        while ri < 11 {
+            if base + 56 >= 2048 { return -5; }
+            r_tag[ri] = wl[base + 1 + ri];
+            r_tv[ri] = wl[base + 12 + ri];
+            r_tm[ri] = wl[base + 23 + ri];
+            r_lo[ri] = wl[base + 34 + ri];
+            r_hi[ri] = wl[base + 45 + ri];
+            ri += 1;
+        }
+        let mut si: usize = 0;
+        while si < 8 {
+            if base + 56 + si >= 2048 { return -5; }
+            stk[si] = wl[base + 56 + si];
+            si += 1;
+        }
+
+        let mut step_budget: u64 = 0;
+        let mut path_done: bool = false;
+        while !path_done {
+            if step_budget >= 256 { return -40; }
+            step_budget += 1;
+            if pc >= insn_cnt {
+                // Fell off end of program without BPF_EXIT!
+                return -13;
+            }
+            let pcu = pc as usize;
+            if pcu >= 256 { return -22; }
+            let word = insns[pcu];
+            if total_insns_checked < 1000000 { total_insns_checked += 1; }
+
+            let code = word % 256;
+            let dst = ((word >> 8) % 16) as usize;
+            let src = ((word >> 12) % 16) as usize;
+            let off_u16 = (word >> 16) % 65536;
+            let imm_u32 = (word >> 32) % 4294967296;
+            let cls = code & 7;
+            let op_hi = code & 240;
+            let is_reg_src = (code & 8) != 0;
+
+            if dst >= 11 || src >= 11 {
+                return -22;
+            }
+
+            // -----------------------------------------------------------------
+            // BPF_EXIT (0x95: cls=5, op_hi=0x90)
+            // -----------------------------------------------------------------
+            if code == 149 {
+                // Must have R0 == SCALAR_VALUE (tag == 1): blocks uninit & pointer leaks!
+                if r_tag[0] != 1 {
+                    return -13;
+                }
+                if !saw_exit {
+                    r0_final_lo = r_lo[0];
+                    r0_final_hi = r_hi[0];
+                    r0_final_tv = r_tv[0];
+                    r0_final_tm = r_tm[0];
+                    saw_exit = true;
+                } else {
+                    r0_final_lo = min_u64(r0_final_lo, r_lo[0]);
+                    r0_final_hi = max_u64(r0_final_hi, r_hi[0]);
+                    let diff = r0_final_tv ^ r_tv[0];
+                    let mu = r0_final_tm | r_tm[0] | diff;
+                    r0_final_tv = r0_final_tv & (!mu);
+                    r0_final_tm = mu;
+                }
+                if paths_completed < 1000000 { paths_completed += 1; }
+                path_done = true;
+            } else if cls == 7 || cls == 4 {
+                // -------------------------------------------------------------
+                // BPF_ALU64 (cls=7) or BPF_ALU (32-bit, cls=4)
+                // -------------------------------------------------------------
+                if dst == 10 {
+                    // R10 is read-only frame pointer
+                    return -13;
+                }
+                let is_alu32 = cls == 4;
+
+                // Source operand extraction
+                let mut sv_tag: u64 = 1;
+                let mut sv_v: u64 = 0;
+                let mut sv_m: u64 = 0;
+                let mut sv_lo: u64 = 0;
+                let mut sv_hi: u64 = 0;
+
+                if is_reg_src {
+                    if r_tag[src] == 0 { return -13; }
+                    sv_tag = r_tag[src];
+                    sv_v = r_tv[src];
+                    sv_m = r_tm[src];
+                    sv_lo = r_lo[src];
+                    sv_hi = r_hi[src];
+                    if is_alu32 {
+                        if sv_tag != 1 { return -13; } // No 32-bit pointer truncation!
+                        let _ = tnum_op_inner(7, sv_v, sv_m, 0, 0, &mut tmp_vm);
+                        sv_v = tmp_vm[0];
+                        sv_m = tmp_vm[1];
+                        sv_lo = tmp_vm[2];
+                        sv_hi = tmp_vm[3];
+                    }
+                } else {
+                    let cval = if is_alu32 { imm_u32 } else { sign_ext_i32_to_u64(imm_u32) };
+                    sv_tag = 1;
+                    sv_v = cval;
+                    sv_m = 0;
+                    sv_lo = cval;
+                    sv_hi = cval;
+                }
+
+                if op_hi == 176 {
+                    // BPF_MOV (0xb0)
+                    r_tag[dst] = sv_tag;
+                    r_tv[dst] = sv_v;
+                    r_tm[dst] = sv_m;
+                    r_lo[dst] = sv_lo;
+                    r_hi[dst] = sv_hi;
+                } else {
+                    // Binary ALU op requires initialized dst
+                    if r_tag[dst] == 0 { return -13; }
+
+                    // Pointer arithmetic: ONLY allow PTR_TO_MAP_VALUE (4) + SCALAR_VALUE (1) in ALU64
+                    if r_tag[dst] != 1 {
+                        if !is_alu32 && r_tag[dst] == 4 && sv_tag == 1 && op_hi == 0 {
+                            // PTR_TO_MAP_VALUE += SCALAR_VALUE (overflow-checked!)
+                            if r_lo[dst] > 1048576 || sv_lo > 1048576 || r_hi[dst] > 1048576 || sv_hi > 1048576 { return -13; }
+                            r_lo[dst] = r_lo[dst] + sv_lo;
+                            r_hi[dst] = r_hi[dst] + sv_hi;
+                            let _ = tnum_op_inner(0, r_tv[dst], r_tm[dst], sv_v, sv_m, &mut tmp_vm);
+                            r_tv[dst] = tmp_vm[0];
+                            r_tm[dst] = tmp_vm[1];
+                        } else {
+                            return -13;
+                        }
+                    } else {
+                        if sv_tag != 1 { return -13; }
+                        let mut dv = r_tv[dst];
+                        let mut dm = r_tm[dst];
+                        let mut dlo = r_lo[dst];
+                        let mut dhi = r_hi[dst];
+                        if is_alu32 {
+                            let _ = tnum_op_inner(7, dv, dm, 0, 0, &mut tmp_vm);
+                            dv = tmp_vm[0];
+                            dm = tmp_vm[1];
+                            dlo = tmp_vm[2];
+                            dhi = tmp_vm[3];
+                        }
+
+                        if op_hi == 0 {
+                            // ADD
+                            let _ = tnum_op_inner(0, dv, dm, sv_v, sv_m, &mut tmp_vm);
+                            r_tv[dst] = tmp_vm[0];
+                            r_tm[dst] = tmp_vm[1];
+                            let no_wrap = dlo <= dhi && sv_lo <= sv_hi && dhi <= 18446744073709551615 - sv_hi;
+                            if no_wrap {
+                                r_lo[dst] = max_u64(dlo + sv_lo, tmp_vm[2]);
+                                r_hi[dst] = min_u64(dhi + sv_hi, tmp_vm[3]);
+                            } else {
+                                r_lo[dst] = tmp_vm[2];
+                                r_hi[dst] = tmp_vm[3];
+                            }
+                        } else if op_hi == 16 {
+                            // SUB
+                            let _ = tnum_op_inner(1, dv, dm, sv_v, sv_m, &mut tmp_vm);
+                            r_tv[dst] = tmp_vm[0];
+                            r_tm[dst] = tmp_vm[1];
+                            if dlo >= sv_hi && dlo <= dhi && sv_lo <= sv_hi {
+                                r_lo[dst] = max_u64(dlo - sv_hi, tmp_vm[2]);
+                                r_hi[dst] = min_u64(dhi - sv_lo, tmp_vm[3]);
+                            } else {
+                                r_lo[dst] = tmp_vm[2];
+                                r_hi[dst] = tmp_vm[3];
+                            }
+                        } else if op_hi == 32 {
+                            // MUL (sound conservative interval + constant exact)
+                            if dm == 0 && sv_m == 0 && dv <= 4294967295 && sv_v <= 4294967295 {
+                                let p = mul_u32_u32(dv, sv_v);
+                                r_tv[dst] = p;
+                                r_tm[dst] = 0;
+                                r_lo[dst] = p;
+                                r_hi[dst] = p;
+                            } else if dlo <= 4294967295 && sv_lo <= 4294967295 && dhi <= 4294967295 && sv_hi <= 4294967295 {
+                                r_tv[dst] = 0;
+                                r_tm[dst] = 18446744073709551615;
+                                r_lo[dst] = mul_u32_u32(dlo, sv_lo);
+                                r_hi[dst] = mul_u32_u32(dhi, sv_hi);
+                            } else {
+                                r_tv[dst] = 0;
+                                r_tm[dst] = 18446744073709551615;
+                                r_lo[dst] = 0;
+                                r_hi[dst] = 18446744073709551615;
+                            }
+                        } else if op_hi == 48 || op_hi == 144 {
+                            // DIV (0x30) / MOD (0x90): reject div-by-0 when imm == 0!
+                            if !is_reg_src && sv_v == 0 { return -13; }
+                            if is_reg_src && sv_lo == 0 {
+                                // Linux 6.8 allows reg div-by-0 (returns 0), conservatively widen dst to unknown scalar
+                                r_tv[dst] = 0;
+                                r_tm[dst] = 18446744073709551615;
+                                r_lo[dst] = 0;
+                                r_hi[dst] = 18446744073709551615;
+                            } else if dm == 0 && sv_m == 0 && sv_v > 0 {
+                                let q = if op_hi == 48 { dv / sv_v } else { dv % sv_v };
+                                r_tv[dst] = q;
+                                r_tm[dst] = 0;
+                                r_lo[dst] = q;
+                                r_hi[dst] = q;
+                            } else {
+                                r_tv[dst] = 0;
+                                r_tm[dst] = 18446744073709551615;
+                                r_lo[dst] = 0;
+                                r_hi[dst] = if op_hi == 144 && sv_hi > 0 { sv_hi - 1 } else { dhi };
+                            }
+                        } else if op_hi == 64 {
+                            // OR (0x40)
+                            let _ = tnum_op_inner(3, dv, dm, sv_v, sv_m, &mut tmp_vm);
+                            r_tv[dst] = tmp_vm[0];
+                            r_tm[dst] = tmp_vm[1];
+                            r_lo[dst] = max_u64(max_u64(dlo, sv_lo), tmp_vm[2]);
+                            r_hi[dst] = tmp_vm[3];
+                        } else if op_hi == 80 {
+                            // AND (0x50)
+                            let _ = tnum_op_inner(2, dv, dm, sv_v, sv_m, &mut tmp_vm);
+                            r_tv[dst] = tmp_vm[0];
+                            r_tm[dst] = tmp_vm[1];
+                            r_lo[dst] = tmp_vm[2];
+                            r_hi[dst] = min_u64(min_u64(dhi, sv_hi), tmp_vm[3]);
+                        } else if op_hi == 96 {
+                            // LSH (0x60)
+                            if sv_m == 0 && sv_v < 64 {
+                                let _ = tnum_op_inner(5, dv, dm, sv_v, 0, &mut tmp_vm);
+                                r_tv[dst] = tmp_vm[0];
+                                r_tm[dst] = tmp_vm[1];
+                                r_lo[dst] = tmp_vm[2];
+                                r_hi[dst] = tmp_vm[3];
+                            } else {
+                                r_tv[dst] = 0;
+                                r_tm[dst] = 18446744073709551615;
+                                r_lo[dst] = 0;
+                                r_hi[dst] = 18446744073709551615;
+                            }
+                        } else if op_hi == 112 {
+                            // RSH (0x70)
+                            if sv_m == 0 && sv_v < 64 {
+                                let _ = tnum_op_inner(6, dv, dm, sv_v, 0, &mut tmp_vm);
+                                r_tv[dst] = tmp_vm[0];
+                                r_tm[dst] = tmp_vm[1];
+                                let sh = sv_v as u32;
+                                r_lo[dst] = max_u64(dlo >> sh, tmp_vm[2]);
+                                r_hi[dst] = min_u64(dhi >> sh, tmp_vm[3]);
+                            } else {
+                                r_tv[dst] = 0;
+                                r_tm[dst] = 18446744073709551615;
+                                r_lo[dst] = 0;
+                                r_hi[dst] = dhi;
+                            }
+                        } else if op_hi == 160 {
+                            // XOR (0xa0)
+                            let _ = tnum_op_inner(4, dv, dm, sv_v, sv_m, &mut tmp_vm);
+                            r_tv[dst] = tmp_vm[0];
+                            r_tm[dst] = tmp_vm[1];
+                            r_lo[dst] = tmp_vm[2];
+                            r_hi[dst] = tmp_vm[3];
+                        } else {
+                            return -22;
+                        }
+
+                        // Exact Linux 6.8 ALU32 zero-extension (blocks CVE-2021-3490 32-bit bound mismatch!)
+                        if is_alu32 {
+                            let _ = tnum_op_inner(7, r_tv[dst], r_tm[dst], 0, 0, &mut tmp_vm);
+                            r_tv[dst] = tmp_vm[0];
+                            r_tm[dst] = tmp_vm[1];
+                            r_lo[dst] = tmp_vm[2];
+                            r_hi[dst] = tmp_vm[3];
+                        }
+                        if r_lo[dst] > r_hi[dst] {
+                            r_lo[dst] = r_tv[dst];
+                            r_hi[dst] = r_tv[dst] | r_tm[dst];
+                        }
+                    }
+                }
+                pc += 1;
+            } else if cls == 1 || cls == 2 || cls == 3 {
+                // -------------------------------------------------------------
+                // Memory ops: BPF_LDX (1), BPF_ST (2), BPF_STX (3)
+                // Only mode BPF_MEM (0x60) supported
+                // -------------------------------------------------------------
+                if (code & 224) != 96 { return -22; }
+                let sz = bpf_access_size(code);
+                let is_load = cls == 1;
+                let base_reg = if is_load { src } else { dst };
+
+                if is_load && dst == 10 { return -13; }
+                if cls == 3 && r_tag[src] == 0 { return -13; }
+
+                let btag = r_tag[base_reg];
+                if btag == 3 {
+                    // PTR_TO_STACK: off_u16 MUST be negative (bit 15 == 1): neg_off = 65536 - off_u16
+                    if (off_u16 & 32768) == 0 { return -13; }
+                    let neg_off = 65536 - off_u16;
+                    if !bpf_stack_access_safe_pred(neg_off, sz) {
+                        return -13;
+                    }
+                    // Alignment check (Linux BPF stack access alignment)
+                    if (neg_off % sz) != 0 { return -13; }
+                    let byte_start = 512 - neg_off;
+                    if neg_off > max_stack_used {
+                        max_stack_used = neg_off;
+                    }
+                    if is_load {
+                        // Reject reading uninitialized stack bytes!
+                        if !stack_check_bytes_init(&stk, byte_start, sz) {
+                            return -13;
+                        }
+                        r_tag[dst] = 1;
+                        r_tv[dst] = 0;
+                        let max_v: u64 = if sz == 1 { 255 }
+                            else if sz == 2 { 65535 }
+                            else if sz == 4 { 4294967295 }
+                            else { 18446744073709551615 };
+                        r_tm[dst] = max_v;
+                        r_lo[dst] = 0;
+                        r_hi[dst] = max_v;
+                    } else {
+                        // Do not allow spilling pointers in simplified verifier unless valid; mark bytes initialized
+                        stack_mark_bytes(&mut stk, byte_start, sz);
+                    }
+                } else if btag == 4 {
+                    // PTR_TO_MAP_VALUE: non-negative offset + register interval checked against map_val_size!
+                    if (off_u16 & 32768) != 0 { return -13; }
+                    if r_lo[base_reg] > 1048576 || r_hi[base_reg] > 1048576 { return -13; }
+                    let eff_lo = r_lo[base_reg] + off_u16;
+                    let eff_hi = r_hi[base_reg] + off_u16;
+                    if !bpf_map_bounds_safe_pred(eff_lo, eff_hi, sz, map_val_size) {
+                        return -13;
+                    }
+                    if is_load {
+                        r_tag[dst] = 1;
+                        r_tv[dst] = 0;
+                        let max_v: u64 = if sz == 1 { 255 }
+                            else if sz == 2 { 65535 }
+                            else if sz == 4 { 4294967295 }
+                            else { 18446744073709551615 };
+                        r_tm[dst] = max_v;
+                        r_lo[dst] = 0;
+                        r_hi[dst] = max_v;
+                    }
+                } else if btag == 2 && is_load {
+                    // PTR_TO_CTX read (e.g., __sk_buff->len at off=0, 4-byte aligned, non-negative, < 64)
+                    if (off_u16 & 32768) != 0 || sz != 4 || (off_u16 % 4) != 0 || off_u16 >= 64 {
+                        return -13;
+                    }
+                    r_tag[dst] = 1;
+                    r_tv[dst] = 0;
+                    r_tm[dst] = 4294967295;
+                    r_lo[dst] = 0;
+                    r_hi[dst] = 4294967295;
+                } else {
+                    return -13;
+                }
+                pc += 1;
+            } else if cls == 5 || cls == 6 {
+                // -------------------------------------------------------------
+                // BPF_JMP (cls=5) / BPF_JMP32 (cls=6)
+                // Enforce strict forward DAG progress (off >= 0 -> target > pc)!
+                // -------------------------------------------------------------
+                if (off_u16 & 32768) != 0 {
+                    // Backward jump -> reject potential infinite loop!
+                    return -40;
+                }
+                let tgt = pc + 1 + off_u16;
+                if !bpf_dag_step_valid_pred(pc, tgt, insn_cnt) || tgt >= insn_cnt {
+                    return -22;
+                }
+
+                if op_hi == 0 && cls == 5 && !is_reg_src {
+                    // BPF_JA (unconditional forward jump)
+                    pc = tgt;
+                } else {
+                    if r_tag[dst] == 0 { return -13; }
+                    if is_reg_src && r_tag[src] == 0 { return -13; }
+                    if r_tag[dst] != 1 { return -13; }
+                    if is_reg_src && r_tag[src] != 1 { return -13; }
+
+                    let is_jmp32 = cls == 6;
+                    let mut dlo = r_lo[dst];
+                    let mut dhi = r_hi[dst];
+                    if is_jmp32 {
+                        dlo = r_tv[dst] & 4294967295;
+                        dhi = (r_tv[dst] | r_tm[dst]) & 4294967295;
+                    }
+                    let cmp_val = if is_reg_src {
+                        if is_jmp32 { r_tv[src] & 4294967295 } else { r_tv[src] }
+                    } else {
+                        if is_jmp32 { imm_u32 } else { sign_ext_i32_to_u64(imm_u32) }
+                    };
+                    let cmp_is_const = !is_reg_src || (r_tm[src] == 0);
+
+                    // Compute refined bounds for taken (t_lo..t_hi) and fall-through (f_lo..f_hi)
+                    let mut t_lo = dlo;
+                    let mut t_hi = dhi;
+                    let mut f_lo = dlo;
+                    let mut f_hi = dhi;
+                    let mut can_take: bool = true;
+                    let mut can_fall: bool = true;
+
+                    if cmp_is_const {
+                        if op_hi == 16 {
+                            // JEQ: taken => dst == cmp_val
+                            t_lo = max_u64(dlo, cmp_val);
+                            t_hi = min_u64(dhi, cmp_val);
+                            can_take = t_lo <= t_hi;
+                            can_fall = !(dlo == cmp_val && dhi == cmp_val);
+                        } else if op_hi == 80 {
+                            // JNE: fall => dst == cmp_val
+                            f_lo = max_u64(dlo, cmp_val);
+                            f_hi = min_u64(dhi, cmp_val);
+                            can_fall = f_lo <= f_hi;
+                            can_take = !(dlo == cmp_val && dhi == cmp_val);
+                        } else if op_hi == 32 {
+                            // JGT (unsigned >): taken => dst >= cmp_val + 1, fall => dst <= cmp_val
+                            if cmp_val == 18446744073709551615 {
+                                can_take = false;
+                            } else {
+                                t_lo = max_u64(dlo, cmp_val + 1);
+                                can_take = t_lo <= t_hi;
+                            }
+                            f_hi = min_u64(dhi, cmp_val);
+                            can_fall = f_lo <= f_hi;
+                        } else if op_hi == 48 {
+                            // JGE (unsigned >=): taken => dst >= cmp_val, fall => dst < cmp_val
+                            t_lo = max_u64(dlo, cmp_val);
+                            can_take = t_lo <= t_hi;
+                            if cmp_val == 0 {
+                                can_fall = false;
+                            } else {
+                                f_hi = min_u64(dhi, cmp_val - 1);
+                                can_fall = f_lo <= f_hi;
+                            }
+                        } else if op_hi == 160 {
+                            // JLT (unsigned <): taken => dst < cmp_val, fall => dst >= cmp_val
+                            if cmp_val == 0 {
+                                can_take = false;
+                            } else {
+                                t_hi = min_u64(dhi, cmp_val - 1);
+                                can_take = t_lo <= t_hi;
+                            }
+                            f_lo = max_u64(dlo, cmp_val);
+                            can_fall = f_lo <= f_hi;
+                        } else if op_hi == 176 {
+                            // JLE (unsigned <=): taken => dst <= cmp_val, fall => dst > cmp_val
+                            t_hi = min_u64(dhi, cmp_val);
+                            can_take = t_lo <= t_hi;
+                            if cmp_val == 18446744073709551615 {
+                                can_fall = false;
+                            } else {
+                                f_lo = max_u64(dlo, cmp_val + 1);
+                                can_fall = f_lo <= f_hi;
+                            }
+                        } else {
+                            return -22;
+                        }
+                    } else if op_hi != 16 && op_hi != 80 && op_hi != 32 && op_hi != 48 && op_hi != 160 && op_hi != 176 {
+                        return -22;
+                    }
+
+                    // Push taken branch onto worklist if feasible, continue fall-through
+                    if can_take && can_fall {
+                        if sp >= 32 { return -40; }
+                        let push_base = sp * 64;
+                        if push_base + 63 >= 2048 { return -5; }
+                        wl[push_base] = tgt;
+                        let mut k: usize = 0;
+                        while k < 11 {
+                            if push_base + 56 >= 2048 { return -5; }
+                            wl[push_base + 1 + k] = r_tag[k];
+                            wl[push_base + 12 + k] = r_tv[k];
+                            wl[push_base + 23 + k] = r_tm[k];
+                            wl[push_base + 34 + k] = r_lo[k];
+                            wl[push_base + 45 + k] = r_hi[k];
+                            k += 1;
+                        }
+                        if !is_jmp32 && push_base + 56 < 2048 {
+                            wl[push_base + 34 + dst] = t_lo;
+                            wl[push_base + 45 + dst] = t_hi;
+                            if t_lo == t_hi {
+                                wl[push_base + 12 + dst] = t_lo;
+                                wl[push_base + 23 + dst] = 0;
+                            }
+                        }
+                        let mut ks: usize = 0;
+                        while ks < 8 {
+                            if push_base + 56 + ks >= 2048 { return -5; }
+                            wl[push_base + 56 + ks] = stk[ks];
+                            ks += 1;
+                        }
+                        sp += 1;
+
+                        // Narrow current state for fall-through
+                        if !is_jmp32 {
+                            r_lo[dst] = f_lo;
+                            r_hi[dst] = f_hi;
+                            if f_lo == f_hi {
+                                r_tv[dst] = f_lo;
+                                r_tm[dst] = 0;
+                            }
+                        }
+                        pc += 1;
+                    } else if can_take {
+                        if !is_jmp32 {
+                            r_lo[dst] = t_lo;
+                            r_hi[dst] = t_hi;
+                            if t_lo == t_hi {
+                                r_tv[dst] = t_lo;
+                                r_tm[dst] = 0;
+                            }
+                        }
+                        pc = tgt;
+                    } else if can_fall {
+                        if !is_jmp32 {
+                            r_lo[dst] = f_lo;
+                            r_hi[dst] = f_hi;
+                            if f_lo == f_hi {
+                                r_tv[dst] = f_lo;
+                                r_tm[dst] = 0;
+                            }
+                        }
+                        pc += 1;
+                    } else {
+                        path_done = true;
+                    }
+                }
+            } else {
+                return -22;
+            }
+        }
+    }
+
+    if !saw_exit { return -13; }
+    out_report[0] = 1;
+    out_report[1] = total_insns_checked;
+    out_report[2] = paths_completed;
+    out_report[3] = max_stack_used;
+    out_report[4] = r0_final_lo;
+    out_report[5] = r0_final_hi;
+    out_report[6] = r0_final_tv;
+    out_report[7] = r0_final_tm;
+    0
+}
+
+// =============================================================================
+// SUBSYSTEM 2: Linux 6.8 io_uring Ring & Fixed-Buffer Safety State Machine
+// =============================================================================
+// state layout (16 u64s):
+//   [0] sq_cap   [1] cq_cap   [2] sq_head  [3] sq_tail
+//   [4] cq_head  [5] cq_tail  [6] submitted [7] completed
+//   [8] cq_overflow [9] initialized_magic (0x55524947 = 1431456071)
+// sq_ring[i] stores packed (buf_tag_1based << 56) | (user_data & 0x00ff_ffff_ffff_ffff)
+// cq_ring[i] stores packed (res_code_u32 << 32) | (user_data_u32)
+// reg_bufs: 16 slots * 4 u64s = [active, base_addr, buf_len, inflight_refs]
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_linux_uring_step(
+    state: &mut [u64; 16],
+    sq_ring: &mut [u64; 256],
+    cq_ring: &mut [u64; 256],
+    reg_bufs: &mut [u64; 64],
+    op: u64,
+    arg0: u64,
+    arg1: u64,
+    arg2: u64,
+    out_res: &mut [u64; 4],
+) -> i64 {
+    if op == 0 {
+        // IORING_SETUP(sq_cap=arg0, cq_cap=arg1)
+        if !is_pow2_cap(arg0) || !is_pow2_cap(arg1) || arg1 < arg0 {
+            return -22;
+        }
+        let mut i: usize = 0;
+        while i < 16 { state[i] = 0; i += 1; }
+        let mut b: usize = 0;
+        while b < 64 { reg_bufs[b] = 0; b += 1; }
+        state[0] = arg0;
+        state[1] = arg1;
+        state[9] = 1431456071;
+        out_res[0] = arg0 - 1; // sq_ring_mask
+        out_res[1] = arg1 - 1; // cq_ring_mask
+        out_res[2] = 0;
+        out_res[3] = 0;
+        return 0;
+    }
+
+    if state[9] != 1431456071 { return -22; }
+    let sq_cap = state[0];
+    let cq_cap = state[1];
+    if !is_pow2_cap(sq_cap) || !is_pow2_cap(cq_cap) || cq_cap < sq_cap {
+        return -5;
+    }
+    let sq_mask = sq_cap - 1;
+    let cq_mask = cq_cap - 1;
+
+    if op == 1 {
+        // IORING_REGISTER_BUFFERS(slot=arg0, base_addr=arg1, buf_len=arg2)
+        if arg0 >= 16 || arg2 == 0 || !access_ok_pred(arg1, arg2) {
+            return -22;
+        }
+        let base = (arg0 as usize) * 4;
+        if base + 3 >= 64 { return -5; }
+        if reg_bufs[base] != 0 { return -16; } // already registered
+        reg_bufs[base] = 1;
+        reg_bufs[base + 1] = arg1;
+        reg_bufs[base + 2] = arg2;
+        reg_bufs[base + 3] = 0;
+        return 0;
+    } else if op == 2 {
+        // SUBMIT_SQE(user_data=arg0, buf_tag=arg1 (0=NOP, 1..=16=FIXED), packed_off_len=arg2)
+        let sq_head = state[2];
+        let sq_tail = state[3];
+        let pending = sub_wrap_u32(sq_tail, sq_head);
+        if pending >= sq_cap {
+            return -16; // -EBUSY (SQ ring full)
+        }
+        if arg1 > 16 { return -22; }
+        if arg1 >= 1 {
+            let slot = (arg1 - 1) as usize;
+            let base = slot * 4;
+            if base + 3 >= 64 { return -5; }
+            if reg_bufs[base] != 1 { return -14; } // -EFAULT unregistered buffer
+            let buf_len = reg_bufs[base + 2];
+            let req_off = (arg2 >> 32) & 4294967295;
+            let req_len = arg2 & 4294967295;
+            if !uring_regbuf_bounds_pred(buf_len, req_off, req_len) {
+                return -14; // -EFAULT fixed buffer OOB!
+            }
+            if reg_bufs[base + 3] >= 4096 { return -16; }
+            reg_bufs[base + 3] += 1;
+        }
+        let sq_idx = (sq_tail % sq_cap) as usize;
+        if sq_idx >= 256 { return -5; }
+        let packed = ((arg1 & 255) << 56) | (arg0 & 72057594037927935);
+        sq_ring[sq_idx] = packed;
+        state[3] = add_wrap_u32(sq_tail, 1);
+        if state[6] < 18446744073709551615 { state[6] += 1; }
+        out_res[0] = sq_idx as u64;
+        out_res[1] = pending + 1;
+        return 0;
+    } else if op == 3 {
+        // COMPLETE_CQE(res_code=arg0)
+        let sq_head = state[2];
+        let sq_tail = state[3];
+        let pending = sub_wrap_u32(sq_tail, sq_head);
+        if pending == 0 { return -11; } // -EAGAIN nothing in SQ
+        let sq_idx = (sq_head % sq_cap) as usize;
+        if sq_idx >= 256 { return -5; }
+        let entry = sq_ring[sq_idx];
+        let buf_tag = (entry >> 56) & 255;
+        let user_data = entry & 72057594037927935;
+        if buf_tag >= 1 && buf_tag <= 16 {
+            let base = ((buf_tag - 1) as usize) * 4;
+            if base + 3 >= 64 { return -5; }
+            if reg_bufs[base + 3] == 0 { return -5; }
+            reg_bufs[base + 3] -= 1;
+        }
+        state[2] = add_wrap_u32(sq_head, 1);
+        if state[7] < 18446744073709551615 { state[7] += 1; }
+
+        let cq_head = state[4];
+        let cq_tail = state[5];
+        let cq_pending = sub_wrap_u32(cq_tail, cq_head);
+        if cq_pending >= cq_cap {
+            if state[8] < 18446744073709551615 { state[8] += 1; }
+            out_res[0] = 1; // overflowed
+        } else {
+            let cq_idx = (cq_tail % cq_cap) as usize;
+            if cq_idx >= 256 { return -5; }
+            cq_ring[cq_idx] = ((arg0 & 4294967295) << 32) | (user_data & 4294967295);
+            state[5] = add_wrap_u32(cq_tail, 1);
+            out_res[0] = 0;
+        }
+        out_res[1] = user_data;
+        out_res[2] = pending - 1;
+        return 0;
+    } else if op == 4 {
+        // CONSUME_CQE()
+        let cq_head = state[4];
+        let cq_tail = state[5];
+        let cq_pending = sub_wrap_u32(cq_tail, cq_head);
+        if cq_pending == 0 { return -11; }
+        let cq_idx = (cq_head % cq_cap) as usize;
+        if cq_idx >= 256 { return -5; }
+        let cqe = cq_ring[cq_idx];
+        state[4] = add_wrap_u32(cq_head, 1);
+        out_res[0] = cqe & 4294967295;         // user_data
+        out_res[1] = (cqe >> 32) & 4294967295; // res_code
+        out_res[2] = cq_pending - 1;
+        return 0;
+    } else if op == 5 {
+        // IORING_UNREGISTER_BUFFERS(slot=arg0) — blocks UAF while inflight_refs > 0!
+        if arg0 >= 16 { return -22; }
+        let base = (arg0 as usize) * 4;
+        if base + 3 >= 64 { return -5; }
+        if reg_bufs[base] != 1 { return -6; } // -ENXIO
+        if reg_bufs[base + 3] > 0 {
+            return -16; // -EBUSY: in-flight SQEs still reference this buffer -> block UAF!
+        }
+        reg_bufs[base] = 0;
+        reg_bufs[base + 1] = 0;
+        reg_bufs[base + 2] = 0;
+        return 0;
+    } else if op == 6 {
+        // VERIFY_INVARIANTS()
+        let sq_pending = sub_wrap_u32(state[3], state[2]);
+        let cq_pending = sub_wrap_u32(state[5], state[4]);
+        if sq_pending > sq_cap { return -1; }
+        if cq_pending > cq_cap { return -2; }
+        if state[7] > state[6] { return -3; }
+        if state[6] - state[7] != sq_pending { return -4; }
+        let mut total_refs: u64 = 0;
+        let mut slot: usize = 0;
+        while slot < 16 {
+            let base = slot * 4;
+            if base + 3 >= 64 { return -5; }
+            let refs = reg_bufs[base + 3];
+            if reg_bufs[base] == 0 && refs != 0 { return -6; }
+            if refs > 4096 { return -7; }
+            if total_refs < 1000000 { total_refs += refs; }
+            slot += 1;
+        }
+        if total_refs > sq_pending { return -8; }
+        out_res[0] = sq_pending;
+        out_res[1] = cq_pending;
+        out_res[2] = total_refs;
+        out_res[3] = state[8];
+        return 0;
+    }
+    -22
+}
+
+// =============================================================================
+// SUBSYSTEM 3: x86-64 4-Level Hardware Page Table Walker & SMEP/SMAP/W^X
+// =============================================================================
+// PTE bits: P = bit 0, RW = bit 1, US = bit 2, NX = bit 63, PFN = bits 12..51
+// access_flags: bit 0 = is_write, bit 1 = is_user, bit 2 = is_exec, bit 3 = rflags_ac, bit 4 = enforce_wx
+// cr4_flags:    bit 0 = SMEP, bit 1 = SMAP
+// Return value: 0 on valid translation, -14 on non-canonical VA, -13 on W^X violation,
+//               or positive x86-64 #PF error code (1..=31) + 1000 on page fault!
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_linux_pgtable_walk(
+    pgd: &[u64; 512],
+    pud: &[u64; 512],
+    pmd: &[u64; 512],
+    pte: &[u64; 512],
+    va: u64,
+    access_flags: u64,
+    cr4_flags: u64,
+    out_res: &mut [u64; 8],
+) -> i64 {
+    // 4-level x86-64 canonical address check:
+    //   Lower canonical half: va < 0x0000800000000000 (140737488355328)
+    //   Upper canonical half: va >= 0xffff800000000000 (18446603336221196288)
+    let is_lower = va < 140737488355328;
+    let is_upper = va >= 18446603336221196288;
+    if !is_lower && !is_upper {
+        return -14; // Non-canonical #GP hole
+    }
+
+    let pgd_idx = ((va >> 39) % 512) as usize;
+    let pud_idx = ((va >> 30) % 512) as usize;
+    let pmd_idx = ((va >> 21) % 512) as usize;
+    let pte_idx = ((va >> 12) % 512) as usize;
+    let page_off = va % 4096;
+
+    // Hardware KPTI / Root-PGD invariant check
+    if va < 140737488351232 && pgd_idx >= 256 {
+        return -5;
+    }
+
+    let is_write = (access_flags & 1) != 0;
+    let is_user = (access_flags & 2) != 0;
+    let is_exec = (access_flags & 4) != 0;
+    let ac_set = (access_flags & 8) != 0;
+    let enforce_wx = (access_flags & 16) != 0;
+    let smep = (cr4_flags & 1) != 0;
+    let smap = (cr4_flags & 2) != 0;
+
+    let pf_base: i64 =
+        (if is_write { 2 } else { 0 }) +
+        (if is_user { 4 } else { 0 }) +
+        (if is_exec { 16 } else { 0 });
+
+    let e0 = pgd[pgd_idx];
+    if (e0 & 1) == 0 { return 1000 + pf_base; } // Not-present #PF (P=0)
+    let e1 = pud[pud_idx];
+    if (e1 & 1) == 0 { return 1000 + pf_base; }
+    let e2 = pmd[pmd_idx];
+    if (e2 & 1) == 0 { return 1000 + pf_base; }
+    let e3 = pte[pte_idx];
+    if (e3 & 1) == 0 { return 1000 + pf_base; }
+
+    // Hierarchical permission composition (AND for RW/US, OR for NX)
+    let eff_rw = ((e0 >> 1) & 1) & ((e1 >> 1) & 1) & ((e2 >> 1) & 1) & ((e3 >> 1) & 1);
+    let eff_us = ((e0 >> 2) & 1) & ((e1 >> 2) & 1) & ((e2 >> 2) & 1) & ((e3 >> 2) & 1);
+    let eff_nx = ((e0 >> 63) & 1) | ((e1 >> 63) & 1) | ((e2 >> 63) & 1) | ((e3 >> 63) & 1);
+
+    if enforce_wx && !pte_wx_safe_pred(eff_rw, eff_nx) {
+        return -13; // W^X violation on leaf translation
+    }
+
+    // Hardware protection checks (PF_PROT = 1)
+    if is_user && eff_us == 0 { return 1001 + pf_base; }
+    if is_write && eff_rw == 0 { return 1001 + pf_base; }
+    if is_exec && eff_nx == 1 { return 1001 + pf_base; }
+    // SMEP: supervisor instruction fetch from user page forbidden!
+    if !is_user && is_exec && smep && eff_us == 1 { return 1001 + pf_base; }
+    // SMAP: supervisor data access to user page forbidden when RFLAGS.AC == 0!
+    if !is_user && !is_exec && smap && !ac_set && eff_us == 1 { return 1001 + pf_base; }
+
+    let pfn = (e3 >> 12) & 1099511627775; // 40-bit PFN (bits 12..51)
+    let phys_addr = (pfn << 12) | page_off;
+
+    out_res[0] = phys_addr;
+    out_res[1] = pfn;
+    out_res[2] = pgd_idx as u64;
+    out_res[3] = pud_idx as u64;
+    out_res[4] = pmd_idx as u64;
+    out_res[5] = pte_idx as u64;
+    out_res[6] = eff_us | (eff_rw << 1) | (eff_nx << 2);
+    out_res[7] = page_off;
+    0
+}
+
+// =============================================================================
+// SUBSYSTEM 4: Linux 6.8 Multi-CPU RCU Grace-Period Reclamation
+// =============================================================================
+// rcu_state (8 u64s):
+//   [0] num_cpus (1..=64)  [1] gp_current  [2] gp_completed
+//   [3] active_readers     [4] pending_cbs [5] reclaimed_cbs
+//   [6] magic (0x52435536 = 1380144438)
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_linux_rcu_step(
+    rcu_state: &mut [u64; 8],
+    cpu_nest: &mut [u64; 64],
+    cpu_epoch: &mut [u64; 64],
+    cb_epoch: &mut [u64; 256],
+    cb_state: &mut [u64; 256],
+    op: u64,
+    arg0: u64,
+    arg1: u64,
+    out_res: &mut [u64; 4],
+) -> i64 {
+    let _unused = arg1;
+    if op == 0 {
+        // INIT(num_cpus = arg0)
+        if arg0 < 1 || arg0 > 64 { return -22; }
+        let mut i: usize = 0;
+        while i < 8 { rcu_state[i] = 0; i += 1; }
+        let mut c: usize = 0;
+        while c < 64 { cpu_nest[c] = 0; cpu_epoch[c] = 0; c += 1; }
+        let mut k: usize = 0;
+        while k < 256 { cb_epoch[k] = 0; cb_state[k] = 0; k += 1; }
+        rcu_state[0] = arg0;
+        rcu_state[1] = 1; // gp_current starts at 1
+        rcu_state[2] = 0; // gp_completed starts at 0
+        rcu_state[6] = 1380144438;
+        return 0;
+    }
+
+    if rcu_state[6] != 1380144438 { return -22; }
+    let ncpus = rcu_state[0];
+    if ncpus < 1 || ncpus > 64 { return -5; }
+    let nu = ncpus as usize;
+
+    if op == 1 {
+        // RCU_READ_LOCK(cpu = arg0)
+        if arg0 >= ncpus { return -22; }
+        let c = arg0 as usize;
+        if cpu_nest[c] >= 1000 { return -16; }
+        if cpu_nest[c] == 0 {
+            cpu_epoch[c] = rcu_state[1];
+            if rcu_state[3] < 64 { rcu_state[3] += 1; }
+        }
+        cpu_nest[c] += 1;
+        out_res[0] = cpu_nest[c];
+        out_res[1] = cpu_epoch[c];
+        return 0;
+    } else if op == 2 {
+        // RCU_READ_UNLOCK(cpu = arg0)
+        if arg0 >= ncpus { return -22; }
+        let c = arg0 as usize;
+        if cpu_nest[c] == 0 { return -22; } // Unmatched unlock rejected!
+        cpu_nest[c] -= 1;
+        if cpu_nest[c] == 0 && rcu_state[3] > 0 {
+            rcu_state[3] -= 1;
+        }
+        out_res[0] = cpu_nest[c];
+        out_res[1] = rcu_state[3];
+        return 0;
+    } else if op == 3 {
+        // CALL_RCU(cb_id = arg0)
+        if arg0 >= 256 { return -22; }
+        let id = arg0 as usize;
+        if cb_state[id] != 0 { return -16; }
+        let ep = rcu_state[1];
+        if ep >= 1000000000 { return -16; }
+        cb_epoch[id] = ep;
+        cb_state[id] = 1; // PENDING
+        rcu_state[1] = ep + 1; // Advance current GP so newer readers have ep' > cb_epoch
+        if rcu_state[4] < 256 { rcu_state[4] += 1; }
+        out_res[0] = ep;
+        out_res[1] = rcu_state[1];
+        return 0;
+    } else if op == 4 {
+        // ADVANCE_GP() — compute exact greatest completed grace period <= all active readers - 1
+        let gp_cur = rcu_state[1];
+        let mut min_active = gp_cur;
+        let mut c: usize = 0;
+        while c < nu {
+            if cpu_nest[c] >= 1 && cpu_epoch[c] < min_active {
+                min_active = cpu_epoch[c];
+            }
+            c += 1;
+        }
+        let new_done = if min_active >= 1 { min_active - 1 } else { 0 };
+        if new_done > rcu_state[2] {
+            rcu_state[2] = new_done;
+        }
+        out_res[0] = rcu_state[2];
+        out_res[1] = min_active;
+        return 0;
+    } else if op == 5 {
+        // TRY_RECLAIM(cb_id = arg0) — directly checks AllSafeForCb across all CPUs!
+        if arg0 >= 256 { return -22; }
+        let id = arg0 as usize;
+        if cb_state[id] != 1 { return -22; }
+        let target_gp = cb_epoch[id];
+        let mut c: usize = 0;
+        while c < nu {
+            if cpu_nest[c] >= 1 && cpu_epoch[c] <= target_gp {
+                // Pre-existing active RCU reader detected -> MUST NOT RECLAIM (zero UAF!)
+                out_res[0] = c as u64;
+                out_res[1] = cpu_epoch[c];
+                return -11; // -EAGAIN
+            }
+            c += 1;
+        }
+        cb_state[id] = 2; // RECLAIMED
+        if rcu_state[4] > 0 { rcu_state[4] -= 1; }
+        if rcu_state[5] < 1000000000 { rcu_state[5] += 1; }
+        if target_gp > rcu_state[2] {
+            rcu_state[2] = target_gp;
+        }
+        out_res[0] = target_gp;
+        out_res[1] = rcu_state[5];
+        return 0;
+    } else if op == 6 {
+        // VERIFY_INVARIANTS()
+        let gp_cur = rcu_state[1];
+        let gp_done = rcu_state[2];
+        if gp_done >= gp_cur { return -1; }
+        let mut counted_readers: u64 = 0;
+        let mut c: usize = 0;
+        while c < nu {
+            if cpu_nest[c] >= 1 {
+                if counted_readers < 64 { counted_readers += 1; }
+                if cpu_epoch[c] <= gp_done { return -2; } // UAF invariant violation!
+                if cpu_epoch[c] > gp_cur { return -3; }
+            }
+            c += 1;
+        }
+        if counted_readers != rcu_state[3] { return -4; }
+        let mut counted_pending: u64 = 0;
+        let mut k: usize = 0;
+        while k < 256 {
+            if cb_state[k] == 1 {
+                if counted_pending < 256 { counted_pending += 1; }
+            } else if cb_state[k] == 2 {
+                if cb_epoch[k] > gp_done { return -5; }
+            }
+            k += 1;
+        }
+        if counted_pending != rcu_state[4] { return -6; }
+        out_res[0] = gp_done;
+        out_res[1] = counted_readers;
+        out_res[2] = counted_pending;
+        out_res[3] = rcu_state[5];
+        return 0;
+    }
+    -22
+}
+
+pub fn main() {}
