@@ -1,0 +1,46 @@
+// Native inference-only readout. Input is target-free head logits, not tokens/labels.
+// Four draws, rows 1..512, vocabulary 256. Finite logits, row span <= 32.
+// Explicitly reject instead of clipping outside supported softmax approximation domain.
+#![targets("x86_64-linux")]
+#[inline(always)]
+fn exp_bounded(x:f32)->f32 {
+ let y=x*1.4426950408889634f32;
+ let k=(if y>=0.0f32 {y+0.5f32}else{y-0.5f32}) as i32;
+ let r=x-(k as f32)*0.6931471805599453f32;
+ let p=1.0f32+r*(1.0f32+r*(0.5f32+r*(0.16666667f32+r*(0.041666668f32+r*0.008333334f32))));
+ p*f32::from_bits(((k+127) as u32)<<23)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_predict_mixture(logits:*const f32,out:*mut f32,rows:u64,len:u64,cap:u64)->u64 {
+ if rows==0||rows>512||len!=rows*4*256||cap!=rows*256{return 0;}
+ let rows=rows as usize;
+ unsafe {
+ // Transactional geometry and domain validation before any write.
+ for d in 0..4usize {for r in 0..rows {
+  let start=(d*rows+r)*256;let mut hi=-3.4028234e38f32;let mut lo=3.4028234e38f32;
+  for v in 0..256usize {let x=*logits.add(start+v);let bits=x.to_bits();if bits&0x7f800000u32==0x7f800000u32{return 0;}if x>hi{hi=x;}if x<lo{lo=x;}}
+  if hi-lo>32.0f32{return 0;}
+ }}
+ for r in 0..rows {
+  let mut acc=[0.0f32;256];let mut w=[0.0f32;256];
+  for d in 0..4usize {
+   let start=(d*rows+r)*256;let mut hi=*logits.add(start);
+   for v in 1..256usize {let x=*logits.add(start+v);if x>hi{hi=x;}}
+   let mut sum=0.0f32;
+   for v in 0..256usize {let x=exp_bounded(*logits.add(start+v)-hi);w[v]=x;sum+=x;}
+   let inv=1.0f32/sum;
+   for v in 0..256usize {acc[v]+=w[v]*inv;}
+  }
+  for v in 0..256usize {*out.add(r*256+v)=acc[v]*0.25f32;}
+ }
+ } 1
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_rational4(in_q:*const u32,out:*mut u32,rows:u64,len:u64,cap:u64)->u64 {
+ if rows==0||rows>512||len!=rows*4*256||cap!=rows*256{return 0;}
+ let rows=rows as usize;
+ unsafe {
+ for d in 0..4usize {for r in 0..rows {let mut sum=0u64;for v in 0..256usize {let x=*in_q.add((d*rows+r)*256+v);if x>65536{return 0;}sum+=x as u64;}if sum!=65536{return 0;}}}
+ for r in 0..rows {for v in 0..256usize {let mut sum=0u32;for d in 0..4usize {sum+=*in_q.add((d*rows+r)*256+v);}*out.add(r*256+v)=sum;}}
+ } 1
+}
