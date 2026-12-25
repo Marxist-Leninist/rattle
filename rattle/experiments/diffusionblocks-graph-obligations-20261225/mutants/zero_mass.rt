@@ -1,0 +1,72 @@
+#![dialect(Rattle)]
+// Exact source-level contracts for DiffusionBlocks v2 PTX mask and conditional
+// stable softmax denominator. Not a proof of PyTorch CUDA or ptxas lowering.
+#[total]
+pub fn attention_mask(t:u64,row:u64,col:u64)->bool
+ requires { 1 ≤ t × t ≤ 128 × row < 2 * t × col < 2 * t }
+ ensures diagonal { row ≡ col → result ≡ true }
+ ensures clean_yes { row < t → col ≤ row → result ≡ true }
+ ensures clean_no { row < t → row < col → result ≡ false }
+ ensures noisy_clean_yes { t ≤ row → col < t → col + t ≤ row → result ≡ true }
+ ensures noisy_clean_no { t ≤ row → col < t → row < col + t → result ≡ false }
+ ensures noisy_other_left { t ≤ row → t ≤ col → col < row → result ≡ false }
+ ensures noisy_other_right { t ≤ row → t ≤ col → row < col → result ≡ false }
+{
+ if row < t { col <= row } else {
+  if row == col {true} else {
+   if col < t {col + t <= row} else {false}
+  }
+ }
+}
+// A normalized fixed-point weight domain after max subtraction, denominator
+// one Q24 unit for selected finite maximum plus 0..255 other Q24 weights.
+// Assumption: the unverified exp implementation maps all valid exponentials
+// to [0,1], maps zero to exactly 1, and mask exclusion to zero.
+#[total]
+pub fn attention_mass_q24(other_sum:u64)->u64
+ requires { other_sum ≤ 4278190080 }
+ ensures positive { 16777216 ≤ result }
+ ensures bound { result ≤ 4294967296 }
+ ensures exact { result ≡ 16777216 + other_sum }
+{ other_sum }
+
+// Excluded positions have exactly zero contribution to the row's mass.
+#[total]
+pub fn mask_weight_q24(visible:bool,w:u64)->u64
+ requires { w ≤ 16777216 }
+ ensures excluded { visible ≡ false → result ≡ 0 }
+ ensures included { visible ≡ true → result ≡ w }
+ ensures bounded { result ≤ 16777216 }
+{if visible {w} else {0}}
+
+// Exact scaled LayerNorm variance + epsilon numerator. The caller must
+// supply nonnegative variance and positive epsilon in the same fixed-point
+// units, not an unchecked float re-interpretation.
+#[total]
+pub fn layernorm_shifted_variance(var_q:u64,epsilon_q:u64)->u64
+ requires { var_q ≤ 1000000000 × 1 ≤ epsilon_q × epsilon_q ≤ 1000000 }
+ ensures exact { result ≡ var_q + epsilon_q }
+ ensures positive { 1 ≤ result }
+ ensures bounded { result ≤ 1001000000 }
+{ var_q + epsilon_q }
+
+// Exact convex second moment numerator for beta2=999/1000. v and g2 have
+// common nonnegative integer units. Divide result by 1000 mathematically;
+// integer division and actual PyTorch FP32 rounding are not proved here.
+#[total]
+pub fn adamw_v_numerator(v:u64,g2:u64,cap:u64)->u64
+ requires { v ≤ cap × g2 ≤ cap × cap ≤ 1000000000 }
+ ensures exact { result ≡ 999 * v + g2 }
+ ensures upper { result ≤ 1000 * cap }
+ ensures positive_v { 1 ≤ v → 1 ≤ result }
+ ensures positive_g2 { 1 ≤ g2 → 1 ≤ result }
+{ 999 * v + g2 }
+
+pub fn main() {
+ let _a=attention_mask(128,255,255);
+ let _b=attention_mask(128,255,127);
+ let _c=attention_mass_q24(4278190080);
+ let _d=mask_weight_q24(false,16777216);
+ let _e=layernorm_shifted_variance(0,1);
+ let _f=adamw_v_numerator(0,1,1);
+}
