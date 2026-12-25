@@ -1,0 +1,74 @@
+#![dialect(Rattle)]
+// Exact integer arithmetic slice for Q40 parameter/moment, Q80 variance,
+// supplied Q48 bias correction, fixed LR=.0003, wd=.01, eps≈10995*2^-40.
+// Quantization/float casts, correction exponent powers and sqrt generation are
+// separate obligations. Signed inputs represented by magnitudes and signs.
+pub struct Moment {mag:u128,negative:u128,remainder:u128}
+#[total]
+pub fn first_moment(m:u128,mneg:u128,g:u128,gneg:u128)->Moment
+ requires { m ≤ 281474976710656 × g ≤ 281474976710656 × mneg ≤ 1 × gneg ≤ 1 }
+ ensures positive { mneg ≡ 0 → gneg ≡ 0 → result.mag * 10 + result.remainder ≡ 9 * m + g × result.negative ≡ 0 }
+ ensures negative { mneg ≡ 1 → gneg ≡ 1 → result.mag * 10 + result.remainder ≡ 9 * m + g × result.negative ≡ 1 }
+ ensures mixed_p { mneg ≡ 0 → gneg ≡ 1 → g ≤ 9 * m → result.mag * 10 + result.remainder ≡ 9 * m - g × result.negative ≡ 0 }
+ ensures mixed_n { mneg ≡ 0 → gneg ≡ 1 → 9 * m < g → result.mag * 10 + result.remainder ≡ g - 9 * m × result.negative ≡ 1 }
+ ensures mixed_p_rev { mneg ≡ 1 → gneg ≡ 0 → 9 * m ≤ g → result.mag * 10 + result.remainder ≡ g - 9 * m × result.negative ≡ 0 }
+ ensures mixed_n_rev { mneg ≡ 1 → gneg ≡ 0 → g < 9 * m → result.mag * 10 + result.remainder ≡ 9 * m - g × result.negative ≡ 1 }
+ ensures bounds { result.remainder < 10 × result.mag ≤ 281474976710656 × result.negative ≤ 1 }
+{
+ let pos=(if mneg==0 {9*m}else{0})+(if gneg==0 {g}else{0});
+ let neg=(if mneg==1 {9*m}else{0})+(if gneg==1 {g}else{0});
+ let negative=if pos<neg {1}else{if pos==neg && mneg==1 && gneg==1 {1}else{0}};
+ let n=if pos<neg {neg-pos}else{pos-neg};
+ Moment {mag:n/10,negative,remainder:n%10}
+}
+pub struct Second {v:u128,r:u128}
+#[total]
+pub fn second_moment(v:u128,g:u128)->Second
+ requires { v ≤ 604462909807314587353088 × g ≤ 281474976710656 × 999 * v + g * g ≤ 604462909807314587353088000 }
+ ensures exact { result.v * 1000 + result.r ≡ 999 * v + g * g }
+ ensures bounds { result.r < 1000 × result.v ≤ 604462909807314587353088 }
+{let n=999*v+g*g;Second {v:n/1000,r:n%1000}}
+
+pub struct Corrected {m:u128,v:u128}
+#[total]
+pub fn bias_correct(m:u128,v:u128,c1:u128,c2:u128)->Corrected
+ requires { m ≤ 281474976710656 × v ≤ 604462909807314587353088 × 140737488355328 ≤ c1 × c1 ≤ 281474976710656 × 17592186044416 ≤ c2 × c2 ≤ 281474976710656 }
+ ensures m_exact { result.m ≡ (m * 281474976710656) / c1 }
+ ensures v_exact { result.v ≡ (v * 281474976710656) / c2 }
+ ensures m_bound { result.m ≤ 562949953421312 }
+ ensures v_bound { result.v ≤ 9671406556917033397649408 }
+{Corrected {m:(m*281474976710656)/c1,v:(v*281474976710656)/c2}}
+
+#[total]
+pub fn sqrt_certificate(v:u128,r:u128)->bool
+ requires { v ≤ 9671406556917033397649408 × r ≤ 4398046511104 }
+ ensures accept { result ≡ true → r * r ≤ v × v < (r + 1) * (r + 1) }
+ ensures reject_low { v < r * r → result ≡ false }
+ ensures reject_high { (r + 1) * (r + 1) ≤ v → result ≡ false }
+{r*r<=v && v<(r+1)*(r+1)}
+
+#[total]
+pub fn step_magnitude(m:u128,r:u128)->u128
+ requires { m ≤ 562949953421312 × r ≤ 4398046511104 }
+ ensures exact { result ≡ (m * 84442493013 * 1099511627776) / ((r + 10995) * 281474976710656) }
+ ensures bound { result ≤ 73786976294838206464 }
+{(m*84442493013*1099511627776)/((r+10995)*281474976710656)}
+
+pub struct Updated {mag:u128,negative:u128,decayed:u128}
+#[total]
+pub fn decayed_step(w:u128,wn:u128,step:u128,sn:u128)->Updated
+ requires { w ≤ 281474976710656 × wn ≤ 1 × sn ≤ 1 × step ≤ 73786976294838206464 }
+ ensures decay { result.decayed ≡ (w * 999997) / 1000000 }
+ ensures same_pos { wn ≡ sn → step ≤ result.decayed → result.mag ≡ result.decayed - step × result.negative ≡ wn }
+ ensures same_flip { wn ≡ sn → result.decayed < step → result.mag ≡ step - result.decayed × result.negative ≡ 1 - wn }
+ ensures opposite_a { wn < sn → result.mag ≡ result.decayed + step × result.negative ≡ wn }
+ ensures opposite_b { sn < wn → result.mag ≡ result.decayed + step × result.negative ≡ wn }
+{let decayed=w;if wn==sn {if decayed<step {Updated {mag:step-decayed,negative:1-wn,decayed}}else{Updated {mag:decayed-step,negative:wn,decayed}}}else{Updated {mag:decayed+step,negative:wn,decayed}}}
+pub fn main() {
+ let Moment {mag,negative,remainder}=first_moment(100,0,50,1);
+ let Second {v,r}=second_moment(100000,50);
+ let Corrected {m,v}=bias_correct(mag,v,281474976710656,281474976710656);
+ let _r=sqrt_certificate(v,300);
+ let step=step_magnitude(m,300);
+ let Updated {mag,negative,decayed}=decayed_step(1000,0,step,negative);
+}

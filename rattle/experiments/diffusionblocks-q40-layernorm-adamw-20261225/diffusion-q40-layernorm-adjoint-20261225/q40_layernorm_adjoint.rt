@@ -1,0 +1,66 @@
+#![dialect(Rattle)]
+// W128 Q31 normalized z and Q40 incoming gradient dy*gamma.
+// Signed values encoded by separate nonnegative magnitudes. Exact rational
+// surrogate adjoint for fixed normalized values, not derivative of floors.
+pub struct Fold {ap:u128,an:u128,bp:u128,bn:u128}
+#[total]
+pub fn fold_step(count:u128,ap:u128,an:u128,bp:u128,bn:u128,g:u128,gn:u128,z:u128,zn:u128)->Fold
+ requires { count < 128 × g ≤ 281474976710656 × z ≤ 34359738368 × gn ≤ 1 × zn ≤ 1 × ap ≤ count * 281474976710656 × an ≤ count * 281474976710656 × bp ≤ count * 9671406556917033397649408 × bn ≤ count * 9671406556917033397649408 }
+ ensures apos { gn ≡ 0 → result.ap ≡ ap + g × result.an ≡ an }
+ ensures aneg { gn ≡ 1 → result.ap ≡ ap × result.an ≡ an + g }
+ ensures bpos { gn ≡ zn → result.bp ≡ bp + g * z × result.bn ≡ bn }
+ ensures bneg { gn < zn → result.bp ≡ bp × result.bn ≡ bn + g * z }
+ ensures bneg_rev { zn < gn → result.bp ≡ bp × result.bn ≡ bn + g * z }
+ ensures a_bound { result.ap ≤ (count + 1) * 281474976710656 × result.an ≤ (count + 1) * 281474976710656 }
+ ensures b_bound { result.bp ≤ (count + 1) * 9671406556917033397649408 × result.bn ≤ (count + 1) * 9671406556917033397649408 }
+{
+ let a_product=if gn==0 {g}else{0};
+ let a_negative=if gn==1 {g}else{0};
+ let b_product=if gn==zn {g*z}else{0};
+ let b_negative=if gn==zn {0}else{g*z};
+ Fold {ap:ap+a_product,an:an+a_negative,bp:bp+b_product,bn:bn+b_negative}
+}
+
+pub struct Numerator {pos:u128,neg:u128,mag:u128,negative:u128}
+#[total]
+pub fn layernorm_adjoint_num(g:u128,gn:u128,z:u128,zn:u128,ap:u128,an:u128,bp:u128,bn:u128)->Numerator
+ requires { g ≤ 281474976710656 × z ≤ 34359738368 × gn ≤ 1 × zn ≤ 1 × ap ≤ 36028797018963968 × an ≤ 36028797018963968 × bp ≤ 1237940039285380274899124224 × bn ≤ 1237940039285380274899124224 }
+ ensures pos_g_pos_z { gn ≡ 0 → zn ≡ 0 → result.pos ≡ (128 * g + an) * 4611686018427387904 + z * bn }
+ ensures neg_g_pos_z { gn ≡ 1 → zn ≡ 0 → result.pos ≡ an * 4611686018427387904 + z * bn }
+ ensures pos_g_neg_z { gn ≡ 0 → zn ≡ 1 → result.pos ≡ (128 * g + an) * 4611686018427387904 + z * bp }
+ ensures neg_g_neg_z { gn ≡ 1 → zn ≡ 1 → result.pos ≡ an * 4611686018427387904 + z * bp }
+ ensures pos_g_pos_z_n { gn ≡ 0 → zn ≡ 0 → result.neg ≡ ap * 4611686018427387904 + z * bp }
+ ensures neg_g_pos_z_n { gn ≡ 1 → zn ≡ 0 → result.neg ≡ (128 * g + ap) * 4611686018427387904 + z * bp }
+ ensures pos_g_neg_z_n { gn ≡ 0 → zn ≡ 1 → result.neg ≡ ap * 4611686018427387904 + z * bn }
+ ensures neg_g_neg_z_n { gn ≡ 1 → zn ≡ 1 → result.neg ≡ (128 * g + ap) * 4611686018427387904 + z * bn }
+ ensures positive { result.neg ≤ result.pos → result.mag ≡ result.pos - result.neg × result.negative ≡ 0 }
+ ensures negative { result.pos < result.neg → result.mag ≡ result.neg - result.pos × result.negative ≡ 1 }
+ ensures bound { result.mag ≤ 85070591730234615865843651857942052864 }
+{
+ let gp=if gn==0 {128*g}else{0};
+ let gm=if gn==1 {128*g}else{0};
+ let cbp=if zn==0 {z*bp}else{z*bn};
+ let cbn=if zn==0 {z*bn}else{z*bp};
+ let pos=(gp+an)*4611686018427387904+cbn;
+ let neg=(gm+ap)*4611686018427387904+cbp;
+ if pos<neg {Numerator {pos,neg,mag:neg-pos,negative:1}}else{Numerator {pos,neg,mag:pos-neg,negative:0}}
+}
+
+pub struct ScaledAdjoint {center:u128,remainder:u128,scaled:u128}
+#[total]
+pub fn layernorm_adjoint_scale(mag:u128,root:u128)->ScaledAdjoint
+ requires { mag ≤ 85070591730234615865843651857942052864 × 2147483648 ≤ root × root ≤ 281474976710655 }
+ ensures quotient { result.center ≡ mag / 590295810358705651712 }
+ ensures exact_remainder { result.center * 590295810358705651712 + result.remainder ≡ mag × result.remainder < 590295810358705651712 }
+ ensures scaled { result.scaled ≡ (result.center * 679093956608) / root }
+{
+ let center=mag/590295810358705651712;
+ let remainder=mag%590295810358705651712;
+ let scaled=(center*679093956608)/root;
+ ScaledAdjoint {center,remainder,scaled}
+}
+pub fn main() {
+ let Fold {ap,an,bp,bn}=fold_step(0,0,0,0,0,1,0,1,1);
+ let Numerator {pos,neg,mag,negative}=layernorm_adjoint_num(1,0,1,1,ap,an,bp,bn);
+ let ScaledAdjoint {center,remainder,scaled}=layernorm_adjoint_scale(mag,2147483648);
+}
