@@ -1,0 +1,27 @@
+// Actual Rattle arithmetic implementation of the normalized partition merge.
+// GPU caller must supply exp(m_i - max(m_a,m_b)) explicitly for nonempty
+// partitions, and zero for empty ones. No GPU ABI or FP semantics proof yet.
+#![targets("x86_64-linux")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_merge_partition(a:*const f32,b:*const f32,y:*mut f32,d:u64,za:f32,zb:f32,wa:f32,wb:f32)->u64 {
+ if d==0||d>128||za<0.0||zb<0.0||wa<0.0||wa>1.0||wb<0.0||wb>1.0{return 0;}
+ if za==0.0&&wa!=0.0{return 0;}
+ if zb==0.0&&wb!=0.0{return 0;}
+ let z=wa*za+wb*zb;
+ // Ordered comparison rejects NaN and infinity, and rejects zero mass.
+ if !(z>0.0&&z<=3.4028234e38){return 0;}
+ unsafe {
+  for i in 0..d {
+   let xa=if za==0.0{0.0}else{*a.add(i as usize)};
+   let xb=if zb==0.0{0.0}else{*b.add(i as usize)};
+   let v=(wa*xa+wb*xb)/z;
+   if !(v>= -3.4028234e38&&v<=3.4028234e38){return 0;}
+  }
+  for i in 0..d {
+   let xa=if za==0.0{0.0}else{*a.add(i as usize)};
+   let xb=if zb==0.0{0.0}else{*b.add(i as usize)};
+   *y.add(i as usize)=(wa*xa+wb*xb)/z;
+  }
+ }
+ 1
+}
