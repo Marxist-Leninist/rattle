@@ -1,0 +1,50 @@
+#![dialect(Rattle)]
+// Four base-65536 digits packed in one machine word. Components (p,n,s,t)
+// represent two signed magnitudes p-n and s-t, no fixed number of digits.
+#[total]
+pub fn pack_digits(p:u16,n:u16,s:u16,t:u16) -> u64
+ ensures digit0 { specs.D0 result ≡ p }
+ ensures digit1 { specs.D1 result ≡ n }
+ ensures digit2 { specs.D2 result ≡ s }
+ ensures digit3 { specs.D3 result ≡ t }
+{
+ (p as u64) + 65536 * ((n as u64) + 65536 * ((s as u64) + 65536 * (t as u64)))
+}
+#[total]
+pub fn cross_left(x:u64) -> u64
+ ensures exact { result ≡ specs.LowCross x }
+ ensures bound { result ≤ 131070 }
+{ x % 65536 + x / 281474976710656 }
+
+#[total]
+pub fn cross_right(x:u64) -> u64
+ ensures exact { result ≡ specs.HighCross x }
+ ensures bound { result ≤ 131070 }
+{ (x / 65536) % 65536 + (x / 4294967296) % 65536 }
+
+// No intermediate pre-aggregated row array. Exact four-component cross sum.
+#[total]
+pub fn equal_signed(rows:&[u64]) -> bool
+ ensures sound { result ≡ true → specs.RawCarryOK 0 0 rows.now }
+ ensures complete { specs.RawCarryOK 0 0 rows.now → result ≡ true }
+{
+ let mut cl=0u64;
+ let mut cr=0u64;
+ for &x in rows {
+  let l = cross_left(x) + cl;
+  let r = cross_right(x) + cr;
+  if l % 65536 != r % 65536 { return false; }
+  cl = l / 65536;
+  cr = r / 65536;
+ }
+ cl == cr
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sg_pack_digits(p:u16,n:u16,s:u16,t:u16) -> u64 {
+ pack_digits(p,n,s,t)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn sg_equal_signed(rows:&[u64]) -> u64 {
+ if equal_signed(rows) {1} else {0}
+}

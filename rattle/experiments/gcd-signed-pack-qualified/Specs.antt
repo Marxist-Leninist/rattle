@@ -1,0 +1,76 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌, ◌%◌, ◌*◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌, ap, sym, ◌∙◌
+from native.Nat use mod-add-div, add-mul-mod_self_left
+abbrev pub D0 : ℕ → ℕ
+D0 x = x % 65536
+abbrev pub D1 : ℕ → ℕ
+D1 x = (x / 65536) % 65536
+abbrev pub D2 : ℕ → ℕ
+D2 x = (x / 4294967296) % 65536
+abbrev pub D3 : ℕ → ℕ
+D3 x = x / 281474976710656
+abbrev pub LowCross : ℕ → ℕ
+LowCross x = D0 x + D3 x
+abbrev pub HighCross : ℕ → ℕ
+HighCross x = D1 x + D2 x
+abbrev pub RawCarryOK : ℕ → ℕ → List ℕ → Type 0
+RawCarryOK l r [] = l ≡ r
+RawCarryOK l r (x ∷ rest) =
+ let a = LowCross x + l in
+ let b = HighCross x + r in
+ ((a % 65536) ≡ (b % 65536)) × RawCarryOK (a / 65536) (b / 65536) rest
+
+abbrev pub LeftValue : List ℕ → ℕ
+LeftValue [] = 0
+LeftValue (x ∷ rest) = LowCross x + 65536 * LeftValue rest
+abbrev pub RightValue : List ℕ → ℕ
+RightValue [] = 0
+RightValue (x ∷ rest) = HighCross x + 65536 * RightValue rest
+
+-- Independent natural interpretation by structural induction.
+pub natural_sound : (l r : ℕ) (rows : List ℕ) → RawCarryOK l r rows →
+ l + LeftValue rows ≡ r + RightValue rows
+natural_sound l r [] known = omega known
+natural_sound l r (x ∷ rest) known =
+ let a = LowCross x + l in
+ let b = HighCross x + r in
+ let tail = natural_sound (a / 65536) (b / 65536) rest known.1 in
+ omega (known.0, tail, mod-add-div a 65536, mod-add-div b 65536)
+
+pub natural_complete : (l r : ℕ) (rows : List ℕ) →
+ l + LeftValue rows ≡ r + RightValue rows → RawCarryOK l r rows
+natural_complete l r [] known = omega known
+natural_complete l r (x ∷ rest) known =
+ let a = LowCross x + l in
+ let b = HighCross x + r in
+ let joined : a + 65536 * LeftValue rest ≡ b + 65536 * RightValue rest = omega known in
+ let low : a % 65536 ≡ b % 65536 =
+  sym (add-mul-mod_self_left a 65536 (LeftValue rest))
+  ∙ ap (λ k. k % 65536) joined
+  ∙ add-mul-mod_self_left b 65536 (RightValue rest) in
+ let high : a / 65536 + LeftValue rest ≡ b / 65536 + RightValue rest =
+  omega (joined, low, mod-add-div a 65536, mod-add-div b 65536) in
+ (low, natural_complete (a / 65536) (b / 65536) rest high)
+
+-- Distinct bridge: each actual encoded component has its own unbounded value.
+abbrev pub Component : (ℕ → ℕ) → List ℕ → ℕ
+Component digit [] = 0
+Component digit (x ∷ rest) = digit x + 65536 * Component digit rest
+
+pub left_split : (rows : List ℕ) → LeftValue rows ≡ Component D0 rows + Component D3 rows
+left_split [] = omega
+left_split (x ∷ rest) = omega (left_split rest)
+
+pub right_split : (rows : List ℕ) → RightValue rows ≡ Component D1 rows + Component D2 rows
+right_split [] = omega
+right_split (x ∷ rest) = omega (right_split rest)
+
+pub signed_sound : (rows : List ℕ) → RawCarryOK 0 0 rows →
+ Component D0 rows + Component D3 rows ≡ Component D1 rows + Component D2 rows
+signed_sound rows known = omega (natural_sound 0 0 rows known, left_split rows, right_split rows)
+
+pub signed_complete : (rows : List ℕ) →
+ Component D0 rows + Component D3 rows ≡ Component D1 rows + Component D2 rows → RawCarryOK 0 0 rows
+signed_complete rows known =
+ natural_complete 0 0 rows (omega (known, left_split rows, right_split rows))
