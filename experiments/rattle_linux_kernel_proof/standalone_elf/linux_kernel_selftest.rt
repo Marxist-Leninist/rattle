@@ -1,0 +1,101 @@
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+
+ghost { from std.Bool use true };
+ghost { from std.Logic use ◌⊎◌ };
+
+#[inline]
+#[total]
+fn access_ok_pred(addr: u64, len: u64) -> bool
+    ensures {
+        result ≡ true →
+            addr ≤ 140737488351232 ×
+            len ≤ 140737488351232 - addr ×
+            addr + len ≤ 140737488351232
+    }
+{
+    if addr > 140737488351232 { return false; }
+    len <= 140737488351232 - addr
+}
+
+#[inline]
+#[total]
+fn is_err_value_pred(raw_rax: u64) -> bool
+    ensures { result ≡ true → 18446744073709547521 ≤ raw_rax }
+{
+    raw_rax >= 18446744073709547521
+}
+
+#[inline]
+#[total]
+fn wx_safe_pred(prot: u64) -> bool
+    ensures { result ≡ true → prot ≤ 7 × ((prot / 2) % 2 + (prot / 4) % 2 ≤ 1) }
+{
+    if prot > 7 { return false; }
+    let w = (prot / 2) % 2;
+    let x = (prot / 4) % 2;
+    w + x <= 1
+}
+
+#[inline]
+#[total]
+fn intervals_disjoint(s1: u64, e1: u64, s2: u64, e2: u64) -> bool
+    ensures { result ≡ true → (e1 ≤ s2) ⊎ (e2 ≤ s1) }
+{
+    e1 <= s2 || e2 <= s1
+}
+
+#[inline]
+#[total]
+fn min_u64(a: u64, b: u64) -> u64
+    ensures { result ≤ a × result ≤ b }
+{
+    if a <= b { a } else { b }
+}
+
+#[inline]
+#[total]
+fn mul_1e7_1e7(a: u64, b: u64) -> u64
+    requires { a ≤ 10000000 × b ≤ 10000000 }
+    ensures { result ≡ a * b × result ≤ 100000000000000 }
+{
+    a * b
+}
+
+#[inline]
+#[total]
+fn eevdf_is_eligible(v: u64, total_w: u64, total_wv: u64) -> bool
+    ensures { result ≡ true → v * total_w ≤ total_wv }
+{
+    if v > 10000000 || total_w > 10000000 { return false; }
+    let lhs = mul_1e7_1e7(v, total_w);
+    lhs <= total_wv
+}
+
+/// Standalone proved Linux x86-64 ELF self-test verified under RattleLinuxHost.
+pub fn main() {
+    // 1. access_ok: user OK, kernel VA rejected, u64 wraparound rejected
+    if !access_ok_pred(4096, 8192) { loop {} }
+    if access_ok_pred(18446603336221196288, 4096) { loop {} }
+    if access_ok_pred(140737488347136, 8192) { loop {} }
+
+    // 2. IS_ERR_VALUE partition: -EFAULT (2^64 - 14) is error; 4096 is not
+    if !is_err_value_pred(18446744073709551602) { loop {} }
+    if is_err_value_pred(4096) { loop {} }
+
+    // 3. VMA W^X and disjointness
+    if !wx_safe_pred(3) { loop {} } // RW
+    if !wx_safe_pred(5) { loop {} } // RX
+    if wx_safe_pred(6) { loop {} }  // WX forbidden
+    if wx_safe_pred(7) { loop {} }  // RWX forbidden
+    if !intervals_disjoint(4096, 8192, 8192, 16384) { loop {} }
+    if intervals_disjoint(4096, 12288, 8192, 16384) { loop {} }
+
+    // 4. Seccomp monotonic stack min
+    if min_u64(3, 6) != 3 { loop {} }
+    if min_u64(6, 0) != 0 { loop {} }
+
+    // 5. EEVDF eligibility: W=3072, S=1024*100 + 2048*400 = 921600 -> v=100 eligible, v=400 ineligible
+    if !eevdf_is_eligible(100, 3072, 921600) { loop {} }
+    if eevdf_is_eligible(400, 3072, 921600) { loop {} }
+}

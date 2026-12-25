@@ -1,0 +1,502 @@
+this verdict is conditional: the program's MIR keeps `main`'s contract if these axioms hold
+
+proved C-ABI exports (unconditional safe Rattle bodies; foreign caller must uphold C ABI & pointer/slice validity)
+
+export linux_kernel_proved::rattle_linux_access_ok, as symbol `rattle_linux_access_ok`
+    // Its type is `fn(u64, u64) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_access_ok(addr: u64, len: u64) -> i64 {
+        if access_ok_pred(addr, len) { 1 } else { 0 }
+    }
+
+export linux_kernel_proved::rattle_linux_decode_syscall_ret, as symbol `rattle_linux_decode_syscall_ret`
+    // Its type is `fn(u64, &'0 mut [u64; 2]) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_decode_syscall_ret(
+        raw_rax: u64,
+        out_val: &mut [u64; 2],
+    ) -> i64 {
+        if is_err_value_pred(raw_rax) {
+            // 2^64 - raw_rax = (u64::MAX - raw_rax) + 1 in 1..=4095 without u64 overflow
+            let diff = 18446744073709551615 - raw_rax;
+            if diff >= 4095 { return -22; }
+            let err = diff + 1;
+            out_val[0] = 1;
+            out_val[1] = err;
+            -(err as i64)
+        } else {
+            out_val[0] = 0;
+            out_val[1] = raw_rax;
+            0
+        }
+    }
+
+export linux_kernel_proved::rattle_linux_vma_mmap, as symbol `rattle_linux_vma_mmap`
+    // Its type is `fn(&'0 mut [u64; 1024], &'1 mut [u64; 4], u64, u64, u64, u64) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_vma_mmap(
+        vmas: &mut [u64; 1024],
+        count: &mut [u64; 4],
+        start: u64,
+        len: u64,
+        prot: u64,
+        enforce_wx: u64,
+    ) -> i64 {
+        if len == 0 || (start % 4096) != 0 || (len % 4096) != 0 || prot > 7 || enforce_wx > 1 {
+            return -22; // -EINVAL
+        }
+        if start < 4096 || !access_ok_pred(start, len) {
+            return -12; // -ENOMEM
+        }
+        if enforce_wx == 1 && !wx_safe_pred(prot) {
+            return -13; // -EACCES (W^X violation)
+        }
+        let end = start + len;
+    
+        let mut free_slot: usize = 256;
+        let mut i: usize = 0;
+        while i < 256 {
+            let act = vmas[vma_slot(i, 3)];
+            if act != 0 {
+                let vs = vmas[vma_slot(i, 0)];
+                let ve = vmas[vma_slot(i, 1)];
+                if !intervals_disjoint(start, end, vs, ve) {
+                    return -17; // -EEXIST (MAP_FIXED_NOREPLACE overlap)
+                }
+            } else if free_slot == 256 {
+                free_slot = i;
+            }
+            i += 1;
+        }
+        if free_slot >= 256 {
+            return -12; // -ENOMEM (VMA table full)
+        }
+        vmas[vma_slot(free_slot, 0)] = start;
+        vmas[vma_slot(free_slot, 1)] = end;
+        vmas[vma_slot(free_slot, 2)] = prot;
+        vmas[vma_slot(free_slot, 3)] = 1;
+        let pages = len / 4096;
+        if count[0] < 1000000 { count[0] += 1; }
+        if count[1] <= 1000000000000 && pages <= 1000000000000 { count[1] += pages; }
+        0
+    }
+
+export linux_kernel_proved::rattle_linux_vma_mprotect, as symbol `rattle_linux_vma_mprotect`
+    // Its type is `fn(&'0 mut [u64; 1024], u64, u64, u64, u64) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_vma_mprotect(
+        vmas: &mut [u64; 1024],
+        start: u64,
+        len: u64,
+        new_prot: u64,
+        enforce_wx: u64,
+    ) -> i64 {
+        if len == 0 || (start % 4096) != 0 || (len % 4096) != 0 || new_prot > 7 || enforce_wx > 1 {
+            return -22; // -EINVAL
+        }
+        if !access_ok_pred(start, len) {
+            return -12; // -ENOMEM
+        }
+        if enforce_wx == 1 && !wx_safe_pred(new_prot) {
+            return -13; // -EACCES
+        }
+        let end = start + len;
+        let mut i: usize = 0;
+        while i < 256 {
+            if vmas[vma_slot(i, 3)] != 0 {
+                let vs = vmas[vma_slot(i, 0)];
+                let ve = vmas[vma_slot(i, 1)];
+                if vs == start && ve == end {
+                    vmas[vma_slot(i, 2)] = new_prot;
+                    return 0;
+                }
+            }
+            i += 1;
+        }
+        -12 // -ENOMEM (unmapped)
+    }
+
+export linux_kernel_proved::rattle_linux_vma_munmap, as symbol `rattle_linux_vma_munmap`
+    // Its type is `fn(&'0 mut [u64; 1024], &'1 mut [u64; 4], u64, u64) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_vma_munmap(
+        vmas: &mut [u64; 1024],
+        count: &mut [u64; 4],
+        start: u64,
+        len: u64,
+    ) -> i64 {
+        if len == 0 || (start % 4096) != 0 || (len % 4096) != 0 {
+            return -22; // -EINVAL
+        }
+        if !access_ok_pred(start, len) {
+            return -22;
+        }
+        let end = start + len;
+        let mut i: usize = 0;
+        while i < 256 {
+            if vmas[vma_slot(i, 3)] != 0 {
+                let vs = vmas[vma_slot(i, 0)];
+                let ve = vmas[vma_slot(i, 1)];
+                if vs == start && ve == end {
+                    vmas[vma_slot(i, 0)] = 0;
+                    vmas[vma_slot(i, 1)] = 0;
+                    vmas[vma_slot(i, 2)] = 0;
+                    vmas[vma_slot(i, 3)] = 0;
+                    let pages = len / 4096;
+                    if count[0] > 0 { count[0] -= 1; }
+                    if count[1] >= pages { count[1] -= pages; }
+                    return 0;
+                }
+            }
+            i += 1;
+        }
+        0 // POSIX munmap on unmapped aligned range returns 0
+    }
+
+export linux_kernel_proved::rattle_linux_vma_verify_invariants, as symbol `rattle_linux_vma_verify_invariants`
+    // Its type is `fn(&'0 [u64; 1024], u64) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_vma_verify_invariants(
+        vmas: &[u64; 1024],
+        enforce_wx: u64,
+    ) -> i64 {
+        if enforce_wx > 1 { return -1; }
+        let mut i: usize = 0;
+        while i < 256 {
+            if vmas[vma_slot(i, 3)] != 0 {
+                let s1 = vmas[vma_slot(i, 0)];
+                let e1 = vmas[vma_slot(i, 1)];
+                let p1 = vmas[vma_slot(i, 2)];
+                if s1 >= e1 || (s1 % 4096) != 0 || (e1 % 4096) != 0 { return -2; }
+                if e1 > 140737488351232 { return -3; }
+                if p1 > 7 { return -4; }
+                if enforce_wx == 1 && !wx_safe_pred(p1) { return -5; }
+                let mut j = i + 1;
+                while j < 256 {
+                    if vmas[vma_slot(j, 3)] != 0 {
+                        let s2 = vmas[vma_slot(j, 0)];
+                        let e2 = vmas[vma_slot(j, 1)];
+                        if !intervals_disjoint(s1, e1, s2, e2) {
+                            return -6;
+                        }
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        0
+    }
+
+export linux_kernel_proved::rattle_linux_fd_step, as symbol `rattle_linux_fd_step`
+    // Its type is `fn(&'0 mut [u64; 256], &'1 mut [u64; 256], &'2 mut [u64; 256], u64, u64, u64, &'3 mut [u64; 4]) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_fd_step(
+        fd_tbl: &mut [u64; 256],
+        fd_flags: &mut [u64; 256],
+        file_refs: &mut [u64; 256],
+        op: u64,
+        arg0: u64,
+        arg1: u64,
+        out_res: &mut [u64; 4],
+    ) -> i64 {
+        out_res[0] = 0; out_res[1] = 0; out_res[2] = 0; out_res[3] = 0;
+        if op == 0 {
+            // OPEN(min_fd=arg0, cloexec=arg1)
+            if arg0 >= 256 || arg1 > 1 { return -22; }
+            let min_fd = arg0 as usize;
+            let mut fd: usize = min_fd;
+            while fd < 256 {
+                if fd_tbl[fd] == 0 { break; }
+                fd += 1;
+            }
+            if fd >= 256 { return -24; } // -EMFILE
+            let mut fid: usize = 0;
+            while fid < 256 {
+                if file_refs[fid] == 0 { break; }
+                fid += 1;
+            }
+            if fid >= 256 { return -23; } // -ENFILE
+            file_refs[fid] = 1;
+            fd_tbl[fd] = (fid as u64) + 1;
+            fd_flags[fd] = arg1;
+            out_res[0] = fd as u64;
+            out_res[1] = fid as u64;
+            fd as i64
+        } else if op == 1 {
+            // CLOSE(fd=arg0)
+            if arg0 >= 256 { return -9; } // -EBADF
+            let fd = arg0 as usize;
+            let entry = fd_tbl[fd];
+            if entry == 0 || entry > 256 { return -9; }
+            let fid = (entry - 1) as usize;
+            fd_tbl[fd] = 0;
+            fd_flags[fd] = 0;
+            if file_refs[fid] == 0 { return -5; } // -EIO internal corruption guard
+            file_refs[fid] -= 1;
+            out_res[0] = if file_refs[fid] == 0 { 1 } else { 0 };
+            out_res[1] = fid as u64;
+            0
+        } else if op == 2 {
+            // DUP / F_DUPFD / F_DUPFD_CLOEXEC: oldfd=arg0, min_fd=arg1/2, cloexec=arg1%2
+            if arg0 >= 256 { return -9; }
+            let min_fd_u64 = arg1 / 2;
+            let cloexec = arg1 % 2;
+            if min_fd_u64 >= 256 { return -22; }
+            let oldfd = arg0 as usize;
+            let entry = fd_tbl[oldfd];
+            if entry == 0 || entry > 256 { return -9; }
+            let fid = (entry - 1) as usize;
+            let mut newfd = min_fd_u64 as usize;
+            while newfd < 256 {
+                if fd_tbl[newfd] == 0 { break; }
+                newfd += 1;
+            }
+            if newfd >= 256 { return -24; } // -EMFILE
+            if file_refs[fid] >= 1000000 { return -24; }
+            file_refs[fid] += 1;
+            fd_tbl[newfd] = entry;
+            fd_flags[newfd] = cloexec;
+            out_res[0] = newfd as u64;
+            out_res[1] = fid as u64;
+            newfd as i64
+        } else if op == 3 {
+            // DUP2(oldfd=arg0, newfd=arg1)
+            if arg0 >= 256 || arg1 >= 256 { return -9; }
+            let oldfd = arg0 as usize;
+            let newfd = arg1 as usize;
+            let old_e = fd_tbl[oldfd];
+            if old_e == 0 || old_e > 256 { return -9; }
+            if oldfd == newfd {
+                out_res[0] = newfd as u64;
+                return newfd as i64;
+            }
+            let old_fid = (old_e - 1) as usize;
+            if file_refs[old_fid] >= 1000000 { return -24; }
+            // Increment old_fid BEFORE decrementing displaced newfd (matches thm_fd_dup2_same_file_no_spurious_free!)
+            file_refs[old_fid] += 1;
+            let prev_e = fd_tbl[newfd];
+            if prev_e != 0 {
+                if prev_e > 256 { return -5; }
+                let prev_fid = (prev_e - 1) as usize;
+                if file_refs[prev_fid] == 0 { return -5; }
+                file_refs[prev_fid] -= 1;
+                out_res[1] = if file_refs[prev_fid] == 0 { 1 } else { 0 };
+            }
+            fd_tbl[newfd] = old_e;
+            fd_flags[newfd] = 0; // POSIX dup2 clears FD_CLOEXEC
+            out_res[0] = newfd as u64;
+            newfd as i64
+        } else if op == 4 {
+            // EXECVE_CLOEXEC: close all FDs with fd_flags[fd] == 1
+            let mut closed: u64 = 0;
+            let mut fd: usize = 0;
+            while fd < 256 {
+                let e = fd_tbl[fd];
+                if e != 0 && fd_flags[fd] == 1 {
+                    if e > 256 { return -5; }
+                    let fid = (e - 1) as usize;
+                    if file_refs[fid] == 0 { return -5; }
+                    file_refs[fid] -= 1;
+                    fd_tbl[fd] = 0;
+                    fd_flags[fd] = 0;
+                    if closed < 256 { closed += 1; }
+                }
+                fd += 1;
+            }
+            if closed > 256 { return -5; }
+            out_res[0] = closed;
+            closed as i64
+        } else if op == 5 {
+            // PIPE2(cloexec=arg0): atomically allocate 2 lowest free FDs & 2 free file slots
+            if arg0 > 1 { return -22; }
+            let mut fd0: usize = 256;
+            let mut fd1: usize = 256;
+            let mut f: usize = 0;
+            while f < 256 {
+                if fd_tbl[f] == 0 {
+                    if fd0 == 256 { fd0 = f; }
+                    else { fd1 = f; break; }
+                }
+                f += 1;
+            }
+            if fd0 >= 256 || fd1 >= 256 { return -24; } // -EMFILE (atomic: nothing allocated!)
+            let mut s0: usize = 256;
+            let mut s1: usize = 256;
+            let mut s: usize = 0;
+            while s < 256 {
+                if file_refs[s] == 0 {
+                    if s0 == 256 { s0 = s; }
+                    else { s1 = s; break; }
+                }
+                s += 1;
+            }
+            if s0 >= 256 || s1 >= 256 { return -23; } // -ENFILE
+            file_refs[s0] = 1;
+            file_refs[s1] = 1;
+            fd_tbl[fd0] = (s0 as u64) + 1;
+            fd_tbl[fd1] = (s1 as u64) + 1;
+            fd_flags[fd0] = arg0;
+            fd_flags[fd1] = arg0;
+            out_res[0] = fd0 as u64;
+            out_res[1] = fd1 as u64;
+            0
+        } else {
+            -38 // -ENOSYS
+        }
+    }
+
+export linux_kernel_proved::rattle_linux_fd_check_invariants, as symbol `rattle_linux_fd_check_invariants`
+    // Its type is `fn(&'0 [u64; 256], &'1 [u64; 256]) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_fd_check_invariants(
+        fd_tbl: &[u64; 256],
+        file_refs: &[u64; 256],
+    ) -> i64 {
+        let mut fid: usize = 0;
+        while fid < 256 {
+            let target = (fid as u64) + 1;
+            let mut cnt: u64 = 0;
+            let mut fd: usize = 0;
+            while fd < 256 {
+                let e = fd_tbl[fd];
+                if e > 256 { return -1; }
+                if e == target && cnt < 256 {
+                    cnt += 1;
+                }
+                fd += 1;
+            }
+            if file_refs[fid] != cnt {
+                return -2; // Refcount conservation violated!
+            }
+            fid += 1;
+        }
+        0
+    }
+
+export linux_kernel_proved::rattle_linux_cred_seccomp_step, as symbol `rattle_linux_cred_seccomp_step`
+    // Its type is `fn(&'0 mut [u64; 8], u64, u64, u64) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_cred_seccomp_step(
+        cred: &mut [u64; 8],
+        op: u64,
+        arg0: u64,
+        arg1: u64,
+    ) -> i64 {
+        // Validate existing capability hierarchy invariant: (eff & ~perm) == 0 && (perm & ~bset) == 0
+        if (cred[1] & !cred[2]) != 0 || (cred[2] & !cred[3]) != 0 {
+            return -1; // Corrupted credential state
+        }
+        if cred[4] > 1 || cred[5] > 6 {
+            return -1;
+        }
+    
+        if op == 0 {
+            // PR_SET_NO_NEW_PRIVS(val=arg0): irreversible once 1!
+            if arg0 == 1 {
+                cred[4] = 1;
+                0
+            } else {
+                -22 // -EINVAL (Linux forbids clearing no_new_privs or passing != 1)
+            }
+        } else if op == 1 {
+            // CAP_DROP_BSET(drop_mask=arg0): clear bits from bset, preserve eff <= perm <= bset
+            let nb = cred[3] & !arg0;
+            let np = cred[2] & nb;
+            let ne = cred[1] & np;
+            cred[3] = nb;
+            cred[2] = np;
+            cred[1] = ne;
+            0
+        } else if op == 2 {
+            // EXECVE_SETUID(target_uid=arg0, file_caps=arg1)
+            if cred[4] == 1 {
+                // no_new_privs == 1: NEVER elevate euid or grant caps outside perm!
+                let ne = cred[1] & cred[2];
+                cred[1] = ne;
+                0
+            } else {
+                cred[0] = arg0;
+                let granted = arg1 & cred[3];
+                let np = cred[2] | granted;
+                cred[2] = np;
+                cred[1] = np;
+                0
+            }
+        } else if op == 3 {
+            // SECCOMP_STACK(new_action=arg0 in 0..=6): monotonic min!
+            if arg0 > 6 { return -22; }
+            let merged = min_u64(cred[5], arg0);
+            cred[5] = merged;
+            merged as i64
+        } else {
+            -38 // -ENOSYS
+        }
+    }
+
+export linux_kernel_proved::rattle_linux_eevdf_pick_next, as symbol `rattle_linux_eevdf_pick_next`
+    // Its type is `fn(&'0 [u64; 64], &'1 [u64; 64], &'2 [u64; 64], u64, &'3 mut [u64; 4]) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_eevdf_pick_next(
+        weights: &[u64; 64],
+        vruntimes: &[u64; 64],
+        slices: &[u64; 64],
+        n: u64,
+        out_meta: &mut [u64; 4],
+    ) -> i64 {
+        if n < 1 || n > 64 { return -22; }
+        let nu = n as usize;
+    
+        // 1. Validate inputs & accumulate W = sum w_i, S = sum w_i * v_i
+        let mut total_w: u64 = 0;
+        let mut total_wv: u64 = 0;
+        let mut i: usize = 0;
+        while i < nu {
+            let w = weights[i];
+            let v = vruntimes[i];
+            let sl = slices[i];
+            if w < 1 || w > 100000 || v > 10000000 || sl < 1 || sl > 1000000 {
+                return -22;
+            }
+            let wv = mul_1e7_1e7(w, v);
+            if total_w > 10000000 || total_wv > 10000000000000000 { return -22; }
+            total_w += w;
+            total_wv += wv;
+            i += 1;
+        }
+        if total_w > 10000000 { return -22; }
+    
+        // 2. Pick eligible task (v_i * W <= S) with earliest virtual deadline v_i + (slice_i * 1024) / w_i
+        let mut best_idx: usize = 64;
+        let mut best_vd: u64 = 0;
+        let mut elig_cnt: u64 = 0;
+        let mut j: usize = 0;
+        while j < nu {
+            let w = weights[j];
+            let v = vruntimes[j];
+            let sl = slices[j];
+            if w < 1 || w > 100000 || v > 10000000 || sl < 1 || sl > 1000000 {
+                return -22;
+            }
+            if eevdf_is_eligible(v, total_w, total_wv) {
+                let vslice = (sl * 1024) / w;
+                let vd = v + vslice;
+                if best_idx == 64 || vd < best_vd {
+                    best_idx = j;
+                    best_vd = vd;
+                }
+                if elig_cnt < 64 { elig_cnt += 1; }
+            }
+            j += 1;
+        }
+    
+        if best_idx >= nu { return -5; }
+        out_meta[0] = total_w;
+        out_meta[1] = total_wv;
+        out_meta[2] = best_vd;
+        out_meta[3] = elig_cnt;
+        best_idx as i64
+    }
+
+Each also says that what it gives is valid at its type, and that it doesn't exit unless it is unconfined.
+No theorem covers the executable. It also trusts the backend, the link, libc and all other code in the image.
