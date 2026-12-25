@@ -1,0 +1,44 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌, ◌%◌, ◌*◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌, ap, sym, ◌∙◌
+from native.Nat use mod-add-div, add-mul-mod_self_left, add-mul-div_left
+abbrev pub CarryOK : ℕ → ℕ → List ℕ → Type 0
+CarryOK l r [] = l ≡ r
+CarryOK l r (x ∷ rest) =
+  let a = x % 4294967296 + l in
+  let b = x / 4294967296 + r in
+  ((a % 65536) ≡ (b % 65536)) × CarryOK (a / 65536) (b / 65536) rest
+
+
+-- Exact unbounded natural values, independent of the machine loop.
+abbrev pub LeftValue : List ℕ → ℕ
+LeftValue [] = 0
+LeftValue (x ∷ rest) = x % 4294967296 + 65536 * LeftValue rest
+abbrev pub RightValue : List ℕ → ℕ
+RightValue [] = 0
+RightValue (x ∷ rest) = x / 4294967296 + 65536 * RightValue rest
+
+-- Structural induction over arbitrary finite list. No bounded degree.
+pub natural_sound : (l r : ℕ) (rows : List ℕ) → CarryOK l r rows →
+  l + LeftValue rows ≡ r + RightValue rows
+natural_sound l r [] known = omega known
+natural_sound l r (x ∷ rest) known =
+  let a = x % 4294967296 + l in
+  let b = x / 4294967296 + r in
+  let tail = natural_sound (a / 65536) (b / 65536) rest known.1 in
+  omega (known.0, tail, mod-add-div a 65536, mod-add-div b 65536)
+
+pub natural_complete : (l r : ℕ) (rows : List ℕ) →
+  l + LeftValue rows ≡ r + RightValue rows → CarryOK l r rows
+natural_complete l r [] known = omega known
+natural_complete l r (x ∷ rest) known =
+  let a = x % 4294967296 + l in
+  let b = x / 4294967296 + r in
+  let joined : a + 65536 * LeftValue rest ≡ b + 65536 * RightValue rest = omega known in
+  let low : a % 65536 ≡ b % 65536 =
+    sym (add-mul-mod_self_left a 65536 (LeftValue rest))
+    ∙ ap (λ k. k % 65536) joined
+    ∙ add-mul-mod_self_left b 65536 (RightValue rest) in
+  let high : a / 65536 + LeftValue rest ≡ b / 65536 + RightValue rest =
+    omega (joined, low, mod-add-div a 65536, mod-add-div b 65536) in
+  (low, natural_complete (a / 65536) (b / 65536) rest high)
