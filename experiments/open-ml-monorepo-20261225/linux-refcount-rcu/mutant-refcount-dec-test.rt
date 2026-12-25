@@ -1,0 +1,62 @@
+#![dialect(Rattle)]
+// Single completed unit refcount operation. Raw unsigned encoding of signed int.
+// Not the intermediate atomic sequence or the Linux memory model itself.
+#[total]
+pub fn inc_not_zero(raw:u64) -> u64
+ requires { raw < 4294967296 }
+ ensures dead { raw ≡ 0 → result ≡ 0 }
+ ensures live { 0 < raw × raw < 2147483647 → result ≡ raw + 1 }
+ ensures saturation { 2147483647 ≤ raw → result ≡ 3221225472 }
+{ if raw == 0{0}else{if raw < 2147483647{raw + 1}else{3221225472}} }
+#[total]
+pub fn inc_unconditional(raw:u64) -> u64
+ requires { raw < 4294967296 }
+ ensures invalid { raw ≡ 0 → result ≡ 3221225472 }
+ ensures live { 0 < raw × raw < 2147483647 → result ≡ raw + 1 }
+ ensures saturation { 2147483647 ≤ raw → result ≡ 3221225472 }
+{ if raw == 0{3221225472}else{inc_not_zero(raw)} }
+#[total]
+pub fn dec_final(raw:u64) -> u64
+ requires { raw < 4294967296 }
+ ensures underflow { raw ≡ 0 → result ≡ 3221225472 }
+ ensures live { 0 < raw × raw < 2147483648 → result + 1 ≡ raw }
+ ensures saturation { 2147483648 ≤ raw → result ≡ 3221225472 }
+{ if raw == 0{3221225472}else{if raw < 2147483648{raw - 1}else{3221225472}} }
+#[total]
+pub fn dec_and_test(raw:u64) -> u64
+ requires { raw < 4294967296 }
+ ensures yes { raw ≡ 1 → result ≡ 1 }
+ ensures nozero { raw ≡ 0 → result ≡ 0 }
+ ensures noother { 1 < raw → result ≡ 0 }
+{ if raw <= 1{1}else{0} }
+#[total]
+pub fn dec_if_one(raw:u64) -> u64
+ requires { raw < 4294967296 }
+ ensures last { raw ≡ 1 → result ≡ 0 }
+ ensures zero { raw ≡ 0 → result ≡ 0 }
+ ensures other { 1 < raw → result ≡ raw }
+{ if raw == 1{0}else{raw} }
+#[total]
+pub fn limited_acquire(raw:u64,limit:u64) -> u64
+ requires { raw < 2147483648 × limit < 2147483648 }
+ ensures zero { raw ≡ 0 → result ≡ raw }
+ ensures limited { limit ≤ raw → result ≡ raw }
+ ensures allowed { 0 < raw × raw < limit → result ≡ raw + 1 }
+{ if raw == 0{raw}else{if raw < limit{raw + 1}else{raw}} }
+// Two-reader abstract grace-period snapshot. Pending flags refer only to the
+// readers existing when removal and grace-period observation begin.
+#[total]
+pub fn finish_reader(pending:u64,actor:u64) -> u64
+ requires { pending ≤ 3 × 1 ≤ actor × actor ≤ 2 }
+ ensures a { actor ≡ 1 → result ≡ (pending / 2) * 2 }
+ ensures b { actor ≡ 2 → result ≡ pending % 2 }
+ ensures monotone { result ≤ pending }
+{ if actor == 1{(pending / 2) * 2}else{pending % 2} }
+#[total]
+pub fn may_reclaim(pending:u64,removed:u64) -> u64
+ requires { pending ≤ 3 × removed ≤ 1 }
+ ensures no_remove { removed ≡ 0 → result ≡ 0 }
+ ensures waiting { 0 < pending → result ≡ 0 }
+ ensures completed { pending ≡ 0 × removed ≡ 1 → result ≡ 1 }
+{ if removed == 1{if pending == 0{1}else{0}}else{0} }
+pub fn main(){let _a = inc_not_zero(0);let _b = inc_unconditional(2147483647);let _c = dec_final(3221225472);let _d = dec_and_test(1);let _e = dec_if_one(2);let _f = limited_acquire(2,3);let _g = finish_reader(3,1);let _h = may_reclaim(0,1);}
