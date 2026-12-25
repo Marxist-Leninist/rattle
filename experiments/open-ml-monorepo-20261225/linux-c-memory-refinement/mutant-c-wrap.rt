@@ -1,0 +1,38 @@
+#![dialect(Rattle)]
+// Semantics of restricted C AST extracted from Linux v6.18.64:
+// unsigned long field loads + wrapped addition + strict comparison and &&;
+// signed int exit error_code's two's - complement low byte, then defined <<8.
+// The source parser is a separate checked - fingerprint gate; no generic C frontend,
+// real kernel source build, machine code, do_exit or memory layout proof.
+#[total]
+pub fn c_add64(a:u64,b:u64) -> u64
+ ensures no_wrap { a + b ≤ 18446744073709551615 → result ≡ a + b }
+ ensures wrap { 18446744073709551615 < a + b → result + 18446744073709551616 ≡ a + b }
+ ensures modular { result ≡ (a + b) % 18446744073709551616 }
+{ let room = 18446744073709551615 - a;if b <= room{a + b}else{b - room} }
+#[total]
+pub fn source_vrm_overlaps(a:u64,an:u64,b:u64,bn:u64) -> u64
+ ensures yes { b < (a + an) % 18446744073709551616 × a < (b + bn) % 18446744073709551616 → result ≡ 1 }
+ ensures no_left { (a + an) % 18446744073709551616 ≤ b → result ≡ 0 }
+ ensures no_right { (b + bn) % 18446744073709551616 ≤ a → result ≡ 0 }
+{ let end_old = c_add64(a,an);let end_new = c_add64(b,bn);if end_old > b {if end_new > a {1}else{0}}else{0} }
+#[total]
+pub fn bounded_vrm_refinement(a:u64,an:u64,b:u64,bn:u64) -> u64
+ requires { 0 < an × 0 < bn × a + an ≤ 18446744073709551615 × b + bn ≤ 18446744073709551615 }
+ ensures yes { b < a + an × a < b + bn → result ≡ 1 }
+ ensures no_left { a + an ≤ b → result ≡ 0 }
+ ensures no_right { b + bn ≤ a → result ≡ 0 }
+{ source_vrm_overlaps(a,an,b,bn) }
+#[total]
+pub fn c_signed_lowbyte(raw:u64) -> u64
+ requires { raw < 4294967296 }
+ ensures exact { result ≡ raw % 256 }
+ ensures bound { result < 256 }
+{ if raw < 2147483648{raw % 256}else{let magnitude = 4294967296 - raw;let r = magnitude % 256;if r == 0{0}else{256 - r}} }
+#[total]
+pub fn source_exit_arg(raw:u64) -> u64
+ requires { raw < 4294967296 }
+ ensures exact { result ≡ (raw % 256) * 256 }
+ ensures shift_safe { result < 65536 }
+{ c_signed_lowbyte(raw) * 256 }
+pub fn main(){let _a = source_vrm_overlaps(18446744073709551614,3,18446744073709551615,1);let _b = bounded_vrm_refinement(4096,4096,8192,4096);let _c = source_exit_arg(4294967295);}
