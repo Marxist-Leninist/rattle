@@ -1,0 +1,234 @@
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+
+ghost { from std.Logic use ◌⊎◌ };
+
+// Standalone 0-Axiom Native ELF Self-Test (`RattleLinuxHost` checked, zero --unproved!)
+// Exercises all 12 core Linux 6.8 kernel admission/transition gates across all 5 subsystems.
+
+#[inline]
+#[total]
+fn pow2_order(order: u64) -> u64
+    requires { order ≤ 14 }
+    ensures {
+        1 ≤ result × result ≤ 16384
+        × (order ≡ 0 → result ≡ 1)
+        × (order ≡ 10 → result ≡ 1024)
+    }
+{
+    if order == 0 { 1 }
+    else if order == 1 { 2 }
+    else if order == 2 { 4 }
+    else if order == 3 { 8 }
+    else if order == 4 { 16 }
+    else if order == 5 { 32 }
+    else if order == 6 { 64 }
+    else if order == 7 { 128 }
+    else if order == 8 { 256 }
+    else if order == 9 { 512 }
+    else if order == 10 { 1024 }
+    else if order == 11 { 2048 }
+    else if order == 12 { 4096 }
+    else if order == 13 { 8192 }
+    else { 16384 }
+}
+
+#[inline]
+#[total]
+fn dist32_u64(a: u64, b: u64) -> u64
+    requires { a < 4294967296 × b < 4294967296 }
+    ensures {
+        result < 4294967296
+        × (a ≤ b → result ≡ b - a)
+        × (b < a → result ≡ (4294967296 - a) + b)
+    }
+{
+    if a <= b { b - a } else { (4294967296 - a) + b }
+}
+
+#[total]
+pub fn buddy_align_gate(pfn: u64, order: u64) -> u64
+    requires { pfn ≤ 1099511627775 × order ≤ 64 }
+    ensures {
+        result ≤ 1
+        × (10 < order → result ≡ 0)
+        × (order ≡ 10 × pfn % 1024 ≡ 0 → result ≡ 1)
+    }
+{
+    if order > 10 { 0 } else if pfn % pow2_order(order) == 0 { 1 } else { 0 }
+}
+
+#[inline]
+#[total]
+fn mul_u16_u16(a: u64, b: u64) -> u64
+    requires { a ≤ 65536 × b ≤ 65536 }
+    ensures { result ≡ a * b × result ≤ 4294967296 }
+{
+    a * b
+}
+
+#[total]
+pub fn slub_slot_bounds_gate(idx: u64, cap: u64, stride: u64, obj_size: u64, slab_bytes: u64) -> u64
+    requires { idx ≤ 65536 × cap ≤ 65536 × stride ≤ 65536 × obj_size ≤ 65536 × slab_bytes ≤ 4194304 }
+    ensures {
+        result ≤ 1
+        × (cap ≤ idx → result ≡ 0)
+        × (stride < obj_size → result ≡ 0)
+        × (idx < cap × 1 ≤ obj_size × obj_size ≤ stride × cap * stride ≤ slab_bytes → result ≡ 1)
+    }
+{
+    let total = mul_u16_u16(cap, stride);
+    if idx < cap && obj_size >= 1 && obj_size <= stride && total <= slab_bytes { 1 } else { 0 }
+}
+
+#[total]
+pub fn slub_freelist_gate(op: u64, inuse: u64, free_cnt: u64, cap: u64, slot_allocated: u64) -> u64
+    requires { op ≤ 2 × inuse ≤ 65536 × free_cnt ≤ 65536 × cap ≤ 65536 × slot_allocated ≤ 1 }
+    ensures { result ≤ 1 × (¬ (inuse + free_cnt ≡ cap) → result ≡ 0) × (op ≡ 2 × slot_allocated ≡ 0 → result ≡ 0) }
+{
+    if inuse + free_cnt != cap { 0 }
+    else if op == 1 { if free_cnt >= 1 && slot_allocated == 0 { 1 } else { 0 } }
+    else if op == 2 { if inuse >= 1 && slot_allocated == 1 { 1 } else { 0 } }
+    else { 0 }
+}
+
+#[total]
+pub fn cow_wp_decision_gate(refcount: u64, mapcount: u64, gup_pins: u64, vm_write: u64) -> u64
+    requires { refcount ≤ 1000000 × mapcount ≤ 1000000 × gup_pins ≤ 1000000 × vm_write ≤ 1 }
+    ensures {
+        result ≤ 2
+        × (vm_write ≡ 0 → result ≡ 0)
+        × (vm_write ≡ 1 × refcount ≡ 1 × mapcount ≡ 1 × gup_pins ≡ 0 → result ≡ 1)
+        × (vm_write ≡ 1 × 2 ≤ refcount → result ≡ 2)
+        × (vm_write ≡ 1 × 1 ≤ refcount × 1 ≤ gup_pins → result ≡ 2)
+    }
+{
+    if vm_write == 0 || refcount == 0 { 0 }
+    else if refcount == 1 && mapcount == 1 && gup_pins == 0 { 1 }
+    else { 2 }
+}
+
+#[total]
+pub fn pipe_merge_safety_gate(is_page_cache: u64, flags: u64) -> u64
+    requires { is_page_cache ≤ 1 × flags ≤ 255 }
+    ensures { result ≤ 1 × (is_page_cache ≡ 1 → result ≡ 0) }
+{
+    if is_page_cache == 1 { 0 } else if (flags / 16) % 2 == 1 { 1 } else { 0 }
+}
+
+#[total]
+pub fn skb_op_gate(op: u64, head: u64, skb_data: u64, tail: u64, end: u64, len: u64) -> u64
+    requires { op ≤ 4 × head ≤ 1000000000 × skb_data ≤ 1000000000 × tail ≤ 1000000000 × end ≤ 1000000000 × len ≤ 1000000000 }
+    ensures {
+        result ≤ 1
+        × (op ≡ 2 × skb_data - head < len → result ≡ 0)
+        × (op ≡ 2 × head ≤ skb_data × skb_data ≤ tail × tail ≤ end × len ≤ skb_data - head → result ≡ 1)
+        × (op ≡ 3 × tail - skb_data < len → result ≡ 0)
+    }
+{
+    if head > skb_data || skb_data > tail || tail > end { 0 }
+    else if op == 0 { if skb_data == tail && tail + len <= end { 1 } else { 0 } }
+    else if op == 1 { if tail + len <= end { 1 } else { 0 } }
+    else if op == 2 { if len <= skb_data - head { 1 } else { 0 } }
+    else { if len <= tail - skb_data { 1 } else { 0 } }
+}
+
+#[total]
+pub fn tcp_window_accept_gate(rcv_nxt: u64, seq: u64, seg_len: u64, rcv_wnd: u64, wscale: u64) -> u64
+    requires { rcv_nxt < 4294967296 × seq < 4294967296 × seg_len ≤ 1073741824 × rcv_wnd ≤ 4294967295 × wscale ≤ 32 }
+    ensures {
+        result ≤ 1
+        × (14 < wscale → result ≡ 0)
+        × (2147483648 ≤ rcv_wnd → result ≡ 0)
+        × (wscale ≤ 14 × rcv_wnd < 2147483648 × seq < rcv_nxt × (4294967296 - rcv_nxt) + seq + seg_len ≤ rcv_wnd → result ≡ 1)
+    }
+{
+    if wscale > 14 || rcv_wnd >= 2147483648 { 0 }
+    else if dist32_u64(rcv_nxt, seq) + seg_len <= rcv_wnd { 1 } else { 0 }
+}
+
+#[total]
+pub fn futex_requeue_gate(uaddr1: u64, uaddr2: u64, uval: u64, val3: u64) -> u64
+    ensures { (uaddr1 ≡ uaddr2 → result ≡ 22) × (¬ (uaddr1 ≡ uaddr2) × ¬ (uval ≡ val3) → result ≡ 11) × (¬ (uaddr1 ≡ uaddr2) × uval ≡ val3 → result ≡ 0) }
+{
+    if uaddr1 == uaddr2 { 22 } else if uval != val3 { 11 } else { 0 }
+}
+
+#[total]
+pub fn lockdep_rank_gate(has_held: u64, held_rank: u64, next_rank: u64) -> u64
+    requires { has_held ≤ 1 × held_rank ≤ 1000000 × next_rank ≤ 1000000 }
+    ensures { (has_held ≡ 1 × next_rank ≤ held_rank → result ≡ 35) × (has_held ≡ 1 × held_rank < next_rank → result ≡ 0) }
+{
+    if has_held == 0 || held_rank < next_rank { 0 } else { 35 }
+}
+
+#[total]
+pub fn userns_extent_gate(ns_id: u64, ns_first: u64, host_first: u64, count: u64) -> u64
+    requires { ns_id ≤ 4294967295 × ns_first ≤ 4294967295 × host_first ≤ 4294967295 × count ≤ 4294967295 }
+    ensures {
+        result ≤ 1
+        × (count ≡ 0 → result ≡ 0)
+        × (4294967295 < host_first + count → result ≡ 0)
+        × (1 ≤ count × ns_first ≤ ns_id × ns_id < ns_first + count × host_first + count ≤ 4294967295 → result ≡ 1)
+    }
+{
+    if count >= 1 && ns_id >= ns_first && ns_id < ns_first + count && host_first + count <= 4294967295 { 1 } else { 0 }
+}
+
+#[total]
+pub fn posix_dac_gate(req_mask: u64, eff_rwx: u64, cap_dac_override: u64, is_dir: u64, any_exec_bit: u64) -> u64
+    requires { req_mask ≤ 7 × eff_rwx ≤ 7 × cap_dac_override ≤ 1 × is_dir ≤ 1 × any_exec_bit ≤ 1 }
+    ensures {
+        (result ≡ 0 ⊎ result ≡ 13)
+        × (eff_rwx % 2 < req_mask % 2 × cap_dac_override ≡ 0 → result ≡ 13)
+        × (eff_rwx % 2 < req_mask % 2 × cap_dac_override ≡ 1 × (req_mask % 2) ≡ 1 × is_dir ≡ 0 × any_exec_bit ≡ 0 → result ≡ 13)
+    }
+{
+    let r_ok = (req_mask / 4) % 2 <= (eff_rwx / 4) % 2;
+    let w_ok = (req_mask / 2) % 2 <= (eff_rwx / 2) % 2;
+    let x_ok = (req_mask % 2) <= (eff_rwx % 2);
+    if r_ok && w_ok && x_ok { 0 }
+    else if cap_dac_override == 0 { 13 }
+    else if (req_mask % 2) == 1 && is_dir == 0 && any_exec_bit == 0 { 13 }
+    else { 0 }
+}
+
+#[total]
+pub fn cgroup_charge_gate(c_cur: u64, c_max: u64, p_cur: u64, p_max: u64, delta: u64) -> u64
+    requires { c_cur ≤ 1000000000000 × c_max ≤ 1000000000000 × p_cur ≤ 1000000000000 × p_max ≤ 1000000000000 × delta ≤ 1000000000000 × c_cur ≤ p_cur }
+    ensures { (result ≡ 0 ⊎ result ≡ 12) × (c_max < c_cur + delta → result ≡ 12) × (p_max < p_cur + delta → result ≡ 12) }
+{
+    if c_cur + delta <= c_max && p_cur + delta <= p_max { 0 } else { 12 }
+}
+
+#[total]
+pub fn main() -> u8
+    ensures { result ≡ 0 }
+{
+    let b_ok = buddy_align_gate(2048, 10);
+    let b_bad = buddy_align_gate(2048, 11);
+    let s_ok = slub_slot_bounds_gate(31, 32, 128, 96, 4096);
+    let s_df = slub_freelist_gate(2, 10, 22, 32, 0); // double-free MUST reject!
+    let c_reuse = cow_wp_decision_gate(1, 1, 0, 1);
+    let c_gup = cow_wp_decision_gate(1, 1, 1, 1);   // CVE-2020-29374 MUST copy (2)!
+    let p_dp = pipe_merge_safety_gate(1, 16);       // CVE-2022-0847 MUST reject (0)!
+    let sk_ok = skb_op_gate(2, 0, 64, 200, 1536, 40);
+    let sk_uf = skb_op_gate(2, 0, 32, 200, 1536, 40); // headroom underflow MUST reject (0)!
+    let t_wrap = tcp_window_accept_gate(4294967290, 4, 100, 65535, 7); // wraparound across 2^32!
+    let f_self = futex_requeue_gate(4096, 4096, 1, 1); // CVE-2014-3153 MUST return 22 (-EINVAL)!
+    let l_dead = lockdep_rank_gate(1, 10, 5);       // rank inversion MUST return 35 (-EDEADLK)!
+    let u_ok = userns_extent_gate(0, 0, 100000, 65536);
+    let d_exec = posix_dac_gate(1, 0, 1, 0, 0);     // CAP_DAC_OVERRIDE exec w/o exec bit MUST deny (13)!
+    let g_oom = cgroup_charge_gate(900, 1000, 1500, 1550, 80); // parent max exceeded -> 12 (-ENOMEM)!
+
+    if b_ok == 1 && b_bad == 0 && s_ok == 1 && s_df == 0
+        && c_reuse == 1 && c_gup == 2 && p_dp == 0
+        && sk_ok == 1 && sk_uf == 0 && t_wrap == 1
+        && f_self == 22 && l_dead == 35 && u_ok == 1
+        && d_exec == 13 && g_oom == 12
+    {
+        0
+    } else {
+        1
+    }
+}

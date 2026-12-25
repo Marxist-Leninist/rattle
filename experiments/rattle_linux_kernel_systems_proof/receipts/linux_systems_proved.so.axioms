@@ -1,0 +1,487 @@
+this verdict is conditional: the program's MIR keeps `main`'s contract if these axioms hold
+
+proved C-ABI exports (unconditional safe Rattle bodies; foreign caller must uphold C ABI & pointer/slice validity)
+
+export linux_systems_proved::rattle_linux_buddy_step, as symbol `rattle_linux_buddy_step`
+    // Its type is `fn(u64, u64, u64, u64, &'0 mut [u64; 4]) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_buddy_step(
+        op: u64,
+        pfn: u64,
+        order: u64,
+        pfn2: u64,
+        out_res: &mut [u64; 4],
+    ) -> i64 {
+        if pfn > 1099511627775 || pfn2 > 1099511627775 || order > 64 {
+            return -22;
+        }
+        if op == 0 {
+            if buddy_align_gate(pfn, order) == 0 { return -22; }
+            let blk = pow2_order(order);
+            let partner = pfn ^ blk;
+            out_res[0] = partner;
+            out_res[1] = blk;
+            out_res[2] = partner ^ blk; // involution check == pfn
+            out_res[3] = order;
+            return 0;
+        } else if op == 1 {
+            if order == 0 || order > 10 { return -22; }
+            if buddy_align_gate(pfn, order) == 0 { return -22; }
+            let sub_order = order - 1;
+            let sub_blk = pow2_order(sub_order);
+            out_res[0] = pfn;
+            out_res[1] = pfn + sub_blk;
+            out_res[2] = sub_blk;
+            out_res[3] = sub_order;
+            return 0;
+        } else if op == 2 {
+            if order >= 10 { return -22; }
+            if buddy_align_gate(pfn, order) == 0 || buddy_align_gate(pfn2, order) == 0 {
+                return -22;
+            }
+            let blk = pow2_order(order);
+            if (pfn ^ blk) != pfn2 { return -22; } // not exact buddy partners!
+            let merged = if pfn < pfn2 { pfn } else { pfn2 };
+            out_res[0] = merged;
+            out_res[1] = order + 1;
+            out_res[2] = pow2_order(order + 1);
+            out_res[3] = 0;
+            return 0;
+        }
+        -22
+    }
+
+export linux_systems_proved::rattle_linux_slub_step, as symbol `rattle_linux_slub_step`
+    // Its type is `fn(&'0 mut [u64; 8], &'1 mut [u64; 64], u64, u64, u64, u64, &'2 mut [u64; 4]) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_slub_step(
+        state: &mut [u64; 8],
+        bitmap: &mut [u64; 64],
+        op: u64,
+        arg0: u64,
+        arg1: u64,
+        arg2: u64,
+        out_res: &mut [u64; 4],
+    ) -> i64 {
+        if op == 0 {
+            // INIT(slab_bytes=arg0, obj_size=arg1, stride=arg2)
+            if arg0 < 4096 || arg0 > 4194304 || arg1 < 8 || arg1 > 65536 || arg2 < arg1 || arg2 > 65536 {
+                return -22;
+            }
+            let cap_raw = arg0 / arg2;
+            let cap = if cap_raw > 64 { 64 } else { cap_raw };
+            if cap == 0 { return -22; }
+            state[0] = arg0;
+            state[1] = arg1;
+            state[2] = arg2;
+            state[3] = cap;
+            state[4] = 0;
+            state[5] = cap;
+            state[6] = 0;
+            state[7] = 0;
+            let mut i: usize = 0;
+            while i < 64 { bitmap[i] = 0; i += 1; }
+            out_res[0] = cap;
+            out_res[1] = mul_u16_u16(cap, arg2);
+            return 0;
+        }
+        let slab_bytes = state[0];
+        let obj_size = state[1];
+        let stride = state[2];
+        let cap = state[3];
+        let inuse = state[4];
+        let free_cnt = state[5];
+        if cap == 0 || cap > 64 || inuse > 64 || free_cnt > 64 || stride > 65536 || obj_size > 65536 || slab_bytes > 4194304 {
+            return -22;
+        }
+        if op == 1 {
+            // ALLOC slot idx=arg0
+            if arg0 >= cap { return -22; }
+            let idx = arg0 as usize;
+            if slub_slot_bounds_gate(arg0, cap, stride, obj_size, slab_bytes) == 0 { return -22; }
+            let cur = if bitmap[idx] != 0 { 1 } else { 0 };
+            if slub_freelist_gate(1, inuse, free_cnt, cap, cur) == 0 { return -12; }
+            bitmap[idx] = 1;
+            state[4] = inuse + 1;
+            state[5] = free_cnt - 1;
+            if state[6] < 1000000000 { state[6] += 1; }
+            let off = mul_u16_u16(arg0, stride);
+            out_res[0] = off;
+            out_res[1] = off + obj_size;
+            out_res[2] = state[4];
+            out_res[3] = state[5];
+            return 0;
+        } else if op == 2 {
+            // FREE slot idx=arg0 (rejects double-free with -EINVAL!)
+            if arg0 >= cap { return -22; }
+            let idx = arg0 as usize;
+            let cur = if bitmap[idx] != 0 { 1 } else { 0 };
+            if slub_freelist_gate(2, inuse, free_cnt, cap, cur) == 0 { return -22; }
+            bitmap[idx] = 0;
+            state[4] = inuse - 1;
+            state[5] = free_cnt + 1;
+            if state[7] < 1000000000 { state[7] += 1; }
+            out_res[0] = state[4];
+            out_res[1] = state[5];
+            return 0;
+        } else if op == 3 {
+            // OFFSET_CHECK byte_off = arg0 -> verify alignment & slot bounds
+            if stride == 0 || arg0 % stride != 0 { return -22; }
+            let idx = arg0 / stride;
+            if idx >= cap { return -22; }
+            if slub_slot_bounds_gate(idx, cap, stride, obj_size, slab_bytes) == 0 { return -22; }
+            let off = mul_u16_u16(idx, stride);
+            out_res[0] = idx;
+            out_res[1] = off + obj_size;
+            return 0;
+        }
+        -22
+    }
+
+export linux_systems_proved::rattle_linux_cow_fork_step, as symbol `rattle_linux_cow_fork_step`
+    // Its type is `fn(u64, u64, u64, &'0 mut [u64; 4]) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_cow_fork_step(
+        refcount: u64,
+        vm_shared: u64,
+        parent_writable: u64,
+        out_res: &mut [u64; 4],
+    ) -> i64 {
+        if refcount == 0 || refcount >= 1000000 || vm_shared > 1 || parent_writable > 1 {
+            return -22;
+        }
+        let new_ref = refcount + 1;
+        let new_parent_w = if vm_shared == 1 { parent_writable } else { 0 };
+        let new_child_w = if vm_shared == 1 { parent_writable } else { 0 };
+        out_res[0] = new_ref;
+        out_res[1] = new_parent_w;
+        out_res[2] = new_child_w;
+        out_res[3] = 0;
+        0
+    }
+
+export linux_systems_proved::rattle_linux_cow_wp_fault, as symbol `rattle_linux_cow_wp_fault`
+    // Its type is `fn(u64, u64, u64, u64, u64, u64, &'0 mut [u64; 4]) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_cow_wp_fault(
+        old_pfn: u64,
+        fresh_pfn: u64,
+        refcount: u64,
+        mapcount: u64,
+        gup_pins: u64,
+        vm_write: u64,
+        out_res: &mut [u64; 4],
+    ) -> i64 {
+        if refcount > 1000000 || mapcount > 1000000 || gup_pins > 1000000 || vm_write > 1 {
+            return -22;
+        }
+        let dec = cow_wp_decision_gate(refcount, mapcount, gup_pins, vm_write);
+        if dec == 0 {
+            return -14; // -EFAULT / SIGSEGV
+        } else if dec == 1 {
+            // Sole unpinned owner: safe in-place reuse!
+            out_res[0] = 1; // action=reuse
+            out_res[1] = old_pfn;
+            out_res[2] = 1; // new_ref
+            out_res[3] = 1; // pte_write=1
+            return 0;
+        } else {
+            // Shared or GUP-pinned: MUST copy to fresh distinct private frame!
+            if fresh_pfn == old_pfn { return -12; }
+            out_res[0] = 2; // action=copy
+            out_res[1] = fresh_pfn;
+            out_res[2] = refcount - 1; // decremented old frame refcount
+            out_res[3] = 1; // new frame refcount = 1, pte_write = 1
+            return 0;
+        }
+    }
+
+export linux_systems_proved::rattle_linux_pipe_merge_guard, as symbol `rattle_linux_pipe_merge_guard`
+    // Its type is `fn(u64, u64, &'0 mut [u64; 4]) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_pipe_merge_guard(
+        is_page_cache: u64,
+        flags: u64,
+        out_res: &mut [u64; 4],
+    ) -> i64 {
+        if is_page_cache > 1 || flags > 255 { return -22; }
+        let sanitized_flags = if is_page_cache == 1 {
+            if (flags / 16) % 2 == 1 { flags - 16 } else { flags }
+        } else {
+            flags
+        };
+        let safe_merge = pipe_merge_safety_gate(is_page_cache, sanitized_flags);
+        out_res[0] = safe_merge;
+        out_res[1] = sanitized_flags;
+        out_res[2] = if is_page_cache == 1 { 0 } else { 1 };
+        out_res[3] = 0;
+        0
+    }
+
+export linux_systems_proved::rattle_linux_skb_op, as symbol `rattle_linux_skb_op`
+    // Its type is `fn(&'0 mut [u64; 4], u64, u64, &'1 mut [u64; 4]) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_skb_op(
+        skb: &mut [u64; 4],
+        op: u64,
+        len: u64,
+        out_res: &mut [u64; 4],
+    ) -> i64 {
+        if op > 4 || len > 1000000000 { return -22; }
+        let head = skb[0];
+        let skb_data = skb[1];
+        let tail = skb[2];
+        let end = skb[3];
+        if head > 1000000000 || skb_data > 1000000000 || tail > 1000000000 || end > 1000000000 {
+            return -22;
+        }
+        if skb_op_gate(op, head, skb_data, tail, end, len) == 0 {
+            return -105; // -ENOBUFS / skb_panic prevented!
+        }
+        let mut new_data = skb_data;
+        let mut new_tail = tail;
+        if op == 0 {
+            new_data = skb_data + len;
+            new_tail = tail + len;
+        } else if op == 1 {
+            new_tail = tail + len;
+        } else if op == 2 {
+            new_data = skb_data - len;
+        } else if op == 3 {
+            new_data = skb_data + len;
+        } else {
+            new_tail = skb_data + len; // skb_trim to exact length `len`
+        }
+        skb[1] = new_data;
+        skb[2] = new_tail;
+        out_res[0] = new_data - head; // headroom
+        out_res[1] = new_tail - new_data; // pkt_len
+        out_res[2] = end - new_tail; // tailroom
+        out_res[3] = end - head; // total capacity conserved
+        0
+    }
+
+export linux_systems_proved::rattle_linux_tcp_window_check, as symbol `rattle_linux_tcp_window_check`
+    // Its type is `fn(u64, u64, u64, u64, u64, u64, &'0 mut [u64; 4]) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_tcp_window_check(
+        op: u64,
+        rcv_nxt: u64,
+        seq_or_ack: u64,
+        seg_or_snd_nxt: u64,
+        rcv_wnd: u64,
+        wscale: u64,
+        out_res: &mut [u64; 4],
+    ) -> i64 {
+        if rcv_nxt >= 4294967296 || seq_or_ack >= 4294967296 || wscale > 32 || rcv_wnd > 4294967295 {
+            return -22;
+        }
+        if op == 0 {
+            // Receive-window check
+            if seg_or_snd_nxt > 1073741824 { return -22; }
+            let ok = tcp_window_accept_gate(rcv_nxt, seq_or_ack, seg_or_snd_nxt, rcv_wnd, wscale);
+            let d = dist32_u64(rcv_nxt, seq_or_ack);
+            out_res[0] = ok;
+            out_res[1] = d;
+            out_res[2] = d + seg_or_snd_nxt;
+            out_res[3] = rcv_wnd;
+            return if ok == 1 { 0 } else { -22 };
+        } else if op == 1 {
+            // Cumulative ACK check: rcv_nxt=snd_una, seq_or_ack=ack, seg_or_snd_nxt=snd_nxt
+            if seg_or_snd_nxt >= 4294967296 { return -22; }
+            let in_flight = dist32_u64(rcv_nxt, seg_or_snd_nxt);
+            let acked = dist32_u64(rcv_nxt, seq_or_ack);
+            if in_flight >= 2147483648 || acked > in_flight {
+                return -22; // invalid/out-of-window ACK
+            }
+            out_res[0] = acked;
+            out_res[1] = in_flight - acked;
+            out_res[2] = in_flight;
+            out_res[3] = if acked >= 1 { 1 } else { 0 };
+            return 0;
+        }
+        -22
+    }
+
+export linux_systems_proved::rattle_linux_futex_wait_step, as symbol `rattle_linux_futex_wait_step`
+    // Its type is `fn(u64, u64, u64, &'0 mut [u64; 4]) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_futex_wait_step(
+        uval: u64,
+        expected: u64,
+        waiters: u64,
+        out_res: &mut [u64; 4],
+    ) -> i64 {
+        if waiters >= 1000000 { return -12; }
+        if uval != expected {
+            out_res[0] = waiters;
+            out_res[1] = 0; // did not sleep
+            return -11; // -EAGAIN
+        }
+        out_res[0] = waiters + 1;
+        out_res[1] = 1; // enqueued atomically under hb_lock
+        0
+    }
+
+export linux_systems_proved::rattle_linux_futex_wake_step, as symbol `rattle_linux_futex_wake_step`
+    // Its type is `fn(u64, u64, &'0 mut [u64; 4]) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_futex_wake_step(
+        nr_wake: u64,
+        waiters: u64,
+        out_res: &mut [u64; 4],
+    ) -> i64 {
+        if nr_wake > 1000000 || waiters > 1000000 { return -22; }
+        let woken = min_u64(nr_wake, waiters);
+        let rem = waiters - woken;
+        out_res[0] = woken;
+        out_res[1] = rem;
+        out_res[2] = woken + rem; // == waiters conserved
+        0
+    }
+
+export linux_systems_proved::rattle_linux_futex_requeue_step, as symbol `rattle_linux_futex_requeue_step`
+    // Its type is `fn(u64, u64, u64, u64, u64, u64, u64, u64, &'0 mut [u64; 4]) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_futex_requeue_step(
+        uaddr1: u64,
+        uaddr2: u64,
+        uval: u64,
+        val3: u64,
+        nr_wake: u64,
+        nr_requeue: u64,
+        w1: u64,
+        w2: u64,
+        out_res: &mut [u64; 4],
+    ) -> i64 {
+        if nr_wake > 1000000 || nr_requeue > 1000000 || w1 > 1000000 || w2 > 1000000 {
+            return -22;
+        }
+        let gate = futex_requeue_gate(uaddr1, uaddr2, uval, val3);
+        if gate == 22 { return -22; } // -EINVAL (uaddr1 == uaddr2)
+        if gate == 11 { return -11; } // -EAGAIN (uval != val3)
+        let woken = min_u64(nr_wake, w1);
+        let rem1 = w1 - woken;
+        let moved = min_u64(nr_requeue, rem1);
+        let new_w1 = rem1 - moved;
+        let new_w2 = w2 + moved;
+        out_res[0] = woken;
+        out_res[1] = moved;
+        out_res[2] = new_w1;
+        out_res[3] = new_w2;
+        0
+    }
+
+export linux_systems_proved::rattle_linux_lockdep_acquire_guard, as symbol `rattle_linux_lockdep_acquire_guard`
+    // Its type is `fn(u64, u64, u64, &'0 mut [u64; 4]) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_lockdep_acquire_guard(
+        has_held: u64,
+        held_rank: u64,
+        next_rank: u64,
+        out_res: &mut [u64; 4],
+    ) -> i64 {
+        if has_held > 1 || held_rank > 1000000 || next_rank > 1000000 { return -22; }
+        let rc = lockdep_rank_gate(has_held, held_rank, next_rank);
+        out_res[0] = if rc == 0 { next_rank } else { held_rank };
+        out_res[1] = rc;
+        if rc == 0 { 0 } else { -35 } // -EDEADLK
+    }
+
+export linux_systems_proved::rattle_linux_userns_map_uid, as symbol `rattle_linux_userns_map_uid`
+    // Its type is `fn(u64, u64, u64, u64, &'0 mut [u64; 4]) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_userns_map_uid(
+        ns_id: u64,
+        ns_first: u64,
+        host_first: u64,
+        count: u64,
+        out_res: &mut [u64; 4],
+    ) -> i64 {
+        if ns_id > 4294967295 || ns_first > 4294967295 || host_first > 4294967295 || count > 4294967295 {
+            return -22;
+        }
+        if userns_extent_gate(ns_id, ns_first, host_first, count) == 0 {
+            out_res[0] = 4294967295; // INVALID_UID
+            return -75; // -EOVERFLOW (unmapped UID)
+        }
+        let kuid = host_first + (ns_id - ns_first);
+        out_res[0] = kuid;
+        out_res[1] = if kuid == 0 { 1 } else { 0 }; // is_host_root
+        0
+    }
+
+export linux_systems_proved::rattle_linux_posix_dac_check, as symbol `rattle_linux_posix_dac_check`
+    // Its type is `fn(u64, u64, u64, u64, u64, u64, u64, u64, &'0 mut [u64; 4]) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_posix_dac_check(
+        fsuid: u64,
+        fsgid: u64,
+        inode_uid: u64,
+        inode_gid: u64,
+        mode_bits: u64,
+        req_mask: u64,
+        cap_dac_override: u64,
+        is_dir: u64,
+        out_res: &mut [u64; 4],
+    ) -> i64 {
+        if mode_bits > 511 || req_mask > 7 || cap_dac_override > 1 || is_dir > 1 {
+            return -22;
+        }
+        let owner_rwx = (mode_bits / 64) % 8;
+        let group_rwx = (mode_bits / 8) % 8;
+        let other_rwx = mode_bits % 8;
+        let eff = if fsuid == inode_uid {
+            owner_rwx
+        } else if fsgid == inode_gid {
+            group_rwx
+        } else {
+            other_rwx
+        };
+        let any_exec = if (owner_rwx % 2 == 1) || (group_rwx % 2 == 1) || (other_rwx % 2 == 1) { 1 } else { 0 };
+        let rc = posix_dac_gate(req_mask, eff, cap_dac_override, is_dir, any_exec);
+        out_res[0] = eff;
+        out_res[1] = any_exec;
+        out_res[2] = rc;
+        if rc == 0 { 0 } else { -13 } // -EACCES
+    }
+
+export linux_systems_proved::rattle_linux_cgroup_mem_step, as symbol `rattle_linux_cgroup_mem_step`
+    // Its type is `fn(u64, u64, u64, u64, u64, u64, &'0 mut [u64; 4]) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_linux_cgroup_mem_step(
+        op: u64,
+        c_cur: u64,
+        c_max: u64,
+        p_cur: u64,
+        p_max: u64,
+        delta: u64,
+        out_res: &mut [u64; 4],
+    ) -> i64 {
+        if c_cur > 1000000000000 || c_max > 1000000000000
+            || p_cur > 1000000000000 || p_max > 1000000000000
+            || delta > 1000000000000 || c_cur > p_cur
+        {
+            return -22;
+        }
+        if op == 0 {
+            let rc = cgroup_charge_gate(c_cur, c_max, p_cur, p_max, delta);
+            if rc != 0 {
+                out_res[0] = c_cur;
+                out_res[1] = p_cur;
+                return -12; // -ENOMEM
+            }
+            out_res[0] = c_cur + delta;
+            out_res[1] = p_cur + delta;
+            return 0;
+        } else if op == 1 {
+            if delta > c_cur { return -22; }
+            out_res[0] = c_cur - delta;
+            out_res[1] = p_cur - delta;
+            return 0;
+        }
+        -22
+    }
+
+Each also says that what it gives is valid at its type, and that it doesn't exit unless it is unconfined.
+No theorem covers the executable. It also trusts the backend, the link, libc and all other code in the image.
