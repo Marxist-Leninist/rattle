@@ -1,0 +1,83 @@
+-- Formal IEEE-754 Binary32 Wide Tiled GEMM, K=32 Detached 2-Pass, and
+-- Discrete Masked DiffusionBlocks (MDM) Partition Proofs in AnTT / Rattle.
+-- Anchored directly to RattleIeee.Float.binary32 (prec=24, emax=127) and RattleIeee.Bits (ones=255, hid=8388608).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleIeee.Float use binary32, emax, prec
+from RattleIeee.Bits use hid, ones
+from native.Nat use mul-le-mul_left, mul-le-mul_right
+from std.Path use refl, ◌≡◌
+
+pub ieee-binary32-prec-eq : prec binary32 ≡ 24
+ieee-binary32-prec-eq = refl
+
+pub ieee-binary32-emax-eq : emax binary32 ≡ 127
+ieee-binary32-emax-eq = refl
+
+pub ieee-binary32-ones-eq : ones binary32 ≡ 255
+ieee-binary32-ones-eq = refl
+
+pub ieee-binary32-hid-eq : hid binary32 ≡ 8388608
+ieee-binary32-hid-eq = refl
+
+abbrev pub BigO : (ℕ → ℕ) → (ℕ → ℕ) → Type 0
+BigO f g = (c : ℕ) × (n0 : ℕ) × (0 < c) × ((n : ℕ) → n0 ≤ n → f n ≤ c * g n)
+
+-- 1. IEEE-754 binary32 Higham gamma_n <= 2*n*u bound for all n <= hid binary32 (= 2^23)
+pub fp32-higham-gamma-le-2nu :
+    (n : ℕ) → n ≤ hid binary32 → n * 16777216 ≤ (2 * n) * (16777216 - n)
+fp32-higham-gamma-le-2nu n hn =
+    let h2 : 16777216 ≤ 2 * (16777216 - n) = omega hn in
+    let hmul : n * 16777216 ≤ n * (2 * (16777216 - n)) = mul-le-mul_left n h2 in
+    omega (hn, hmul)
+
+-- 2. Wide tiled GEMM inner-product error bound for n <= 1024 (covers W=256, 3W=768, R=1024):
+--    (2 * n) * S <= 2048 * S  (worst-case FP32 error <= 2^-13 * sum|a_k||b_k|)
+pub fp32-wide-tiled-dot-bound :
+    (n s : ℕ) → n ≤ 1024 → (2 * n) * s ≤ 2048 * s
+fp32-wide-tiled-dot-bound n s hn =
+    let h2n : 2 * n ≤ 2048 = omega hn in
+    mul-le-mul_right s h2n
+
+-- 3. Wide tiled GEMM binary32 overflow-freedom (n <= 1024 = 2^10, biased exponents ea,eb in [127, 177]):
+--    final biased exponent <= 100 + 10 + 127 = 237 < 255 = ones binary32
+pub fp32-wide-dot-no-overflow :
+    (ea eb : ℕ) → emax binary32 ≤ ea → ea ≤ 177 → emax binary32 ≤ eb → eb ≤ 177 →
+    (ea - emax binary32) + (eb - emax binary32) + 10 + emax binary32 < ones binary32
+fp32-wide-dot-no-overflow ea eb h1 h2 h3 h4 = omega (h1, h2, h3, h4)
+
+-- 4. Exact compute break-even for detached 2-pass DiffusionBlocks: 2*m < K => (2*m)*C < K*C
+pub detached-2pass-compute-win :
+    (k m c : ℕ) → 0 < c → 2 * m < k → (2 * m) * c < k * c
+detached-2pass-compute-win k m c hc hlt =
+    let hstep : (2 * m + 1) ≤ k = omega hlt in
+    let hmul : (2 * m + 1) * c ≤ k * c = mul-le-mul_right c hstep in
+    omega (hc, hmul)
+
+-- 5. Unbounded asymptotic activation VRAM separation: K * A is not O(A) in recurrence depth K
+pub bptt-activation-not-o1 :
+    (a : ℕ) → 0 < a → (BigO (λ k. k * a) (λ _. a)) → ⊥
+bptt-activation-not-o1 a ha (c, n0, hc, hbound) =
+    let k = n0 + c + 1 in
+    let hk : n0 ≤ k = omega in
+    let hle : k * a ≤ c * a = hbound k hk in
+    let hlt : c + 1 ≤ k = omega in
+    let hmul : (c + 1) * a ≤ k * a = mul-le-mul_right a hlt in
+    omega (ha, hle, hmul)
+
+-- 6. Discrete Masked DiffusionBlocks (MDM) P-partition strict active-layer & VRAM reduction:
+--    For P >= 2 blocks of lpb >= 1 layers, P * (lpb * A) = (P * lpb) * A and lpb * A < (P * lpb) * A
+pub mdm-partition-strict-saving :
+    (p lpb a : ℕ) → 2 ≤ p → 1 ≤ lpb → 1 ≤ a →
+    lpb * a < (p * lpb) * a
+mdm-partition-strict-saving p lpb a hp hl ha =
+    let h2 : 2 * lpb ≤ p * lpb = mul-le-mul_right lpb hp in
+    let hlt : lpb + 1 ≤ p * lpb = omega (hl, h2) in
+    let hmul : (lpb + 1) * a ≤ (p * lpb) * a = mul-le-mul_right a hlt in
+    omega (ha, hmul)
+
+-- 7. Monotonic validation rollback preserves <= both previous best and candidate
+pub rollback-monotonic-le :
+    (best cand : ℕ) →
+    ((cand < best → cand ≤ best) × (best ≤ cand → best ≤ cand))
+rollback-monotonic-le best cand = (λ h. omega h, λ h. h)

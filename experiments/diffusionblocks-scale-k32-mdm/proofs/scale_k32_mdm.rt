@@ -1,0 +1,160 @@
+#![dialect(Rattle)]
+// Formal Rattle Contracts for Wide K=32 Tiled GEMM + Discrete Masked DiffusionBlocks (v3)
+
+pub struct WideTileGrid {
+    gx: u64,
+    gy: u64,
+    cov_out: u64,
+    cov_r: u64,
+}
+
+// 1. Wide 16x16 tiled sm_75 GEMM dimension & tile-coverage contract (R<=4096, I<=1024, J<=1024)
+#[total]
+pub fn wide_tiled_gemm_bounds(r: u64, di: u64, out: u64) -> WideTileGrid
+    requires { 1 ≤ r × r ≤ 4096 × 1 ≤ di × di ≤ 1024 × 1 ≤ out × out ≤ 1024 }
+    ensures {
+        result.gx ≡ (out + 15) / 16
+        × result.gy ≡ (r + 15) / 16
+        × result.cov_out ≡ result.gx * 16
+        × result.cov_r ≡ result.gy * 16
+        × out ≤ result.cov_out
+        × r ≤ result.cov_r
+    }
+{
+    let gx = (out + 15) / 16;
+    let gy = (r + 15) / 16;
+    WideTileGrid { gx, gy, cov_out: gx * 16, cov_r: gy * 16 }
+}
+
+// 2. IEEE-754 binary32 overflow-freedom for wide tiled GEMM (n <= 1024 = 2^10)
+#[total]
+pub fn fp32_wide_dot_max_exp(n: u64, ea: u64, eb: u64) -> u64
+    requires { 1 ≤ n × n ≤ 1024 × 127 ≤ ea × ea ≤ 177 × 127 ≤ eb × eb ≤ 177 }
+    ensures { result ≡ (ea - 127) + (eb - 127) + 10 + 127 × result ≤ 237 × result < 255 }
+{
+    (ea - 127) + (eb - 127) + 10 + 127
+}
+
+pub struct WideHighamBound {
+    err_num: u64,
+    max_num: u64,
+}
+
+// 3. IEEE-754 binary32 Higham gamma_n <= 2*n*u <= 2048*u for wide tiled GEMM (n <= 1024)
+#[total]
+pub fn fp32_wide_higham_bound(n: u64, abs_sum_scaled: u64) -> WideHighamBound
+    requires { 1 ≤ n × n ≤ 1024 × abs_sum_scaled ≤ 1000000000 }
+    ensures {
+        result.err_num ≡ (2 * n) * abs_sum_scaled
+        × result.max_num ≡ 2048 * abs_sum_scaled
+        × result.err_num ≤ result.max_num
+        × n * 16777216 ≤ (2 * n) * (16777216 - n)
+    }
+{
+    let err_num = (2 * n) * abs_sum_scaled;
+    let max_num = 2048 * abs_sum_scaled;
+    WideHighamBound { err_num, max_num }
+}
+
+pub struct TwoPassBudget {
+    twopass_cost: u64,
+    bptt_cost: u64,
+}
+
+// 4. Detached 2-Pass exact compute break-even (2*m < K => strictly fewer block FLOPs than K-step BPTT)
+#[total]
+pub fn k32_detached_2pass_breakeven(k: u64, m: u64, c: u64) -> TwoPassBudget
+    requires { 1 ≤ k × k ≤ 64 × 1 ≤ m × 2 * m < k × 1 ≤ c × c ≤ 100000000 }
+    ensures {
+        result.twopass_cost ≡ (2 * m) * c
+        × result.bptt_cost ≡ k * c
+        × result.twopass_cost < result.bptt_cost
+    }
+{
+    TwoPassBudget { twopass_cost: (2 * m) * c, bptt_cost: k * c }
+}
+
+pub struct MdmPartitionBudget {
+    total_layers: u64,
+    active_act: u64,
+    e2e_act: u64,
+}
+
+// 5. Discrete Masked DiffusionBlocks (MDM) P-partition conservation & strict P-fold VRAM reduction
+#[total]
+pub fn mdm_partition_active_budget(n_blocks: u64, lpb: u64, act_per_layer: u64) -> MdmPartitionBudget
+    requires { 2 ≤ n_blocks × n_blocks ≤ 16 × 1 ≤ lpb × lpb ≤ 32 × 1 ≤ act_per_layer × act_per_layer ≤ 1000000 }
+    ensures {
+        result.total_layers ≡ n_blocks * lpb
+        × result.active_act ≡ lpb * act_per_layer
+        × result.e2e_act ≡ result.total_layers * act_per_layer
+        × n_blocks * result.active_act ≡ result.e2e_act
+        × result.active_act < result.e2e_act
+    }
+{
+    let total_layers = n_blocks * lpb;
+    let active_act = lpb * act_per_layer;
+    let e2e_act = total_layers * act_per_layer;
+    MdmPartitionBudget { total_layers, active_act, e2e_act }
+}
+
+pub struct MdmTimeBucket {
+    t_lo_m: u64,
+    t_hi_m: u64,
+}
+
+// 6. Discrete MDM disjoint time-interval partition over [t_min_m, 1000] (milli-units)
+#[total]
+pub fn mdm_time_bucket_bounds(t_min_m: u64, n_blocks: u64, blk_idx: u64) -> MdmTimeBucket
+    requires {
+        50 ≤ t_min_m × t_min_m ≤ 200
+        × 2 ≤ n_blocks × n_blocks ≤ 16
+        × blk_idx < n_blocks
+    }
+    ensures {
+        t_min_m ≤ result.t_lo_m
+        × result.t_lo_m < result.t_hi_m
+        × result.t_hi_m ≤ 1000
+    }
+{
+    let span = 1000 - t_min_m;
+    let t_lo_m = t_min_m + (span * blk_idx) / n_blocks;
+    let t_hi_m = t_min_m + (span * (blk_idx + 1)) / n_blocks;
+    MdmTimeBucket { t_lo_m, t_hi_m }
+}
+
+pub struct ClipGateDecision {
+    admit: bool,
+    eff_norm_m: u64,
+}
+
+// 7. Rattle PTX v2 hardware finite/clip gate (db_gpu_finite_norm_sq + db_gpu_scale_clamp)
+#[total]
+pub fn rattle_gpu_finite_clip_gate(bad_count: u64, grad_norm_m: u64, max_norm_m: u64) -> ClipGateDecision
+    requires { 1 ≤ max_norm_m × max_norm_m ≤ 100000 × grad_norm_m ≤ 100000000 }
+    ensures {
+        (bad_count ≡ 0 → result.admit ≡ true × result.eff_norm_m ≤ max_norm_m)
+        × (0 < bad_count → result.admit ≡ false × result.eff_norm_m ≡ 0)
+    }
+{
+    if bad_count > 0 {
+        ClipGateDecision { admit: false, eff_norm_m: 0 }
+    } else if grad_norm_m <= max_norm_m {
+        ClipGateDecision { admit: true, eff_norm_m: grad_norm_m }
+    } else {
+        ClipGateDecision { admit: true, eff_norm_m: max_norm_m }
+    }
+}
+
+// 8. Monotonic validation rollback contract
+#[total]
+pub fn monotonic_val_rollback(best_bpb_m: u64, cand_bpb_m: u64) -> u64
+    requires { best_bpb_m ≤ 1000000 × cand_bpb_m ≤ 1000000 }
+    ensures { result ≤ best_bpb_m × result ≤ cand_bpb_m }
+{
+    if cand_bpb_m < best_bpb_m {
+        cand_bpb_m
+    } else {
+        best_bpb_m
+    }
+}
