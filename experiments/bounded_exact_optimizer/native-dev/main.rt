@@ -1,0 +1,45 @@
+#![dialect(Rust)]
+mod bounds;
+use bounds::{dp_index,dp_best,cut_term};
+use std::io::{self,Read,Write};
+fn get16(a:&[u8],p:usize)->u64{u16::from_le_bytes([a[p],a[p+1]]) as u64}
+fn get32(a:&[u8],p:usize)->u64{u32::from_le_bytes([a[p],a[p+1],a[p+2],a[p+3]]) as u64}
+fn result(objective:u64,mask:u64,states:u64)->Vec<u8>{let mut r=vec![0u8];r.extend_from_slice(&objective.to_le_bytes());r.extend_from_slice(&mask.to_le_bytes());r.extend_from_slice(&states.to_le_bytes());r}
+fn dp(a:&[u8])->Vec<u8>{
+ if a.len()<6{return vec![1];}let n=a[1] as usize;let wmax=get16(a,2);let tmax=get16(a,4);
+ if n==0||n>40||wmax>512||tmax>512||a.len()!=6+8*n||(wmax+1)*(tmax+1)>262144{return vec![1];}
+ let cells=((wmax+1)*(tmax+1)) as usize;
+ let mut val=vec![0u64;cells];let mut masks=vec![0u64;cells];val[0]=1;
+ for i in 0..n{
+  let p=get32(a,6+i*8);let w=get16(a,10+i*8);let t=get16(a,12+i*8);
+  if p>1000000||w>512||t>512{return vec![1];}
+  if w>wmax||t>tmax{continue;}
+  let mut x=wmax+1;
+  while x>w {x-=1;let mut y=tmax+1;while y>t{y-=1;
+   let d=dp_index(x,y,wmax,tmax) as usize;let s=dp_index(x-w,y-t,wmax,tmax) as usize;
+   let old=val[d];let src=val[s];let v=dp_best(old,src,p);
+   if v>old{let mask=masks[s];val[d]=v;masks[d]=mask|(1u64<<i);}
+  }}
+ }
+ let mut best=0u64;let mut mask=0u64;let mut states=0u64;
+ for i in 0..cells{if val[i]>0{states+=1;}if val[i]>best{best=val[i];mask=masks[i];}}
+ result(best-1,mask,states)
+}
+fn cut(a:&[u8])->Vec<u8>{
+ if a.len()<6{return vec![1];}
+ let n=a[1] as u64;let ones=a[2] as u64;let fix=a[3] as u64;let edges=get16(a,4) as usize;
+ if n<2||n>22||fix>1||ones>n-fix||edges>231||a.len()!=6+6*edges{return vec![1];}
+ let mut seen=vec![0u8;(n*n) as usize];
+ for k in 0..edges{let i=a[6+6*k] as u64;let j=a[7+6*k] as u64;let w=get32(a,8+6*k);
+  if i>=j||j>=n||w>1000000{return vec![1];}let id=(i*n+j) as usize;if seen[id]!=0{return vec![1];}seen[id]=1;}
+ let mut best=0u64;let mut bestmask=0u64;let mut cnt=0u64;
+ let max=1u64<<(n-fix);
+ for m0 in 0..max{let mut v=m0;let mut k=0u64;while v!=0{v&=v-1;k+=1;}
+  if k!=ones{continue;}let m=m0<<fix;let mut score=0u64;
+  for e in 0..edges{let i=a[6+6*e] as u64;let j=a[7+6*e] as u64;let w=get32(a,8+6*e);score+=cut_term((m>>i)&1,(m>>j)&1,w);}
+  if cnt==0||score>best{best=score;bestmask=m;}cnt+=1;
+ }
+ result(best,bestmask,cnt)
+}
+fn respond(a:&[u8])->Vec<u8>{if a.len()==0{return vec![1];}if a[0]==1{dp(a)}else if a[0]==2{cut(a)}else{vec![1]}}
+fn main(){let mut input=io::stdin();loop{let mut head=[0u8;4];if input.read_exact(&mut head).is_err(){return;}let n=u32::from_le_bytes(head) as usize;if n==0||n>4096{return;}let mut req=vec![0u8;n];if input.read_exact(&mut req).is_err(){return;}let ans=respond(&req);let mut o=io::stdout();if o.write_all(&(ans.len() as u32).to_le_bytes()).is_err()||o.write_all(&ans).is_err()||o.flush().is_err(){return;}}}
