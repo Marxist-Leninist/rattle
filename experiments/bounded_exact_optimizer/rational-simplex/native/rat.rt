@@ -1,0 +1,46 @@
+#![dialect(Rust)]
+use crate::guard::{safe_add,safe_mul};
+pub const MAG:u64=1152921504606846975;
+#[derive(Clone,Copy)]
+pub struct R{pub neg:bool,pub n:u64,pub d:u64}
+pub const Z:R=R{neg:false,n:0,d:1};
+pub const O:R=R{neg:false,n:1,d:1};
+pub const M:R=R{neg:true,n:1,d:1};
+pub struct Lim{pub fail:u8,pub ops:u64,pub opcap:u64,pub peak:u64}
+impl Lim {
+ pub fn step(&mut self)->bool{if self.fail!=0{return false;}if self.ops>=self.opcap{self.fail=3;return false;}self.ops+=1;true}
+}
+pub fn gcd(mut a:u64,mut b:u64)->u64{while b!=0{let t=a%b;a=b;b=t;}a}
+pub fn norm(n:u64,d:u64,neg:bool,l:&mut Lim)->R{
+ if d==0||n>MAG||d>MAG{l.fail=1;return Z;}if n==0{return Z;}
+ let g=gcd(n,d);let a=n/g;let b=d/g;if a>l.peak{l.peak=a;}if b>l.peak{l.peak=b;}R{neg,n:a,d:b}
+}
+pub fn signed(n:i64,d:u64,l:&mut Lim)->R{
+ if n< -(MAG as i64)||n>MAG as i64||d==0||d>MAG{l.fail=1;return Z;}
+ norm(if n<0{(-n) as u64}else{n as u64},d,n<0,l)
+}
+pub fn neg(a:R)->R{if a.n==0{Z}else{R{neg:!a.neg,n:a.n,d:a.d}}}
+pub fn add(a:R,b:R,l:&mut Lim)->R{
+ if !l.step(){return Z;}if a.n==0{return b;}if b.n==0{return a;}
+ let g=gcd(a.d,b.d);let (u,x)=safe_mul(a.n,b.d/g);let (v,y)=safe_mul(b.n,a.d/g);let (w,d)=safe_mul(a.d,b.d/g);
+ if !u||!v||!w{l.fail=1;return Z;}
+ if a.neg==b.neg{let (ok,z)=safe_add(x,y);if !ok{l.fail=1;return Z;}norm(z,d,a.neg,l)}else{if x>=y{norm(x-y,d,a.neg,l)}else{norm(y-x,d,b.neg,l)}}
+}
+pub fn sub(a:R,b:R,l:&mut Lim)->R{add(a,neg(b),l)}
+pub fn mul(a:R,b:R,l:&mut Lim)->R{
+ if !l.step(){return Z;}if a.n==0||b.n==0{return Z;}
+ let g=gcd(a.n,b.d);let h=gcd(b.n,a.d);let (ok,n)=safe_mul(a.n/g,b.n/h);let (v,d)=safe_mul(a.d/h,b.d/g);
+ if !ok||!v{l.fail=1;return Z;}norm(n,d,a.neg!=b.neg,l)
+}
+pub fn div(a:R,b:R,l:&mut Lim)->R{if b.n==0{l.fail=2;return Z;}mul(a,R{neg:b.neg,n:b.d,d:b.n},l)}
+fn cmpu(mut a:u64,mut b:u64,mut c:u64,mut d:u64)->i8{
+ let mut flip=false;
+ loop{let x=a/b;let y=c/d;if x!=y{return if (x<y)!=flip{-1}else{1};}
+  let u=a%b;let v=c%d;if u==0||v==0{if u==v{return 0;}return if (u==0)!=flip{-1}else{1};}
+  a=b;b=u;c=d;d=v;flip=!flip;
+ }
+}
+pub fn cmp(a:R,b:R)->i8{
+ if a.neg!=b.neg{return if a.neg{-1}else{1};}
+ let z=cmpu(a.n,a.d,b.n,b.d);if a.neg{-z}else{z}
+}
