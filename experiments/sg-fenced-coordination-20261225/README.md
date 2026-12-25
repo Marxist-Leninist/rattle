@@ -1,0 +1,15 @@
+# Fenced coordination admission contracts
+
+This is a **source-only, isolated** Rattle study of bounded numeric admission decisions, not an implementation of a distributed scheduler or proof of an actual coordinator. A lease is coordination data, never permission to execute. Authenticated authorization, resource identity, signature verification, selected operation scope, monotonic clock/boot provenance, atomic persistence, target-side compare-and-swap, and external process termination remain trusted host predicates.
+
+The seven Rattle exports cover acquire, renew, release, expired-generation reconciliation, one-shot dispatch, verified outcome, and bounded generation increment. For every Boolean-like gate an admitted output implies every listed predicate equals 1; all listed predicates being true is sufficient. Generation increment is conservatively bounded below signed-64 maximum minus one and returns zero on exhaustion. The proofs do not establish execution correctness, application authentication, GPU status, file-system durability or transport exactly-once guarantees.
+
+Verified 2026-12-25 using the Rattle compiler executable SHA256 f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0 (upstream source revision prefix 3237c1496), checked minimal core contracts and logic. The theorem and MIR typing passed. Five intentionally invalid implementations were rejected at the intended postcondition (unauthorized acquisition, expired renewal, unresolved reconciliation, duplicate one-shot dispatch, generation overflow). Aggregate exact output hashes are recorded separately; no proof binary or native runtime is distributed here. Actual native linkage, hardware and whole-system correctness remain open.
+
+The accompanying host-only research prototypes were exercised against strictly synthetic resources: 26 negative state controls, three concurrent claims yielding one winner, eight concurrent dispatch requests yielding one one-shot permit, 20 immutable event receipts and SQLite reopen/integrity. A separate private executor fixture used two actual exclusive temp-file writes and verified failure/reconciliation without replay. A detached-signature fixture rejected altered payload, signature, key, resource and actor; no real remote operations or production state changes. These host tests are independent evidence, not conclusions of the Rattle theorem.
+
+## Reproduce
+
+Use a compatible Rattle compiler and checked core interface/contracts with matching logic inputs. The minimal library proof uses `native.List.lengths` via Lib.antt. The verified artifact hashes are in RECEIPT.md. Set environment variables for your local compiler and checked core, then invoke `run_proof.sh`. This invokes theorem checking then MIR typing, and requires each negative mutant to exit 1. Verify the intended failed postcondition rather than treating a parser or configuration error as proof rejection.
+
+No private production code, credentials, device IDs, state, or service endpoints are part of this bundle.

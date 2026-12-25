@@ -1,0 +1,15 @@
+# Verified receipt (2026-12-25)
+
+- compiler f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
+- core interface c2ae040363a50bcfe61830343995755b37359bbc3318c4bbee7c9370b8f02f6d
+- core contracts a83205e1d6efe74d42a06cfe074310e1b50988c30a597b80421783b10a4f1121
+- logic hash list 594b7a278027d0b69d339ed250c1ccbd0c09dc88aaf6ab6019e3d89fc8e5963f
+- theorem RC0, MIR typing RC0. Source SHA3f35d28522ed6f3dc50da1974ef326a9d90adbc8799c7f72f455551a68ffaeec
+- actual generated theorem SHA83a4e1d29b8d2e690577c294306c0044d90c3c9adda2f187ee5c55b2d8444dd7
+- actual typing SHA9dceaaa365830b5fc1752645b59eeffbc41dbcbf38f556b2c480655d29d2f20d
+- mutant_auth RC1 acquire_gate-returns-clause-checked; log f0d011af99eba1b3706128961c08dd64c5e712be4a4f8b46f624908fa63ab7f0
+- mutant_expiry RC1 renew_gate-returns-clause-checked; log 5ca84ae57f450114d6d26a74fabbebf740b315a9ce171bd7d63fb7ce7dbd0afb
+- mutant_pending RC1 reconcile_gate-returns-clause-checked; log 4ac1835f7bbef5d69c371e9f2f83333d245b8f7168ace4a57f4d73867ca880f9
+- mutant_replay RC1 dispatch_gate-returns-clause-checked; log 12c50a02019a58289ae52e0b70f85cf43e4a33933ac4364055fc8b314893f1a8
+- mutant_overflow RC1 generation_next-returns-clause-exhausted; log 28bd796f44576e140f804aeca25e8ef2a28641236e4242c843665c27429c3f73
+- These are measured artifact hashes, not claims that the theorem proves the host runtime.
