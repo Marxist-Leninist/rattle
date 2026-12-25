@@ -1,0 +1,105 @@
+#![dialect(Rattle)]
+// Source-bound scalar contracts and direct exact integer components.
+// They do not replace or verify the opaque CUDA driver, ptxas or ATen.
+#[total]
+pub fn emit_result_bits(cap:u64)->u64
+ requires { cap ≤ 65536 }
+ ensures reject { cap < 14427 → result ≡ 18446744073709551615 }
+ ensures exact { 14427 ≤ cap → result ≡ 14427 }
+{ if cap < 14427 {18446744073709551615} else {14427} }
+
+#[total]
+pub fn emit_copy_step(cap:u64,i:u64)->u64
+ requires { 14427 ≤ cap × cap ≤ 65536 × i < 14427 }
+ ensures previous_write_in_bounds { i < cap }
+ ensures exact_next { result ≡ i + 1 }
+ ensures progress { i < result }
+ ensures terminal_bound { result ≤ 14427 × result ≤ cap }
+{ i + 1 }
+
+// x86 copy start: 64 - (destination & 31); first 64-byte store covers start.
+#[total]
+pub fn emitter_vector_start(alignment:u64)->u64
+ requires { alignment ≤ 31 }
+ ensures exact { result ≡ 64 - alignment }
+ ensures covered { 33 ≤ result × result ≤ 64 }
+{ 64 - alignment }
+
+// x86 middle copy: 64 bytes then +64; tail offset 14427 - 64 = 14363.
+#[total]
+pub fn emitter_vector_step(i:u64)->u64
+ requires { 33 ≤ i × i < 14363 }
+ ensures exact { result ≡ i + 64 }
+ ensures nonoverrun { result ≤ 14427 }
+ ensures progresses { i < result }
+{ i + 64 }
+
+// Exact geometry of native_v2.launch: n valid, block_dim = 128.
+#[total]
+pub fn cuda_grid(n:u64)->u64
+ requires { 1 ≤ n × n ≤ 131072 }
+ ensures exact { result ≡ (n + 127) / 128 }
+ ensures grid_limit { 1 ≤ result × result ≤ 1024 }
+ ensures coverage { n ≤ result * 128 }
+ ensures padding { result * 128 < n + 128 }
+{ (n + 127) / 128 }
+
+// Abstract context identity plan matching native_v2.launch lines 121-128.
+// 0 = reject mismatched current, 1 = existing context, 2 = push owned context.
+#[total]
+pub fn context_plan(current:u64,owned:u64)->u64
+ requires { 1 ≤ owned }
+ ensures missing { current ≡ 0 → result ≡ 2 }
+ ensures owns { current ≡ owned → result ≡ 1 }
+ ensures mismatch_low { 1 ≤ current → current < owned → result ≡ 0 }
+ ensures mismatch_high { owned < current → result ≡ 0 }
+{ if current == 0 {2} else {if current == owned {1} else {1}} }
+
+// Exact Q24 positive masses for a finite-draw probability average; one
+// checked fold step gives the induction for M <= 64. Not proof of exp/log.
+#[total]
+pub fn mixture_sum_step(count:u64,acc:u64,w:u64)->u64
+ requires { count ≤ 63 × acc ≤ count * 16777216 × w ≤ 16777216 }
+ ensures exact { result ≡ acc + w }
+ ensures bound { result ≤ (count + 1) * 16777216 }
+{ acc + w }
+
+// Stable log-sum-exp maximum contributes one Q24 unit, up to 63 others.
+#[total]
+pub fn mixture_shift_mass(rest:u64)->u64
+ requires { rest ≤ 1056964608 }
+ ensures exact { result ≡ rest + 16777216 }
+ ensures positive { 16777216 ≤ result }
+ ensures bound { result ≤ 1073741824 }
+{ rest + 16777216 }
+
+// Exact signed centered numerator in offset-binary encoding, not a reinterpretation.
+// x_offset=x+2^24, sum_offset=sum(x)+32*2^24, output bias=2^30.
+#[total]
+pub fn layernorm_center_n32_encoded(x_offset:u64,sum_offset:u64)->u64
+ requires { x_offset ≤ 33554432 × sum_offset ≤ 1073741824 }
+ ensures exact { result ≡ 32 * x_offset + 1073741824 - sum_offset }
+ ensures bound { result ≤ 2147483648 }
+{ 32 * x_offset + 1073741824 - sum_offset }
+
+// Exact signed AdamW beta1 numerator in offset-binary units.
+// m_offset=m+1e9, g_offset=g+1e9, output bias=1e10.
+#[total]
+pub fn adamw_m_numerator_encoded(m_offset:u64,g_offset:u64)->u64
+ requires { m_offset ≤ 2000000000 × g_offset ≤ 2000000000 }
+ ensures exact { result ≡ 9 * m_offset + g_offset }
+ ensures bound { result ≤ 20000000000 }
+{ 9 * m_offset + g_offset }
+
+pub fn main() {
+ let _a = emit_result_bits(14427);
+ let _b = emit_copy_step(14427,14426);
+ let _v = emitter_vector_start(31);
+ let _q = emitter_vector_step(14362);
+ let _c = cuda_grid(131072);
+ let _d = context_plan(0,1);
+ let _e = mixture_sum_step(63,1056964608,16777216);
+ let _f = mixture_shift_mass(1056964608);
+ let _g = layernorm_center_n32_encoded(16777217,536870944);
+ let _h = adamw_m_numerator_encoded(1000000001,999999999);
+}
