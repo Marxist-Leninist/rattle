@@ -1,0 +1,12 @@
+import tiktoken,importlib.metadata,base64,json,hashlib,pathlib,numpy as np
+src=pathlib.Path('source_data');out=pathlib.Path('token_data');m=json.loads((src/'manifest.json').read_text());base=tiktoken.get_encoding('cl100k_base');V=4096;ranks={b:r for b,r in base._mergeable_ranks.items() if r<V};assert len(ranks)==V and set(ranks.values())==set(range(V));assert all(bytes([i]) in ranks for i in range(256));enc=tiktoken.Encoding(name='scagi-cl100k-prefix4096-v1',pat_str=base._pat_str,mergeable_ranks=ranks,special_tokens={});assert enc.n_vocab==V
+rank_bytes=json.dumps([(base64.b64encode(b).decode(),r) for b,r in sorted(ranks.items(),key=lambda q:q[1])],separators=(',',':')).encode();(out/'merge_ranks.json').write_bytes(rank_bytes)
+result={'schema':'wikitext-token-document.v1','tokenizer':'scagi-cl100k-prefix4096-v1','tiktoken_version':importlib.metadata.version('tiktoken'),'base_encoding':'cl100k_base','rank_prefix':V,'no_token_id_remap':True,'pattern':base._pat_str,'merge_ranks_sha256':hashlib.sha256(rank_bytes).hexdigest(),'source_manifest_sha256':hashlib.sha256((src/'manifest.json').read_bytes()).hexdigest(),'splits':{}}
+seen=set();tot=0
+for split,meta in m['splits'].items():
+ raw=(src/(split+'.bin')).read_bytes();assert hashlib.sha256(raw).hexdigest()==meta['sha256'];alltok=[];docs=[];offset=0
+ for doc in meta['documents']:
+  start,n=doc['offset'],doc['length'];b=raw[start:start+n];h=hashlib.sha256(b).hexdigest();assert h==doc['sha256'] and h not in seen;seen.add(h)
+  z=enc.encode_ordinary(b.decode('utf-8',errors='strict'));assert enc.decode_bytes(z)==b;assert all(0<=x<V for x in z);a=np.asarray(z,dtype='<u2');ab=a.tobytes();docs.append({'offset':offset,'length':len(z),'source_sha256':h,'source_bytes':n,'token_sha256':hashlib.sha256(ab).hexdigest()});alltok.append(a);offset+=len(z);tot+=1
+ tokenbytes=np.concatenate(alltok).tobytes();(out/(split+'.u16')).write_bytes(tokenbytes);result['splits'][split]={'source_sha256':meta['sha256'],'token_sha256':hashlib.sha256(tokenbytes).hexdigest(),'source_bytes':sum(d['source_bytes'] for d in docs),'tokens':offset,'documents':docs};print(split,'docs',len(docs),'tokens',offset,'bytes/token',result['splits'][split]['source_bytes']/offset,flush=True)
+result['exact_roundtrip_document_count']=tot;(out/'manifest.json').write_text(json.dumps(result,indent=2,sort_keys=True)+'\n');print('exact_rank_prefix_roundtrip',tot,'rank_sha',result['merge_ranks_sha256'])
