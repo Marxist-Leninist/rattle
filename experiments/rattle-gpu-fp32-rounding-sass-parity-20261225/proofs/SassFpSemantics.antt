@@ -1,0 +1,479 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Formal Turing sm_75 SASS 128-bit Instruction Decoder, Virtual Machine, and
+-- End-to-End Connection from Emitted Device Words to Proved IEEE-754 FP32 Contracts.
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ
+use native.Nat as Nat
+use RattleFloats.Ieee as F
+from RattleFloats.Ieee use Float, binary32, canonical_nan
+from RattleFloats.Ordered use Within
+from RattleFloats.Value use IsFinite, val
+from reals.Rational.Rat use abs, ℚ, 𝟘, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from reals.Rational.RatLaws use ℚ_algebra
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+from Rattle.rattle_gpu_fp32_contracts_proved.specs.GpuFp32RoundingContracts use
+    adamw-m2-fp32-contract,
+    adamw_m2_err,
+    axpby_fwd_err,
+    box_coeff,
+    box_val,
+    bwd-axpby-fp32-contract,
+    cpu-gpu-adamw-m2-parity-contract,
+    cpu-gpu-axpby-parity-contract,
+    euler_fwd_err,
+    ffma_vs_nofma_gap,
+    fmax32,
+    fmin32,
+    fwd-add-clamp-fp32-contract,
+    fwd-axpby-fp32-contract,
+    fwd-euler-fp32-contract,
+    fwd-mul-add-fp32-contract,
+    fwd-relu-axpby-fp32-contract,
+    fwd-sqdiff-fp32-contract,
+    mul_add_fwd_err,
+    sqdiff_fwd_err,
+    zero32
+
+-- =============================================================================
+-- 1. Exact Turing sm_75 128-bit Word Constructors (Identical to .rt Emitter!)
+-- =============================================================================
+
+abbrev pub sm75_imm_word : ℕ → ℕ → ℕ → ℕ → ℕ
+sm75_imm_word op rd rs imm =
+    N.◌+◌ (N.◌+◌ (N.◌+◌ op (N.◌*◌ rd 65536)) (N.◌*◌ rs 16777216)) (N.◌*◌ imm 4294967296)
+
+abbrev pub sm75_const_word : ℕ → ℕ → ℕ → ℕ → ℕ
+sm75_const_word op rd rs c_bytes =
+    N.◌+◌ (N.◌+◌ (N.◌+◌ op (N.◌*◌ rd 65536)) (N.◌*◌ rs 16777216))
+      (N.◌*◌ (N.◌/◌ c_bytes 4) 1099511627776)
+
+abbrev pub sm75_fadd_neg_word : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+sm75_fadd_neg_word op rd rs rs2 neg_rs2 =
+    N.◌+◌ (N.◌+◌ (N.◌+◌ (N.◌+◌ op (N.◌*◌ rd 65536)) (N.◌*◌ rs 16777216))
+      (N.◌*◌ rs2 4294967296)) (N.◌*◌ neg_rs2 9223372036854775808)
+
+abbrev pub sm75_top_word : ℕ → ℕ → ℕ
+sm75_top_word control body = N.◌+◌ (N.◌*◌ control 1099511627776) body
+
+-- =============================================================================
+-- 2. Turing sm_75 Bitfield Decoder (Purely Inspects 128-bit (lo, hi) Words)
+-- =============================================================================
+
+abbrev pub dec_op : ℕ → ℕ
+dec_op lo = N.◌%◌ lo 65536
+
+abbrev pub dec_rd : ℕ → ℕ
+dec_rd lo = N.◌%◌ (N.◌/◌ lo 65536) 256
+
+abbrev pub dec_rs1 : ℕ → ℕ
+dec_rs1 lo = N.◌%◌ (N.◌/◌ lo 16777216) 256
+
+abbrev pub dec_rs2 : ℕ → ℕ
+dec_rs2 lo = N.◌%◌ (N.◌/◌ lo 4294967296) 256
+
+abbrev pub dec_neg2 : ℕ → ℕ
+dec_neg2 lo = N.◌/◌ lo 9223372036854775808
+
+abbrev pub dec_cbytes : ℕ → ℕ
+dec_cbytes lo = N.◌*◌ (N.◌/◌ lo 1099511627776) 4
+
+abbrev pub dec_body : ℕ → ℕ
+dec_body hi = N.◌%◌ hi 1099511627776
+
+abbrev pub dec_rs3 : ℕ → ℕ
+dec_rs3 hi = N.◌%◌ (dec_body hi) 256
+
+abbrev pub dec_neg1 : ℕ → ℕ
+dec_neg1 hi = N.◌%◌ (N.◌/◌ (dec_body hi) 256) 2
+
+abbrev pub dec_fmnmx_max : ℕ → ℕ
+dec_fmnmx_max hi = N.◌%◌ (N.◌/◌ (dec_body hi) 67108864) 2
+
+-- =============================================================================
+-- 3. Turing sm_75 Operational Semantics Machine State (Fail-Closed on Bad Ops)
+-- =============================================================================
+
+pub data PtrTag : Type 0 where
+  TagNone : PtrTag
+  TagOut  : PtrTag
+  TagX    : PtrTag
+  TagZ    : PtrTag
+
+pub record Sm75State : Type 0 where
+  pub regs : ℕ → Float
+  pub ptrs : ℕ → PtrTag
+  pub x_in : Float
+  pub z_in : Float
+  pub a_cb : Float
+  pub b_cb : Float
+  pub out_mem : Float
+
+abbrev pub eq_n : ℕ → ℕ → Bool
+eq_n = native.Bool.eqb
+
+abbrev pub init_sm75 : Float → Float → Float → Float → Sm75State
+init_sm75 x z a b = record {
+  regs = λ r. cond (eq_n r 255) zero32 canonical_nan;
+  ptrs = λ _. TagNone;
+  x_in = x;
+  z_in = z;
+  a_cb = a;
+  b_cb = b;
+  out_mem = canonical_nan;
+}
+
+abbrev pub cbank_read : Sm75State → ℕ → Float
+cbank_read st cb =
+    cond (eq_n cb 376) st.a_cb
+      (cond (eq_n cb 380) st.b_cb canonical_nan)
+
+abbrev pub reg_write : (ℕ → Float) → ℕ → Float → ℕ → Float
+reg_write rf rd v r = cond (eq_n r rd) v (rf r)
+
+abbrev pub ptr_write : (ℕ → PtrTag) → ℕ → PtrTag → ℕ → PtrTag
+ptr_write pf rd t r = cond (eq_n r rd) t (pf r)
+
+abbrev pub maybe_neg : ℕ → Float → Float
+maybe_neg b v = cond (eq_n b 1) (F.neg v) v
+
+abbrev pub fail_state : Sm75State → Sm75State
+fail_state st = record {
+  regs = λ _. canonical_nan;
+  ptrs = λ _. TagNone;
+  x_in = st.x_in;
+  z_in = st.z_in;
+  a_cb = st.a_cb;
+  b_cb = st.b_cb;
+  out_mem = canonical_nan;
+}
+
+abbrev pub set_reg : Sm75State → ℕ → Float → Sm75State
+set_reg st rd v = record {
+  regs = reg_write st.regs rd v;
+  ptrs = st.ptrs;
+  x_in = st.x_in; z_in = st.z_in; a_cb = st.a_cb; b_cb = st.b_cb;
+  out_mem = st.out_mem;
+}
+
+abbrev pub set_ptr : Sm75State → ℕ → PtrTag → Sm75State
+set_ptr st rd t = record {
+  regs = st.regs;
+  ptrs = ptr_write st.ptrs rd t;
+  x_in = st.x_in; z_in = st.z_in; a_cb = st.a_cb; b_cb = st.b_cb;
+  out_mem = st.out_mem;
+}
+
+abbrev pub set_out : Sm75State → Float → Sm75State
+set_out st v = record {
+  regs = st.regs;
+  ptrs = st.ptrs;
+  x_in = st.x_in; z_in = st.z_in; a_cb = st.a_cb; b_cb = st.b_cb;
+  out_mem = v;
+}
+
+abbrev pub step_sm75 : (ℕ × ℕ) → Sm75State → Sm75State
+step_sm75 (lo, hi) st =
+    let op = dec_op lo in
+    let rd = dec_rd lo in
+    let rs1 = dec_rs1 lo in
+    let rs2 = dec_rs2 lo in
+    let rs3 = dec_rs3 hi in
+    let cb = dec_cbytes lo in
+    let n1 = dec_neg1 hi in
+    let n2 = dec_neg2 lo in
+    -- 0x7802 = 30722: MOV Rd, imm (stride setup)
+    cond (eq_n op 30722) st (
+    -- 0x7625 = 30245: IMAD.WIDE Rd, R6, stride, c[0][cb] -> pointer tag
+    cond (eq_n op 30245) (
+      let tag = cond (eq_n cb 352) TagOut (cond (eq_n cb 360) TagX (cond (eq_n cb 368) TagZ TagNone)) in
+      set_ptr st rd tag
+    ) (
+    -- 0x7381 = 29569: LDG.E.SYS Rd, [Rs1]
+    cond (eq_n op 29569) (
+      let loaded : Float = elim (st.ptrs rs1) [
+        | TagX ↦ st.x_in
+        | TagZ ↦ st.z_in
+        | TagOut ↦ canonical_nan
+        | TagNone ↦ canonical_nan
+      ] in
+      set_reg st rd loaded
+    ) (
+    -- 0x7a02 = 31234: MOV Rd, c[0][cb]
+    cond (eq_n op 31234) (set_reg st rd (cbank_read st cb)) (
+    -- 0x7220 = 29216: FMUL Rd, Rs1, Rs2
+    cond (eq_n op 29216) (set_reg st rd (F.mul binary32 (st.regs rs1) (st.regs rs2))) (
+    -- 0x7a20 = 31264: FMUL Rd, Rs1, c[0][cb]
+    cond (eq_n op 31264) (set_reg st rd (F.mul binary32 (st.regs rs1) (cbank_read st cb))) (
+    -- 0x7221 = 29217: FADD Rd, (±Rs1), (±Rs2)
+    cond (eq_n op 29217) (set_reg st rd (F.add binary32 (maybe_neg n1 (st.regs rs1)) (maybe_neg n2 (st.regs rs2)))) (
+    -- 0x7621 = 30241: FADD Rd, Rs1, c[0][cb]
+    cond (eq_n op 30241) (set_reg st rd (F.add binary32 (st.regs rs1) (cbank_read st cb))) (
+    -- 0x7a23 = 31267: FFMA Rd, Rs1, c[0][cb], Rs3
+    cond (eq_n op 31267) (set_reg st rd (F.mul_add binary32 (st.regs rs1) (cbank_read st cb) (st.regs rs3))) (
+    -- 0x7623 = 30243: FFMA Rd, Rs1, Rs3, c[0][cb]
+    cond (eq_n op 30243) (set_reg st rd (F.mul_add binary32 (st.regs rs1) (st.regs rs3) (cbank_read st cb))) (
+    -- 0x7209 = 29193: FMNMX Rd, Rs1, Rs2, (PT/!PT)
+    cond (eq_n op 29193) (
+      let v = cond (eq_n (dec_fmnmx_max hi) 1) (fmax32 (st.regs rs1) (st.regs rs2)) (fmin32 (st.regs rs1) (st.regs rs2)) in
+      set_reg st rd v
+    ) (
+    -- 0x7a09 = 31241: FMNMX Rd, Rs1, c[0][cb], (PT/!PT)
+    cond (eq_n op 31241) (
+      let v = cond (eq_n (dec_fmnmx_max hi) 1) (fmax32 (st.regs rs1) (cbank_read st cb)) (fmin32 (st.regs rs1) (cbank_read st cb)) in
+      set_reg st rd v
+    ) (
+    -- 0x7386 = 29574: STG.E.SYS [Rs1], Rs2
+    cond (eq_n op 29574) (
+      let stored : Float = elim (st.ptrs rs1) [
+        | TagOut ↦ st.regs rs2
+        | TagX ↦ canonical_nan
+        | TagZ ↦ canonical_nan
+        | TagNone ↦ canonical_nan
+      ] in
+      set_out st stored
+    ) (
+      fail_state st
+    )))))))))))))
+
+abbrev pub exec_sm75 : List (ℕ × ℕ) → Sm75State → Sm75State
+exec_sm75 [] st = st
+exec_sm75 (i ∷ is) st = exec_sm75 is (step_sm75 i st)
+
+-- Shared epilogue STG.E.SYS [R6], R9 word emitted at the end of every mode:
+abbrev pub stg_r6_r9 : ℕ × ℕ
+stg_r6_r9 = (sm75_imm_word 29574 0 6 9, sm75_top_word 1003536 1266176)
+
+-- =============================================================================
+-- 4. Exact Emitted 128-bit Instruction Streams for All 7 Algebraic sm_75 Modes
+-- =============================================================================
+
+-- Mode 0: put_mode0_axpby + STG [R6], R9
+abbrev pub prog_mode0_axpby : List (ℕ × ℕ)
+prog_mode0_axpby =
+    (sm75_imm_word   30722 7 0 4,      sm75_top_word 4042 3840)
+  ∷ (sm75_const_word 30245 2 6 360,    sm75_top_word 4040 126746631)
+  ∷ (sm75_const_word 30245 4 6 368,    sm75_top_word 4040 126746631)
+  ∷ (sm75_imm_word   29569 2 2 0,      sm75_top_word 3752 2025728)
+  ∷ (sm75_imm_word   29569 4 4 0,      sm75_top_word 3810 2025728)
+  ∷ (sm75_const_word 30245 6 6 352,    sm75_top_word 4040 126746631)
+  ∷ (sm75_const_word 31264 9 2 376,    sm75_top_word 20424 4194304)
+  ∷ (sm75_const_word 31267 9 4 380,    sm75_top_word 36816 9)
+  ∷ stg_r6_r9 ∷ []
+
+-- Mode 1: put_mode1_mul_add + STG [R6], R9
+abbrev pub prog_mode1_mul_add : List (ℕ × ℕ)
+prog_mode1_mul_add =
+    (sm75_imm_word   30722 7 0 4,      sm75_top_word 4042 3840)
+  ∷ (sm75_const_word 30245 2 6 360,    sm75_top_word 4040 126746631)
+  ∷ (sm75_const_word 30245 4 6 368,    sm75_top_word 4040 126746631)
+  ∷ (sm75_imm_word   29569 2 2 0,      sm75_top_word 3752 2025728)
+  ∷ (sm75_imm_word   29569 5 4 0,      sm75_top_word 3746 2025728)
+  ∷ (sm75_const_word 30245 6 6 352,    sm75_top_word 4040 126746631)
+  ∷ (sm75_const_word 30243 0 2 380,    sm75_top_word 20424 5)
+  ∷ (sm75_const_word 31264 9 0 376,    sm75_top_word 4048 4194304)
+  ∷ stg_r6_r9 ∷ []
+
+-- Mode 2: put_mode2_relu_axpby + STG [R6], R9
+abbrev pub prog_mode2_relu_axpby : List (ℕ × ℕ)
+prog_mode2_relu_axpby =
+    (sm75_imm_word   30722 9 0 4,      sm75_top_word 4042 3840)
+  ∷ (sm75_const_word 30245 2 6 360,    sm75_top_word 4040 126746633)
+  ∷ (sm75_const_word 30245 4 6 368,    sm75_top_word 4040 126746633)
+  ∷ (sm75_imm_word   29569 2 2 0,      sm75_top_word 3752 2025728)
+  ∷ (sm75_imm_word   29569 4 4 0,      sm75_top_word 3810 2025728)
+  ∷ (sm75_const_word 31264 7 2 376,    sm75_top_word 20424 4194304)
+  ∷ (sm75_const_word 31267 0 4 380,    sm75_top_word 36836 7)
+  ∷ (sm75_const_word 30245 6 6 352,    sm75_top_word 4038 126746633)
+  ∷ (sm75_imm_word   29193 9 255 0,    sm75_top_word 4048 125829120)
+  ∷ stg_r6_r9 ∷ []
+
+-- Mode 3: put_mode3_sqdiff + STG [R6], R9
+abbrev pub prog_mode3_sqdiff : List (ℕ × ℕ)
+prog_mode3_sqdiff =
+    (sm75_imm_word      30722 7 0 4,     sm75_top_word 4042 3840)
+  ∷ (sm75_const_word    30245 2 6 360,   sm75_top_word 4040 126746631)
+  ∷ (sm75_const_word    30245 4 6 368,   sm75_top_word 4040 126746631)
+  ∷ (sm75_imm_word      29569 2 2 0,     sm75_top_word 3752 2025728)
+  ∷ (sm75_imm_word      29569 5 4 0,     sm75_top_word 3746 2025728)
+  ∷ (sm75_const_word    31234 9 0 376,   sm75_top_word 4066 3840)
+  ∷ (sm75_const_word    30245 6 6 352,   sm75_top_word 4040 126746631)
+  ∷ (sm75_fadd_neg_word 29217 0 2 5 1,   sm75_top_word 20424 0)
+  ∷ (sm75_imm_word      29216 0 0 0,     sm75_top_word 4040 4194304)
+  ∷ (sm75_const_word    30243 9 0 380,   sm75_top_word 4048 9)
+  ∷ stg_r6_r9 ∷ []
+
+-- Mode 6: put_mode6_euler_heun + STG [R6], R9
+abbrev pub prog_mode6_euler_heun : List (ℕ × ℕ)
+prog_mode6_euler_heun =
+    (sm75_imm_word   30722 7 0 4,      sm75_top_word 4042 3840)
+  ∷ (sm75_const_word 30245 4 6 368,    sm75_top_word 4040 126746631)
+  ∷ (sm75_const_word 30245 2 6 360,    sm75_top_word 4040 126746631)
+  ∷ (sm75_imm_word   29569 4 4 0,      sm75_top_word 3752 2025728)
+  ∷ (sm75_imm_word   29569 3 2 0,      sm75_top_word 3746 2025728)
+  ∷ (sm75_const_word 30245 6 6 352,    sm75_top_word 4040 126746631)
+  ∷ (sm75_imm_word   29217 0 4 3,      sm75_top_word 20424 65792)
+  ∷ (sm75_const_word 31267 0 0 376,    sm75_top_word 4040 65539)
+  ∷ (sm75_const_word 30241 9 0 380,    sm75_top_word 4048 65536)
+  ∷ stg_r6_r9 ∷ []
+
+-- Mode 8: put_mode8_add_clamp + STG [R6], R9
+abbrev pub prog_mode8_add_clamp : List (ℕ × ℕ)
+prog_mode8_add_clamp =
+    (sm75_imm_word   30722 7 0 4,      sm75_top_word 4042 3840)
+  ∷ (sm75_const_word 30245 4 6 368,    sm75_top_word 4040 126746631)
+  ∷ (sm75_const_word 30245 2 6 360,    sm75_top_word 4040 126746631)
+  ∷ (sm75_imm_word   29569 4 4 0,      sm75_top_word 3752 2025728)
+  ∷ (sm75_imm_word   29569 3 2 0,      sm75_top_word 3746 2025728)
+  ∷ (sm75_const_word 30245 6 6 352,    sm75_top_word 4040 126746631)
+  ∷ (sm75_imm_word   29217 0 4 3,      sm75_top_word 20426 65536)
+  ∷ (sm75_const_word 31241 0 0 376,    sm75_top_word 4040 125894656)
+  ∷ (sm75_const_word 31241 9 0 380,    sm75_top_word 4048 58785792)
+  ∷ stg_r6_r9 ∷ []
+
+-- Mode 11: put_mode11_adamw_m2 + STG [R6], R9
+abbrev pub prog_mode11_adamw_m2 : List (ℕ × ℕ)
+prog_mode11_adamw_m2 =
+    (sm75_imm_word   30722 7 0 4,      sm75_top_word 4042 3840)
+  ∷ (sm75_const_word 30245 2 6 368,    sm75_top_word 4040 126746631)
+  ∷ (sm75_const_word 30245 4 6 360,    sm75_top_word 4040 126746631)
+  ∷ (sm75_imm_word   29569 2 2 0,      sm75_top_word 3752 2025728)
+  ∷ (sm75_imm_word   29569 4 4 0,      sm75_top_word 3810 2025728)
+  ∷ (sm75_const_word 30245 6 6 352,    sm75_top_word 4040 126746631)
+  ∷ (sm75_imm_word   29216 0 2 2,      sm75_top_word 20424 4259840)
+  ∷ (sm75_const_word 31264 9 0 380,    sm75_top_word 4040 4259840)
+  ∷ (sm75_const_word 31267 9 4 376,    sm75_top_word 36816 65545)
+  ∷ stg_r6_r9 ∷ []
+
+-- =============================================================================
+-- 5. Exact Instruction-to-IEEE-754 Semantics & End-to-End Error/Parity Theorems
+-- =============================================================================
+
+pub mode0-sass-semantics : (x z a b : Float)
+    → (exec_sm75 prog_mode0_axpby (init_sm75 x z a b)).out_mem
+      ≡ F.mul_add binary32 z b (F.mul binary32 x a)
+mode0-sass-semantics x z a b = refl
+
+pub mode1-sass-semantics : (x z a b : Float)
+    → (exec_sm75 prog_mode1_mul_add (init_sm75 x z a b)).out_mem
+      ≡ F.mul binary32 (F.mul_add binary32 x z b) a
+mode1-sass-semantics x z a b = refl
+
+pub mode2-sass-semantics : (x z a b : Float)
+    → (exec_sm75 prog_mode2_relu_axpby (init_sm75 x z a b)).out_mem
+      ≡ fmax32 zero32 (F.mul_add binary32 z b (F.mul binary32 x a))
+mode2-sass-semantics x z a b = refl
+
+pub mode3-sass-semantics : (x z a b : Float)
+    → (exec_sm75 prog_mode3_sqdiff (init_sm75 x z a b)).out_mem
+      ≡ F.mul_add binary32 (F.mul binary32 (F.sub binary32 x z) (F.sub binary32 x z)) a b
+mode3-sass-semantics x z a b = refl
+
+pub mode6-sass-semantics : (x z a b : Float)
+    → (exec_sm75 prog_mode6_euler_heun (init_sm75 x z a b)).out_mem
+      ≡ F.add binary32 (F.mul_add binary32 (F.add binary32 (F.neg z) x) a x) b
+mode6-sass-semantics x z a b = refl
+
+pub mode8-sass-semantics : (x z a b : Float)
+    → (exec_sm75 prog_mode8_add_clamp (init_sm75 x z a b)).out_mem
+      ≡ fmin32 (fmax32 (F.add binary32 z x) a) b
+mode8-sass-semantics x z a b = refl
+
+pub mode11-sass-semantics : (x z a b : Float)
+    → (exec_sm75 prog_mode11_adamw_m2 (init_sm75 x z a b)).out_mem
+      ≡ F.mul_add binary32 x a (F.mul binary32 (F.mul binary32 z z) b)
+mode11-sass-semantics x z a b = refl
+
+-- End-to-End Composition: Emitted sm_75 SASS Bytes -> No-Overflow + Rounding Error + CPU Parity!
+
+pub mode0-emitted-sass-end-to-end : (x z a b : Float)
+    → IsFinite x → IsFinite z → IsFinite a → IsFinite b
+    → abs (val x) ≤ box_val → abs (val z) ≤ box_val
+    → abs (val a) ≤ box_coeff → abs (val b) ≤ box_coeff
+    → let out = (exec_sm75 prog_mode0_axpby (init_sm75 x z a b)).out_mem in
+      let cpu = F.add binary32 (F.mul binary32 x a) (F.mul binary32 z b) in
+      IsFinite out
+      × Within ℚ_algebra (axpby_fwd_err (val x) (val z) (val a) (val b))
+          (val out) (val a * val x + val b * val z)
+      × Within ℚ_algebra (ffma_vs_nofma_gap (val z) (val b) (val (F.mul binary32 x a)))
+          (val out) (val cpu)
+mode0-emitted-sass-end-to-end x z a b xf zf af bf bx bz ba bb =
+    let (_, ofin, err) = fwd-axpby-fp32-contract x z a b xf zf af bf bx bz ba bb in
+    let (_, _, par) = cpu-gpu-axpby-parity-contract x z a b xf zf af bf bx bz ba bb in
+    (ofin, err, par)
+
+pub mode1-emitted-sass-end-to-end : (x z a b : Float)
+    → IsFinite x → IsFinite z → IsFinite a → IsFinite b
+    → abs (val x) ≤ box_val → abs (val z) ≤ box_val
+    → abs (val a) ≤ box_coeff → abs (val b) ≤ box_coeff
+    → let out = (exec_sm75 prog_mode1_mul_add (init_sm75 x z a b)).out_mem in
+      IsFinite out
+      × Within ℚ_algebra (mul_add_fwd_err (val x) (val z) (val a) (val b))
+          (val out) (val a * (val x * val z + val b))
+mode1-emitted-sass-end-to-end x z a b xf zf af bf bx bz ba bb =
+    let (_, ofin, err) = fwd-mul-add-fp32-contract x z a b xf zf af bf bx bz ba bb in
+    (ofin, err)
+
+pub mode2-emitted-sass-end-to-end : (x z a b : Float)
+    → IsFinite x → IsFinite z → IsFinite a → IsFinite b
+    → abs (val x) ≤ box_val → abs (val z) ≤ box_val
+    → abs (val a) ≤ box_coeff → abs (val b) ≤ box_coeff
+    → let out = (exec_sm75 prog_mode2_relu_axpby (init_sm75 x z a b)).out_mem in
+      IsFinite out × (𝟘 ≤ val out)
+mode2-emitted-sass-end-to-end x z a b xf zf af bf bx bz ba bb =
+    let (ofin, nn, _) = fwd-relu-axpby-fp32-contract x z a b xf zf af bf bx bz ba bb in
+    (ofin, nn)
+
+pub mode3-emitted-sass-end-to-end : (x z a b : Float)
+    → IsFinite x → IsFinite z → IsFinite a → IsFinite b
+    → abs (val x) ≤ box_val → abs (val z) ≤ box_val
+    → abs (val a) ≤ box_coeff → abs (val b) ≤ box_coeff
+    → let out = (exec_sm75 prog_mode3_sqdiff (init_sm75 x z a b)).out_mem in
+      IsFinite out
+      × Within ℚ_algebra (sqdiff_fwd_err (val x) (val z) (val a) (val b))
+          (val out) (val a * ((val x - val z) * (val x - val z)) + val b)
+mode3-emitted-sass-end-to-end x z a b xf zf af bf bx bz ba bb =
+    let (_, _, _, ofin, err) = fwd-sqdiff-fp32-contract x z a b xf zf af bf bx bz ba bb in
+    (ofin, err)
+
+pub mode6-emitted-sass-end-to-end : (x z a b : Float)
+    → IsFinite x → IsFinite z → IsFinite a → IsFinite b
+    → abs (val x) ≤ box_val → abs (val z) ≤ box_val
+    → abs (val a) ≤ box_coeff → abs (val b) ≤ box_coeff
+    → let out = (exec_sm75 prog_mode6_euler_heun (init_sm75 x z a b)).out_mem in
+      IsFinite out
+      × Within ℚ_algebra (euler_fwd_err (val x) (val z) (val a) (val b))
+          (val out) (val x + val a * (val x - val z) + val b)
+mode6-emitted-sass-end-to-end x z a b xf zf af bf bx bz ba bb =
+    let (_, _, ofin, err) = fwd-euler-fp32-contract x z a b xf zf af bf bx bz ba bb in
+    (ofin, err)
+
+pub mode8-emitted-sass-end-to-end : (x z a b : Float)
+    → IsFinite x → IsFinite z → IsFinite a → IsFinite b
+    → val a ≤ val b
+    → abs (val x) ≤ box_val → abs (val z) ≤ box_val
+    → let out = (exec_sm75 prog_mode8_add_clamp (init_sm75 x z a b)).out_mem in
+      IsFinite out × (val a ≤ val out) × (val out ≤ val b)
+mode8-emitted-sass-end-to-end x z a b xf zf af bf hab bx bz =
+    let (_, ofin, lo, hi, _) = fwd-add-clamp-fp32-contract x z a b xf zf af bf hab bx bz in
+    (ofin, lo, hi)
+
+pub mode11-emitted-sass-end-to-end : (v g a b : Float)
+    → IsFinite v → IsFinite g → IsFinite a → IsFinite b
+    → 𝟘 ≤ val v → 𝟘 ≤ val a → 𝟘 ≤ val b
+    → abs (val v) ≤ box_val → abs (val g) ≤ box_val
+    → abs (val a) ≤ box_coeff → abs (val b) ≤ box_coeff
+    → let out = (exec_sm75 prog_mode11_adamw_m2 (init_sm75 v g a b)).out_mem in
+      let cpu = F.add binary32 (F.mul binary32 (F.mul binary32 g g) b) (F.mul binary32 v a) in
+      IsFinite out
+      × (𝟘 ≤ val out)
+      × Within ℚ_algebra (adamw_m2_err (val v) (val g) (val a) (val b))
+          (val out) (val a * val v + val b * (val g * val g))
+      × Within ℚ_algebra (ffma_vs_nofma_gap (val v) (val a) (val (F.mul binary32 (F.mul binary32 g g) b)))
+          (val out) (val cpu)
+mode11-emitted-sass-end-to-end v g a b vf gf af bf v_nn a_nn b_nn bv bg ba bb =
+    let (_, _, vnf, vnn, err) = adamw-m2-fp32-contract v g a b vf gf af bf v_nn a_nn b_nn bv bg ba bb in
+    let (_, _, par) = cpu-gpu-adamw-m2-parity-contract v g a b vf gf af bf bv bg ba bb in
+    (vnf, vnn, err, par)
