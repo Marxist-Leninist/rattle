@@ -1,0 +1,1433 @@
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+
+ghost { from std.Bool use true };
+ghost { from std.Logic use ◌⊎◌ };
+
+// =============================================================================
+// 1. Formally Proved Bounded-Arithmetic, Indexing & Certificate Predicates (#[total])
+//    Directly discharging the Nat premises of ProofCarryingBnB.antt:
+//      - thm_lagrangian_subtree_prune_sound
+//      - thm_infeas_cap1_prune_sound / thm_infeas_cap2_prune_sound
+//      - thm_cut_subtree_prune_sound
+//      - thm_cut_infeas_too_many_ones / thm_cut_infeas_too_few_remaining
+// =============================================================================
+
+#[inline]
+#[total]
+fn sat_sub(a: u64, b: u64) -> u64
+    ensures { result ≤ a }
+{
+    if a > b { a - b } else { 0 }
+}
+
+#[inline]
+#[total]
+fn abs_diff(a: u64, b: u64) -> u64
+    ensures { result ≤ a + b }
+{
+    if a > b { a - b } else { b - a }
+}
+
+#[inline]
+#[total]
+fn idx2d(row: usize, col: usize) -> usize
+    requires { row < 64 × col < 64 }
+    ensures { result ≡ row * 64 + col × result < 4096 }
+{
+    row * 64 + col
+}
+
+#[inline]
+#[total]
+fn cert_slot(node: usize, field: usize) -> usize
+    requires { node < 4096 × field < 4 }
+    ensures { result ≡ node * 4 + field × result < 16384 }
+{
+    node * 4 + field
+}
+
+#[inline]
+#[total]
+fn lane(slot: usize, idx: usize) -> usize
+    requires { slot < 16 × idx < 64 }
+    ensures { result ≡ slot * 64 + idx × result < 1024 }
+{
+    slot * 64 + idx
+}
+
+/// Proved overflow-free bounded product for ILP2 dual arithmetic (a <= 1e6, b <= 1e8 + 1).
+#[inline]
+#[total]
+fn mul_1e6_1e8(a: u64, b: u64) -> u64
+    requires { a ≤ 1000000 × b ≤ 100000001 }
+    ensures { result ≡ a * b × result ≤ 100000001000000 }
+{
+    a * b
+}
+
+/// Proved overflow-free bounded product for Balanced Max-Cut threshold arithmetic (a <= 64, b <= 1e11).
+#[inline]
+#[total]
+fn mul_64_1e11(a: u64, b: u64) -> u64
+    requires { a ≤ 64 × b ≤ 100000000000 }
+    ensures { result ≡ a * b × result ≤ 6400000000000 }
+{
+    a * b
+}
+
+/// Proved overflow-free bounded product for alpha in {0, 1, 2} weights (a <= 2, b <= 1e7).
+#[inline]
+#[total]
+fn mul_2_1e7(a: u64, b: u64) -> u64
+    requires { a ≤ 2 × b ≤ 10000000 }
+    ensures { result ≡ a * b × result ≤ 20000000 }
+{
+    a * b
+}
+
+/// Proved ILP2 LeafPrune soundness check (exact premise of thm_lagrangian_subtree_prune_sound).
+#[inline]
+#[total]
+fn ilp2_leaf_prune_holds(
+    d: u64,
+    z_fix: u64,
+    l1: u64,
+    rem1: u64,
+    l2: u64,
+    rem2: u64,
+    sum_red: u64,
+    z_best: u64,
+) -> bool
+    ensures {
+        result ≡ true →
+            1 ≤ d ×
+            d * z_fix + l1 * rem1 + l2 * rem2 + sum_red < d * (z_best + 1)
+    }
+{
+    if d < 1 || d > 1000000 { return false; }
+    if z_fix > 100000000 || z_best > 100000000 { return false; }
+    if l1 > 1000000 || l2 > 1000000 { return false; }
+    if rem1 > 100000000 || rem2 > 100000000 { return false; }
+    if sum_red > 1000000000000000 { return false; }
+    let t0 = mul_1e6_1e8(d, z_fix);
+    let t1 = mul_1e6_1e8(l1, rem1);
+    let t2 = mul_1e6_1e8(l2, rem2);
+    let lhs = t0 + t1 + t2 + sum_red;
+    let rhs = mul_1e6_1e8(d, z_best + 1);
+    lhs < rhs
+}
+
+/// Proved ILP2 LeafInfeas soundness check (exact premise of thm_infeas_cap1/2_prune_sound).
+#[inline]
+#[total]
+fn ilp2_infeas_holds(used1: u64, cap1: u64, used2: u64, cap2: u64) -> bool
+    ensures { result ≡ true → (cap1 < used1) ⊎ (cap2 < used2) }
+{
+    used1 > cap1 || used2 > cap2
+}
+
+/// Proved Balanced Max-Cut LeafPrune soundness check (exact premise of thm_cut_subtree_prune_sound).
+#[inline]
+#[total]
+fn cut_leaf_prune_holds(
+    c_fix: u64,
+    sum_q: u64,
+    r: u64,
+    t_val: u64,
+    sum_exc: u64,
+    z_best: u64,
+    m_shift: u64,
+) -> bool
+    ensures {
+        result ≡ true →
+            2 * c_fix + sum_q + r * t_val + sum_exc < 2 * (z_best + 1) + r * m_shift
+    }
+{
+    if c_fix > 1000000000 || z_best > 1000000000 { return false; }
+    if sum_q > 10000000000000 || sum_exc > 10000000000000 { return false; }
+    if r > 64 || t_val > 100000000000 || m_shift > 100000000000 { return false; }
+    let rt = mul_64_1e11(r, t_val);
+    let rm = mul_64_1e11(r, m_shift);
+    let lhs = 2 * c_fix + sum_q + rt + sum_exc;
+    let rhs = 2 * (z_best + 1) + rm;
+    lhs < rhs
+}
+
+/// Proved Balanced Max-Cut LeafInfeas soundness check (exact premise of thm_cut_infeas_*).
+#[inline]
+#[total]
+fn cut_infeas_holds(ones_used: u64, free_cnt: u64, target_ones: u64) -> bool
+    ensures { result ≡ true → (target_ones < ones_used) ⊎ (ones_used + free_cnt < target_ones) }
+{
+    if ones_used > 64 || free_cnt > 64 || target_ones > 64 { return false; }
+    ones_used > target_ones || ones_used + free_cnt < target_ones
+}
+
+/// Internal helper: evaluate ILP2 Lagrangian dual numerator (state in work lane 0).
+#[inline]
+fn eval_ilp2_dual_num(
+    c: &[u64; 64],
+    a1: &[u64; 64],
+    a2: &[u64; 64],
+    work: &[u64; 1024],
+    nu: usize,
+    rem1: u64,
+    rem2: u64,
+    l1: u64,
+    l2: u64,
+    d: u64,
+) -> u64 {
+    if nu > 64 || rem1 > 100000000 || rem2 > 100000000 || l1 > 1000000 || l2 > 1000000 || d > 1000000 {
+        return 1000000000000000000;
+    }
+    let mut acc: u64 = mul_1e6_1e8(l1, rem1) + mul_1e6_1e8(l2, rem2);
+    let mut i: usize = 0;
+    while i < nu {
+        if work[lane(0, i)] == 2 {
+            let ci = c[i];
+            let a1i = a1[i];
+            let a2i = a2[i];
+            if ci > 1000000 || a1i > 1000000 || a2i > 1000000 {
+                return 1000000000000000000;
+            }
+            let dc = mul_1e6_1e8(d, ci);
+            let pen = mul_1e6_1e8(l1, a1i) + mul_1e6_1e8(l2, a2i);
+            let term = sat_sub(dc, pen);
+            if acc > 1000000000000000 {
+                return 1000000000000000000;
+            }
+            acc += term;
+        }
+        i += 1;
+    }
+    acc
+}
+
+// =============================================================================
+// 2. EXPORT 1: rattle_pcc_ilp2_verify
+//    Independent O(cert_nodes * n) Global Optimality Certificate Verifier
+//    Workspace lanes: 0=state, 1=stk_var, 2=stk_phase.
+// =============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_pcc_ilp2_verify(
+    c: &[u64; 64],
+    a1: &[u64; 64],
+    a2: &[u64; 64],
+    n: u64,
+    cap1: u64,
+    cap2: u64,
+    witness_x: &[u64; 64],
+    claimed_obj: u64,
+    cert: &[u64; 16384],
+    cert_nodes: u64,
+    work: &mut [u64; 1024],
+) -> i64 {
+    if n < 1 || n > 64 { return -1; }
+    if cap1 > 64000000 || cap2 > 64000000 { return -1; }
+    if cert_nodes < 1 || cert_nodes > 4096 { return -1; }
+    if claimed_obj > 64000000 { return -1; }
+
+    let nu = n as usize;
+    let cnu = cert_nodes as usize;
+
+    let mut w_obj: u64 = 0;
+    let mut w_u1: u64 = 0;
+    let mut w_u2: u64 = 0;
+    let mut i: usize = 0;
+    while i < nu {
+        let ci = c[i];
+        let a1i = a1[i];
+        let a2i = a2[i];
+        if ci > 1000000 || a1i > 1000000 || a2i > 1000000 { return -2; }
+        let xi = witness_x[i];
+        if xi > 1 { return -3; }
+        if xi == 1 {
+            if w_obj > 64000000 || w_u1 > 64000000 || w_u2 > 64000000 { return -3; }
+            w_obj += ci;
+            w_u1 += a1i;
+            w_u2 += a2i;
+        }
+        work[lane(0, i)] = 2;
+        work[lane(1, i)] = 0;
+        work[lane(2, i)] = 0;
+        i += 1;
+    }
+    if w_u1 > cap1 || w_u2 > cap2 { return -4; }
+    if w_obj != claimed_obj { return -5; }
+
+    let mut sp: usize = 0;
+    let mut z_fix: u64 = 0;
+    let mut used1: u64 = 0;
+    let mut used2: u64 = 0;
+    let mut pos: usize = 0;
+
+    while pos < cnu {
+        let tag = cert[cert_slot(pos, 0)];
+        let p1 = cert[cert_slot(pos, 1)];
+        let p2 = cert[cert_slot(pos, 2)];
+        let p3 = cert[cert_slot(pos, 3)];
+
+        if tag == 2 {
+            if p1 >= n { return -10; }
+            let vu = p1 as usize;
+            if work[lane(0, vu)] != 2 { return -11; }
+            if sp >= 64 { return -12; }
+            work[lane(0, vu)] = 0;
+            work[lane(1, sp)] = p1;
+            work[lane(2, sp)] = 0;
+            sp += 1;
+            pos += 1;
+        } else if tag == 1 || tag == 0 {
+            if tag == 1 {
+                if !ilp2_infeas_holds(used1, cap1, used2, cap2) { return -20; }
+            } else {
+                if used1 > cap1 || used2 > cap2 { return -21; }
+                let d = p3;
+                let l1 = p1;
+                let l2 = p2;
+                if d < 1 || d > 1000000 || l1 > 1000000 || l2 > 1000000 { return -22; }
+                let rem1 = cap1 - used1;
+                let rem2 = cap2 - used2;
+                let mut sum_red: u64 = 0;
+                let mut j: usize = 0;
+                while j < nu {
+                    if work[lane(0, j)] == 2 {
+                        let cj = c[j];
+                        let a1j = a1[j];
+                        let a2j = a2[j];
+                        if cj > 1000000 || a1j > 1000000 || a2j > 1000000 { return -23; }
+                        let dc = mul_1e6_1e8(d, cj);
+                        let pen = mul_1e6_1e8(l1, a1j) + mul_1e6_1e8(l2, a2j);
+                        let red = sat_sub(dc, pen);
+                        if sum_red > 1000000000000000 { return -24; }
+                        sum_red += red;
+                    }
+                    j += 1;
+                }
+                if !ilp2_leaf_prune_holds(d, z_fix, l1, rem1, l2, rem2, sum_red, claimed_obj) {
+                    return -25;
+                }
+            }
+
+            pos += 1;
+            let mut switched: u64 = 0;
+            while sp > 0 {
+                let top = sp - 1;
+                if top >= 64 { return -26; }
+                let tv_u64 = work[lane(1, top)];
+                if tv_u64 >= 64 { return -26; }
+                let tv = tv_u64 as usize;
+                if work[lane(2, top)] == 0 {
+                    work[lane(0, tv)] = 1;
+                    work[lane(2, top)] = 1;
+                    let ct = c[tv];
+                    let a1t = a1[tv];
+                    let a2t = a2[tv];
+                    if ct > 1000000 || a1t > 1000000 || a2t > 1000000 { return -27; }
+                    if z_fix > 64000000 || used1 > 64000000 || used2 > 64000000 { return -27; }
+                    z_fix += ct;
+                    used1 += a1t;
+                    used2 += a2t;
+                    switched = 1;
+                    break;
+                } else {
+                    let ct = c[tv];
+                    let a1t = a1[tv];
+                    let a2t = a2[tv];
+                    if z_fix < ct || used1 < a1t || used2 < a2t { return -28; }
+                    z_fix -= ct;
+                    used1 -= a1t;
+                    used2 -= a2t;
+                    work[lane(0, tv)] = 2;
+                    sp -= 1;
+                }
+            }
+            if switched == 0 {
+                if pos != cnu { return -30; }
+                return 0;
+            }
+        } else {
+            return -15;
+        }
+    }
+    -31
+}
+
+// =============================================================================
+// 3. EXPORT 2: rattle_pcc_ilp2_solve
+//    Pure-Integer 2-Constraint Binary ILP Solver Emitting Compact Preorder Cert
+//    Workspace lanes: 0=state, 1=stk_var, 2=stk_phase, 3=stk_l1, 4=stk_l2,
+//                     5=ord, 6=sc, 7=gx.
+// =============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_pcc_ilp2_solve(
+    c: &[u64; 64],
+    a1: &[u64; 64],
+    a2: &[u64; 64],
+    n: u64,
+    cap1: u64,
+    cap2: u64,
+    out_x: &mut [u64; 64],
+    out_cert: &mut [u64; 16384],
+    out_meta: &mut [u64; 8],
+    work: &mut [u64; 1024],
+) -> i64 {
+    if n < 1 || n > 64 { return -1; }
+    if cap1 > 64000000 || cap2 > 64000000 { return -1; }
+    let nu = n as usize;
+
+    let mut i: usize = 0;
+    while i < nu {
+        if c[i] > 1000000 || a1[i] > 1000000 || a2[i] > 1000000 { return -2; }
+        out_x[i] = 0;
+        work[lane(0, i)] = 2;
+        work[lane(1, i)] = 0;
+        work[lane(2, i)] = 0;
+        work[lane(3, i)] = 0;
+        work[lane(4, i)] = 0;
+        i += 1;
+    }
+
+    // 1. Multi-weight pure-integer greedy warm-start + 1-1 swap local search
+    let mut best_obj: u64 = 0;
+    let mut w_idx: usize = 0;
+    while w_idx < 5 {
+        let m1: u64 = if w_idx == 0 { 1 } else if w_idx == 1 { 2 } else if w_idx == 2 { 1 } else if w_idx == 3 { 1 } else { 0 };
+        let m2: u64 = if w_idx == 0 { 1 } else if w_idx == 1 { 1 } else if w_idx == 2 { 2 } else if w_idx == 3 { 0 } else { 1 };
+        let mut k: usize = 0;
+        while k < nu {
+            work[lane(5, k)] = k as u64;
+            let a1k = a1[k];
+            let a2k = a2[k];
+            let ck = c[k];
+            if a1k > 1000000 || a2k > 1000000 || ck > 1000000 { return -2; }
+            let denom = mul_2_1e7(m1, a1k) + mul_2_1e7(m2, a2k) + 1;
+            work[lane(6, k)] = (ck * 1000000) / denom;
+            work[lane(7, k)] = 0;
+            k += 1;
+        }
+        let mut p: usize = 0;
+        while p < nu {
+            let mut best_p = p;
+            let mut q = p + 1;
+            while q < nu {
+                if best_p < 64 && work[lane(6, q)] > work[lane(6, best_p)] {
+                    best_p = q;
+                }
+                q += 1;
+            }
+            if best_p < 64 {
+                let tmp_o = work[lane(5, p)];
+                work[lane(5, p)] = work[lane(5, best_p)];
+                work[lane(5, best_p)] = tmp_o;
+                let tmp_s = work[lane(6, p)];
+                work[lane(6, p)] = work[lane(6, best_p)];
+                work[lane(6, best_p)] = tmp_s;
+            }
+            p += 1;
+        }
+        let mut g_obj: u64 = 0;
+        let mut g_u1: u64 = 0;
+        let mut g_u2: u64 = 0;
+        let mut t: usize = 0;
+        while t < nu {
+            let idx_u64 = work[lane(5, t)];
+            if idx_u64 < 64 {
+                let idx = idx_u64 as usize;
+                let a1x = a1[idx];
+                let a2x = a2[idx];
+                let cx = c[idx];
+                if a1x <= 1000000 && a2x <= 1000000 && cx <= 1000000 {
+                    if g_u1 <= 64000000 && g_u2 <= 64000000 && g_obj <= 64000000 {
+                        if g_u1 + a1x <= cap1 && g_u2 + a2x <= cap2 {
+                            work[lane(7, idx)] = 1;
+                            g_obj += cx;
+                            g_u1 += a1x;
+                            g_u2 += a2x;
+                        }
+                    }
+                }
+            }
+            t += 1;
+        }
+        let mut pass: usize = 0;
+        while pass < 3 {
+            let mut improved: u64 = 0;
+            let mut u: usize = 0;
+            while u < nu {
+                if work[lane(7, u)] == 1 {
+                    let cu = c[u];
+                    let a1u = a1[u];
+                    let a2u = a2[u];
+                    let mut v: usize = 0;
+                    while v < nu {
+                        let cv = c[v];
+                        let a1v = a1[v];
+                        let a2v = a2[v];
+                        if work[lane(7, v)] == 0 && cv > cu && cv <= 1000000 && a1v <= 1000000 && a2v <= 1000000 {
+                            if g_u1 >= a1u && g_u2 >= a2u && g_u1 <= 64000000 && g_u2 <= 64000000 {
+                                let nu1 = (g_u1 - a1u) + a1v;
+                                let nu2 = (g_u2 - a2u) + a2v;
+                                if nu1 <= cap1 && nu2 <= cap2 && g_obj >= cu && g_obj <= 64000000 {
+                                    work[lane(7, u)] = 0;
+                                    work[lane(7, v)] = 1;
+                                    g_u1 = nu1;
+                                    g_u2 = nu2;
+                                    g_obj = (g_obj - cu) + cv;
+                                    improved = 1;
+                                    break;
+                                }
+                            }
+                        }
+                        v += 1;
+                    }
+                }
+                u += 1;
+            }
+            if improved == 0 { break; }
+            pass += 1;
+        }
+        if g_obj > best_obj {
+            best_obj = g_obj;
+            let mut cp: usize = 0;
+            while cp < nu {
+                out_x[cp] = work[lane(7, cp)];
+                cp += 1;
+            }
+        }
+        w_idx += 1;
+    }
+
+    // 2. Iterative Branch-and-Bound emitting compact preorder certificate directly
+    let d_scale: u64 = 10000;
+    let mut sp: usize = 0;
+    let mut z_fix: u64 = 0;
+    let mut used1: u64 = 0;
+    let mut used2: u64 = 0;
+    let mut cur_l1: u64 = 0;
+    let mut cur_l2: u64 = 0;
+    let mut cert_len: usize = 0;
+    let mut pruned_cnt: u64 = 0;
+    let mut infeas_cnt: u64 = 0;
+    let mut branch_cnt: u64 = 0;
+
+    let mut steps: usize = 0;
+    while steps < 4096 {
+        if cert_len >= 4096 { return -40; }
+        let mut need_backtrack: u64 = 0;
+
+        if used1 > cap1 || used2 > cap2 {
+            out_cert[cert_slot(cert_len, 0)] = 1;
+            out_cert[cert_slot(cert_len, 1)] = 0;
+            out_cert[cert_slot(cert_len, 2)] = 0;
+            out_cert[cert_slot(cert_len, 3)] = 0;
+            cert_len += 1;
+            if infeas_cnt < 1000000 { infeas_cnt += 1; }
+            need_backtrack = 1;
+        } else {
+            let mut free_cnt: usize = 0;
+            let mut fi: usize = 0;
+            while fi < nu {
+                if work[lane(0, fi)] == 2 && free_cnt < 64 { free_cnt += 1; }
+                fi += 1;
+            }
+
+            if free_cnt == 0 {
+                if z_fix > best_obj {
+                    best_obj = z_fix;
+                    let mut cp: usize = 0;
+                    while cp < nu {
+                        out_x[cp] = if work[lane(0, cp)] == 1 { 1 } else { 0 };
+                        cp += 1;
+                    }
+                }
+                out_cert[cert_slot(cert_len, 0)] = 0;
+                out_cert[cert_slot(cert_len, 1)] = 0;
+                out_cert[cert_slot(cert_len, 2)] = 0;
+                out_cert[cert_slot(cert_len, 3)] = 1;
+                cert_len += 1;
+                if pruned_cnt < 1000000 { pruned_cnt += 1; }
+                need_backtrack = 1;
+            } else {
+                let rem1 = cap1 - used1;
+                let rem2 = cap2 - used2;
+                let mut l1 = cur_l1;
+                let mut l2 = cur_l2;
+                let mut best_num = eval_ilp2_dual_num(c, a1, a2, work, nu, rem1, rem2, l1, l2, d_scale);
+                if z_fix > 100000000 || best_obj > 100000000 { return -40; }
+                let rhs_thresh = d_scale * (best_obj + 1);
+                let z_scaled = d_scale * z_fix;
+
+                if best_num > 1000000000000000 || z_scaled + best_num >= rhs_thresh {
+                    let mut step: u64 = if sp == 0 { 8192 } else { 2048 };
+                    let mut s_it: usize = 0;
+                    while s_it < 15 && step >= 1 {
+                        let mut move_it: usize = 0;
+                        while move_it < 6 {
+                            let mut moved: u64 = 0;
+                            let mut dir: usize = 0;
+                            while dir < 8 {
+                                let nl1 = if dir == 0 || dir == 4 || dir == 5 {
+                                    if l1 <= 1000000 && step <= 1000000 && l1 + step <= 1000000 { l1 + step } else { l1 }
+                                } else if dir == 1 || dir == 6 || dir == 7 {
+                                    sat_sub(l1, step)
+                                } else { l1 };
+                                let nl2 = if dir == 2 || dir == 4 || dir == 6 {
+                                    if l2 <= 1000000 && step <= 1000000 && l2 + step <= 1000000 { l2 + step } else { l2 }
+                                } else if dir == 3 || dir == 5 || dir == 7 {
+                                    sat_sub(l2, step)
+                                } else { l2 };
+                                if nl1 != l1 || nl2 != l2 {
+                                    let val = eval_ilp2_dual_num(c, a1, a2, work, nu, rem1, rem2, nl1, nl2, d_scale);
+                                    if val < best_num {
+                                        best_num = val;
+                                        l1 = nl1;
+                                        l2 = nl2;
+                                        moved = 1;
+                                    }
+                                }
+                                dir += 1;
+                            }
+                            if moved == 0 { break; }
+                            if best_num <= 1000000000000000 && z_scaled + best_num < rhs_thresh { break; }
+                            move_it += 1;
+                        }
+                        if best_num <= 1000000000000000 && z_scaled + best_num < rhs_thresh { break; }
+                        step = step / 2;
+                        s_it += 1;
+                    }
+                }
+
+                let mut sum_red: u64 = 0;
+                let mut ri: usize = 0;
+                while ri < nu {
+                    if work[lane(0, ri)] == 2 {
+                        let cri = c[ri];
+                        let a1ri = a1[ri];
+                        let a2ri = a2[ri];
+                        if cri <= 1000000 && a1ri <= 1000000 && a2ri <= 1000000 && l1 <= 1000000 && l2 <= 1000000 {
+                            let dc = mul_1e6_1e8(d_scale, cri);
+                            let pen = mul_1e6_1e8(l1, a1ri) + mul_1e6_1e8(l2, a2ri);
+                            let red = sat_sub(dc, pen);
+                            if sum_red <= 1000000000000000 { sum_red += red; }
+                        }
+                    }
+                    ri += 1;
+                }
+
+                if ilp2_leaf_prune_holds(d_scale, z_fix, l1, rem1, l2, rem2, sum_red, best_obj) {
+                    out_cert[cert_slot(cert_len, 0)] = 0;
+                    out_cert[cert_slot(cert_len, 1)] = l1;
+                    out_cert[cert_slot(cert_len, 2)] = l2;
+                    out_cert[cert_slot(cert_len, 3)] = d_scale;
+                    cert_len += 1;
+                    if pruned_cnt < 1000000 { pruned_cnt += 1; }
+                    need_backtrack = 1;
+                } else {
+                    let mut best_v: usize = 64;
+                    let mut best_gap: u64 = 1000000000000000000;
+                    let mut vi: usize = 0;
+                    while vi < nu {
+                        if work[lane(0, vi)] == 2 {
+                            let cvi = c[vi];
+                            let a1vi = a1[vi];
+                            let a2vi = a2[vi];
+                            if cvi <= 1000000 && a1vi <= 1000000 && a2vi <= 1000000 && l1 <= 1000000 && l2 <= 1000000 {
+                                let dc = mul_1e6_1e8(d_scale, cvi);
+                                let pen = mul_1e6_1e8(l1, a1vi) + mul_1e6_1e8(l2, a2vi);
+                                let gap = abs_diff(dc, pen);
+                                if gap < best_gap {
+                                    best_gap = gap;
+                                    best_v = vi;
+                                }
+                            }
+                        }
+                        vi += 1;
+                    }
+                    if best_v >= nu || sp >= 64 { return -41; }
+                    out_cert[cert_slot(cert_len, 0)] = 2;
+                    out_cert[cert_slot(cert_len, 1)] = best_v as u64;
+                    out_cert[cert_slot(cert_len, 2)] = 0;
+                    out_cert[cert_slot(cert_len, 3)] = 0;
+                    cert_len += 1;
+                    if branch_cnt < 1000000 { branch_cnt += 1; }
+                    work[lane(0, best_v)] = 0;
+                    work[lane(1, sp)] = best_v as u64;
+                    work[lane(2, sp)] = 0;
+                    work[lane(3, sp)] = l1;
+                    work[lane(4, sp)] = l2;
+                    sp += 1;
+                    cur_l1 = l1;
+                    cur_l2 = l2;
+                }
+            }
+        }
+
+        if need_backtrack == 1 {
+            let mut switched: u64 = 0;
+            while sp > 0 {
+                let top = sp - 1;
+                if top >= 64 { return -42; }
+                let tv_u64 = work[lane(1, top)];
+                if tv_u64 >= 64 { return -42; }
+                let tv = tv_u64 as usize;
+                if work[lane(2, top)] == 0 {
+                    work[lane(0, tv)] = 1;
+                    work[lane(2, top)] = 1;
+                    let ct = c[tv];
+                    let a1t = a1[tv];
+                    let a2t = a2[tv];
+                    if ct > 1000000 || a1t > 1000000 || a2t > 1000000 { return -43; }
+                    if z_fix > 64000000 || used1 > 64000000 || used2 > 64000000 { return -43; }
+                    z_fix += ct;
+                    used1 += a1t;
+                    used2 += a2t;
+                    cur_l1 = work[lane(3, top)];
+                    cur_l2 = work[lane(4, top)];
+                    switched = 1;
+                    break;
+                } else {
+                    let ct = c[tv];
+                    let a1t = a1[tv];
+                    let a2t = a2[tv];
+                    if z_fix < ct || used1 < a1t || used2 < a2t { return -44; }
+                    z_fix -= ct;
+                    used1 -= a1t;
+                    used2 -= a2t;
+                    work[lane(0, tv)] = 2;
+                    sp -= 1;
+                }
+            }
+            if switched == 0 {
+                out_meta[0] = best_obj;
+                out_meta[1] = cert_len as u64;
+                out_meta[2] = pruned_cnt;
+                out_meta[3] = infeas_cnt;
+                out_meta[4] = branch_cnt;
+                out_meta[5] = 0;
+                out_meta[6] = 0;
+                out_meta[7] = 0;
+                return 0;
+            }
+        }
+        steps += 1;
+    }
+    -45
+}
+
+// =============================================================================
+// 4. EXPORT 3: rattle_pcc_cut_verify
+//    Independent O(cert_nodes * n) Balanced Max-Cut Certificate Verifier
+//    Workspace lanes: 0=state, 1=stk_var, 2=stk_phase, 3=deg_f, 4=g0, 5=g1.
+// =============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_pcc_cut_verify(
+    w_mat: &[u64; 4096],
+    n: u64,
+    target_ones: u64,
+    fix_v0_zero: u64,
+    witness_x: &[u64; 64],
+    claimed_obj: u64,
+    cert: &[u64; 16384],
+    cert_nodes: u64,
+    work: &mut [u64; 1024],
+) -> i64 {
+    if n < 2 || n > 64 { return -1; }
+    if target_ones < 1 || target_ones >= n { return -1; }
+    if fix_v0_zero > 1 { return -1; }
+    if cert_nodes < 1 || cert_nodes > 4096 { return -1; }
+    if claimed_obj > 1000000000 { return -1; }
+
+    let nu = n as usize;
+    let cnu = cert_nodes as usize;
+
+    let mut u: usize = 0;
+    while u < nu {
+        if w_mat[idx2d(u, u)] != 0 { return -2; }
+        let mut dsum: u64 = 0;
+        let mut v: usize = 0;
+        while v < nu {
+            let wuv = w_mat[idx2d(u, v)];
+            let wvu = w_mat[idx2d(v, u)];
+            if wuv != wvu || wuv > 100000 { return -2; }
+            if dsum > 10000000 { return -2; }
+            dsum += wuv;
+            v += 1;
+        }
+        work[lane(3, u)] = dsum;
+        work[lane(0, u)] = 2;
+        work[lane(1, u)] = 0;
+        work[lane(2, u)] = 0;
+        work[lane(4, u)] = 0;
+        work[lane(5, u)] = 0;
+        u += 1;
+    }
+
+    let mut w_ones: u64 = 0;
+    let mut wi: usize = 0;
+    while wi < nu {
+        let xi = witness_x[wi];
+        if xi > 1 { return -3; }
+        if w_ones > 64 { return -3; }
+        w_ones += xi;
+        wi += 1;
+    }
+    if fix_v0_zero == 1 && witness_x[0] != 0 { return -4; }
+    if w_ones != target_ones { return -4; }
+
+    let mut w_cut: u64 = 0;
+    let mut cu: usize = 0;
+    while cu < nu {
+        let mut cv = cu + 1;
+        while cv < nu {
+            if witness_x[cu] != witness_x[cv] {
+                let w = w_mat[idx2d(cu, cv)];
+                if w > 100000 || w_cut > 1000000000 { return -5; }
+                w_cut += w;
+            }
+            cv += 1;
+        }
+        cu += 1;
+    }
+    if w_cut != claimed_obj { return -5; }
+
+    let mut free_cnt: u64 = n;
+    let mut ones_used: u64 = 0;
+    let mut c_fix: u64 = 0;
+
+    if fix_v0_zero == 1 {
+        work[lane(0, 0)] = 0;
+        free_cnt -= 1;
+        work[lane(3, 0)] = 0;
+        let mut j: usize = 1;
+        while j < nu {
+            let w0j = w_mat[idx2d(0, j)];
+            work[lane(5, j)] = w0j;
+            let dfj = work[lane(3, j)];
+            if dfj < w0j { return -6; }
+            work[lane(3, j)] = dfj - w0j;
+            j += 1;
+        }
+    }
+
+    let mut sp: usize = 0;
+    let mut pos: usize = 0;
+
+    while pos < cnu {
+        let tag = cert[cert_slot(pos, 0)];
+        let p1 = cert[cert_slot(pos, 1)];
+        let p2 = cert[cert_slot(pos, 2)];
+
+        if tag == 2 {
+            if p1 >= n { return -10; }
+            let vu = p1 as usize;
+            if work[lane(0, vu)] != 2 { return -11; }
+            if sp >= 64 || free_cnt == 0 { return -12; }
+            work[lane(0, vu)] = 0;
+            free_cnt -= 1;
+            let g0v = work[lane(4, vu)];
+            if c_fix > 1000000000 || g0v > 10000000 { return -13; }
+            c_fix += g0v;
+            let mut k: usize = 0;
+            while k < nu {
+                if work[lane(0, k)] == 2 {
+                    let w = w_mat[idx2d(vu, k)];
+                    let g1k = work[lane(5, k)];
+                    let dfk = work[lane(3, k)];
+                    if w > 100000 || g1k > 10000000 || dfk < w { return -14; }
+                    work[lane(5, k)] = g1k + w;
+                    work[lane(3, k)] = dfk - w;
+                }
+                k += 1;
+            }
+            work[lane(1, sp)] = p1;
+            work[lane(2, sp)] = 0;
+            sp += 1;
+            pos += 1;
+        } else if tag == 1 || tag == 0 {
+            if tag == 1 {
+                if !cut_infeas_holds(ones_used, free_cnt, target_ones) { return -20; }
+            } else {
+                let alpha = p1;
+                let t_val = p2;
+                if alpha > 2 || t_val > 100000000000 { return -21; }
+                if ones_used > target_ones { return -22; }
+                let r = target_ones - ones_used;
+                if r > free_cnt || r > 64 { return -22; }
+
+                let w_q = 2 - alpha;
+                let mut m_shift: u64 = 0;
+                let mut a_i: usize = 0;
+                while a_i < nu {
+                    if work[lane(0, a_i)] == 2 {
+                        let g0i = work[lane(4, a_i)];
+                        let dfi = work[lane(3, a_i)];
+                        if g0i > 10000000 || dfi > 10000000 { return -23; }
+                        let qv = 2 * g0i + mul_2_1e7(w_q, dfi);
+                        if qv > m_shift { m_shift = qv; }
+                    }
+                    a_i += 1;
+                }
+
+                let mut sum_q: u64 = 0;
+                let mut sum_exc: u64 = 0;
+                let mut b_i: usize = 0;
+                while b_i < nu {
+                    if work[lane(0, b_i)] == 2 {
+                        let g0i = work[lane(4, b_i)];
+                        let g1i = work[lane(5, b_i)];
+                        let dfi = work[lane(3, b_i)];
+                        if g0i > 10000000 || g1i > 10000000 || dfi > 10000000 { return -23; }
+                        let pv = 2 * g1i + mul_2_1e7(alpha, dfi);
+                        let qv = 2 * g0i + mul_2_1e7(w_q, dfi);
+                        if qv > m_shift || m_shift > 100000000000 { return -24; }
+                        let dv = pv + (m_shift - qv);
+                        let exc = sat_sub(dv, t_val);
+                        if sum_q > 10000000000000 || sum_exc > 10000000000000 { return -24; }
+                        sum_q += qv;
+                        sum_exc += exc;
+                    }
+                    b_i += 1;
+                }
+
+                if !cut_leaf_prune_holds(c_fix, sum_q, r, t_val, sum_exc, claimed_obj, m_shift) {
+                    return -25;
+                }
+            }
+
+            pos += 1;
+            let mut switched: u64 = 0;
+            while sp > 0 {
+                let top = sp - 1;
+                if top >= 64 { return -26; }
+                let tv_u64 = work[lane(1, top)];
+                if tv_u64 >= 64 { return -26; }
+                let tv = tv_u64 as usize;
+                if work[lane(2, top)] == 0 {
+                    let g0t = work[lane(4, tv)];
+                    let g1t = work[lane(5, tv)];
+                    if c_fix < g0t || g1t > 10000000 { return -27; }
+                    c_fix -= g0t;
+                    if c_fix > 1000000000 { return -27; }
+                    c_fix += g1t;
+                    work[lane(0, tv)] = 1;
+                    work[lane(2, top)] = 1;
+                    if ones_used >= 64 { return -27; }
+                    ones_used += 1;
+                    let mut k: usize = 0;
+                    while k < nu {
+                        if work[lane(0, k)] == 2 {
+                            let w = w_mat[idx2d(tv, k)];
+                            let g1k = work[lane(5, k)];
+                            let g0k = work[lane(4, k)];
+                            if w > 100000 || g1k < w || g0k > 10000000 { return -28; }
+                            work[lane(5, k)] = g1k - w;
+                            work[lane(4, k)] = g0k + w;
+                        }
+                        k += 1;
+                    }
+                    switched = 1;
+                    break;
+                } else {
+                    let g1t = work[lane(5, tv)];
+                    if c_fix < g1t || ones_used == 0 { return -29; }
+                    c_fix -= g1t;
+                    ones_used -= 1;
+                    let mut k: usize = 0;
+                    while k < nu {
+                        if work[lane(0, k)] == 2 {
+                            let w = w_mat[idx2d(tv, k)];
+                            let g0k = work[lane(4, k)];
+                            let dfk = work[lane(3, k)];
+                            if w > 100000 || g0k < w || dfk > 10000000 { return -29; }
+                            work[lane(4, k)] = g0k - w;
+                            work[lane(3, k)] = dfk + w;
+                        }
+                        k += 1;
+                    }
+                    work[lane(0, tv)] = 2;
+                    if free_cnt >= 64 { return -29; }
+                    free_cnt += 1;
+                    sp -= 1;
+                }
+            }
+            if switched == 0 {
+                if pos != cnu { return -30; }
+                return 0;
+            }
+        } else {
+            return -15;
+        }
+    }
+    -31
+}
+
+// =============================================================================
+// 5. EXPORT 4: rattle_pcc_cut_solve
+//    Pure-Integer Balanced Max-Cut Solver Emitting Compact Preorder Cert
+//    Workspace lanes: 0=state, 1=stk_var, 2=stk_phase, 3=deg_f, 4=g0, 5=g1,
+//                     6=gx, 7=dvals.
+// =============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_pcc_cut_solve(
+    w_mat: &[u64; 4096],
+    n: u64,
+    target_ones: u64,
+    fix_v0_zero: u64,
+    out_x: &mut [u64; 64],
+    out_cert: &mut [u64; 16384],
+    out_meta: &mut [u64; 8],
+    work: &mut [u64; 1024],
+) -> i64 {
+    if n < 2 || n > 64 { return -1; }
+    if target_ones < 1 || target_ones >= n { return -1; }
+    if fix_v0_zero > 1 { return -1; }
+    let nu = n as usize;
+    let t_ones_u = target_ones as usize;
+    let start_v: usize = if fix_v0_zero == 1 { 1 } else { 0 };
+
+    let mut u: usize = 0;
+    while u < nu {
+        if w_mat[idx2d(u, u)] != 0 { return -2; }
+        let mut dsum: u64 = 0;
+        let mut v: usize = 0;
+        while v < nu {
+            let wuv = w_mat[idx2d(u, v)];
+            let wvu = w_mat[idx2d(v, u)];
+            if wuv != wvu || wuv > 100000 { return -2; }
+            if dsum > 10000000 { return -2; }
+            dsum += wuv;
+            v += 1;
+        }
+        work[lane(3, u)] = dsum;
+        work[lane(0, u)] = 2;
+        work[lane(1, u)] = 0;
+        work[lane(2, u)] = 0;
+        work[lane(4, u)] = 0;
+        work[lane(5, u)] = 0;
+        out_x[u] = 0;
+        u += 1;
+    }
+
+    // 1. Multi-start greedy + 1-1 swap warm-start (4 deterministic seeds)
+    let mut best_cut: u64 = 0;
+    let mut seed: usize = 0;
+    while seed < 4 {
+        let mut zi: usize = 0;
+        while zi < nu {
+            work[lane(6, zi)] = 0;
+            zi += 1;
+        }
+        let mut picked: usize = 0;
+        if seed == 0 {
+            while picked < t_ones_u {
+                let mut bv: usize = 64;
+                let mut bg_pos: u64 = 0;
+                let mut has_any: u64 = 0;
+                let mut cand: usize = start_v;
+                while cand < nu {
+                    if work[lane(6, cand)] == 0 {
+                        let mut to0: u64 = 0;
+                        let mut to1: u64 = 0;
+                        let mut nb: usize = 0;
+                        while nb < nu {
+                            let w = w_mat[idx2d(cand, nb)];
+                            if w <= 100000 && to0 <= 10000000 && to1 <= 10000000 {
+                                if work[lane(6, nb)] == 0 { to0 += w; } else { to1 += w; }
+                            }
+                            nb += 1;
+                        }
+                        if to0 <= 10000000 && to1 <= 10000000 {
+                            let sc = (10000000 + to0) - to1;
+                            if has_any == 0 || sc > bg_pos {
+                                has_any = 1;
+                                bg_pos = sc;
+                                bv = cand;
+                            }
+                        }
+                    }
+                    cand += 1;
+                }
+                if bv >= nu { break; }
+                work[lane(6, bv)] = 1;
+                picked += 1;
+            }
+        } else {
+            let mut cur: usize = start_v;
+            let mut tries: usize = 0;
+            while picked < t_ones_u && tries < 256 {
+                let idx = if cur >= nu { start_v } else { cur };
+                if idx < 64 && work[lane(6, idx)] == 0 {
+                    work[lane(6, idx)] = 1;
+                    picked += 1;
+                }
+                let next_c = if idx < 64 { idx + seed + 1 } else { start_v };
+                if next_c >= nu && nu > start_v && next_c >= start_v {
+                    let span = nu - start_v;
+                    cur = start_v + ((next_c - start_v) % span);
+                } else {
+                    cur = next_c;
+                }
+                tries += 1;
+            }
+        }
+
+        let mut cur_cut: u64 = 0;
+        let mut eu: usize = 0;
+        while eu < nu {
+            let mut ev = eu + 1;
+            while ev < nu {
+                if work[lane(6, eu)] != work[lane(6, ev)] {
+                    let w = w_mat[idx2d(eu, ev)];
+                    if w <= 100000 && cur_cut <= 1000000000 {
+                        cur_cut += w;
+                    }
+                }
+                ev += 1;
+            }
+            eu += 1;
+        }
+
+        let mut lpass: usize = 0;
+        while lpass < 32 {
+            let mut best_u: usize = 64;
+            let mut best_v: usize = 64;
+            let mut best_nc: u64 = cur_cut;
+            let mut su: usize = start_v;
+            while su < nu {
+                if work[lane(6, su)] == 1 {
+                    let mut sv: usize = start_v;
+                    while sv < nu {
+                        if work[lane(6, sv)] == 0 {
+                            let mut gain_pos: u64 = 0;
+                            let mut gain_neg: u64 = 0;
+                            let mut nb: usize = 0;
+                            while nb < nu {
+                                if nb != su && nb != sv {
+                                    let wu = w_mat[idx2d(su, nb)];
+                                    let wv = w_mat[idx2d(sv, nb)];
+                                    if wu <= 100000 && wv <= 100000 && gain_pos <= 10000000 && gain_neg <= 10000000 {
+                                        if work[lane(6, nb)] == 1 { gain_pos += wu; gain_neg += wv; }
+                                        else { gain_neg += wu; gain_pos += wv; }
+                                    }
+                                }
+                                nb += 1;
+                            }
+                            if cur_cut <= 1000000000 && gain_pos <= 10000000 && cur_cut + gain_pos > gain_neg {
+                                let nc = (cur_cut + gain_pos) - gain_neg;
+                                if nc > best_nc {
+                                    best_nc = nc;
+                                    best_u = su;
+                                    best_v = sv;
+                                }
+                            }
+                        }
+                        sv += 1;
+                    }
+                }
+                su += 1;
+            }
+            if best_u < nu && best_v < nu && best_nc > cur_cut {
+                work[lane(6, best_u)] = 0;
+                work[lane(6, best_v)] = 1;
+                cur_cut = best_nc;
+            } else {
+                break;
+            }
+            lpass += 1;
+        }
+
+        if cur_cut > best_cut || seed == 0 {
+            best_cut = cur_cut;
+            let mut cp: usize = 0;
+            while cp < nu {
+                out_x[cp] = work[lane(6, cp)];
+                cp += 1;
+            }
+        }
+        seed += 1;
+    }
+
+    // 2. Initialize incremental BnB state
+    let mut free_cnt: u64 = n;
+    let mut ones_used: u64 = 0;
+    let mut c_fix: u64 = 0;
+
+    if fix_v0_zero == 1 {
+        work[lane(0, 0)] = 0;
+        free_cnt -= 1;
+        work[lane(3, 0)] = 0;
+        let mut j: usize = 1;
+        while j < nu {
+            let w0j = w_mat[idx2d(0, j)];
+            work[lane(5, j)] = w0j;
+            let dfj = work[lane(3, j)];
+            if dfj < w0j { return -6; }
+            work[lane(3, j)] = dfj - w0j;
+            j += 1;
+        }
+    }
+
+    let mut sp: usize = 0;
+    let mut cert_len: usize = 0;
+    let mut pruned_cnt: u64 = 0;
+    let mut infeas_cnt: u64 = 0;
+    let mut branch_cnt: u64 = 0;
+
+    let mut steps: usize = 0;
+    while steps < 4096 {
+        if cert_len >= 4096 { return -40; }
+        let mut need_backtrack: u64 = 0;
+
+        if cut_infeas_holds(ones_used, free_cnt, target_ones) {
+            out_cert[cert_slot(cert_len, 0)] = 1;
+            out_cert[cert_slot(cert_len, 1)] = 0;
+            out_cert[cert_slot(cert_len, 2)] = 0;
+            out_cert[cert_slot(cert_len, 3)] = 0;
+            cert_len += 1;
+            if infeas_cnt < 1000000 { infeas_cnt += 1; }
+            need_backtrack = 1;
+        } else if free_cnt == 0 {
+            if c_fix > best_cut {
+                best_cut = c_fix;
+                let mut cp: usize = 0;
+                while cp < nu {
+                    out_x[cp] = if work[lane(0, cp)] == 1 { 1 } else { 0 };
+                    cp += 1;
+                }
+            }
+            out_cert[cert_slot(cert_len, 0)] = 0;
+            out_cert[cert_slot(cert_len, 1)] = 1;
+            out_cert[cert_slot(cert_len, 2)] = 0;
+            out_cert[cert_slot(cert_len, 3)] = 0;
+            cert_len += 1;
+            if pruned_cnt < 1000000 { pruned_cnt += 1; }
+            need_backtrack = 1;
+        } else {
+            if ones_used > target_ones { return -40; }
+            let r = target_ones - ones_used;
+            if r > 64 { return -40; }
+            let ru = r as usize;
+            let mut did_prune: u64 = 0;
+            let mut win_alpha: u64 = 1;
+            let mut win_t: u64 = 0;
+
+            let mut alpha: u64 = 0;
+            while alpha <= 2 {
+                let w_q = 2 - alpha;
+                let mut m_shift: u64 = 0;
+                let mut ai: usize = 0;
+                while ai < nu {
+                    if work[lane(0, ai)] == 2 {
+                        let g0i = work[lane(4, ai)];
+                        let dfi = work[lane(3, ai)];
+                        if g0i <= 10000000 && dfi <= 10000000 {
+                            let qv = 2 * g0i + mul_2_1e7(w_q, dfi);
+                            if qv > m_shift { m_shift = qv; }
+                        }
+                    }
+                    ai += 1;
+                }
+
+                let mut m_cnt: usize = 0;
+                let mut sum_q: u64 = 0;
+                let mut bi: usize = 0;
+                while bi < nu {
+                    if work[lane(0, bi)] == 2 && m_cnt < 64 {
+                        let g0i = work[lane(4, bi)];
+                        let g1i = work[lane(5, bi)];
+                        let dfi = work[lane(3, bi)];
+                        if g0i <= 10000000 && g1i <= 10000000 && dfi <= 10000000 && m_shift <= 100000000000 {
+                            let pv = 2 * g1i + mul_2_1e7(alpha, dfi);
+                            let qv = 2 * g0i + mul_2_1e7(w_q, dfi);
+                            let dv = pv + sat_sub(m_shift, qv);
+                            if sum_q <= 10000000000000 { sum_q += qv; }
+                            let mut ins = m_cnt;
+                            while ins > 0 && ins < 64 {
+                                let prev = ins - 1;
+                                if work[lane(7, prev)] < dv {
+                                    work[lane(7, ins)] = work[lane(7, prev)];
+                                    ins -= 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if ins < 64 {
+                                work[lane(7, ins)] = dv;
+                            }
+                            m_cnt += 1;
+                        }
+                    }
+                    bi += 1;
+                }
+
+                let t_val: u64 = if m_cnt == 0 {
+                    0
+                } else if ru == 0 {
+                    work[lane(7, 0)]
+                } else if ru >= m_cnt {
+                    0
+                } else if ru <= 64 {
+                    work[lane(7, ru - 1)]
+                } else {
+                    0
+                };
+
+                let mut sum_exc: u64 = 0;
+                let mut ci: usize = 0;
+                while ci < m_cnt && ci < 64 {
+                    let exc = sat_sub(work[lane(7, ci)], t_val);
+                    if exc <= 1000000000000 && sum_exc <= 10000000000000 {
+                        sum_exc += exc;
+                    }
+                    ci += 1;
+                }
+
+                if cut_leaf_prune_holds(c_fix, sum_q, r, t_val, sum_exc, best_cut, m_shift) {
+                    did_prune = 1;
+                    win_alpha = alpha;
+                    win_t = t_val;
+                    break;
+                }
+                alpha += 1;
+            }
+
+            if did_prune == 1 {
+                out_cert[cert_slot(cert_len, 0)] = 0;
+                out_cert[cert_slot(cert_len, 1)] = win_alpha;
+                out_cert[cert_slot(cert_len, 2)] = win_t;
+                out_cert[cert_slot(cert_len, 3)] = 0;
+                cert_len += 1;
+                if pruned_cnt < 1000000 { pruned_cnt += 1; }
+                need_backtrack = 1;
+            } else {
+                let mut best_v: usize = 64;
+                let mut best_sc: u64 = 0;
+                let mut found: u64 = 0;
+                let mut vi: usize = 0;
+                while vi < nu {
+                    if work[lane(0, vi)] == 2 {
+                        let g1i = work[lane(5, vi)];
+                        let g0i = work[lane(4, vi)];
+                        let dfi = work[lane(3, vi)];
+                        if g1i <= 10000000 && g0i <= 10000000 && dfi <= 10000000 {
+                            let sc = 2 * abs_diff(g1i, g0i) + dfi;
+                            if found == 0 || sc > best_sc {
+                                found = 1;
+                                best_sc = sc;
+                                best_v = vi;
+                            }
+                        }
+                    }
+                    vi += 1;
+                }
+                if best_v >= nu || sp >= 64 || free_cnt == 0 { return -41; }
+                out_cert[cert_slot(cert_len, 0)] = 2;
+                out_cert[cert_slot(cert_len, 1)] = best_v as u64;
+                out_cert[cert_slot(cert_len, 2)] = 0;
+                out_cert[cert_slot(cert_len, 3)] = 0;
+                cert_len += 1;
+                if branch_cnt < 1000000 { branch_cnt += 1; }
+
+                work[lane(0, best_v)] = 0;
+                free_cnt -= 1;
+                let g0v = work[lane(4, best_v)];
+                if c_fix > 1000000000 || g0v > 10000000 { return -42; }
+                c_fix += g0v;
+                let mut k: usize = 0;
+                while k < nu {
+                    if work[lane(0, k)] == 2 {
+                        let w = w_mat[idx2d(best_v, k)];
+                        let g1k = work[lane(5, k)];
+                        let dfk = work[lane(3, k)];
+                        if w > 100000 || g1k > 10000000 || dfk < w { return -42; }
+                        work[lane(5, k)] = g1k + w;
+                        work[lane(3, k)] = dfk - w;
+                    }
+                    k += 1;
+                }
+                work[lane(1, sp)] = best_v as u64;
+                work[lane(2, sp)] = 0;
+                sp += 1;
+            }
+        }
+
+        if need_backtrack == 1 {
+            let mut switched: u64 = 0;
+            while sp > 0 {
+                let top = sp - 1;
+                if top >= 64 { return -43; }
+                let tv_u64 = work[lane(1, top)];
+                if tv_u64 >= 64 { return -43; }
+                let tv = tv_u64 as usize;
+                if work[lane(2, top)] == 0 {
+                    let g0t = work[lane(4, tv)];
+                    let g1t = work[lane(5, tv)];
+                    if c_fix < g0t || g1t > 10000000 { return -44; }
+                    c_fix -= g0t;
+                    if c_fix > 1000000000 { return -44; }
+                    c_fix += g1t;
+                    work[lane(0, tv)] = 1;
+                    work[lane(2, top)] = 1;
+                    if ones_used >= 64 { return -44; }
+                    ones_used += 1;
+                    let mut k: usize = 0;
+                    while k < nu {
+                        if work[lane(0, k)] == 2 {
+                            let w = w_mat[idx2d(tv, k)];
+                            let g1k = work[lane(5, k)];
+                            let g0k = work[lane(4, k)];
+                            if w > 100000 || g1k < w || g0k > 10000000 { return -44; }
+                            work[lane(5, k)] = g1k - w;
+                            work[lane(4, k)] = g0k + w;
+                        }
+                        k += 1;
+                    }
+                    switched = 1;
+                    break;
+                } else {
+                    let g1t = work[lane(5, tv)];
+                    if c_fix < g1t || ones_used == 0 { return -45; }
+                    c_fix -= g1t;
+                    ones_used -= 1;
+                    let mut k: usize = 0;
+                    while k < nu {
+                        if work[lane(0, k)] == 2 {
+                            let w = w_mat[idx2d(tv, k)];
+                            let g0k = work[lane(4, k)];
+                            let dfk = work[lane(3, k)];
+                            if w > 100000 || g0k < w || dfk > 10000000 { return -45; }
+                            work[lane(4, k)] = g0k - w;
+                            work[lane(3, k)] = dfk + w;
+                        }
+                        k += 1;
+                    }
+                    work[lane(0, tv)] = 2;
+                    if free_cnt >= 64 { return -45; }
+                    free_cnt += 1;
+                    sp -= 1;
+                }
+            }
+            if switched == 0 {
+                out_meta[0] = best_cut;
+                out_meta[1] = cert_len as u64;
+                out_meta[2] = pruned_cnt;
+                out_meta[3] = infeas_cnt;
+                out_meta[4] = branch_cnt;
+                out_meta[5] = 0;
+                out_meta[6] = 0;
+                out_meta[7] = 0;
+                return 0;
+            }
+        }
+        steps += 1;
+    }
+    -46
+}
+
+pub fn main() {}

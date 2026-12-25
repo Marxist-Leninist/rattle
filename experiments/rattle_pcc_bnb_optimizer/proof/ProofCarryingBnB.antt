@@ -1,0 +1,400 @@
+-- Formal Proof-Carrying Branch-and-Bound Global Optimality Theory
+-- Covers:
+--   1. Exact integer Lagrangian / LP-dual weak duality over arbitrary List-structured 2-constraint binary ILP.
+--   2. Exact cardinality-constrained Balanced Max-Cut alpha in {0, 1, 2} double-counting + threshold duality.
+--   3. Inductive binary CertTree complete partition coverage & Global Optimality Theorem.
+--   4. Single-pass incumbent monotonicity and certificate vs exhaustive verification cost separation.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Nat use mul_comm, mul_assoc, add_comm, add_assoc, mul-add, add-mul, mul-le-mul_left, mul-le-mul_right
+from std.Path use refl, sym, ap, ◌∙◌, ◌≡◌
+
+-- =============================================================================
+-- Part 1: Fundamental Natural-Number Arithmetic & Binary Decision Lemmas
+-- =============================================================================
+
+pub data BitCase (x : ℕ) : Type 0 where
+  bit_zero : x ≡ 0 → BitCase x
+  bit_one : x ≡ 1 → BitCase x
+
+pub mul_zero_r : (a : ℕ) → a * 0 ≡ 0
+mul_zero_r a = omega (mul_comm a 0)
+
+pub mul_one_r : (a : ℕ) → a * 1 ≡ a
+mul_one_r a = omega (mul_comm a 1)
+
+pub mul_suc_r : (a b : ℕ) → a * suc b ≡ a * b + a
+mul_suc_r a b =
+    let h1 : suc b ≡ b + 1 = omega in
+    ap (λ u. a * u) h1 ∙ (mul-add a b 1 ∙ ap (λ u. a * b + u) (mul_one_r a))
+
+pub nat_le_add_sub : (u v : ℕ) → u ≤ v + (u - v)
+nat_le_add_sub u v = omega
+
+pub bit_cases : (x : ℕ) → x ≤ 1 → BitCase x
+bit_cases zero _ = bit_zero refl
+bit_cases (suc zero) _ = bit_one refl
+bit_cases (suc (suc k)) h = absurd (omega h)
+
+pub mul_bit_le_threshold : (d t x : ℕ) → x ≤ 1 → x * d ≤ x * t + (d - t)
+mul_bit_le_threshold d t zero _ = omega
+mul_bit_le_threshold d t (suc zero) _ = omega
+mul_bit_le_threshold d t (suc (suc k)) h = absurd (omega h)
+
+pub item_lagrangian_le :
+    (D l1 l2 c a1 a2 x : ℕ) → x ≤ 1 →
+    D * (c * x) ≤ l1 * (a1 * x) + l2 * (a2 * x) + (D * c - (l1 * a1 + l2 * a2))
+item_lagrangian_le D l1 l2 c a1 a2 zero _ =
+    let h0 : D * (c * 0) ≡ 0 = ap (λ u. D * u) (mul_zero_r c) ∙ mul_zero_r D in
+    rw h0 omega
+item_lagrangian_le D l1 l2 c a1 a2 (suc zero) _ =
+    let hobj : D * (c * 1) ≡ D * c = ap (λ u. D * u) (mul_one_r c) in
+    let hw1 : l1 * (a1 * 1) ≡ l1 * a1 = ap (λ u. l1 * u) (mul_one_r a1) in
+    let hw2 : l2 * (a2 * 1) ≡ l2 * a2 = ap (λ u. l2 * u) (mul_one_r a2) in
+    rw hobj (rw hw1 (rw hw2 omega))
+item_lagrangian_le D l1 l2 c a1 a2 (suc (suc k)) h = absurd (omega h)
+
+strict_div_bound_aux : (D z zstar : ℕ) → 1 ≤ D → D * z < D * (zstar + 1) → z ≤ zstar
+strict_div_bound_aux zero _ _ hD _ = absurd (omega hD)
+strict_div_bound_aux (suc d) zero zstar _ _ = omega
+strict_div_bound_aux (suc d) (suc z) zero _ hlt =
+    let h1z : 1 ≤ suc z = omega in
+    let h1 : suc d * 1 ≤ suc d * suc z = mul-le-mul_left (suc d) h1z in
+    let h1r : suc d * 1 ≡ suc d = mul_one_r (suc d) in
+    let h1p : suc d ≤ suc d * suc z = omega (h1, h1r) in
+    let hr : suc d * (0 + 1) ≡ suc d = mul_one_r (suc d) in
+    let hltp : suc d * suc z < suc d = omega (hlt, hr) in
+    absurd (omega (hltp, h1p))
+strict_div_bound_aux (suc d) (suc z) (suc zstar) hD hlt =
+    let hl : suc d * suc z ≡ suc d * z + suc d = mul_suc_r (suc d) z in
+    let hr : suc d * (suc zstar + 1) ≡ suc d * (zstar + 1) + suc d =
+        let hstep : suc zstar + 1 ≡ suc (zstar + 1) = omega in
+        ap (λ u. suc d * u) hstep ∙ mul_suc_r (suc d) (zstar + 1) in
+    let hlt_rec : suc d * z < suc d * (zstar + 1) =
+        let hlt_rw : suc d * z + suc d < suc d * (zstar + 1) + suc d = omega (hlt, hl, hr) in
+        omega hlt_rw in
+    let ih : z ≤ zstar = strict_div_bound_aux (suc d) z zstar hD hlt_rec in
+    omega ih
+
+pub strict_div_bound :
+    (D z u zstar : ℕ) → 1 ≤ D → D * z ≤ u → u < D * (zstar + 1) → z ≤ zstar
+strict_div_bound D z u zstar hD hle hlt =
+    let hlt2 : D * z < D * (zstar + 1) = omega (hle, hlt) in
+    strict_div_bound_aux D z zstar hD hlt2
+
+pub strict_half_bound :
+    (z u zstar : ℕ) → 2 * z ≤ u → u < 2 * (zstar + 1) → z ≤ zstar
+strict_half_bound z u zstar hle hlt = omega (hle, hlt)
+
+-- =============================================================================
+-- Part 2: Arbitrary-Length 2-Constraint Binary ILP Lagrangian Weak Duality
+-- =============================================================================
+
+pub data ProbList : Type 0 where
+  pnil : ProbList
+  pcons : ℕ → ℕ → ℕ → ℕ → ProbList → ProbList
+
+pub AllBinary : ProbList → Type 0
+AllBinary pnil = Unit {0}
+AllBinary (pcons _ _ _ x rest) = (x ≤ 1) × AllBinary rest
+
+pub SumObj : ProbList → ℕ
+SumObj pnil = 0
+SumObj (pcons c _ _ x rest) = c * x + SumObj rest
+
+pub SumW1 : ProbList → ℕ
+SumW1 pnil = 0
+SumW1 (pcons _ a1 _ x rest) = a1 * x + SumW1 rest
+
+pub SumW2 : ProbList → ℕ
+SumW2 pnil = 0
+SumW2 (pcons _ _ a2 x rest) = a2 * x + SumW2 rest
+
+pub SumReducedPos : ℕ → ℕ → ℕ → ProbList → ℕ
+SumReducedPos _ _ _ pnil = 0
+SumReducedPos D l1 l2 (pcons c a1 a2 _ rest) =
+    (D * c - (l1 * a1 + l2 * a2)) + SumReducedPos D l1 l2 rest
+
+pub thm_lagrangian_list_sum :
+    (D l1 l2 : ℕ) → (ps : ProbList) → AllBinary ps →
+    D * SumObj ps ≤ l1 * SumW1 ps + l2 * SumW2 ps + SumReducedPos D l1 l2 ps
+unfolding AllBinary SumObj SumW1 SumW2 SumReducedPos
+thm_lagrangian_list_sum D l1 l2 pnil _ =
+    let h0 : D * 0 ≡ 0 = mul_zero_r D in
+    rw h0 omega
+thm_lagrangian_list_sum D l1 l2 (pcons c a1 a2 x rest) (hx, hrest) =
+    let hitem : D * (c * x) ≤ l1 * (a1 * x) + l2 * (a2 * x) + (D * c - (l1 * a1 + l2 * a2)) =
+        item_lagrangian_le D l1 l2 c a1 a2 x hx in
+    let hih : D * SumObj rest ≤ l1 * SumW1 rest + l2 * SumW2 rest + SumReducedPos D l1 l2 rest =
+        thm_lagrangian_list_sum D l1 l2 rest hrest in
+    let hobj : D * (c * x + SumObj rest) ≡ D * (c * x) + D * SumObj rest =
+        mul-add D (c * x) (SumObj rest) in
+    let hw1 : l1 * (a1 * x + SumW1 rest) ≡ l1 * (a1 * x) + l1 * SumW1 rest =
+        mul-add l1 (a1 * x) (SumW1 rest) in
+    let hw2 : l2 * (a2 * x + SumW2 rest) ≡ l2 * (a2 * x) + l2 * SumW2 rest =
+        mul-add l2 (a2 * x) (SumW2 rest) in
+    rw hobj (rw hw1 (rw hw2 (omega (hitem, hih))))
+
+pub thm_lagrangian_weak_duality :
+    (D l1 l2 b1 b2 : ℕ) → (ps : ProbList) →
+    AllBinary ps → SumW1 ps ≤ b1 → SumW2 ps ≤ b2 →
+    D * SumObj ps ≤ l1 * b1 + l2 * b2 + SumReducedPos D l1 l2 ps
+thm_lagrangian_weak_duality D l1 l2 b1 b2 ps hbin h1 h2 =
+    let hsum = thm_lagrangian_list_sum D l1 l2 ps hbin in
+    let hm1 : l1 * SumW1 ps ≤ l1 * b1 = mul-le-mul_left l1 h1 in
+    let hm2 : l2 * SumW2 ps ≤ l2 * b2 = mul-le-mul_left l2 h2 in
+    omega (hsum, hm1, hm2)
+
+pub thm_lagrangian_subtree_prune_sound :
+    (D l1 l2 zfix rem1 rem2 zbest : ℕ) → (ps : ProbList) →
+    1 ≤ D → AllBinary ps → SumW1 ps ≤ rem1 → SumW2 ps ≤ rem2 →
+    D * zfix + l1 * rem1 + l2 * rem2 + SumReducedPos D l1 l2 ps < D * (zbest + 1) →
+    zfix + SumObj ps ≤ zbest
+thm_lagrangian_subtree_prune_sound D l1 l2 zfix rem1 rem2 zbest ps hD hbin h1 h2 hcert =
+    let hwd = thm_lagrangian_weak_duality D l1 l2 rem1 rem2 ps hbin h1 h2 in
+    let hmul : D * (zfix + SumObj ps) ≡ D * zfix + D * SumObj ps =
+        mul-add D zfix (SumObj ps) in
+    let hle : D * (zfix + SumObj ps) ≤ D * zfix + l1 * rem1 + l2 * rem2 + SumReducedPos D l1 l2 ps =
+        rw hmul (omega hwd) in
+    strict_div_bound D (zfix + SumObj ps) (D * zfix + l1 * rem1 + l2 * rem2 + SumReducedPos D l1 l2 ps) zbest hD hle hcert
+
+pub thm_infeas_cap1_prune_sound :
+    (used1 cap1 : ℕ) → (ps : ProbList) →
+    cap1 < used1 → used1 + SumW1 ps ≤ cap1 → ⊥
+thm_infeas_cap1_prune_sound used1 cap1 ps hgt hfeas = omega (hgt, hfeas)
+
+pub thm_infeas_cap2_prune_sound :
+    (used2 cap2 : ℕ) → (ps : ProbList) →
+    cap2 < used2 → used2 + SumW2 ps ≤ cap2 → ⊥
+thm_infeas_cap2_prune_sound used2 cap2 ps hgt hfeas = omega (hgt, hfeas)
+
+-- =============================================================================
+-- Part 3: Balanced Max-Cut Exact Double-Counting & Threshold Duality (alpha <= 2)
+-- =============================================================================
+
+pub data CutList : Type 0 where
+  cnil : CutList
+  ccons : ℕ → ℕ → ℕ → ℕ → CutList → CutList
+
+pub CutAllBinary : CutList → Type 0
+CutAllBinary cnil = Unit {0}
+CutAllBinary (ccons _ _ _ x rest) = (x ≤ 1) × CutAllBinary rest
+
+pub CutCardCount : CutList → ℕ
+CutCardCount cnil = 0
+CutCardCount (ccons _ _ _ x rest) = x + CutCardCount rest
+
+pub CutFixedFree : CutList → ℕ
+CutFixedFree cnil = 0
+CutFixedFree (ccons g0 g1 _ x rest) = (x * g1 + (1 - x) * g0) + CutFixedFree rest
+
+pub CutSumDeg1 : CutList → ℕ
+CutSumDeg1 cnil = 0
+CutSumDeg1 (ccons _ _ degF x rest) = x * degF + CutSumDeg1 rest
+
+pub CutSumDeg0 : CutList → ℕ
+CutSumDeg0 cnil = 0
+CutSumDeg0 (ccons _ _ degF x rest) = (1 - x) * degF + CutSumDeg0 rest
+
+pub CutAllQBounded : ℕ → ℕ → CutList → Type 0
+CutAllQBounded _ _ cnil = Unit {0}
+CutAllQBounded M alpha (ccons g0 _ degF _ rest) =
+    (2 * g0 + (2 - alpha) * degF ≤ M) × CutAllQBounded M alpha rest
+
+pub CutSumQ : ℕ → CutList → ℕ
+CutSumQ _ cnil = 0
+CutSumQ alpha (ccons g0 _ degF _ rest) =
+    (2 * g0 + (2 - alpha) * degF) + CutSumQ alpha rest
+
+pub CutSumExcess : ℕ → ℕ → ℕ → CutList → ℕ
+CutSumExcess _ _ _ cnil = 0
+CutSumExcess M alpha T (ccons g0 g1 degF _ rest) =
+    (((2 * g1 + alpha * degF) + M - (2 * g0 + (2 - alpha) * degF)) - T) + CutSumExcess M alpha T rest
+
+pub thm_cut_alpha_free_free_bound :
+    (alpha cff d1 d0 : ℕ) → alpha ≤ 2 → cff ≤ d1 → cff ≤ d0 →
+    2 * cff ≤ alpha * d1 + (2 - alpha) * d0
+thm_cut_alpha_free_free_bound zero cff d1 d0 _ _ h0 = omega h0
+thm_cut_alpha_free_free_bound (suc zero) cff d1 d0 _ h1 h0 = omega (h1, h0)
+thm_cut_alpha_free_free_bound (suc (suc zero)) cff d1 d0 _ h1 _ = omega h1
+thm_cut_alpha_free_free_bound (suc (suc (suc k))) _ _ _ ha _ _ = absurd (omega ha)
+
+pub thm_cut_item_shifted_threshold :
+    (M alpha T g0 g1 degF x : ℕ) → x ≤ 1 →
+    2 * g0 + (2 - alpha) * degF ≤ M →
+    2 * (x * g1 + (1 - x) * g0) + alpha * (x * degF) + (2 - alpha) * ((1 - x) * degF) + x * M
+      ≤ (2 * g0 + (2 - alpha) * degF) + x * T + (((2 * g1 + alpha * degF) + M - (2 * g0 + (2 - alpha) * degF)) - T)
+thm_cut_item_shifted_threshold M alpha T g0 g1 degF zero _ hQ =
+    let hz : 0 * degF ≡ 0 = omega in
+    let ho : (1 - 0) * degF ≡ degF = omega in
+    let h1 : alpha * (0 * degF) ≡ 0 = ap (λ u. alpha * u) hz ∙ mul_zero_r alpha in
+    let h2 : (2 - alpha) * ((1 - 0) * degF) ≡ (2 - alpha) * degF = ap (λ u. (2 - alpha) * u) ho in
+    rw h1 (rw h2 omega)
+thm_cut_item_shifted_threshold M alpha T g0 g1 degF (suc zero) _ hQ =
+    let ho : 1 * degF ≡ degF = omega in
+    let hz : (1 - 1) * degF ≡ 0 = omega in
+    let h1 : alpha * (1 * degF) ≡ alpha * degF = ap (λ u. alpha * u) ho in
+    let h2 : (2 - alpha) * ((1 - 1) * degF) ≡ 0 = ap (λ u. (2 - alpha) * u) hz ∙ mul_zero_r (2 - alpha) in
+    rw h1 (rw h2 (omega hQ))
+thm_cut_item_shifted_threshold M alpha T g0 g1 degF (suc (suc k)) hx _ = absurd (omega hx)
+
+pub thm_cut_list_threshold_duality :
+    (M alpha T : ℕ) → (xs : CutList) →
+    CutAllBinary xs → CutAllQBounded M alpha xs →
+    2 * CutFixedFree xs + alpha * CutSumDeg1 xs + (2 - alpha) * CutSumDeg0 xs + CutCardCount xs * M
+      ≤ CutSumQ alpha xs + CutCardCount xs * T + CutSumExcess M alpha T xs
+unfolding CutAllBinary CutAllQBounded CutFixedFree CutSumDeg1 CutSumDeg0 CutCardCount CutSumQ CutSumExcess
+thm_cut_list_threshold_duality M alpha T cnil _ _ =
+    let h1 : alpha * 0 ≡ 0 = mul_zero_r alpha in
+    let h2 : (2 - alpha) * 0 ≡ 0 = mul_zero_r (2 - alpha) in
+    rw h1 (rw h2 omega)
+thm_cut_list_threshold_duality M alpha T (ccons g0 g1 degF x rest) (hx, hbin) (hQ, hQs) =
+    let hitem = thm_cut_item_shifted_threshold M alpha T g0 g1 degF x hx hQ in
+    let hih = thm_cut_list_threshold_duality M alpha T rest hbin hQs in
+    let hd1 : alpha * (x * degF + CutSumDeg1 rest) ≡ alpha * (x * degF) + alpha * CutSumDeg1 rest =
+        mul-add alpha (x * degF) (CutSumDeg1 rest) in
+    let hd0 : (2 - alpha) * ((1 - x) * degF + CutSumDeg0 rest) ≡ (2 - alpha) * ((1 - x) * degF) + (2 - alpha) * CutSumDeg0 rest =
+        mul-add (2 - alpha) ((1 - x) * degF) (CutSumDeg0 rest) in
+    let hcm : (x + CutCardCount rest) * M ≡ x * M + CutCardCount rest * M =
+        add-mul x (CutCardCount rest) M in
+    let hct : (x + CutCardCount rest) * T ≡ x * T + CutCardCount rest * T =
+        add-mul x (CutCardCount rest) T in
+    rw hd1 (rw hd0 (rw hcm (rw hct (omega (hitem, hih)))))
+
+pub thm_cut_subtree_prune_sound :
+    (M alpha T cfix cff r zbest : ℕ) → (xs : CutList) →
+    alpha ≤ 2 → CutAllBinary xs → CutAllQBounded M alpha xs →
+    CutCardCount xs ≡ r → cff ≤ CutSumDeg1 xs → cff ≤ CutSumDeg0 xs →
+    2 * cfix + CutSumQ alpha xs + r * T + CutSumExcess M alpha T xs < 2 * (zbest + 1) + r * M →
+    cfix + CutFixedFree xs + cff ≤ zbest
+thm_cut_subtree_prune_sound M alpha T cfix cff r zbest xs ha hbin hQ hcard hd1 hd0 hcert =
+    let hff = thm_cut_alpha_free_free_bound alpha cff (CutSumDeg1 xs) (CutSumDeg0 xs) ha hd1 hd0 in
+    let hdu = thm_cut_list_threshold_duality M alpha T xs hbin hQ in
+    let hdu_r : 2 * CutFixedFree xs + alpha * CutSumDeg1 xs + (2 - alpha) * CutSumDeg0 xs + r * M
+                  ≤ CutSumQ alpha xs + r * T + CutSumExcess M alpha T xs =
+        rw (sym hcard) hdu in
+    omega (hff, hdu_r, hcert)
+
+pub thm_cut_infeas_too_many_ones :
+    (ones target : ℕ) → (xs : CutList) →
+    target < ones → ones + CutCardCount xs ≡ target → ⊥
+thm_cut_infeas_too_many_ones ones target xs hgt heq = omega (hgt, heq)
+
+pub CutLen : CutList → ℕ
+CutLen cnil = 0
+CutLen (ccons _ _ _ _ rest) = suc (CutLen rest)
+
+pub thm_cut_card_le_len : (xs : CutList) → CutAllBinary xs → CutCardCount xs ≤ CutLen xs
+unfolding CutAllBinary CutCardCount CutLen
+thm_cut_card_le_len cnil _ = omega
+thm_cut_card_le_len (ccons _ _ _ x rest) (hx, hrest) =
+    let ih = thm_cut_card_le_len rest hrest in
+    omega (hx, ih)
+
+pub thm_cut_infeas_too_few_remaining :
+    (ones target : ℕ) → (xs : CutList) →
+    CutAllBinary xs → ones + CutLen xs < target → ones + CutCardCount xs ≡ target → ⊥
+thm_cut_infeas_too_few_remaining ones target xs hbin hlt heq =
+    let hle = thm_cut_card_le_len xs hbin in
+    omega (hlt, heq, hle)
+
+-- =============================================================================
+-- Part 4: Inductive Binary CertTree Complete Partition Coverage & Global Optimality
+-- =============================================================================
+
+pub data CertTree : Type 0 where
+  leaf_prune : CertTree
+  leaf_infeas : CertTree
+  branch : ℕ → CertTree → CertTree → CertTree
+
+pub TreeValid :
+    (Assign : Type 0) →
+    (Feas : Assign → Type 0) →
+    (Obj : Assign → ℕ) →
+    (GetBit : ℕ → Assign → ℕ) →
+    (P : Assign → Type 0) →
+    (zstar : ℕ) →
+    CertTree → Type 0
+TreeValid Assign Feas Obj GetBit P zstar leaf_prune =
+    (x : Assign) → P x → Feas x → Obj x ≤ zstar
+TreeValid Assign Feas Obj GetBit P zstar leaf_infeas =
+    (x : Assign) → P x → Feas x → ⊥
+TreeValid Assign Feas Obj GetBit P zstar (branch v t0 t1) =
+    TreeValid Assign Feas Obj GetBit (λ x. P x × (GetBit v x ≡ 0)) zstar t0 ×
+    TreeValid Assign Feas Obj GetBit (λ x. P x × (GetBit v x ≡ 1)) zstar t1
+
+pub thm_cert_tree_covers_all_feasible :
+    (Assign : Type 0) →
+    (Feas : Assign → Type 0) →
+    (Obj : Assign → ℕ) →
+    (GetBit : ℕ → Assign → ℕ) →
+    (bit_bin : (v : ℕ) → (x : Assign) → GetBit v x ≤ 1) →
+    (P : Assign → Type 0) →
+    (zstar : ℕ) →
+    (t : CertTree) →
+    TreeValid Assign Feas Obj GetBit P zstar t →
+    (x : Assign) → P x → Feas x → Obj x ≤ zstar
+unfolding TreeValid
+thm_cert_tree_covers_all_feasible Assign Feas Obj GetBit _ P zstar leaf_prune hv x hp hf =
+    hv x hp hf
+thm_cert_tree_covers_all_feasible Assign Feas Obj GetBit _ P zstar leaf_infeas hv x hp hf =
+    absurd (hv x hp hf)
+thm_cert_tree_covers_all_feasible Assign Feas Obj GetBit bit_bin P zstar (branch v t0 t1) (hv0, hv1) x hp hf =
+    elim (bit_cases (GetBit v x) (bit_bin v x)) [
+      bit_zero h0 ↦ thm_cert_tree_covers_all_feasible Assign Feas Obj GetBit bit_bin
+                      (λ y. P y × (GetBit v y ≡ 0)) zstar t0 hv0 x (hp, h0) hf
+    | bit_one h1 ↦ thm_cert_tree_covers_all_feasible Assign Feas Obj GetBit bit_bin
+                      (λ y. P y × (GetBit v y ≡ 1)) zstar t1 hv1 x (hp, h1) hf
+    ]
+
+pub thm_global_optimality_from_witness_and_tree :
+    (Assign : Type 0) →
+    (Feas : Assign → Type 0) →
+    (Obj : Assign → ℕ) →
+    (GetBit : ℕ → Assign → ℕ) →
+    (bit_bin : (v : ℕ) → (x : Assign) → GetBit v x ≤ 1) →
+    (xstar : Assign) →
+    (zstar : ℕ) →
+    (t : CertTree) →
+    Feas xstar →
+    Obj xstar ≡ zstar →
+    TreeValid Assign Feas Obj GetBit (λ _. Unit {0}) zstar t →
+    Feas xstar × ((x : Assign) → Feas x → Obj x ≤ Obj xstar)
+thm_global_optimality_from_witness_and_tree Assign Feas Obj GetBit bit_bin xstar zstar t hfx hobj htree =
+    ( hfx
+    , λ x hfx2.
+        let hle : Obj x ≤ zstar =
+            thm_cert_tree_covers_all_feasible Assign Feas Obj GetBit bit_bin (λ _. Unit {0}) zstar t htree x tt hfx2 in
+        rw hobj hle
+    )
+
+pub thm_monotonic_incumbent_preserves_prune :
+    (z zold zfinal : ℕ) → z ≤ zold → zold ≤ zfinal → z ≤ zfinal
+thm_monotonic_incumbent_preserves_prune z zold zfinal h1 h2 = omega (h1, h2)
+
+-- =============================================================================
+-- Part 5: Certificate vs Exhaustive Verification Work Separation
+-- =============================================================================
+
+abbrev pub BigO : (ℕ → ℕ) → (ℕ → ℕ) → Type 0
+BigO f g = (c : ℕ) × (n0 : ℕ) × (0 < c) × ((n : ℕ) → n0 ≤ n → f n ≤ c * g n)
+
+pub thm_cert_tree_strictly_faster_than_exhaust :
+    (cert_nodes exhaust_states cost : ℕ) →
+    cert_nodes < exhaust_states → 1 ≤ cost →
+    cert_nodes * cost < exhaust_states * cost
+thm_cert_tree_strictly_faster_than_exhaust cn es cost hlt hc =
+    let h1 : cn + 1 ≤ es = omega hlt in
+    let hm : (cn + 1) * cost ≤ es * cost = mul-le-mul_right cost h1 in
+    omega (hc, hm)
+
+pub thm_exhaust_not_big_o_cert :
+    (c : ℕ) → 1 ≤ c →
+    BigO (λ k. k * c) (λ _. c) → ⊥
+thm_exhaust_not_big_o_cert c hc (m, n0, _, bound) =
+    let k = n0 + m + 1 in
+    let hge : n0 ≤ k = omega in
+    let hb : k * c ≤ m * c = bound k hge in
+    let hlt : m + 1 ≤ k = omega in
+    let hm : (m + 1) * c ≤ k * c = mul-le-mul_right c hlt in
+    omega (hc, hb, hm)
