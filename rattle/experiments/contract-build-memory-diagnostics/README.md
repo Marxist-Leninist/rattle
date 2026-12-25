@@ -1,0 +1,9 @@
+# Rattle contract build memory diagnostics (negative experiment)
+
+Pinned upstream source commit 3237c1496bb7566637d2bacf51c67d8c984d4e56 and compiler SHA f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0. Same exact original source and theorem/contract scope throughout.
+
+Default allocator: real core interface completed; contracts failed SIGABRT after 52.231s, child peak 1,981,192 KiB RSS under 4 GiB VAS. Low-address-space policy: real contracts failed SIGABRT after 49.987s, peak child 1,979,132 KiB RSS, sampled VmPeak 4,190,664 KiB. Zero contract sidecars and no complete contract output. Neither is a successful proof, useful memory improvement or timing ranking. No retry/cap relaxation. Both raw error logs retained; the aggregate memory receipt records the full trace SHA but does not ship the trace. Result reason completed refers to child termination, rc -6 proves failure.
+
+The separate exact toy checksum streaming implementation passes 1518 chunking tests and 12 negative controls; it is not actual contract serialization, an ABI proof, or an OOM solution. The design notes identify real upstream phase boundary and dependency graph invariants. The full core theorem is not admitted under the experiment's cap.
+
+plan_core.py and stage_slice_only.py generate plans ONLY. allocator_trial.py defaults to plan-only; execute mode intentionally requires separate admission, exact upstream tree/logic/contract inputs, an isolated output directory and cap. The published ALLOCATOR-PLAN hash is from original staging; absolute local path substitutions naturally change argument hashes. Do not rerun the known failed policy as a purported fix. Source pin, upstream licensing and referenced upstream code are Apache-2.0. No changes to upstream core or Rattle compiler, no generated contract/proof blobs, no private artifacts.
