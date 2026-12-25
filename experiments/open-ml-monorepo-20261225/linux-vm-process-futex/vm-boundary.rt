@@ -1,0 +1,62 @@
+#![dialect(Rattle)]
+// Bounded numerical guards for pinned Linux v6.18.64 x86 mmap, munmap and mremap.
+// Status is positive errno classification, not allocation, ownership, concurrency or syscall implementation.
+#[total]
+pub fn mmap_byte_offset(off:u64)->u64
+ ensures reject { off % 4096 > 0 → result ≡ 22 }
+ ensures allow { off % 4096 ≡ 0 → result ≡ 0 }
+{ if off % 4096 > 0 {22}else{0} }
+#[total]
+pub fn mmap_length_gate(len:u64)->u64
+ ensures zero { len ≡ 0 → result ≡ 22 }
+ ensures overflow { 18446744073709547520 < len → result ≡ 12 }
+ ensures valid { 0 < len × len ≤ 18446744073709547520 → result ≡ 0 }
+{ if len == 0{22}else{if len > 18446744073709547520{12}else{0}} }
+#[total]
+pub fn mmap_pgoff_gate(pgoff:u64,pages:u64)->u64
+ ensures overflow { 18446744073709551615 < pgoff + pages → result ≡ 75 }
+ ensures valid { pgoff + pages ≤ 18446744073709551615 → result ≡ 0 }
+{ if pages > 18446744073709551615 - pgoff {75}else{0} }
+#[total]
+pub fn munmap_gate(start:u64,len:u64,task:u64)->u64
+ requires { task ≤ 281474976710656 × task % 4096 ≡ 0 }
+ ensures misalign { start % 4096 > 0 → result ≡ 22 }
+ ensures outside { task < start → result ≡ 22 }
+ ensures oversized { start ≤ task × task - start < len → result ≡ 22 }
+ ensures zero { len ≡ 0 → result ≡ 22 }
+ ensures valid { start % 4096 ≡ 0 × start ≤ task × 0 < len × len ≤ task - start → result ≡ 0 }
+{ if start % 4096 > 0 {22}else{if start > task{22}else{if len > task - start{22}else{if len == 0{22}else{0}}}} }
+#[total]
+pub fn munmap_end(start:u64,len:u64,task:u64)->u64
+ requires { task ≤ 281474976710656 × task % 4096 ≡ 0 × start % 4096 ≡ 0 × start ≤ task × 0 < len × len ≤ task - start }
+ ensures exact { result ≡ start + ((len + 4095) / 4096) * 4096 }
+ ensures bounded { start < result × result ≤ task }
+ ensures aligned { result % 4096 ≡ 0 }
+{ start + ((len + 4095) / 4096) * 4096 }
+#[total]
+pub fn vrm_overlaps(a:u64,an:u64,b:u64,bn:u64)->u64
+ requires { a ≤ 281474976710656 × an ≤ 281474976710656 - a × b ≤ 281474976710656 × bn ≤ 281474976710656 - b × 0 < an × 0 < bn }
+ ensures yes { b < a + an × a < b + bn → result ≡ 1 }
+ ensures no_left { a + an ≤ b → result ≡ 0 }
+ ensures no_right { b + bn ≤ a → result ≡ 0 }
+{ if a + an > b {if b + bn > a {1}else{0}}else{0} }
+#[total]
+pub fn mremap_initial(flags:u64,start:u64,newlen:u64,task:u64)->u64
+ requires { task ≤ 281474976710656 }
+ ensures flags_invalid { 8 ≤ flags → result ≡ 22 }
+ ensures misalign { 0 < start % 4096 → result ≡ 22 }
+ ensures zero { newlen ≡ 0 → result ≡ 22 }
+ ensures oversized { task < newlen → result ≡ 22 }
+ ensures valid { flags < 8 × start % 4096 ≡ 0 × 0 < newlen × newlen ≤ task → result ≡ 0 }
+{ if flags >= 8{22}else{if start % 4096 > 0 {22}else{if newlen == 0{22}else{if newlen > task{22}else{0}}}} }
+#[total]
+pub fn mremap_move_flags(flags:u64,oldlen:u64,newlen:u64)->u64
+ requires { flags < 8 }
+ ensures no_explicit { flags < 2 → result ≡ 0 }
+ ensures no_maymove { 2 ≤ flags × flags % 2 ≡ 0 → result ≡ 22 }
+ ensures dont_grow { 4 ≤ flags × flags % 2 ≡ 1 × oldlen < newlen → result ≡ 22 }
+ ensures dont_shrink { 4 ≤ flags × flags % 2 ≡ 1 × newlen < oldlen → result ≡ 22 }
+ ensures fixed_valid { 2 ≤ flags × flags < 4 × flags % 2 ≡ 1 → result ≡ 0 }
+ ensures dont_valid { 4 ≤ flags × flags % 2 ≡ 1 × oldlen ≡ newlen → result ≡ 0 }
+{ if flags < 2{0}else{if flags % 2 == 0 {22}else{if flags >= 4{if oldlen != newlen{22}else{0}}else{0}}} }
+pub fn main(){let _a=mmap_byte_offset(1);let _b=mmap_length_gate(1);let _c=mmap_pgoff_gate(1,1);let _d=munmap_gate(4096,1,8192);let _e=munmap_end(4096,1,8192);let _f=vrm_overlaps(4096,4096,8192,4096);let _g=mremap_initial(2,4096,4096,8192);let _h=mremap_move_flags(3,4096,8192);}
