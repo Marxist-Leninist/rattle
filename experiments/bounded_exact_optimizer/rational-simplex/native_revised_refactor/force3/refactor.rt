@@ -1,0 +1,59 @@
+#![dialect(Rust)]
+use crate::Entry;
+use crate::big_rat::{R,I,Lim,iz,io,imul,isub,idiv,ilcm,iscale,iratio,z as zero,o as one,add,sub,mul,cmp};
+#[derive(Clone)]
+struct IntEntry{col:usize,v:I}
+fn get(r:&[IntEntry],j:usize)->I{for a in r{if a.col==j{return a.v.clone();}if a.col>j{break;}}iz()}
+pub fn inverse(cols:&[Vec<Entry>],basis:&[usize],n:usize,l:&mut Lim)->Vec<Vec<Entry>>{
+ // Sparse map rows of B, original column order ensures ascending indices.
+ let mut a:Vec<Vec<Entry>>=Vec::new();for _ in 0..n{a.push(Vec::new());}
+ for j in 0..n{for e in &cols[basis[j]]{a[e.row].push(Entry{row:j,v:e.v.clone()});}}
+ let mut m:Vec<Vec<IntEntry>>=Vec::new();
+ for i in 0..n{let mut s=io();for e in &a[i]{s=ilcm(&s,&e.v,l);}
+  let mut r=Vec::new();for e in &a[i]{let v=iscale(&e.v,&s,l);if !v.n.zero(){r.push(IntEntry{col:e.row,v});}}
+  r.push(IntEntry{col:n+i,v:s});m.push(r);
+ }
+ if l.fail!=0{return Vec::new();}
+ let mut prev=io();
+ for k in 0..n-1{
+  let mut pivot=n;for i in k..n{if !get(&m[i],k).n.zero(){pivot=i;break;}}
+  if pivot==n{l.fail=2;return Vec::new();}
+  if pivot!=k{let r=m[pivot].clone();m[pivot]=m[k].clone();m[k]=r;}
+  let d=get(&m[k],k);
+  for i in k+1..n{let f=get(&m[i],k);let mut r=Vec::new();let mut ip=0usize;let mut kp=0usize;
+   // Exact sorted union for nonzero eliminated coefficient, otherwise original row.
+   while ip<m[i].len()||(!f.n.zero()&&kp<m[k].len()){
+    let j=if ip>=m[i].len(){m[k][kp].col}else if f.n.zero()||kp>=m[k].len()||m[i][ip].col<m[k][kp].col{m[i][ip].col}else{m[k][kp].col};
+    let x=if ip<m[i].len()&&m[i][ip].col==j{let v=m[i][ip].v.clone();ip+=1;v}else{iz()};
+    let y=if !f.n.zero()&&kp<m[k].len()&&m[k][kp].col==j{let v=m[k][kp].v.clone();kp+=1;v}else{iz()};
+    if j<=k{continue;}
+    let dx=imul(&d,&x,l);let fy=imul(&f,&y,l);let t=isub(&dx,&fy,l);let v=idiv(&t,&prev,l);
+    if l.fail!=0{return Vec::new();}if !v.n.zero(){r.push(IntEntry{col:j,v});}
+   }
+   m[i]=r;
+  }
+  prev=d;
+ }
+ // Back substitution of all unit right-hand sides, using each coefficient/d
+ // as a reduced rational before multiplying; normalized-rational cap preserved.
+ let mut inv:Vec<Vec<Entry>>=Vec::new();for _ in 0..n{inv.push(Vec::new());}
+ let mut i=n;while i>0{i-=1;let d=get(&m[i],i);if d.n.zero(){l.fail=2;return Vec::new();}
+  let mut row=vec![zero();n];
+  for e in &m[i]{if e.col>=n{row[e.col-n]=add(row[e.col-n].clone(),iratio(&e.v,&d,l),l);}
+   else if e.col>i{let f=iratio(&e.v,&d,l);for z in &inv[e.col]{row[z.row]=sub(row[z.row].clone(),mul(f.clone(),z.v.clone(),l),l);}}
+   if l.fail!=0{return Vec::new();}
+  }
+  let mut r=Vec::new();for j in 0..n{if !row[j].n.zero(){r.push(Entry{row:j,v:row[j].clone()});}}inv[i]=r;
+ }
+ // Independently check inverse times actual original basis columns = identity.
+ for j in 0..n{for i in 0..n{let mut v=zero();
+  let mut a=0usize;let mut b=0usize;let c=&cols[basis[j]];
+  while a<inv[i].len()&&b<c.len(){
+   let x=inv[i][a].row;let y=c[b].row;
+   if x==y{v=add(v,mul(inv[i][a].v.clone(),c[b].v.clone(),l),l);a+=1;b+=1;}
+   else if x<y{a+=1;}else{b+=1;}
+  }
+  let want=if i==j{one()}else{zero()};if cmp(&v,&want,l)!=0{l.fail=2;return Vec::new();}if l.fail!=0{return Vec::new();}
+ }}
+ inv
+}
