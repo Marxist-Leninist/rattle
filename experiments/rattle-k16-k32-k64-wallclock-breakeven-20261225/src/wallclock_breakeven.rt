@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Zero-Axiom, Zero-`libc`, Statically Linked Standalone Proved Verifier for
+//! Recurrent-Depth Wall-Clock vs FLOP Break-Even (Appendix E.4 2T DiffusionBlocks
+//! vs Full K-BPTT & Huginn Trunc-r BPTT + Anti-Collapse / Anti-Conflation Guard).
+
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+
+ghost { from std.Logic use ◌⊎◌ };
+ghost { from Rattle.wallclock_breakeven.specs.WallClockBreakeven use step_bptt_q, step_huginn_q, step_dblock_q, SustainedWinSpec };
+
+#[total]
+pub fn step_bptt_scaled(t0: u64, tb: u64, k: u64, c_den: u64) -> u64
+    requires { t0 ≤ 1000000 × tb ≤ 1000000 × k ≤ 2048 × 1 ≤ c_den × c_den ≤ 10000 }
+    ensures { result ≡ (t0 + k * tb) * c_den }
+{
+    (t0 + k * tb) * c_den
+}
+
+#[total]
+pub fn step_huginn_scaled(t0: u64, tf: u64, tb: u64, k: u64, r: u64, c_den: u64) -> u64
+    requires { t0 ≤ 1000000 × tf ≤ 1000000 × tb ≤ 1000000 × tf ≤ tb × r ≤ k × k ≤ 2048 × 1 ≤ c_den × c_den ≤ 10000 }
+    ensures { result ≡ (t0 + (k - r) * tf + r * tb) * c_den }
+{
+    (t0 + (k - r) * tf + r * tb) * c_den
+}
+
+#[total]
+pub fn step_dblock_scaled(t0: u64, tb: u64, p: u64, c_num: u64, c_den: u64) -> u64
+    requires { t0 ≤ 1000000 × tb ≤ 1000000 × 1 ≤ p × p ≤ 8 × 1 ≤ c_den × c_den ≤ 10000 × c_den ≤ c_num × c_num ≤ 100000 }
+    ensures { result ≡ t0 * c_den + p * c_num * tb }
+{
+    t0 * c_den + p * c_num * tb
+}
+
+#[total]
+pub fn wins_wallclock_bptt(
+    t0: u64, tb: u64, k: u64, p: u64, c_num: u64, c_den: u64, s_db: u64, s_bp: u64
+) -> u64
+    requires {
+        t0 ≤ 100000 × 1 ≤ tb × tb ≤ 100000 × k ≤ 1024 × 1 ≤ p × p ≤ 8
+        × 1 ≤ c_den × c_den ≤ 1000 × c_den ≤ c_num × c_num ≤ 10000
+        × s_db ≤ 10000 × 1 ≤ s_bp × s_bp ≤ 10000
+    }
+    ensures {
+        (result ≡ 1 × s_db * (t0 * c_den + p * c_num * tb) + 1 ≤ s_bp * ((t0 + k * tb) * c_den))
+        ⊎ (result ≡ 0 × s_bp * ((t0 + k * tb) * c_den) ≤ s_db * (t0 * c_den + p * c_num * tb))
+    }
+{
+    let lhs: u64 = s_db * step_dblock_scaled(t0, tb, p, c_num, c_den);
+    let rhs: u64 = s_bp * step_bptt_scaled(t0, tb, k, c_den);
+    if lhs < rhs { 1 } else { 0 }
+}
+
+#[total]
+pub fn in_flop_wallclock_trap(
+    t0: u64, tb: u64, k: u64, p: u64, c_num: u64, c_den: u64, s_db: u64, s_bp: u64
+) -> u64
+    requires {
+        t0 ≤ 100000 × 1 ≤ tb × tb ≤ 100000 × k ≤ 1024 × 1 ≤ p × p ≤ 8
+        × 1 ≤ c_den × c_den ≤ 1000 × c_den ≤ c_num × c_num ≤ 10000
+        × s_db ≤ 10000 × 1 ≤ s_bp × s_bp ≤ 10000
+    }
+    ensures {
+        (result ≡ 1 × p * s_db + 1 ≤ k * s_bp × s_bp * ((t0 + k * tb) * c_den) ≤ s_db * (t0 * c_den + p * c_num * tb))
+        ⊎ (result ≡ 0 × (k * s_bp ≤ p * s_db ⊎ s_db * (t0 * c_den + p * c_num * tb) + 1 ≤ s_bp * ((t0 + k * tb) * c_den)))
+    }
+{
+    let flop_win: bool = p * s_db < k * s_bp;
+    let wc_win: u64 = wins_wallclock_bptt(t0, tb, k, p, c_num, c_den, s_db, s_bp);
+    if flop_win && wc_win == 0 { 1 } else { 0 }
+}
+
+#[total]
+pub fn wins_wallclock_huginn(
+    t0: u64, tf: u64, tb: u64, k: u64, r: u64, p: u64, c_num: u64, c_den: u64, s_db: u64, s_hu: u64
+) -> u64
+    requires {
+        t0 ≤ 100000 × 1 ≤ tf × tf ≤ 100000 × 1 ≤ tb × tb ≤ 100000 × tf ≤ tb
+        × r ≤ k × k ≤ 1024 × 1 ≤ p × p ≤ 8
+        × 1 ≤ c_den × c_den ≤ 1000 × c_den ≤ c_num × c_num ≤ 10000
+        × s_db ≤ 10000 × 1 ≤ s_hu × s_hu ≤ 10000
+    }
+    ensures {
+        (result ≡ 1 × s_db * (t0 * c_den + p * c_num * tb) + 1 ≤ s_hu * ((t0 + (k - r) * tf + r * tb) * c_den))
+        ⊎ (result ≡ 0 × s_hu * ((t0 + (k - r) * tf + r * tb) * c_den) ≤ s_db * (t0 * c_den + p * c_num * tb))
+    }
+{
+    let lhs: u64 = s_db * step_dblock_scaled(t0, tb, p, c_num, c_den);
+    let rhs: u64 = s_hu * step_huginn_scaled(t0, tf, tb, k, r, c_den);
+    if lhs < rhs { 1 } else { 0 }
+}
+
+#[total]
+pub fn critical_depth_bptt(
+    t0: u64, tb: u64, p: u64, c_num: u64, c_den: u64, s_db: u64, s_bp: u64
+) -> u64
+    requires {
+        t0 ≤ 100000 × 1 ≤ tb × tb ≤ 100000 × 1 ≤ p × p ≤ 8
+        × 1 ≤ c_den × c_den ≤ 1000 × c_den ≤ c_num × c_num ≤ 10000
+        × s_db ≤ 10000 × 1 ≤ s_bp × s_bp ≤ 10000
+    }
+    ensures {
+        s_db * (t0 * c_den + p * c_num * tb) + 1 ≤ s_bp * (t0 * c_den) + result * (s_bp * (tb * c_den))
+        × (result ≡ 0 ⊎ s_bp * (t0 * c_den) + (result - 1) * (s_bp * (tb * c_den)) ≤ s_db * (t0 * c_den + p * c_num * tb))
+    }
+{
+    let target: u64 = s_db * step_dblock_scaled(t0, tb, p, c_num, c_den);
+    let base: u64 = s_bp * (t0 * c_den);
+    if target < base {
+        0
+    } else {
+        let rem: u64 = target - base;
+        let den: u64 = s_bp * (tb * c_den);
+        (rem / den) + 1
+    }
+}
+
+#[total]
+pub fn critical_depth_huginn(
+    t0: u64, tf: u64, tb: u64, r: u64, p: u64, c_num: u64, c_den: u64, s_db: u64, s_hu: u64
+) -> u64
+    requires {
+        t0 ≤ 100000 × 1 ≤ tf × tf ≤ 100000 × 1 ≤ tb × tb ≤ 100000 × tf ≤ tb
+        × r ≤ 64 × 1 ≤ p × p ≤ 8
+        × 1 ≤ c_den × c_den ≤ 1000 × c_den ≤ c_num × c_num ≤ 10000
+        × s_db ≤ 10000 × 1 ≤ s_hu × s_hu ≤ 10000
+    }
+    ensures {
+        r ≤ result
+        × s_db * (t0 * c_den + p * c_num * tb) + 1 ≤ s_hu * ((t0 + r * tb) * c_den) + (result - r) * (s_hu * (tf * c_den))
+        × (result ≡ r ⊎ s_hu * ((t0 + r * tb) * c_den) + ((result - 1) - r) * (s_hu * (tf * c_den)) ≤ s_db * (t0 * c_den + p * c_num * tb))
+    }
+{
+    let target: u64 = s_db * step_dblock_scaled(t0, tb, p, c_num, c_den);
+    let base_r: u64 = s_hu * ((t0 + r * tb) * c_den);
+    if target < base_r {
+        r
+    } else {
+        let rem: u64 = target - base_r;
+        let den: u64 = s_hu * (tf * c_den);
+        r + (rem / den) + 1
+    }
+}
+
+#[total]
+pub fn judge_sustained_wallclock_win(
+    t_cand: u64, t_base: u64, final_bpb: u64, target_bpb: u64, max_drift: u64, metric_ok: u64
+) -> u64
+    requires { target_bpb ≤ 1000000 × max_drift ≤ 1000000 }
+    ensures {
+        (result ≡ 1 × 1 ≤ t_cand × t_cand + 1 ≤ t_base × final_bpb ≤ target_bpb + max_drift × metric_ok ≡ 1)
+        ⊎ (result ≡ 0 × (t_cand ≡ 0 ⊎ t_base ≤ t_cand ⊎ target_bpb + max_drift + 1 ≤ final_bpb ⊎ (metric_ok ≡ 0 ⊎ 2 ≤ metric_ok)))
+    }
+{
+    if t_cand >= 1 && t_cand < t_base && final_bpb <= target_bpb + max_drift && metric_ok == 1 {
+        1
+    } else {
+        0
+    }
+}
+
+#[total]
+pub fn fail_closed_selftest() -> u64 {
+    // 1. Concrete K=16 FLOP-win / Wall-Clock-loss trap (m=7.4, t0=1500, tb=1000, c_2T=2.5)
+    let trap16: u64 = in_flop_wallclock_trap(1500, 1000, 16, 1, 2500, 1000, 74, 10);
+    if trap16 != 1 { return 1; }
+    let win16: u64 = wins_wallclock_bptt(1500, 1000, 16, 1, 2500, 1000, 74, 10);
+    if win16 != 0 { return 2; }
+
+    // 2. Exact critical depth K* vs Full BPTT: K* = 29 (fails at 28, wins at 29 and 32!)
+    let k_star_bp: u64 = critical_depth_bptt(1500, 1000, 1, 2500, 1000, 74, 10);
+    if k_star_bp != 29 { return 3; }
+    if wins_wallclock_bptt(1500, 1000, 28, 1, 2500, 1000, 74, 10) != 0 { return 4; }
+    if wins_wallclock_bptt(1500, 1000, 29, 1, 2500, 1000, 74, 10) != 1 { return 5; }
+    if wins_wallclock_bptt(1500, 1000, 32, 1, 2500, 1000, 74, 10) != 1 { return 6; }
+
+    // 3. Exact critical depth K*_hug vs Huginn Trunc-4 (tf=350, tb=1000, r=4, m=7.4 => K*=73!)
+    let k_star_hu: u64 = critical_depth_huginn(1500, 350, 1000, 4, 1, 2500, 1000, 74, 10);
+    if k_star_hu != 73 { return 7; }
+    if wins_wallclock_huginn(1500, 350, 1000, 72, 4, 1, 2500, 1000, 74, 10) != 0 { return 8; }
+    if wins_wallclock_huginn(1500, 350, 1000, 73, 4, 1, 2500, 1000, 74, 10) != 1 { return 9; }
+
+    // 4. Sustained-quality anti-collapse & anti-conflation guard checks:
+    if judge_sustained_wallclock_win(5800, 14200, 34500, 35000, 1000, 1) != 1 { return 10; }
+    if judge_sustained_wallclock_win(5800, 14200, 64800, 35000, 1000, 1) != 0 { return 11; }
+    if judge_sustained_wallclock_win(5800, 14200, 34500, 35000, 1000, 0) != 0 { return 12; }
+    if judge_sustained_wallclock_win(0, 14200, 34500, 35000, 1000, 1) != 0 { return 13; }
+
+    // 5. LIVE GTX 1660 SUPER (sm_75) Phase-1 fitted parameters (T=64, B=16):
+    //    t0=2157us, tb=1871us, tf=595us, c_2T=1292/1000 (predicts db1=4574us vs measured 4575us).
+    //    (a) vs Full BPTT at empirical m=7.79 (target 3.10 bpb): exact K*_bptt = 18!
+    //        Explains K=16 FLOP-win / wall-clock-loss trap (10.86s vs 9.89s) and K=32,64 wins!
+    let k_gpu_bp: u64 = critical_depth_bptt(2157, 1871, 1, 1292, 1000, 779, 100);
+    if k_gpu_bp != 18 { return 14; }
+    if in_flop_wallclock_trap(2157, 1871, 16, 1, 1292, 1000, 779, 100) != 1 { return 15; }
+    if wins_wallclock_bptt(2157, 1871, 17, 1, 1292, 1000, 779, 100) != 0 { return 16; }
+    if wins_wallclock_bptt(2157, 1871, 18, 1, 1292, 1000, 779, 100) != 1 { return 17; }
+    if wins_wallclock_bptt(2157, 1871, 32, 1, 1292, 1000, 779, 100) != 1 { return 18; }
+    if wins_wallclock_bptt(2157, 1871, 64, 1, 1292, 1000, 779, 100) != 1 { return 19; }
+
+    //    (b) vs Huginn Trunc-4 at empirical m=5.85 (target 3.10 bpb): exact K*_huginn = 33!
+    //        Explains K=32 near-tie loss (10.86s vs 10.47s at K=K*-1) and K=64 2.17x win!
+    let k_gpu_hu: u64 = critical_depth_huginn(2157, 595, 1871, 4, 1, 1292, 1000, 585, 100);
+    if k_gpu_hu != 33 { return 20; }
+    if wins_wallclock_huginn(2157, 595, 1871, 16, 4, 1, 1292, 1000, 585, 100) != 0 { return 21; }
+    if wins_wallclock_huginn(2157, 595, 1871, 32, 4, 1, 1292, 1000, 585, 100) != 0 { return 22; }
+    if wins_wallclock_huginn(2157, 595, 1871, 33, 4, 1, 1292, 1000, 585, 100) != 1 { return 23; }
+    if wins_wallclock_huginn(2157, 595, 1871, 64, 4, 1, 1292, 1000, 585, 100) != 1 { return 24; }
+
+    // 6. LIVE 3-SEED GTX 1660 SUPER Sustained-Win / Collapse / Anti-Conflation Verdicts
+    //    (times in ms; bpb scaled x10000; max_drift = 1000 = 0.10 bpb):
+    //    - K=16 @3.10 db1_stab vs BPTT (10.86s vs 9.89s): wall-clock LOSS (0)
+    if judge_sustained_wallclock_win(10860, 9890, 29042, 31000, 1000, 1) != 0 { return 25; }
+    //    - K=32 @3.10 db1_stab vs BPTT (10.86s vs 18.08s, 2.9042 bpb, 0.0004 drift): SUSTAINED WIN (1)
+    if judge_sustained_wallclock_win(10860, 18080, 29042, 31000, 1000, 1) != 1 { return 26; }
+    //    - K=32 @3.10 db1_stab vs Huginn-4 (10.86s vs 10.47s): LOSS at K=32 < K*=33 (0)
+    if judge_sustained_wallclock_win(10860, 10470, 29042, 31000, 1000, 1) != 0 { return 27; }
+    //    - K=64 @3.30 db1_stab vs BPTT (4.59s vs 17.71s): SUSTAINED WIN (1)
+    if judge_sustained_wallclock_win(4590, 17710, 29042, 33000, 1000, 1) != 1 { return 28; }
+    //    - K=64 @3.10 db1_stab vs Huginn-4 (10.86s vs 23.60s): SUSTAINED WIN (1)
+    if judge_sustained_wallclock_win(10860, 23600, 29042, 31000, 1000, 1) != 1 { return 29; }
+    //    - K=64 @3.10 db2_stab vs Huginn-4 (17.09s vs 23.60s, 3.0414 bpb, 0.0000 drift): SUSTAINED WIN (1)
+    if judge_sustained_wallclock_win(17090, 23600, 30414, 31000, 1000, 1) != 1 { return 30; }
+    //    - Collapse control db1_raw (8.0725 bpb, +2.3719 drift): DISQUALIFIED (0)
+    if judge_sustained_wallclock_win(0, 17710, 80725, 33000, 1000, 1) != 0 { return 31; }
+    if judge_sustained_wallclock_win(4590, 17710, 80725, 33000, 1000, 1) != 0 { return 32; }
+    //    - Anti-conflation guard: 1-step MMSE vs real K=32 Euler ODE (5.2380 bpb, metric_ok=0): DISQUALIFIED (0)
+    if judge_sustained_wallclock_win(10860, 23600, 29042, 31000, 1000, 0) != 0 { return 33; }
+    if judge_sustained_wallclock_win(10860, 23600, 52380, 31000, 1000, 1) != 0 { return 34; }
+
+    0
+}
+
+pub fn main() {
+    if fail_closed_selftest() != 0 {
+        loop {}
+    }
+}

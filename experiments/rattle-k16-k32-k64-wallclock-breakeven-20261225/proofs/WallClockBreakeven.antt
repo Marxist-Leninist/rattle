@@ -1,0 +1,188 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Formal Wall-Clock vs FLOP Break-Even Theory for Recurrent-Depth DiffusionBlocks
+-- (Appendix E.4 2T Clean+Noisy Concatenation vs Full K-BPTT & Huginn Trunc-r BPTT)
+-- Zero global axioms; all theorems machine-checked in AnTT over exact rational arithmetic (Q)
+-- and linked directly to the 0-axiom, 0-libc standalone Rattle ELF verifier.
+
+from Prim.Native.Nat use ℕ
+from reals.Rational.Rat use ℚ, nat, 𝟘, 𝟙, ◌+◌, ◌-◌, ◌*◌, ◌≤◌
+from reals.Rational.RatLaws use ℚ_algebra
+from reals.Solver.Order use abs_nonneg
+from RattleFloats.Solve.Rat use atom, follows, lin, ◌&◌, ◌✕◌
+from std.Path use refl, ◌≡◌
+
+-- =============================================================================
+-- 1. Exact Scaled Wall-Clock Step Cost Functions (Rational-Cleared by c_den > 0)
+-- =============================================================================
+abbrev pub step_bptt_q : ℚ → ℚ → ℚ → ℚ → ℚ
+step_bptt_q t0 tb k c_den = (t0 + k * tb) * c_den
+
+abbrev pub step_huginn_q : ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ
+step_huginn_q t0 tf tb k r c_den = (t0 + (k - r) * tf + r * tb) * c_den
+
+abbrev pub step_dblock_q : ℚ → ℚ → ℚ → ℚ → ℚ → ℚ
+step_dblock_q t0 tb p c_num c_den = t0 * c_den + p * c_num * tb
+
+pub mul-nonneg : (a b : ℚ) → 𝟘 ≤ a → 𝟘 ≤ b → 𝟘 ≤ a * b
+mul-nonneg a b ha hb = lin (ha ✕ hb) (reify atom) unfold follows in tt
+
+-- =============================================================================
+-- 2. THEOREM 1: STRICT FLOP-VS-WALLCLOCK GAP (WHY m < K FAILS WALL-CLOCK!)
+-- =============================================================================
+pub thm-flop-vs-wallclock-gap-2t
+  : (t0 tb k p c_num c_den eps_c : ℚ)
+  → 𝟘 ≤ t0 → 𝟘 ≤ tb → 𝟘 ≤ p → 𝟘 ≤ c_den
+  → p ≤ k
+  → c_den + eps_c ≤ c_num
+  → step_bptt_q t0 tb k c_den * p + k * p * tb * eps_c
+    ≤ k * step_dblock_q t0 tb p c_num c_den
+thm-flop-vs-wallclock-gap-2t t0 tb k p c_num c_den eps_c ht0 htb hp hcd hpk hc =
+  let h0 : 𝟘 ≤ t0 * c_den = lin (ht0 ✕ hcd) (reify atom) unfold follows in tt in
+  let h1 : t0 * c_den * p ≤ t0 * c_den * k = lin (h0 ✕ hpk) (reify atom) unfold follows in tt in
+  let hk : 𝟘 ≤ k = lin (hp & hpk) (reify atom) unfold follows in tt in
+  let hkp : 𝟘 ≤ k * p = lin (hk ✕ hp) (reify atom) unfold follows in tt in
+  let hkptb : 𝟘 ≤ k * p * tb = lin (hkp ✕ htb) (reify atom) unfold follows in tt in
+  let h2 : k * p * tb * (c_den + eps_c) ≤ k * p * tb * c_num = lin (hkptb ✕ hc) (reify atom) unfold follows in tt in
+  lin (h1 & h2) (reify atom) unfold follows in tt
+
+pub thm-flop-vs-wallclock-gap-t0
+  : (t0 tb k p c_num c_den eps_k : ℚ)
+  → 𝟘 ≤ t0 → 𝟘 ≤ tb → 𝟘 ≤ p → 𝟘 ≤ c_den → 𝟘 ≤ eps_k
+  → p + eps_k ≤ k
+  → c_den ≤ c_num
+  → step_bptt_q t0 tb k c_den * p + eps_k * t0 * c_den
+    ≤ k * step_dblock_q t0 tb p c_num c_den
+thm-flop-vs-wallclock-gap-t0 t0 tb k p c_num c_den eps_k ht0 htb hp hcd hek hpk hc =
+  let h0 : 𝟘 ≤ t0 * c_den = lin (ht0 ✕ hcd) (reify atom) unfold follows in tt in
+  let h1 : t0 * c_den * (p + eps_k) ≤ t0 * c_den * k = lin (h0 ✕ hpk) (reify atom) unfold follows in tt in
+  let hk : 𝟘 ≤ k = lin (hp & hek & hpk) (reify atom) unfold follows in tt in
+  let hkp : 𝟘 ≤ k * p = lin (hk ✕ hp) (reify atom) unfold follows in tt in
+  let hkptb : 𝟘 ≤ k * p * tb = lin (hkp ✕ htb) (reify atom) unfold follows in tt in
+  let h2 : k * p * tb * c_den ≤ k * p * tb * c_num = lin (hkptb ✕ hc) (reify atom) unfold follows in tt in
+  lin (h1 & h2) (reify atom) unfold follows in tt
+
+pub thm-flop-vs-wallclock-exact-gap-decomp
+  : (t0 tb k p c_num c_den : ℚ)
+  → (k * step_dblock_q t0 tb p c_num c_den - step_bptt_q t0 tb k c_den * p
+     ≤ (k - p) * t0 * c_den + k * p * tb * (c_num - c_den))
+  × ((k - p) * t0 * c_den + k * p * tb * (c_num - c_den)
+     ≤ k * step_dblock_q t0 tb p c_num c_den - step_bptt_q t0 tb k c_den * p)
+thm-flop-vs-wallclock-exact-gap-decomp _ _ _ _ _ _ =
+  (lin (abs_nonneg ℚ_algebra 𝟘) (reify atom) unfold follows in tt,
+   lin (abs_nonneg ℚ_algebra 𝟘) (reify atom) unfold follows in tt)
+
+-- =============================================================================
+-- 3. THEOREM 2: EXACT WALL-CLOCK BREAK-EVEN & MONOTONICITY vs FULL K-BPTT
+-- =============================================================================
+pub thm-bptt-wallclock-monotone
+  : (t0 tb k1 k2 p c_num c_den s_db s_bp margin : ℚ)
+  → 𝟘 ≤ tb → 𝟘 ≤ c_den → 𝟘 ≤ s_bp → k1 ≤ k2
+  → s_db * step_dblock_q t0 tb p c_num c_den + margin ≤ s_bp * step_bptt_q t0 tb k1 c_den
+  → s_db * step_dblock_q t0 tb p c_num c_den + margin + s_bp * (k2 - k1) * tb * c_den
+    ≤ s_bp * step_bptt_q t0 tb k2 c_den
+thm-bptt-wallclock-monotone _ _ _ _ _ _ _ _ _ _ _ _ _ _ hwin =
+  lin hwin (reify atom) unfold follows in tt
+
+pub thm-critical-depth-bptt-sufficient
+  : (t0 tb k p c_num c_den s_db s_bp margin : ℚ)
+  → s_db * step_dblock_q t0 tb p c_num c_den + margin ≤ s_bp * t0 * c_den + k * (s_bp * tb * c_den)
+  → s_db * step_dblock_q t0 tb p c_num c_den + margin ≤ s_bp * step_bptt_q t0 tb k c_den
+thm-critical-depth-bptt-sufficient _ _ _ _ _ _ _ _ _ h =
+  lin h (reify atom) unfold follows in tt
+
+pub thm-critical-depth-bptt-tight
+  : (t0 tb k_prev p c_num c_den s_db s_bp : ℚ)
+  → s_bp * t0 * c_den + k_prev * (s_bp * tb * c_den) ≤ s_db * step_dblock_q t0 tb p c_num c_den
+  → s_bp * step_bptt_q t0 tb k_prev c_den ≤ s_db * step_dblock_q t0 tb p c_num c_den
+thm-critical-depth-bptt-tight _ _ _ _ _ _ _ _ h =
+  lin h (reify atom) unfold follows in tt
+
+-- =============================================================================
+-- 4. THEOREM 3: HUGINN TRUNC-r DOMINATES FULL BPTT, YET STILL GROWS LINEARLY IN K
+-- =============================================================================
+pub thm-huginn-dominates-bptt-step
+  : (t0 tf tb k r c_den : ℚ)
+  → 𝟘 ≤ c_den → r ≤ k → tf ≤ tb
+  → step_huginn_q t0 tf tb k r c_den + (k - r) * (tb - tf) * c_den
+    ≤ step_bptt_q t0 tb k c_den
+thm-huginn-dominates-bptt-step _ _ _ _ _ _ _ _ _ =
+  lin (abs_nonneg ℚ_algebra 𝟘) (reify atom) unfold follows in tt
+
+pub thm-huginn-wallclock-monotone
+  : (t0 tf tb k1 k2 r p c_num c_den s_db s_hu margin : ℚ)
+  → 𝟘 ≤ tf → 𝟘 ≤ c_den → 𝟘 ≤ s_hu → k1 ≤ k2
+  → s_db * step_dblock_q t0 tb p c_num c_den + margin ≤ s_hu * step_huginn_q t0 tf tb k1 r c_den
+  → s_db * step_dblock_q t0 tb p c_num c_den + margin + s_hu * (k2 - k1) * tf * c_den
+    ≤ s_hu * step_huginn_q t0 tf tb k2 r c_den
+thm-huginn-wallclock-monotone _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hwin =
+  lin hwin (reify atom) unfold follows in tt
+
+pub thm-critical-depth-huginn-sufficient
+  : (t0 tf tb k r p c_num c_den s_db s_hu margin : ℚ)
+  → s_db * step_dblock_q t0 tb p c_num c_den + margin
+    ≤ s_hu * (t0 + r * tb) * c_den + (k - r) * (s_hu * tf * c_den)
+  → s_db * step_dblock_q t0 tb p c_num c_den + margin
+    ≤ s_hu * step_huginn_q t0 tf tb k r c_den
+thm-critical-depth-huginn-sufficient _ _ _ _ _ _ _ _ _ _ _ h =
+  lin h (reify atom) unfold follows in tt
+
+pub thm-critical-depth-huginn-tight
+  : (t0 tf tb k_prev r p c_num c_den s_db s_hu : ℚ)
+  → s_hu * (t0 + r * tb) * c_den + (k_prev - r) * (s_hu * tf * c_den)
+    ≤ s_db * step_dblock_q t0 tb p c_num c_den
+  → s_hu * step_huginn_q t0 tf tb k_prev r c_den
+    ≤ s_db * step_dblock_q t0 tb p c_num c_den
+thm-critical-depth-huginn-tight _ _ _ _ _ _ _ _ _ _ h =
+  lin h (reify atom) unfold follows in tt
+
+-- =============================================================================
+-- 5. THEOREM 4: UNBOUNDED ACTIVATION-VRAM SEPARATION (O(K) vs O(1))
+-- =============================================================================
+abbrev pub vram_bptt_q : ℚ → ℚ → ℚ → ℚ
+vram_bptt_q m0 a k = m0 + k * a
+
+abbrev pub vram_const_q : ℚ → ℚ → ℚ → ℚ
+vram_const_q m0 a c = m0 + c * a
+
+pub thm-vram-separation
+  : (m0 a k c : ℚ)
+  → 𝟘 ≤ a → c ≤ k
+  → vram_const_q m0 a c + (k - c) * a ≤ vram_bptt_q m0 a k
+thm-vram-separation _ _ _ _ _ _ =
+  lin (abs_nonneg ℚ_algebra 𝟘) (reify atom) unfold follows in tt
+
+-- =============================================================================
+-- 6. THEOREM 5: CONCRETE WITNESS OF THE K=16 FLOP-WIN / WALLCLOCK-LOSS TRAP
+-- =============================================================================
+pub thm-concrete-k16-trap-vs-k32-win
+  : (nat 1 * nat 74 + nat 86 ≤ nat 16 * nat 10)
+  × (nat 10 * step_bptt_q (nat 1500) (nat 1000) (nat 16) (nat 1000) + nat 121000000
+     ≤ nat 74 * step_dblock_q (nat 1500) (nat 1000) (nat 1) (nat 2500) (nat 1000))
+  × (nat 74 * step_dblock_q (nat 1500) (nat 1000) (nat 1) (nat 2500) (nat 1000) + nat 39000000
+     ≤ nat 10 * step_bptt_q (nat 1500) (nat 1000) (nat 32) (nat 1000))
+thm-concrete-k16-trap-vs-k32-win =
+  (lin (abs_nonneg ℚ_algebra 𝟘) (reify atom) unfold follows in tt,
+   lin (abs_nonneg ℚ_algebra 𝟘) (reify atom) unfold follows in tt,
+   lin (abs_nonneg ℚ_algebra 𝟘) (reify atom) unfold follows in tt)
+
+-- =============================================================================
+-- 7. THEOREM 6: SUSTAINED-QUALITY GUARD (ANTI-COLLAPSE / ANTI-CONFLATION)
+-- =============================================================================
+abbrev pub SustainedWinSpec : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+SustainedWinSpec t_cand t_base final_bpb target_bpb max_drift metric_ok =
+  (𝟙 ≤ nat t_cand) × (nat t_cand + 𝟙 ≤ nat t_base)
+  × (nat final_bpb ≤ nat target_bpb + nat max_drift) × (nat metric_ok ≡ 𝟙)
+
+pub thm-collapse-disqualifies-win
+  : (t_cand t_base final_bpb target_bpb max_drift metric_ok : ℕ)
+  → nat target_bpb + nat max_drift + 𝟙 ≤ nat final_bpb
+  → SustainedWinSpec t_cand t_base final_bpb target_bpb max_drift metric_ok
+  → 𝟘 ≤ (𝟘 - 𝟙)
+thm-collapse-disqualifies-win _ _ _ _ _ _ hcol hwin =
+  lin (hcol & hwin.2) (reify atom) unfold follows in tt
+
+pub thm-metric-mismatch-disqualifies-win
+  : (t_cand t_base final_bpb target_bpb max_drift : ℕ)
+  → SustainedWinSpec t_cand t_base final_bpb target_bpb max_drift 0
+  → nat 0 ≡ 𝟙
+thm-metric-mismatch-disqualifies-win _ _ _ _ _ hwin = hwin.3
