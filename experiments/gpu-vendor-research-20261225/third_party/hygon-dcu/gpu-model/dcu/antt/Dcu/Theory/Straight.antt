@@ -1,0 +1,517 @@
+-- Copyright 2026
+-- SPDX-License-Identifier: Apache-2.0
+-- Straight-line code for one lane, as a program of its own. A program of `Stmt` is what a kernel's straight-line part
+-- comes to, register by register: a move, the arithmetic of two registers or of a register and a scalar, a load, a store
+-- and the fence. `to-code` is its code, instruction for instruction, and `exec` is what it asks. The theorem,
+-- `straight-cut`, is that the instruction set runs the code of such a program, for the one lane at work, exactly as the
+-- program says, at every fuel: the run is the program cut where the fuel ends, and the cut is stuck, never the end of
+-- the kernel (`straight-unended`). With the fuel past the statements of `p` and `s_endpgm` this is `straight-from`: the
+-- run is `p` itself. Both hold wherever the wave is in the code, whatever else it holds, and whatever the words of
+-- memory hold. `Vadd` and `Sb` state each kernel as such a program, find that the code of `Examples.Code` is the code
+-- of it, and are left with the arithmetic of the places its loads and stores name. Nothing here branches, and nothing
+-- here is for a lane but the lane 0: a kernel with either is not shown by this.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌^◌, ◌+◌
+from native.Nat use add-zero, le-add_right, le_of_suc-le-suc, le_refl, mul-div_cancel_left, mul-mod_right, not-suc-le-zero
+from std.List use append_assoc
+use std.Bool.{true≢false}
+use X86.Init.{Bool, DecidableEq, List, Nat, Option, [], eqNat, eqPair, false, if◌then◌else◌, none, refl, some, suc, true, zero, ◌++◌, ◌==◌, ◌≤◌, ◌≡◌, ◌∷◌}
+use std.Path.{ap, fun_ext, sym, ◌∙◌}
+use X86.Base.Table.{get, ofFn, set}
+use X86.Std.Fin.{Fin}
+use X86.Std.List.{length}
+use X86.Std.List
+use Dcu.Base.Event.{Answer, Event, Event.{fence, load, store}, Scope.{system}, Space}
+use Dcu.Base.Prog.{Work, bind, pure, request, stuck, ◌>>=◌, ◌>>◌}
+use Dcu.Base.Word.{Word, pair}
+use Dcu.Examples.Checked.{leaves}
+use Dcu.Examples.Code.{running}
+use Dcu.Insn.Arith.{alu}
+use Dcu.Insn.Insn.{Insn, Insn.{s-endpgm, s-fence, v-alu, v-load-dword, v-mov-b32, v-store-dword}, Op, Src, Src.{k, one, sreg, zero}, VSrc.{same, vreg}}
+use Dcu.Exec.Interp.{at, ends, lanes-put, load-lanes, meaning, onward, run, store-lanes}
+use Dcu.Memory.Mem.{Mem}
+use Dcu.Memory.Memory.{Memory}
+use Dcu.Memory.Running.{ended}
+use Dcu.Memory.Waves.{Launch}
+use Dcu.State.State.{State, address, entry, lane, place, put-lane, src, vsrc}
+use Dcu.Theory.Interp.{ask-alike, run-ask, run-end, run-meaning, run-pure}
+use Dcu.Theory.Launch.{leaves-alike}
+
+-- A statement of straight-line code for the one lane at work, lane 0.
+pub data Stmt : Type 0 where
+  -- `v[d] = a`, where `a` is a scalar register or a constant.
+  mov : (d : Nat) (a : Src) → Stmt
+  -- `v[d] = v[a] op v[b]`.
+  alu-r : (d : Nat) (op : Op) (a b : Nat) → Stmt
+  -- `v[d] = v[a] op b`, where `b` is a scalar register or a constant.
+  alu-s : (d : Nat) (op : Op) (a : Nat) (b : Src) → Stmt
+  -- `v[d]` is the word at the byte address `v[a] v[a + 1]`, in `sp`, if a word lies there.
+  read : (d : Nat) (sp : Space) (a : Nat) → Stmt
+  -- The word at the byte address `v[a] v[a + 1]`, in `sp`, is `v[b]`, if a word lies there.
+  write : (sp : Space) (a b : Nat) → Stmt
+  -- Shows what the wave wrote to every wave.
+  show : Stmt
+
+unfoldable pub insn-of : Stmt → Insn
+insn-of (mov d a) = v-mov-b32 d (same a)
+insn-of (alu-r d op a b) = v-alu op d (vreg a) (vreg b)
+insn-of (alu-s d op a b) = v-alu op d (vreg a) (same b)
+insn-of (read d sp a) = v-load-dword d sp a 0
+insn-of (write sp a b) = v-store-dword sp a 0 (vreg b)
+insn-of show = s-fence system
+
+-- The code of `p`: its instruction for each statement, and `s_endpgm`. The instruction is the one the code object
+-- holds for the statement, as `Examples.Code` writes them.
+unfoldable pub to-code : List Stmt → List Insn
+to-code [] = [ s-endpgm ]
+to-code (st ∷ rest) = insn-of st ∷ to-code rest
+
+-- The vector registers of the lane, by number.
+abbrev pub Reg : Type 0
+Reg = Nat → Word
+
+-- With `w` in `v[d]`.
+unfoldable pub reg-put : Nat → Word → Reg → Reg
+reg-put d w v n = if n == d then w else v n
+
+-- The word that the source `a` names, where the scalar register `n` holds `S n`.
+unfoldable pub scalar : Reg → Src → Word
+scalar S (sreg n) = S n
+scalar S (k v) = v
+scalar S zero = 0
+scalar S one = 1
+
+-- What `st` asks with the scalar registers `S` and the vector registers `v`, and then goes on with the registers
+-- registers as they are then. A load or a store whose address names no word asks nothing: the model makes no claim.
+unfoldable pub step : Stmt → Reg → Reg → (Reg → Work) → Work
+step (mov d a) S v go = go (reg-put d (scalar S a) v)
+step (alu-r d op a b) S v go = go (reg-put d (alu op (v a) (v b)) v)
+step (alu-s d op a b) S v go = go (reg-put d (alu op (v a) (scalar S b)) v)
+step (read d sp a) S v go =
+  elim (place (pair (v (suc a)) (v a))) [ none ↦ stuck | some x ↦ bind (request (load 0 sp x)) (λ w. go (reg-put d w v)) ]
+step (write sp a b) S v go =
+  elim (place (pair (v (suc a)) (v a))) [ none ↦ stuck | some x ↦ bind (request (store 0 sp x (v b))) (λ _. go v) ]
+step show S v go = bind (request (fence system)) (λ _. go v)
+
+-- What `p` asks, statement by statement: the kernel as a program for the lane 0 of the wave says it.
+unfoldable pub exec : List Stmt → Reg → Reg → Work
+exec [] S v = pure tt
+exec (st ∷ rest) S v = step st S v (λ v'. exec rest S v')
+
+-- `p` with `n` statements to come and no more: where the fuel ends, it is stuck. With `n` past its statements it is
+-- `p` (`exec-cut-all`), and any fuel past that is the same (`exec-cut-more`).
+unfoldable pub exec-cut : Nat → List Stmt → Reg → Reg → Work
+exec-cut zero p S v = stuck
+exec-cut (suc n) [] S v = pure tt
+exec-cut (suc n) (st ∷ rest) S v = step st S v (λ v'. exec-cut n rest S v')
+
+-- A statement asks the same whatever goes on after it, where what goes on agrees on every register.
+pub step-cong : (st : Stmt) (S v : Reg) (go go' : Reg → Work) → ((v' : Reg) → go v' ≡ go' v') → step st S v go ≡ step st S v go'
+unfolding step
+step-cong (mov d a) S v go go' h = h (reg-put d (scalar S a) v)
+step-cong (alu-r d op a b) S v go go' h = h (reg-put d (alu op (v a) (v b)) v)
+step-cong (alu-s d op a b) S v go go' h = h (reg-put d (alu op (v a) (scalar S b)) v)
+step-cong (read d sp a) S v go go' h =
+  ap (λ g. elim (place (pair (v (suc a)) (v a)))
+    [ none ↦ stuck | some x ↦ bind (request (load 0 sp x)) (λ w. g (reg-put d w v)) ]) (fun_ext h)
+step-cong (write sp a b) S v go go' h =
+  ap (λ g. elim (place (pair (v (suc a)) (v a)))
+    [ none ↦ stuck | some x ↦ bind (request (store 0 sp x (v b))) (λ _. g v) ]) (fun_ext h)
+step-cong show S v go go' h = ap (λ g. bind (request (fence system)) (λ _. g v)) (fun_ext h)
+
+pub exec-cut-all : (p : List Stmt) (S v : Reg) → exec-cut (suc (length p)) p S v ≡ exec p S v
+unfolding exec-cut exec step
+exec-cut-all [] S v = refl
+exec-cut-all (st ∷ rest) S v =
+  step-cong st S v (λ v'. exec-cut (suc (length rest)) rest S v') (λ v'. exec rest S v') λ v'. exec-cut-all rest S v'
+
+-- With `suc (length p)` instructions to come, the program is `p`; and any fuel past that is the same.
+pub exec-cut-more : (p : List Stmt) (S v : Reg) (n m : Nat) → suc (length p) ≤ n → n ≤ m →
+    exec-cut n p S v ≡ exec-cut m p S v
+unfolding exec-cut step
+exec-cut-more [] S v zero m hn hm = absurd (not-suc-le-zero hn)
+exec-cut-more [] S v (suc n) zero hn hm = absurd (not-suc-le-zero hm)
+exec-cut-more [] S v (suc n) (suc m) hn hm = refl
+exec-cut-more (st ∷ rest) S v zero m hn hm = absurd (not-suc-le-zero hn)
+exec-cut-more (st ∷ rest) S v (suc n) zero hn hm = absurd (not-suc-le-zero hm)
+exec-cut-more (st ∷ rest) S v (suc n) (suc m) hn hm =
+  step-cong st S v (λ v'. exec-cut n rest S v') (λ v'. exec-cut m rest S v')
+    λ v'. exec-cut-more rest S v' n m (le_of_suc-le-suc hn) (le_of_suc-le-suc hm)
+
+-- The instruction of the first statement after `pre`, and the `s_endpgm` of a code with no statement.
+pub at-into : (pre : List Insn) (x : Insn) (c : List Insn) → at (pre ++ (x ∷ c)) (length pre) ≡ some x
+unfolding at
+at-into [] x c = refl
+at-into (y ∷ pre) x c = at-into pre x c
+
+pub at-end : (pre : List Insn) → at (pre ++ [ s-endpgm ]) (length pre) ≡ some s-endpgm
+unfolding at
+at-end [] = refl
+at-end (y ∷ pre) = at-end pre
+
+-- The code with one instruction more is one longer.
+pub length-into : (pre : List Insn) (x : Insn) → length (pre ++ [ x ]) ≡ suc (length pre)
+length-into [] x = refl
+length-into (y ∷ pre) x = ap (λ n. suc n) (length-into pre x)
+
+-- With the one lane 0 at work, each lane instruction is for that lane alone.
+pub lanes-put-one : (n : Nat) (f : Nat → Word) (s : State) → s.live ≡ [ 0 ] → lanes-put n f s ≡ put-lane 0 n (f 0) s
+unfolding lanes-put
+lanes-put-one n f s h = ap (λ ls. List.foldl (λ t l. put-lane l n (f l) t) s ls) h
+
+-- So the three instructions that write one register of each lane at work write that of the lane 0 alone.
+pub meaning-mov : (d : Nat) (a : Src) (s : State) → s.live ≡ [ 0 ] →
+    meaning (v-mov-b32 d (same a)) s ≡ pure (onward (put-lane 0 d (src s a) s))
+unfolding meaning onward lanes-put vsrc
+meaning-mov d a s h = ap (λ t. pure (onward t)) (lanes-put-one d (λ l. src s a) s h)
+
+pub meaning-alu-rr : (op : Op) (d a b : Nat) (s : State) → s.live ≡ [ 0 ] →
+    meaning (v-alu op d (vreg a) (vreg b)) s ≡ pure (onward (put-lane 0 d (alu op (lane s 0 a) (lane s 0 b)) s))
+unfolding meaning onward lanes-put vsrc
+meaning-alu-rr op d a b s h = ap (λ t. pure (onward t)) (lanes-put-one d (λ l. alu op (lane s l a) (lane s l b)) s h)
+
+pub meaning-alu-rs : (op : Op) (d a : Nat) (b : Src) (s : State) → s.live ≡ [ 0 ] →
+    meaning (v-alu op d (vreg a) (same b)) s ≡ pure (onward (put-lane 0 d (alu op (lane s 0 a) (src s b)) s))
+unfolding meaning onward lanes-put vsrc
+meaning-alu-rs op d a b s h = ap (λ t. pure (onward t)) (lanes-put-one d (λ l. alu op (lane s l a) (src s b)) s h)
+
+-- The fence asks, and leaves the wave as it is, at its next instruction.
+pub meaning-show : (s : State) → meaning (s-fence system) s ≡ bind (request (fence system)) (λ _. pure (onward s))
+unfolding meaning Dcu.Base.Prog.bind Dcu.Base.Prog.request
+meaning-show s = refl
+
+-- The sources name the same words in `s` as in `S`.
+pub src-scalar : (S : Reg) (s : State) → ((n : Nat) → src s (sreg n) ≡ S n) → (a : Src) → src s a ≡ scalar S a
+unfolding src scalar
+src-scalar S s h (sreg n) = h n
+src-scalar S s h (k v) = refl
+src-scalar S s h zero = refl
+src-scalar S s h one = refl
+
+-- The registers are told apart by their numbers alone: the pair with the lane 0 in front decides as the number does.
+pub pair-beq-true : (m n d : Nat) → n == d ≡ true → (◌==◌ {A = Nat × Nat} (m, n) (m, d)) ≡ true
+pair-beq-true m n d h =
+  sym (ap (λ q. eqPair.beq (m, n) q) (ap (λ q. (m, q)) (eqNat.eq_of_beq n d h))) ∙ eqPair.beq_self (m, n)
+
+-- Where the numbers differ it says false; this is the case on what it says.
+unfoldable pair-not : (m n d : Nat) (b : Bool) → (◌==◌ {A = Nat × Nat} (m, n) (m, d)) ≡ b → n == d ≡ false →
+    (◌==◌ {A = Nat × Nat} (m, n) (m, d)) ≡ false
+pair-not m n d true h hf =
+  absurd (true≢false (sym (sym (ap (λ q. eqNat.beq n q) (ap (λ q. q.1) (eqPair.eq_of_beq (m, n) (m, d) h))) ∙ eqNat.beq_self n) ∙ hf))
+pair-not m n d false h hf = h
+
+-- Where the numbers differ, it says false.
+pub pair-beq-false : (m n d : Nat) → n == d ≡ false → (◌==◌ {A = Nat × Nat} (m, n) (m, d)) ≡ false
+pair-beq-false m n d hf = pair-not m n d (◌==◌ {A = Nat × Nat} (m, n) (m, d)) refl hf
+
+unfoldable by-bool : (m n d : Nat) (b : Bool) → n == d ≡ b → (◌==◌ {A = Nat × Nat} (m, n) (m, d)) ≡ b
+by-bool m n d true h = pair-beq-true m n d h
+by-bool m n d false h = pair-beq-false m n d h
+
+-- So a register is told apart by its number alone, as `reg-put` tells them apart.
+pub pair-beq : (m n d : Nat) → (◌==◌ {A = Nat × Nat} (m, n) (m, d)) ≡ (n == d)
+pair-beq m n d = by-bool m n d (n == d) refl
+
+-- A word in `v[d]` of the lane 0 is the one register that differs.
+pub lane-put-lane : (d n : Nat) (w : Word) (s : State) → lane (put-lane 0 d w s) 0 n ≡ (if n == d then w else lane s 0 n)
+unfolding lane put-lane get set
+lane-put-lane d n w s = ap (λ b. if b then w else lane s 0 n) (pair-beq 0 n d)
+
+-- So the lane 0 of a wave that holds `v` holds, with `w` in `v[d]`, what `reg-put` says.
+pub rel-put : (d : Nat) (w : Word) (v : Reg) (s : State) → ((n : Nat) → lane s 0 n ≡ v n) →
+    ((n : Nat) → lane (put-lane 0 d w s) 0 n ≡ reg-put d w v n)
+unfolding reg-put
+rel-put d w v s h n = lane-put-lane d n w s ∙ ap (λ x. if n == d then w else x) (h n)
+
+-- The load of the one lane 0: one request of whichever word lies at its address, and nothing where none does.
+pub meaning-read : (d : Nat) (sp : Space) (a : Nat) (s : State) (o : Option Nat) → s.live ≡ [ 0 ] →
+    place (address s a 0 0) ≡ o →
+    meaning (v-load-dword d sp a 0) s ≡
+    elim o [ none ↦ stuck | some x ↦ bind (request (load 0 sp x)) (λ w. pure (onward (put-lane 0 d w s))) ]
+unfolding meaning Dcu.Base.Prog.bind Dcu.Base.Prog.request load-lanes onward put-lane
+meaning-read d sp a s none h pl =
+  ap (λ ls. bind (load-lanes d sp a 0 ls s) (λ t. pure (onward t))) h ∙
+  ap (λ q. bind (elim q [ none ↦ stuck | some x ↦ do
+    v ← request (load 0 sp x)
+    load-lanes d sp a 0 [] (put-lane 0 d v s) ]) (λ t. pure (onward t))) pl
+meaning-read d sp a s (some x) h pl =
+  ap (λ ls. bind (load-lanes d sp a 0 ls s) (λ t. pure (onward t))) h ∙
+  ap (λ q. bind (elim q [ none ↦ stuck | some y ↦ do
+    v ← request (load 0 sp y)
+    load-lanes d sp a 0 [] (put-lane 0 d v s) ]) (λ t. pure (onward t))) pl
+
+-- The store of it: one request, of what `v[b]` holds, to whichever word lies at its address.
+pub meaning-write : (sp : Space) (a b : Nat) (s : State) (o : Option Nat) → s.live ≡ [ 0 ] →
+    place (address s a 0 0) ≡ o →
+    meaning (v-store-dword sp a 0 (vreg b)) s ≡
+    elim o [ none ↦ stuck | some x ↦ bind (request (store 0 sp x (lane s 0 b))) (λ _. pure (onward s)) ]
+unfolding meaning Dcu.Base.Prog.bind Dcu.Base.Prog.request store-lanes onward vsrc
+meaning-write sp a b s none h pl =
+  ap (λ ls. bind (store-lanes sp a 0 (vreg b) ls s) (λ t. pure (onward t))) h ∙
+  ap (λ q. bind (elim q [ none ↦ stuck | some x ↦ do
+    request (store 0 sp x (vsrc s (vreg b) 0))
+    store-lanes sp a 0 (vreg b) [] s ]) (λ t. pure (onward t))) pl
+meaning-write sp a b s (some x) h pl =
+  ap (λ ls. bind (store-lanes sp a 0 (vreg b) ls s) (λ t. pure (onward t))) h ∙
+  ap (λ q. bind (elim q [ none ↦ stuck | some y ↦ do
+    request (store 0 sp y (vsrc s (vreg b) 0))
+    store-lanes sp a 0 (vreg b) [] s ]) (λ t. pure (onward t))) pl
+
+-- The code once the instruction `x` of a statement has run is the code with `x` among what has run.
+pub joins : (S v : Reg) (rest : List Stmt) (n : Nat) (x : Insn) (pre : List Insn) (t : State) →
+    run ((pre ++ [ x ]) ++ to-code rest) n t ≡ exec-cut n rest S v →
+    run (pre ++ (x ∷ to-code rest)) n t ≡ exec-cut n rest S v
+joins S v rest n x pre t h =
+  ap (λ c. run c n t) (sym (append_assoc pre [ x ] (to-code rest))) ∙ h
+
+-- After the load: where a word lies, the run goes on from the word in `v[d]`, for every word the memory may answer.
+pub through-read : (S v : Reg) (rest : List Stmt) (n : Nat) (x : Insn) (pre : List Insn) (sp : Space) (a d : Nat)
+    (s : State) →
+    ((w : Word) → run ((pre ++ [ x ]) ++ to-code rest) n (onward (put-lane 0 d w s)) ≡ exec-cut n rest S (reg-put d w v)) →
+    (o : Option Nat) → place (pair (v (suc a)) (v a)) ≡ o →
+    bind (elim o [ none ↦ stuck | some y ↦ bind (request (load 0 sp y)) (λ w. pure (onward (put-lane 0 d w s))) ])
+      (λ t. run (pre ++ (x ∷ to-code rest)) n t) ≡
+    exec-cut (suc n) (read d sp a ∷ rest) S v
+unfolding Dcu.Base.Prog.bind Dcu.Base.Prog.request exec-cut step
+through-read S v rest n x pre sp a d s ih none pl =
+  sym (ap (λ q. elim q [ none ↦ stuck | some z ↦ bind (request (load 0 sp z)) (λ w. exec-cut n rest S (reg-put d w v)) ]) pl)
+through-read S v rest n x pre sp a d s ih (some y) pl =
+  ask-alike (load 0 sp y) (λ w. run (pre ++ (x ∷ to-code rest)) n (onward (put-lane 0 d w s)))
+    (λ w. exec-cut n rest S (reg-put d w v))
+    (λ w. joins S (reg-put d w v) rest n x pre (onward (put-lane 0 d w s)) (ih w)) ∙
+  sym (ap (λ q. elim q [ none ↦ stuck | some z ↦ bind (request (load 0 sp z)) (λ w. exec-cut n rest S (reg-put d w v)) ]) pl)
+
+-- After the store: the run goes on from the wave as it is.
+pub through-write : (S v : Reg) (rest : List Stmt) (n : Nat) (x : Insn) (pre : List Insn) (sp : Space) (a b : Nat)
+    (s : State) →
+    run ((pre ++ [ x ]) ++ to-code rest) n (onward s) ≡ exec-cut n rest S v →
+    (o : Option Nat) → place (pair (v (suc a)) (v a)) ≡ o →
+    bind (elim o [ none ↦ stuck | some y ↦ bind (request (store 0 sp y (v b))) (λ _. pure (onward s)) ])
+      (λ t. run (pre ++ (x ∷ to-code rest)) n t) ≡
+    exec-cut (suc n) (write sp a b ∷ rest) S v
+unfolding Dcu.Base.Prog.bind Dcu.Base.Prog.request exec-cut step
+through-write S v rest n x pre sp a b s h none pl =
+  sym (ap (λ q. elim q [ none ↦ stuck | some z ↦ bind (request (store 0 sp z (v b))) (λ _. exec-cut n rest S v) ]) pl)
+through-write S v rest n x pre sp a b s h (some y) pl =
+  ask-alike (store 0 sp y (v b)) (λ _. run (pre ++ (x ∷ to-code rest)) n (onward s))
+    (λ _. exec-cut n rest S v)
+    (λ _. joins S v rest n x pre (onward s) h) ∙
+  sym (ap (λ q. elim q [ none ↦ stuck | some z ↦ bind (request (store 0 sp z (v b))) (λ _. exec-cut n rest S v) ]) pl)
+
+-- The theorem, at every fuel. The wave is where the instructions before it have left it, `pre`: its place in the code
+-- is the end of `pre`, its one lane at work is the lane 0, and the sources name the words of `S` in it and its lane 0 the
+-- words of `v`. From there, with `n` instructions to come, it runs the code of the rest, `p`, for `n` statements of `p`
+-- and no more: the run is `p` cut at `n`. With the fuel gone the run is stuck; with `s_endpgm` reached, it ends. Nothing
+-- else of the wave matters, and whatever the words of memory hold. A load or a store of `p` whose address names no word
+-- asks nothing more, on both sides alike.
+pub straight-cut : (pre : List Insn) (p : List Stmt) (S v : Reg) (s : State) (n : Nat) →
+    s.pc ≡ length pre → s.live ≡ [ 0 ] → ((n : Nat) → src s (sreg n) ≡ S n) → ((n : Nat) → lane s 0 n ≡ v n) →
+    run (pre ++ to-code p) n s ≡ exec-cut n p S v
+unfolding to-code exec-cut step insn-of ends onward put-lane lane src address bind request run
+straight-cut pre p S v s zero hpc live hS hv = refl
+straight-cut pre [] S v s (suc n) hpc live hS hv =
+  run-end (pre ++ [ s-endpgm ]) n s (ap (λ i. at (pre ++ [ s-endpgm ]) i) hpc ∙ at-end pre)
+straight-cut pre (mov d a ∷ rest) S v s (suc n) hpc live hS hv =
+  let x = insn-of (mov d a) in
+  let code = pre ++ (x ∷ to-code rest) in
+  let t = onward (put-lane 0 d (src s a) s) in
+  let next = ap (λ q. suc q) hpc ∙ sym (length-into pre x) in
+  run-pure code n s x t (ap (λ i. at code i) hpc ∙ at-into pre x (to-code rest)) refl
+    (meaning-mov d a s live) ∙
+  joins S (reg-put d (scalar S a) v) rest n x pre t
+    (straight-cut (pre ++ [ x ]) rest S (reg-put d (src s a) v) t n next live hS (rel-put d (src s a) v s hv) ∙
+     ap (λ w. exec-cut n rest S (reg-put d w v)) (src-scalar S s hS a))
+straight-cut pre (alu-r d op a b ∷ rest) S v s (suc n) hpc live hS hv =
+  let x = insn-of (alu-r d op a b) in
+  let code = pre ++ (x ∷ to-code rest) in
+  let w = alu op (lane s 0 a) (lane s 0 b) in
+  let t = onward (put-lane 0 d w s) in
+  let next = ap (λ q. suc q) hpc ∙ sym (length-into pre x) in
+  run-pure code n s x t (ap (λ i. at code i) hpc ∙ at-into pre x (to-code rest)) refl
+    (meaning-alu-rr op d a b s live) ∙
+  joins S (reg-put d (alu op (v a) (v b)) v) rest n x pre t
+    (straight-cut (pre ++ [ x ]) rest S (reg-put d w v) t n next live hS (rel-put d w v s hv) ∙
+     ap (λ q. exec-cut n rest S (reg-put d (alu op (lane s 0 a) q) v)) (hv b) ∙
+     ap (λ q. exec-cut n rest S (reg-put d (alu op q (v b)) v)) (hv a))
+straight-cut pre (alu-s d op a b ∷ rest) S v s (suc n) hpc live hS hv =
+  let x = insn-of (alu-s d op a b) in
+  let code = pre ++ (x ∷ to-code rest) in
+  let w = alu op (lane s 0 a) (src s b) in
+  let t = onward (put-lane 0 d w s) in
+  let next = ap (λ q. suc q) hpc ∙ sym (length-into pre x) in
+  run-pure code n s x t (ap (λ i. at code i) hpc ∙ at-into pre x (to-code rest)) refl
+    (meaning-alu-rs op d a b s live) ∙
+  joins S (reg-put d (alu op (v a) (scalar S b)) v) rest n x pre t
+    (straight-cut (pre ++ [ x ]) rest S (reg-put d w v) t n next live hS (rel-put d w v s hv) ∙
+     ap (λ q. exec-cut n rest S (reg-put d (alu op (lane s 0 a) q) v)) (src-scalar S s hS b) ∙
+     ap (λ q. exec-cut n rest S (reg-put d (alu op q (scalar S b)) v)) (hv a))
+straight-cut pre (show ∷ rest) S v s (suc n) hpc live hS hv =
+  let x = insn-of show in
+  let code = pre ++ (x ∷ to-code rest) in
+  let t = onward s in
+  let next = ap (λ q. suc q) hpc ∙ sym (length-into pre x) in
+  run-ask code n s x (fence system) (λ _. t)
+    (ap (λ i. at code i) hpc ∙ at-into pre x (to-code rest)) refl (meaning-show s) ∙
+  ask-alike (fence system) (λ _. run code n t) (λ _. exec-cut n rest S v)
+    (λ _. joins S v rest n x pre t (straight-cut (pre ++ [ x ]) rest S v t n next live hS hv))
+straight-cut pre (read d sp a ∷ rest) S v s (suc n) hpc live hS hv =
+  let x = insn-of (read d sp a) in
+  let code = pre ++ (x ∷ to-code rest) in
+  let o = place (pair (v (suc a)) (v a)) in
+  let next = ap (λ q. suc q) hpc ∙ sym (length-into pre x) in
+  let pa : place (address s a 0 0) ≡ o =
+    ap (λ q. place q) (ap (λ q. q + 0) (ap (λ q. pair q (lane s 0 a)) (hv (suc a)) ∙ ap (λ q. pair (v (suc a)) q) (hv a)) ∙
+      add-zero (pair (v (suc a)) (v a))) in
+  run-meaning code n s x
+    (elim o [ none ↦ stuck | some y ↦ bind (request (load 0 sp y)) (λ w. pure (onward (put-lane 0 d w s))) ])
+    (ap (λ i. at code i) hpc ∙ at-into pre x (to-code rest)) refl (meaning-read d sp a s o live pa) ∙
+  through-read S v rest n x pre sp a d s
+    (λ w. straight-cut (pre ++ [ x ]) rest S (reg-put d w v) (onward (put-lane 0 d w s)) n next live hS
+        (rel-put d w v s hv))
+    o refl
+straight-cut pre (write sp a b ∷ rest) S v s (suc n) hpc live hS hv =
+  let x = insn-of (write sp a b) in
+  let code = pre ++ (x ∷ to-code rest) in
+  let o = place (pair (v (suc a)) (v a)) in
+  let next = ap (λ q. suc q) hpc ∙ sym (length-into pre x) in
+  let pa : place (address s a 0 0) ≡ o =
+    ap (λ q. place q) (ap (λ q. q + 0) (ap (λ q. pair q (lane s 0 a)) (hv (suc a)) ∙ ap (λ q. pair (v (suc a)) q) (hv a)) ∙
+      add-zero (pair (v (suc a)) (v a))) in
+  run-meaning code n s x
+    (elim o [ none ↦ stuck | some y ↦ bind (request (store 0 sp y (v b))) (λ _. pure (onward s)) ])
+    (ap (λ i. at code i) hpc ∙ at-into pre x (to-code rest)) refl
+    (meaning-write sp a b s o live pa ∙
+      ap (λ q. elim o [ none ↦ stuck | some y ↦ bind (request (store 0 sp y q)) (λ _. pure (onward s)) ]) (hv b)) ∙
+  through-write S v rest n x pre sp a b s
+    (straight-cut (pre ++ [ x ]) rest S v (onward s) n next live hS hv)
+    o refl
+
+-- With the fuel past the statements of `p` and `s_endpgm` the run is `p` itself: one program, request for request.
+-- Any fuel past that is the same.
+pub straight-from : (pre : List Insn) (p : List Stmt) (S v : Reg) (s : State) (fuel : Nat) →
+    s.pc ≡ length pre → s.live ≡ [ 0 ] → ((n : Nat) → src s (sreg n) ≡ S n) → ((n : Nat) → lane s 0 n ≡ v n) →
+    run (pre ++ to-code p) (suc (length p) + fuel) s ≡ exec p S v
+straight-from pre p S v s fuel hpc live hS hv =
+  straight-cut pre p S v s (suc (length p) + fuel) hpc live hS hv ∙
+  sym (exec-cut-more p S v (suc (length p)) (suc (length p) + fuel) (le_refl (suc (length p)))
+    (le-add_right (suc (length p)) fuel)) ∙
+  exec-cut-all p S v
+
+-- What the cut is not. A program that asks has not ended its kernel, nor has one that is stuck: so where a program
+-- comes to a load, a store or a fence with its kernel not ended after it, it has not ended there either.
+pub asked : (e : Event) (f : Answer e → Work) → ended (bind (request e) f) ≡ false
+unfolding ended Dcu.Base.Prog.bind Dcu.Base.Prog.request
+asked e f = refl
+
+pub elim-ended : (o : Option Nat) (f : Nat → Work) → ((x : Nat) → ended (f x) ≡ false) →
+    ended (elim o [ none ↦ stuck | some x ↦ f x ]) ≡ false
+unfolding ended
+elim-ended none f h = refl
+elim-ended (some x) f h = h x
+
+pub step-unended : (st : Stmt) (S v : Reg) (go : Reg → Work) → ((v' : Reg) → ended (go v') ≡ false) →
+    ended (step st S v go) ≡ false
+unfolding step
+step-unended (mov d a) S v go h = h (reg-put d (scalar S a) v)
+step-unended (alu-r d op a b) S v go h = h (reg-put d (alu op (v a) (v b)) v)
+step-unended (alu-s d op a b) S v go h = h (reg-put d (alu op (v a) (scalar S b)) v)
+step-unended (read d sp a) S v go h =
+  elim-ended (place (pair (v (suc a)) (v a))) (λ x. bind (request (load 0 sp x)) (λ w. go (reg-put d w v)))
+    λ x. asked (load 0 sp x) λ w. go (reg-put d w v)
+step-unended (write sp a b) S v go h =
+  elim-ended (place (pair (v (suc a)) (v a))) (λ x. bind (request (store 0 sp x (v b))) (λ _. go v))
+    λ x. asked (store 0 sp x (v b)) λ _. go v
+step-unended show S v go h = asked (fence system) (λ _. go v)
+
+-- The cut of a program with a statement left is not the end of its kernel.
+pub exec-cut-unended : (p : List Stmt) (S v : Reg) (n : Nat) → n ≤ length p → ended (exec-cut n p S v) ≡ false
+unfolding exec-cut step ended
+exec-cut-unended p S v zero h = refl
+exec-cut-unended [] S v (suc n) h = absurd (not-suc-le-zero h)
+exec-cut-unended (st ∷ rest) S v (suc n) h =
+  step-unended st S v (λ v'. exec-cut n rest S v') λ v'. exec-cut-unended rest S v' n (le_of_suc-le-suc h)
+
+-- So the fuel of a run means what it seems to: a wave that ran out of it before `s_endpgm` did not end its kernel,
+-- and it is not `pure tt` that a run with no fuel left gives.
+pub straight-unended : (pre : List Insn) (p : List Stmt) (S v : Reg) (s : State) (n : Nat) →
+    s.pc ≡ length pre → s.live ≡ [ 0 ] → ((n : Nat) → src s (sreg n) ≡ S n) → ((n : Nat) → lane s 0 n ≡ v n) →
+    n ≤ length p → ended (run (pre ++ to-code p) n s) ≡ false
+straight-unended pre p S v s n hpc live hS hv hk =
+  ap ended (straight-cut pre p S v s n hpc live hS hv) ∙ exec-cut-unended p S v n hk
+
+-- The word at the byte address `4 * x`, with no high word: `x`. With `exec-read` and `exec-write` this is what a
+-- program needs of its registers at a load or a store: the high word 0, the low word `4 * x` for the word `x`.
+pub place-pair-four : (x : ℕ) → place (pair 0 (4 * x)) ≡ some x
+unfolding place pair
+place-pair-four x =
+  let h : 0 * 2 ^ 32 + 4 * x ≡ 4 * x = omega in
+  rw (h, mul-mod_right 4 x, mul-div_cancel_left x omega) refl
+
+-- A load of a program whose registers at it name the word `x`: the request, and then the rest of the program with the
+-- word the load answers in `v[d]`.
+pub exec-read : (S v : Reg) (d : Nat) (sp : Space) (a : Nat) (rest : List Stmt) (x : ℕ) →
+    v (suc a) ≡ 0 → v a ≡ 4 * x →
+    exec (read d sp a ∷ rest) S v ≡ bind (request (load 0 sp x)) (λ w. exec rest S (reg-put d w v))
+unfolding exec step Dcu.Base.Prog.bind Dcu.Base.Prog.request
+exec-read S v d sp a rest x hi lo =
+  ap (λ q. elim q [ none ↦ stuck | some y ↦ bind (request (load 0 sp y)) (λ w. exec rest S (reg-put d w v)) ])
+    (ap (λ h. place (pair h (v a))) hi ∙ ap (λ l. place (pair 0 l)) lo ∙ place-pair-four x)
+
+-- A store in the same place, of `v[b]`: the request, and then the rest of the program.
+pub exec-write : (S v : Reg) (sp : Space) (a b : Nat) (rest : List Stmt) (x : ℕ) →
+    v (suc a) ≡ 0 → v a ≡ 4 * x →
+    exec (write sp a b ∷ rest) S v ≡ bind (request (store 0 sp x (v b))) (λ _. exec rest S v)
+unfolding exec step Dcu.Base.Prog.bind Dcu.Base.Prog.request
+exec-write S v sp a b rest x hi lo =
+  ap (λ q. elim q [ none ↦ stuck | some y ↦ bind (request (store 0 sp y (v b))) (λ _. exec rest S v) ])
+    (ap (λ h. place (pair h (v a))) hi ∙ ap (λ l. place (pair 0 l)) lo ∙ place-pair-four x)
+
+-- The scalar registers a launch gives the wave `w` of the work-group `g`: `s[6]` holds `g`, and nothing else is written.
+unfoldable pub entry-S : (w g : ℕ) → Reg
+entry-S w g n = if n == 6 then g else 0
+
+-- Which the wave as a launch makes it holds.
+pub entry-src : (w g n : Nat) → src (entry w g 1) (sreg n) ≡ entry-S w g n
+unfolding src entry get ofFn entry-S
+entry-src w g n = refl
+
+-- The vector registers of the lane 0 of the wave `w` as a launch makes it: `v[0]` holds `64 * w`, the lane's
+-- work-item id, and nothing else is written.
+unfoldable pub entry-V : (w : ℕ) → Reg
+entry-V w n = if n == 0 then 64 * w else 0
+
+-- A zero added adds nothing, in each branch of a choice.
+pub if-add-zero : (b : Bool) (x : ℕ) → (if b then x + 0 else 0) ≡ (if b then x else 0)
+if-add-zero true x = add-zero x
+if-add-zero false x = refl
+
+-- Which the wave as a launch makes it holds.
+pub entry-lane : (w g n : Nat) → lane (entry w g 1) 0 n ≡ entry-V w n
+unfolding lane entry get ofFn entry-V
+entry-lane w g n = if-add-zero (n == 0) (64 * w)
+
+-- The code of `p`, run from the entry of the wave `w` of the work-group `g` with its lane 0 at work, is `p`: one
+-- program, request for request, whatever the words of memory hold. Any fuel past the statements of `p` and `s_endpgm`
+-- is the same.
+pub run-straight : (p : List Stmt) (w g : ℕ) (fuel : Nat) →
+    run (to-code p) (suc (length p) + fuel) (entry w g 1) ≡ exec p (entry-S w g) (entry-V w)
+unfolding entry Dcu.State.State.active Dcu.Base.Word.has
+run-straight p w g fuel =
+  straight-from [] p (entry-S w g) (entry-V w) (entry w g 1) fuel refl refl (entry-src w g) (entry-lane w g)
+
+-- And with no fuel past the statements of `p` it has not ended the kernel, whatever the words of memory hold: the
+-- wave is at `s_endpgm` or before it, with nothing left to run it with.
+pub run-straight-unended : (p : List Stmt) (w g : ℕ) (n : Nat) → n ≤ length p →
+    ended (run (to-code p) n (entry w g 1)) ≡ false
+unfolding entry Dcu.State.State.active Dcu.Base.Word.has
+run-straight-unended p w g n hk =
+  straight-unended [] p (entry-S w g) (entry-V w) (entry w g 1) n refl refl (entry-src w g) (entry-lane w g) hk
+
+-- Every wave of any launch runs the code of `p` into `p`: the two leave the same words at `cells`, on any memory and
+-- from any memory that holds them. No word needs to lie anywhere: a wave whose program comes to a byte address at
+-- which no word lies asks nothing more, on both sides alike.
+mod _ {n : Nat} ⦃eq : DecidableEq (Fin n)⦄ {M : Memory (Fin n)} where
+  pub straight-leaves : (p : List Stmt) (fuel : Nat) (cells : List Nat) (L : Launch (Fin n)) (m : Mem) →
+      leaves {M = M} fuel cells L (λ w. running 1 (to-code p) (suc (length p) + suc fuel) w.val) m ≡
+      leaves {M = M} fuel cells L (λ w. exec p (entry-S w.val 0) (entry-V w.val)) m
+  unfolding running run
+  straight-leaves p fuel cells L m = leaves-alike fuel cells L _ _ m λ w. run-straight p w.val 0 (suc fuel)

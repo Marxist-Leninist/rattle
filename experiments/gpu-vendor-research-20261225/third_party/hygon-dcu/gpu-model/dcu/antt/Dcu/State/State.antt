@@ -1,0 +1,105 @@
+-- Copyright 2026
+-- SPDX-License-Identifier: Apache-2.0
+-- What a wave holds as it runs its kernel: the place it is at in the code, its registers, and the lanes that are at
+-- work. A register that nothing wrote holds 0. `entry` is the wave as a launch makes it.
+use X86.Base.Table.{Table, get, ofFn, set}
+use X86.Init.{Bool, List, Nat, Option, eqNat, eqPair, false, if◌then◌else◌, none, some, suc, ◌==◌}
+from Prim.Native.Nat use ◌%◌, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌*◌
+from native.Bool use eqb
+use X86.Std.List
+use Dcu.Base.Word.{Word, has, high, low, pair}
+use Dcu.Insn.Insn.{
+  Dst, Dst.{sgpr}, Dst64, Dst64.{dpair, exec-to, vcc-to}, Src, Src.{k, one, sreg, zero}, Src64, Src64.{exec-of, spair, vcc-of},
+  VSrc, VSrc.{same, vreg},
+}
+
+pub record State : Type 0 where
+  -- The index, in the code, of the instruction that runs next.
+  pub pc : Nat
+  pub sgpr : Table Nat Word
+  -- By lane and by register.
+  pub vgpr : Table (Nat × Nat) Word
+  pub exec : ℕ
+  -- The lanes that EXEC marks active, least first: the lanes the vector instructions run for. It is `active` of EXEC
+  -- at the entry, and at each change of EXEC.
+  pub live : List Nat
+  pub vcc : ℕ
+  pub scc : Bool
+  -- How many barriers the wave has gone on from: the phase the next one is in.
+  pub bar : Nat
+
+-- The lanes that the 64-bit mask `m` marks, least first.
+unfoldable pub active : ℕ → List Nat
+active m = List.filter (λ l. has m l) (List.range 64)
+
+-- The mask of the lanes of which `f` says so, and of no other.
+unfoldable pub mask : (Nat → Bool) → ℕ
+mask f = List.foldl (λ m l. if f l then m + 2 ^ l else m) 0 (List.range 64)
+
+-- The bit of the lane `l` of a 64-bit register, as a word.
+unfoldable pub bit : ℕ → Nat → Word
+bit m l = if has m l then 1 else 0
+
+-- The word that the source `a` names in `s`.
+unfoldable pub src : State → Src → Word
+src s (sreg n) = get s.sgpr n
+src s (k v) = v
+src s zero = 0
+src s one = 1
+
+-- The 64-bit register that the source `a` names in `s`.
+unfoldable pub src64 : State → Src64 → ℕ
+src64 s vcc-of = s.vcc
+src64 s exec-of = s.exec
+src64 s (spair n) = pair (get s.sgpr (suc n)) (get s.sgpr n)
+
+-- `s` with the word `v` where the destination `d` says.
+unfoldable pub put : Dst → Word → State → State
+put (sgpr n) v s = record s { sgpr = set s.sgpr n v }
+
+-- `s` with the 64-bit register `m` where the destination `d` says. The lanes at work follow EXEC.
+unfoldable pub put64 : Dst64 → ℕ → State → State
+put64 vcc-to m s = record s { vcc = m }
+put64 exec-to m s = record s { exec = m; live = active m }
+put64 (dpair n) m s = record s { sgpr = set (set s.sgpr n (low m)) (suc n) (high m) }
+
+-- The word that the lane `l` holds in `v[n]`.
+unfoldable pub lane : State → Nat → Nat → Word
+lane s l n = get s.vgpr (l, n)
+
+-- `s` with the word `v` in `v[n]` of the lane `l`.
+unfoldable pub put-lane : Nat → Nat → Word → State → State
+put-lane l n v s = record s { vgpr = set s.vgpr (l, n) v }
+
+-- The word that the operand `a` gives the lane `l`: its own register, or the scalar source that every lane takes.
+unfoldable pub vsrc : State → VSrc → Nat → Word
+vsrc s (vreg n) l = lane s l n
+vsrc s (same a) l = src s a
+
+-- The byte address that the lane `l` names in `v[a] v[a + 1]`, past `off` bytes.
+unfoldable pub address : State → Nat → Nat → Nat → ℕ
+address s a off l = pair (lane s l (suc a)) (lane s l a) + off
+
+-- The word that lies at a byte address. A word lies at no other address.
+unfoldable pub place : ℕ → Option Nat
+place x = if eqb (x % 4) 0 then some (x / 4) else none
+
+-- The wave `w` of the work-group `g` as a launch makes it, with its lanes 0 to `n - 1` at work. The registers that a
+-- launch sets are those of the code object of gfx928, as LLVM lays them out for a kernel and as the kernels compiled
+-- on the K500SM declare them (`SOURCES.md`): `s[6]` holds the work-group's number (`wg_id_x`), and `v[0]` of each
+-- lane holds the lane's work-item id. The work-groups of the model are one-dimensional with 64 work-items to a wave,
+-- and the HSA manual puts the work-items of a work-group into its wavefronts in order, each on the lane of its number
+-- in the work-group modulo the size of the wavefront; so the lane `l` of the wave `w` holds `64 * w + l`, on the
+-- assumption that the runtime of DTK does so too. Nothing else was written: the model has no kernel arguments, so
+-- `s[4] s[5]`, which hold the place of theirs, hold 0. Every lane is at work, VCC is clear, no compare has run, and no
+-- wave has come to a barrier.
+unfoldable pub entry : (w g n : Nat) → State
+entry w g n = record {
+  pc = 0;
+  sgpr = ofFn (λ r. if r == 6 then g else 0);
+  vgpr = ofFn (λ p. if p.1 == 0 then 64 * w + p.0 else 0);
+  exec = 2 ^ n - 1;
+  live = active (2 ^ n - 1);
+  vcc = 0;
+  scc = false;
+  bar = 0 }

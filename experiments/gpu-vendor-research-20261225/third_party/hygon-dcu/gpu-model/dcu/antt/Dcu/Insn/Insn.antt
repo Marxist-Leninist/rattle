@@ -1,0 +1,144 @@
+-- Copyright 2026
+-- SPDX-License-Identifier: Apache-2.0
+-- The instructions that the kernels of the model are written in: the ones of gfx928, the instruction set of the
+-- Hygon DCU K500SM, as far as an integer kernel needs them and the model goes. Each constructor spells the mnemonic
+-- of its instruction with `-` for `_`; `SOURCES.md` says where each is taken from. The syntax is what the tools of
+-- DTK print for kernels that ran on a K500SM, and what an instruction does to words and to `scc`, VCC and EXEC is
+-- what AMD's ISA manual for CDNA2 says of the instruction of that name: Hygon publishes no ISA manual that this work
+-- could find. Eleven listings and fifteen of one instruction each ran on a K500SM, as `DEVICE.md` says. A family of
+-- instructions with one meaning is one constructor: `s-alu` the SOP2 instructions on bits (`S_AND_B32` to
+-- `S_ASHR_I32`), `v-alu` the integer VOP2 ones, and `v-load-dword`, `v-store-dword` and `v-atomic` the access of one
+-- word in device memory and in the share. Left out are floating point; the other forms and modifiers of each
+-- instruction (a carry to another pair than VCC, `glc` and `slc`, a width other than one word); `s_add_i32`,
+-- `s_sub_u32`, `s_min_u32` and `s_max_u32`, which set `scc` each in its own way; and the matrix instructions
+-- `v_mmac_*`. A branch goes to the instruction of an index, where the instruction jumps by a count of words from its
+-- label. `Exec` gives each its meaning, as requests of the memory. `tests/gfx928.py` reads a listing into these and
+-- refuses all else.
+use X86.Init.{Bool, Nat}
+use Dcu.Base.Event.{Atom, Scope, Space}
+use Dcu.Base.Word.{Word}
+
+-- A 32-bit source of a scalar instruction.
+pub data Src : Type 0 where
+  -- The scalar register `n`.
+  sreg : (n : Nat) → Src
+  -- A constant in the instruction.
+  k : (v : Word) → Src
+  -- What the inline constants name.
+  zero one : Src
+
+-- Where a scalar instruction puts a 32-bit result: the scalar register `n`. It is a type of its own, so that a source
+-- and a destination are not confused.
+pub data Dst : Type 0 where
+  sgpr : (n : Nat) → Dst
+
+-- A 64-bit source: VCC, EXEC, or the pair of the scalar registers `n` and `n + 1`.
+pub data Src64 : Type 0 where
+  vcc-of exec-of : Src64
+  spair : (n : Nat) → Src64
+
+-- Where a 64-bit result goes: VCC, EXEC, or the pair of the scalar registers `n` and `n + 1`.
+pub data Dst64 : Type 0 where
+  vcc-to exec-to : Dst64
+  dpair : (n : Nat) → Dst64
+
+-- An operand of a vector instruction: a register of each lane, or a scalar source that every lane takes alike.
+pub data VSrc : Type 0 where
+  vreg : (n : Nat) → VSrc
+  same : (a : Src) → VSrc
+
+-- What a compare tests, as `s_cmp_*` and `v_cmp_*` name it: `s` for the signed order. The model compares words
+-- (`u32`, and `i32` where `s` stands), not pairs.
+pub data Cmp : Type 0 where
+  eq neq lt le gt ge slt sle sgt sge : Cmp
+
+-- The arithmetic of a vector instruction, as gfx928 has it: `add` is `v_add_u32`, `sub` is `v_sub_u32`, `mul` is
+-- `v_mul_lo_u32`, `min` and `max` are unsigned, and `andn` is `v_andn1_b32`, `~a & b`. (`v_andn2_b32` is `a & ~b`:
+-- the same with the operands apart.) `lshl`, `lshr` and `ashr` are `v_lshl_b32`, `v_lshr_b32` and `v_ashr_i32`;
+-- `Arith.alu` has what they do.
+pub data Op : Type 0 where
+  add sub mul min max and or xor andn lshl lshr ashr : Op
+
+-- The arithmetic of the SOP2 instructions on bits, which all say in `scc` whether their result is 0: `S_AND_B32`,
+-- `S_OR_B32`, `S_XOR_B32`, `S_ANDN2_B32`, `S_LSHL_B32`, `S_LSHR_B32` and `S_ASHR_I32`. The other SOP2 instructions
+-- on one word are apart: `S_ADD_U32` and `S_ADDC_U32` are instructions of their own here, as `scc` is their carry;
+-- `S_MUL_I32` says nothing in `scc` and is one too; and the model has no `S_ADD_I32`, `S_SUB_U32`, `S_MIN_U32` or
+-- `S_MAX_U32`.
+pub data SOp : Type 0 where
+  and or xor andn lshl lshr ashr : SOp
+
+-- The arithmetic of a vector instruction of the same name, which does the same to the words. A scalar
+-- `s_andn2_b32 a, b` is `a & ~b`, so the operands change places on the way (`tests/gfx928.py`).
+unfoldable pub op-of : SOp → Op
+op-of and = and
+op-of or = or
+op-of xor = xor
+op-of andn = andn
+op-of lshl = lshl
+op-of lshr = lshr
+op-of ashr = ashr
+
+-- What a conditional branch waits for, as `s_cbranch_scc0` to `s_cbranch_execnz` name it.
+pub data Cond : Type 0 where
+  scc0 scc1 vccz vccnz execz execnz : Cond
+
+pub data Insn : Type 0 where
+  -- `s_and_b32` to `s_ashr_i32`: `d = a op b`, and `scc` says whether the result is not 0.
+  s-alu : (op : SOp) (d : Dst) (a b : Src) → Insn
+  -- `s_mul_i32`: `d = a * b`, the low word, and `scc` as it was.
+  s-mul-i32 : (d : Dst) (a b : Src) → Insn
+  -- `s_add_u32`: `d = a + b`, and `scc` says whether the two went past a word.
+  s-add-u32 : (d : Dst) (a b : Src) → Insn
+  -- `s_addc_u32`: the same with `scc` added in: the next of a pair, for 64 bits.
+  s-addc-u32 : (d : Dst) (a b : Src) → Insn
+  -- `s_mov_b32`: `d = a`.
+  s-mov-b32 : (d : Dst) (a : Src) → Insn
+  -- `s_cmp_eq_u32` and the rest: `scc = a c b`.
+  s-cmp : (c : Cmp) (a b : Src) → Insn
+  -- `s_mov_b64`: `d = a`, for 64 bits.
+  s-mov-b64 : (d : Dst64) (a : Src64) → Insn
+  -- `s_and_saveexec_b64`: `s[n] s[n + 1] = exec`, then `exec = exec && a`: the way into a branch that some lanes take.
+  -- `scc` says whether any lane is left at work.
+  s-and-saveexec-b64 : (n : Nat) (a : Src64) → Insn
+  -- `s_branch`: goes on at the instruction of index `at`.
+  s-branch : (at : Nat) → Insn
+  -- `s_cbranch_*`: goes on at the instruction of index `at` if `c` holds, and else at the next instruction.
+  s-cbranch : (c : Cond) (at : Nat) → Insn
+  -- Not one instruction: what a compiler writes for the fence of HIP at a scope (`__threadfence_block()`,
+  -- `__threadfence()`, `__threadfence_system()`), as the model keeps it together. Shows what the wave wrote: to its
+  -- work-group, or to every wave.
+  s-fence : (scope : Scope) → Insn
+  -- `s_waitcnt`: waits for the wave's own loads and stores. They answer as they are asked here, so it changes nothing.
+  s-waitcnt : Insn
+  -- `s_barrier`: the barrier of the work-group: the wave comes to it, and goes on when every wave of the group has come.
+  s-barrier : Insn
+  -- `s_nop`: changes nothing.
+  s-nop : Insn
+  -- `s_endpgm`: the wave's kernel ends.
+  s-endpgm : Insn
+  -- `s_load_dwordx2`: `s[n] s[n + 1]` are the two words that lie at the place `s[b] s[b + 1]` names, past `off`
+  -- bytes, in device memory.
+  s-load-dwordx2 : (n b off : Nat) → Insn
+  -- `v_add_u32` to `v_ashrrev_i32`: `v[n] = a op b`, for each active lane.
+  v-alu : (op : Op) (n : Nat) (a b : VSrc) → Insn
+  -- `v_add_co_u32` and `v_addc_co_u32`: as `s-add-u32` and `s-addc-u32`, for each active lane, with the lane's bit of
+  -- VCC in place of `scc`.
+  v-add-co-u32 : (n : Nat) (a b : VSrc) → Insn
+  v-addc-co-u32 : (n : Nat) (a b : VSrc) → Insn
+  -- `v_mov_b32`: `v[n] = a`.
+  v-mov-b32 : (n : Nat) (a : VSrc) → Insn
+  -- `v_cmp_*` and `v_cmpx_*`: VCC's bit of each active lane says whether `a c b` there, and the other bits are 0. With
+  -- `x`, EXEC is cut to the lanes that say so, as `v_cmpx_*` does.
+  v-cmp : (x : Bool) (c : Cmp) (a b : VSrc) → Insn
+  -- `v_cndmask_b32`: `v[n] = b` in the lanes where VCC says so, and `a` in the others.
+  v-cndmask-b32 : (n : Nat) (a b : VSrc) → Insn
+  -- `v_readfirstlane_b32`: `s[n] = v[a]` of the first active lane.
+  v-readfirstlane-b32 : (n a : Nat) → Insn
+  -- `global_load_dword` in device memory and `ds_read_b32` in the share: in each active lane, `v[n]` is the word at
+  -- the place `v[a] v[a + 1]` names, past `off` bytes.
+  v-load-dword : (n : Nat) (sp : Space) (a off : Nat) → Insn
+  -- `global_store_dword` and `ds_write_b32`: in each active lane, the word there is `b`.
+  v-store-dword : (sp : Space) (a off : Nat) (b : VSrc) → Insn
+  -- `global_atomic_*_rtn_u32` and `ds_*_rtn_u32`: in each active lane, `v[n]` is the word that was there, which `op`
+  -- changes by `b` at once, as no two waves see half done: `op` makes the change of the lane's word.
+  v-atomic : (n : Nat) (sp : Space) (a off : Nat) (op : Word → Atom) (b : VSrc) → Insn

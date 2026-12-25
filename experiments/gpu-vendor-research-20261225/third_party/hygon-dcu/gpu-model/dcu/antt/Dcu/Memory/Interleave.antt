@@ -1,0 +1,43 @@
+-- Copyright 2026
+-- SPDX-License-Identifier: Apache-2.0
+-- The interleaving memory: every request takes effect at once, for every wave, in the order of the turns. It is what
+-- a program may rely on where it has no race: `Examples` runs each kernel on this memory and on `Scoped` both.
+use X86.Base.Table.{get}
+use X86.Init.{◌∷◌, [], Bool, DecidableEq, Nat, Option, eqNat, false, if◌then◌else◌, none, some, suc, true, ◌==◌}
+use Dcu.Base.Event.{Answer, Event, Event.{arrive, fence, leave, load, rmw, store}, applied}
+use Dcu.Memory.Mem.{Mem, put, words}
+use Dcu.Memory.Memory.{Memory}
+use Dcu.Memory.Waves.{Barrier, Launch, knock, opens, shut}
+
+-- The memory, and where the barriers stand.
+pub record IState (A : Type 0) : Type 0 where
+  pub mem : Mem
+  pub barrier : Barrier A
+
+mod _ {A : Type 0} ⦃eq : DecidableEq A⦄ where
+  -- The memory once `a`, in phase `k`, comes to the barrier of phase `k`: the barrier opens if every wave of the
+  -- work-group has come.
+  unfoldable pub i-came : (L : Launch A) (a : A) (k : Nat) → IState A → Barrier A × Bool → IState A
+  i-came L a k s (w, true) = record s { barrier = opens L k a w }
+  i-came L a k s (w, false) = record s { barrier = w }
+
+  -- What the request `e` of `a` takes from `s`, and what the memory is then.
+  unfoldable pub i-ask : (L : Launch A) (a : A) (e : Event) (s : IState A) → Option (Answer e × IState A)
+  -- In the share, the wave addresses that of its own work-group (`L.group a`), and no other.
+  i-ask L a (load l sp x) s = some (get (words (L.group a) sp s.mem) x, s)
+  i-ask L a (store l sp x v) s = some (tt, record s { mem = put (L.group a) sp x v s.mem })
+  i-ask L a (rmw l sp x op) s =
+    let old = get (words (L.group a) sp s.mem) x in
+    some (old, record s { mem = put (L.group a) sp x (applied op old) s.mem })
+  i-ask L a (fence scope) s = some (tt, s)
+  i-ask L a (arrive k) s =
+    if get s.barrier.passed a == k then some (tt, i-came L a k s (knock L a k s.barrier)) else none
+  i-ask L a (leave k) s = if get s.barrier.passed a == suc k then some (tt, s) else none
+
+  -- The interleaving memory: one way to answer, and one way to hold what was written.
+  abbrev pub Interleave : Memory A
+  Interleave = record {
+    State = IState A;
+    start = λ m. record { mem = m; barrier = shut };
+    image = λ s. [ s.mem ];
+    ask = λ L a e s. elim (i-ask L a e s) [ none ↦ [] | some p ↦ [ p ] ] }

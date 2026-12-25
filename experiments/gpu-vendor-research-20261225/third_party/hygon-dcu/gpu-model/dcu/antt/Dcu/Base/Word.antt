@@ -1,0 +1,153 @@
+-- 32-bit words: the native numbers below 2^32. Every operation here gives a number below 2^32 when
+-- its operands are, so a scalar register, a lane's vector register and a memory cell always hold one.
+-- A 64-bit register (EXEC, VCC) is a number below 2^64, of which the low and the high word are taken.
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from native.Nat use mod-lt, mod-mod, mod-eq_of_lt
+use X86.Init.{Bool, false, if◌then◌else◌, refl, true, ◌≡◌}
+
+abbrev pub Word : Type 0
+Word = ℕ
+
+-- The low 32 bits of `n`.
+unfoldable pub wrap : ℕ → Word
+wrap n = n % 2 ^ 32
+
+unfoldable pub add : Word → Word → Word
+add a b = wrap (a + b)
+
+unfoldable pub sub : Word → Word → Word
+sub a b = wrap (a + 2 ^ 32 - b)
+
+unfoldable pub mul : Word → Word → Word
+mul a b = wrap (a * b)
+
+-- The high word of the product of two words.
+unfoldable pub mulHi : Word → Word → Word
+mulHi a b = a * b / 2 ^ 32
+
+unfoldable pub and : Word → Word → Word
+and a b = bit_and a b
+
+unfoldable pub or : Word → Word → Word
+or a b = bit_or a b
+
+unfoldable pub xor : Word → Word → Word
+xor a b = bit_xor a b
+
+unfoldable pub not : Word → Word
+not a = 2 ^ 32 - 1 - a
+
+-- The shift count of an instruction: the low five bits of the operand.
+unfoldable pub count : Word → ℕ
+count s = s % 32
+
+unfoldable pub shl : Word → Word → Word
+shl a s = wrap (a * 2 ^ count s)
+
+unfoldable pub shr : Word → Word → Word
+shr a s = a / 2 ^ count s
+
+-- Whether bit 31 is set.
+unfoldable pub negative : Word → Bool
+negative a = leb (2 ^ 31) a
+
+-- Arithmetic shift right: bit 31 is copied in.
+unfoldable pub ashr : Word → Word → Word
+ashr a s =
+    if negative a then
+        wrap ((a - 2 ^ 31) / 2 ^ count s + 2 ^ 32 - 2 ^ (31 - count s))
+    else a / 2 ^ count s
+
+unfoldable pub eq : Word → Word → Bool
+eq a b = eqb a b
+
+-- Unsigned order, as the instructions compare.
+unfoldable pub lt : Word → Word → Bool
+lt a b = ltb a b
+
+unfoldable pub le : Word → Word → Bool
+le a b = leb a b
+
+-- Signed order.
+unfoldable pub slt : Word → Word → Bool
+slt a b =
+    if negative a then (if negative b then ltb a b else true)
+    else (if negative b then false else ltb a b)
+
+unfoldable pub sle : Word → Word → Bool
+sle a b =
+    if negative a then (if negative b then leb a b else true)
+    else (if negative b then false else leb a b)
+
+-- The low word of a 64-bit register.
+unfoldable pub low : ℕ → Word
+low r = wrap r
+
+-- The high word of a 64-bit register.
+unfoldable pub high : ℕ → Word
+high r = wrap (r / 2 ^ 32)
+
+-- A 64-bit register from its words.
+unfoldable pub pair : Word → Word → ℕ
+pair hi lo = hi * 2 ^ 32 + lo
+
+-- Whether lane `l` is active in a 64-bit EXEC or VCC mask.
+unfoldable pub has : ℕ → ℕ → Bool
+has m l = eqb (m / 2 ^ l % 2) 1
+
+pub zero-lt : 0 < 2 ^ 32
+zero-lt = omega
+
+pub wrap-of-lt : (n : ℕ) → n < 2 ^ 32 → wrap n ≡ n
+unfolding wrap
+wrap-of-lt n h = mod-eq_of_lt h
+
+pub wrap-wrap : (n : ℕ) → wrap (wrap n) ≡ wrap n
+unfolding wrap
+wrap-wrap n = mod-mod n (2 ^ 32)
+
+pub wrap-lt : (n : ℕ) → wrap n < 2 ^ 32
+unfolding wrap
+wrap-lt n = mod-lt n zero-lt
+
+-- Two words wrap around, as a register does.
+pub add-wraps : add 4294967295 1 ≡ 0
+unfolding add wrap
+add-wraps = refl
+
+pub sub-borrows : sub 0 1 ≡ 4294967295
+unfolding sub wrap
+sub-borrows = refl
+
+pub mul-wraps : mul 65536 65537 ≡ 65536
+unfolding mul wrap
+mul-wraps = refl
+
+pub mulHi-splits : mulHi 65536 65537 ≡ 1
+unfolding mulHi
+mulHi-splits = refl
+
+pub ashr-copies : ashr 4294967294 1 ≡ 4294967295
+unfolding ashr negative wrap count
+ashr-copies = refl
+
+pub ashr-keeps : ashr 8 1 ≡ 4
+unfolding ashr negative count
+ashr-keeps = refl
+
+pub shl-drops : shl 2147483648 1 ≡ 0
+unfolding shl wrap count
+shl-drops = refl
+
+pub masks : has 10 1 ≡ true
+unfolding has
+masks = refl
+
+pub masks-not : has 10 0 ≡ false
+unfolding has
+masks-not = refl
+
+pub pairs : pair 1 2 ≡ 4294967298
+unfolding pair
+pairs = refl

@@ -1,0 +1,48 @@
+// Rattle native CPU kernels for exact dyadic model formula, not the earlier normalized dyadic variant.
+// Raw-pointer ownership, disjoint output and finite values are caller obligations.
+// Width, sequence and batch bounded to actual 4.93M training geometry or smaller tests.
+#![targets("x86_64-linux")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_dyad_forward(en:*const f32,gate:*const f32,w:*const f32,mix:*mut f32,out:*mut f32,b:u64,t:u64,c:u64,k:u64)->u64 {
+ if b==0||b>4||t==0||t>256||c==0||c>256||k!=8{return 0;}
+ let b=b as usize;let t=t as usize;let c=c as usize;
+ unsafe {for n in 0..b {for i in 0..t {for j in 0..c {
+ let at=(n*t+i)*c+j;let mut sum=0.0f32;
+ for s in 0..8usize {let d=1usize<<s;if d<=i {sum+=*en.add((n*t+i-d)*c+j)* *w.add(s*c+j);}}
+ *mix.add(at)=sum;*out.add(at)=*gate.add(at)*sum;
+ }}}} 1
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_dyad_backward(en:*const f32,gate:*const f32,w:*const f32,mix:*const f32,grad:*const f32,de:*mut f32,dg:*mut f32,dw:*mut f32,b:u64,t:u64,c:u64,k:u64)->u64 {
+ if b==0||b>4||t==0||t>256||c==0||c>256||k!=8{return 0;}
+ let b=b as usize;let t=t as usize;let c=c as usize;
+ unsafe {for n in 0..b {for i in 0..t {for j in 0..c {
+ let at=(n*t+i)*c+j;
+ *dg.add(at)=*grad.add(at)* *mix.add(at);
+ let mut sum=0.0f32;
+ for s in 0..8usize {let d=1usize<<s;if i+d<t {let q=(n*t+i+d)*c+j;sum+=(*grad.add(q)* *gate.add(q))* *w.add(s*c+j);}}
+ *de.add(at)=sum;
+ }}}
+ for s in 0..8usize {let d=1usize<<s;for j in 0..c {let mut sum=0.0f32;
+ for n in 0..b {for i in d..t {let at=(n*t+i)*c+j;sum+=(*grad.add(at)* *gate.add(at))* *en.add((n*t+i-d)*c+j);}}
+ *dw.add(s*c+j)=sum;
+ }}} 1
+}
+// Learned attention score bias; mask is handled by caller independently. Slope=softplus(decay).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_temporal_bias(slope:*const f32,bias:*mut f32,h:u64,t:u64)->u64 {
+ if h==0||h>4||t==0||t>256{return 0;}
+ let h=h as usize;let t=t as usize;
+ unsafe{for a in 0..h {for i in 0..t {for j in 0..t {
+ *bias.add((a*t+i)*t+j)= if j<=i { -*slope.add(a)*((i-j) as f32) } else {0.0};
+ }}}} 1
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_temporal_bias_backward(grad:*const f32,ds:*mut f32,h:u64,t:u64)->u64 {
+ if h==0||h>4||t==0||t>256{return 0;}
+ let h=h as usize;let t=t as usize;
+ unsafe{for a in 0..h {let mut sum=0.0f32;
+ for i in 0..t {for j in 0..i+1 {sum+=*grad.add((a*t+i)*t+j)*(-((i-j) as f32));}}
+ *ds.add(a)=sum;
+ }} 1
+}

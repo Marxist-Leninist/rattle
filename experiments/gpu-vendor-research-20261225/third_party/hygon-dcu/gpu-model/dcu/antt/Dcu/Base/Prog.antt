@@ -1,0 +1,49 @@
+-- Copyright 2026
+-- SPDX-License-Identifier: Apache-2.0
+-- The work of one wave as a program: a tree with a request of the memory at each fork. An instruction that loads the
+-- word at `x` for lane `l` is `ask (.load l vm x) fun v => ret v`. The machine answers one request per step, so other
+-- waves run between any two requests of a wave.
+use X86.Init.{List, [], ◌∷◌}
+use Dcu.Base.Event.{Answer, Event}
+
+-- A wave's work, as what it asks of the memory.
+pub data Prog (α : Type 0) : Type 0 where
+  ret : (a : α) → Prog α
+  -- The model makes no claim about what the wave does next.
+  stuck : Prog α
+  -- Ask `e`, then go on with the answer.
+  ask : (e : Event) (k : Answer e → Prog α) → Prog α
+
+unfoldable pub bind : {α β : Type 0} → Prog α → (α → Prog β) → Prog β
+bind (ret a) f = f a
+bind stuck _ = stuck
+bind (ask e k) f = ask e λ a. bind (k a) f
+
+abbrev pub pure : {α : Type 0} → α → Prog α
+pure = ret
+
+abbrev pub ◌>>=◌ : {α β : Type 0} → Prog α → (α → Prog β) → Prog β
+◌>>=◌ = bind
+
+abbrev pub ◌>>◌ : {β : Type 0} → Prog Unit → Prog β → Prog β
+◌>>◌ m k = ◌>>=◌ m λ _. k
+
+unfoldable pub request : (e : Event) → Prog (Answer e)
+request e = ask e ret
+
+-- A kernel: work that ends in nothing.
+abbrev pub Work : Type 0
+Work = Prog Unit
+
+unfoldable pub mapM : {α β : Type 0} (f : α → Prog β) → List α → Prog (List β)
+mapM f [] = pure []
+mapM f (a ∷ rest) = do
+  b ← f a
+  bs ← mapM f rest
+  pure (b ∷ bs)
+
+unfoldable pub forM : {α : Type 0} (f : α → Prog Unit) → List α → Prog Unit
+forM f [] = pure tt
+forM f (a ∷ rest) = do
+  f a
+  forM f rest

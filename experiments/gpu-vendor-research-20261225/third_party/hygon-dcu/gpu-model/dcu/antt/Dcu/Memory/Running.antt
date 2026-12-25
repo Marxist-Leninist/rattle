@@ -1,0 +1,72 @@
+-- Copyright 2026
+-- SPDX-License-Identifier: Apache-2.0
+-- A kernel launch at work on a memory: what is left of each wave's work, and how it goes on, in every order of the
+-- waves and in every way the memory answers.
+use X86.Base.Table.{Table, get, ofFn, set}
+use X86.Init.{Bool, DecidableEq, List, Nat, [], false, if◌then◌else◌, inl, inr, suc, true, zero, ◌∷◌, ◌⊎◌}
+use X86.Std.List
+use Dcu.Base.Prog.{Work}
+use Dcu.Base.Prog.Prog.{ask, ret, stuck}
+use Dcu.Memory.Mem.{Mem}
+use Dcu.Memory.Memory.{Memory}
+use Dcu.Memory.Waves.{Launch}
+
+-- A kernel at work.
+pub record Running (A : Type 0) (M : Memory A) : Type 0 where
+  pub launch : Launch A
+  pub mem : M.State
+  pub work : Table A Work
+
+-- A run, or the memory it ended with.
+abbrev pub Run : (A : Type 0) → Memory A → Type 0
+Run A M = Mem ⊎ Running A M
+
+-- Whether a wave's work has ended its kernel: it came back. What asks has not, nor has what the model makes no claim
+-- about. The work says this of itself: no memory is needed to ask it, so `Theory.Straight` can say of a run that it
+-- has not ended.
+unfoldable pub ended : Work → Bool
+ended (ret _) = true
+ended stuck = false
+ended (ask _ _) = false
+
+mod _ {A : Type 0} ⦃eq : DecidableEq A⦄ {M : Memory A} where
+  -- The launch `L` at work on `m`, each wave beginning its kernel.
+  unfoldable pub begin : (L : Launch A) (k : A → Work) (m : Mem) → Running A M
+  begin L k m = record { launch = L; mem = M.start m; work = ofFn k }
+
+  -- What is left of the work of `a` after one request, in each way the memory answers it.
+  unfoldable pub next : (a : A) → Running A M → List (Running A M)
+  next a s = elim (get s.work a) [
+    ret _ ↦ []
+    | stuck ↦ []
+    | ask e k ↦ List.map (λ p. record s { mem = p.1; work = set s.work a (k p.0) }) (M.ask s.launch a e s.mem) ]
+
+  -- Whether every wave has ended its kernel.
+  unfoldable pub done : Running A M → Bool
+  done s = List.all s.launch.waves (λ a. ended (get s.work a))
+
+  -- Where a run stands that no wave can take further: the memory, in each way the writes still held back may land, if
+  -- every wave has ended its kernel; else where it is, as a wave that waits for good.
+  unfoldable pub halt : Running A M → List (Run A M)
+  halt s = if done s then List.map (λ m. inl m) (M.image s.mem) else [ inr s ]
+
+  -- One run one step further, in each order: by each wave that has a request the memory answers; where none does, where
+  -- it stands.
+  unfoldable pub beyond : Running A M → List (Run A M)
+  beyond s =
+    let ss = List.flatMap (λ a. List.map (λ t. inr t) (next a s)) s.launch.waves in
+    if List.isEmpty ss then halt s else ss
+
+  -- Every run of `rs`, `fuel` requests more. A run that ended stays.
+  unfoldable pub levels : (fuel : Nat) → List (Run A M) → List (Run A M)
+  levels zero rs = rs
+  levels (suc n) rs = levels n (List.flatMap (λ r. elim r [ inl m ↦ [ inl m ] | inr t ↦ beyond t ]) rs)
+
+  -- The memories that the runs of `s` ended with within `fuel` steps, in every order.
+  unfoldable pub outcomes : (fuel : Nat) (s : Running A M) → List Mem
+  outcomes fuel s = List.flatMap (λ r. elim r [ inl m ↦ [ m ] | inr _ ↦ [] ]) (levels fuel [ inr s ])
+
+  -- Whether every run of `s` ended its kernel within `fuel` steps, with nothing held back: `outcomes` then holds all
+  -- that the device may show of it, and no wave waits for good.
+  unfoldable pub all-ended : (fuel : Nat) (s : Running A M) → Bool
+  all-ended fuel s = List.all (levels fuel [ inr s ]) (λ r. elim r [ inl _ ↦ true | inr _ ↦ false ])

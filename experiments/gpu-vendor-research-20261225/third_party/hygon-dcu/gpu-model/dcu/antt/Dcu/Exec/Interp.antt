@@ -1,0 +1,158 @@
+-- Copyright 2026
+-- SPDX-License-Identifier: Apache-2.0
+-- What each instruction makes the wave ask of the memory, and how a wave runs a code. An instruction is a program
+-- that may ask and comes back with the wave as it is then. A scalar instruction asks nothing. A vector one runs for
+-- each lane at work, least first, and a load or a store of it is one request for each: so between two lanes' requests
+-- of the same instruction the other waves run. A load answers when it is asked: `s_waitcnt` finds nothing to wait for.
+-- Where the wave runs past its fuel, past the end of its code, or to a byte address at which no word lies, the model
+-- makes no claim.
+from Prim.Native.Nat use bit_and, ◌+◌
+use X86.Base.Table.{get}
+use X86.Init.{
+  Bool, List, Nat, Option, [], eqNat, false, if◌then◌else◌, none, some, suc, true, zero, ◌&&◌, ◌==◌, ◌∷◌,
+}
+use X86.Std.List
+use Dcu.Base.Event.{Atom, Event.{arrive, fence, leave, load, rmw, store}, Space, Space.{vm}}
+use Dcu.Base.Prog.{Prog, Work, pure, request, stuck, ◌>>=◌, ◌>>◌}
+use Dcu.Base.Word.{Word, add, has, pair}
+use Dcu.Insn.Arith.{alu, carried, nonzero, tested}
+use Dcu.Insn.Insn.{
+  Cond, Cond.{scc0, scc1, vccz, vccnz, execz, execnz}, Dst64.{dpair, exec-to}, Dst.{sgpr}, Insn,
+  Insn.{s-alu, s-mul-i32, s-add-u32, s-addc-u32, s-mov-b32, s-cmp, s-mov-b64, s-and-saveexec-b64, s-branch, s-cbranch,
+  s-fence, s-waitcnt, s-barrier, s-nop, s-endpgm, s-load-dwordx2, v-alu, v-add-co-u32, v-addc-co-u32, v-mov-b32,
+  v-cmp, v-cndmask-b32, v-readfirstlane-b32, v-load-dword, v-store-dword, v-atomic},
+  Op.{mul}, op-of, VSrc,
+}
+use Dcu.State.State.{State, active, address, bit, lane, mask, place, put, put64, put-lane, src, src64, vsrc}
+
+-- `s` at its next instruction.
+unfoldable pub onward : State → State
+onward s = record s { pc = suc s.pc }
+
+-- `s` with `scc` as `b`.
+unfoldable pub flagged : Bool → State → State
+flagged b s = record s { scc = b }
+
+-- Whether `c` holds in `s`.
+unfoldable pub holds : Cond → State → Bool
+holds scc0 s = if s.scc then false else true
+holds scc1 s = s.scc
+holds vccz s = if s.vcc == 0 then true else false
+holds vccnz s = if s.vcc == 0 then false else true
+holds execz s = if s.exec == 0 then true else false
+holds execnz s = if s.exec == 0 then false else true
+
+-- Whether the instruction ends the kernel.
+unfoldable pub ends : Insn → Bool
+ends (s-endpgm) = true
+ends i = false
+
+-- The instruction of `code` at the index `i`, where there is one.
+unfoldable pub at : List Insn → (i : Nat) → Option Insn
+at [] i = none
+at (x ∷ rest) zero = some x
+at (x ∷ rest) (suc n) = at rest n
+
+-- The first of the lanes at work: lane 0 where none is, as the manual says of `v_readfirstlane_b32`.
+unfoldable pub first : List Nat → Nat
+first [] = 0
+first (l ∷ rest) = l
+
+-- Each lane at work holds `f` of itself in `v[n]`.
+unfoldable pub lanes-put : Nat → (Nat → Word) → State → State
+lanes-put n f s = List.foldl (λ t l. put-lane l n (f l) t) s s.live
+
+-- The loads of the lanes `ls` from the place `v[a] v[a + 1]` names, past `off` bytes: each in its `v[n]`.
+unfoldable pub load-lanes : Nat → Space → Nat → Nat → List Nat → State → Prog State
+load-lanes n sp a off [] s = pure s
+load-lanes n sp a off (l ∷ rest) s = elim (place (address s a off l)) [ none ↦ stuck | some x ↦ do
+  v ← request (load l sp x)
+  load-lanes n sp a off rest (put-lane l n v s) ]
+
+-- The stores of the lanes `ls` of `b` to that place.
+unfoldable pub store-lanes : Space → Nat → Nat → VSrc → List Nat → State → Prog State
+store-lanes sp a off b [] s = pure s
+store-lanes sp a off b (l ∷ rest) s = elim (place (address s a off l)) [ none ↦ stuck | some x ↦ do
+  request (store l sp x (vsrc s b l))
+  store-lanes sp a off b rest s ]
+
+-- The atomics of the lanes `ls` at that place: the word that was there goes in each `v[n]`.
+unfoldable pub atomic-lanes : Nat → Space → Nat → Nat → (Word → Atom) → VSrc → List Nat → State → Prog State
+atomic-lanes n sp a off op b [] s = pure s
+atomic-lanes n sp a off op b (l ∷ rest) s = elim (place (address s a off l)) [ none ↦ stuck | some x ↦ do
+  v ← request (rmw l sp x (op (vsrc s b l)))
+  atomic-lanes n sp a off op b rest (put-lane l n v s) ]
+
+-- What each instruction makes the wave ask, and the wave as it is then: at its next instruction. A scalar instruction
+-- that writes `scc` writes it whole, whatever it said before: `s_add_u32` and `s_addc_u32` say in it that the sum
+-- went past a word, `s_and_b32` to `s_ashr_i32` and `s_and_saveexec_b64` that their result is not 0, `s_cmp_*` what
+-- the compare says. `s_mov_b32`, `s_mov_b64`, `s_mul_i32` and the rest leave it.
+unfoldable pub meaning : Insn → State → Prog State
+meaning (s-alu op d a b) s =
+  pure (flagged (nonzero (alu (op-of op) (src s a) (src s b))) (onward (put d (alu (op-of op) (src s a) (src s b)) s)))
+meaning (s-mul-i32 d a b) s = pure (onward (put d (alu mul (src s a) (src s b)) s))
+meaning (s-add-u32 d a b) s =
+  pure (flagged (carried (src s a) (src s b) 0) (onward (put d (add (src s a) (src s b)) s)))
+meaning (s-addc-u32 d a b) s =
+  let c = if s.scc then 1 else 0 in
+  pure (flagged (carried (src s a) (src s b) c) (onward (put d (add (add (src s a) (src s b)) c) s)))
+meaning (s-mov-b32 d a) s = pure (onward (put d (src s a) s))
+meaning (s-cmp c a b) s = pure (flagged (tested c (src s a) (src s b)) (onward s))
+meaning (s-mov-b64 d a) s = pure (onward (put64 d (src64 s a) s))
+meaning (s-and-saveexec-b64 n a) s =
+  let e = bit_and s.exec (src64 s a) in
+  pure (flagged (if e == 0 then false else true) (onward (put64 exec-to e (put64 (dpair n) s.exec s))))
+meaning (s-branch i) s = pure (record s { pc = i })
+meaning (s-cbranch c i) s = pure (if holds c s then record s { pc = i } else onward s)
+meaning (s-fence scope) s = do
+  request (fence scope)
+  pure (onward s)
+meaning (s-waitcnt) s = pure (onward s)
+meaning (s-nop) s = pure (onward s)
+meaning (s-barrier) s = do
+  request (arrive s.bar)
+  request (leave s.bar)
+  pure (onward (record s { bar = suc s.bar }))
+meaning (s-endpgm) s = pure s
+meaning (s-load-dwordx2 n b off) s = elim (place (pair (get s.sgpr (suc b)) (get s.sgpr b) + off)) [ none ↦ stuck | some x ↦ do
+  v ← request (load 0 vm x)
+  w ← request (load 0 vm (suc x))
+  pure (onward (put (sgpr (suc n)) w (put (sgpr n) v s))) ]
+meaning (v-alu op n a b) s = pure (onward (lanes-put n (λ l. alu op (vsrc s a l) (vsrc s b l)) s))
+meaning (v-add-co-u32 n a b) s =
+  pure (onward (record (lanes-put n (λ l. add (vsrc s a l) (vsrc s b l)) s) {
+    vcc = mask (λ l. has s.exec l && carried (vsrc s a l) (vsrc s b l) 0) }))
+meaning (v-addc-co-u32 n a b) s =
+  pure (onward (record (lanes-put n (λ l. add (add (vsrc s a l) (vsrc s b l)) (bit s.vcc l)) s) {
+    vcc = mask (λ l. has s.exec l && carried (vsrc s a l) (vsrc s b l) (bit s.vcc l)) }))
+meaning (v-mov-b32 n a) s = pure (onward (lanes-put n (λ l. vsrc s a l) s))
+meaning (v-cmp x c a b) s =
+  let bits = mask (λ l. has s.exec l && tested c (vsrc s a l) (vsrc s b l)) in
+  let kept = if x then bit_and s.exec bits else s.exec in
+  pure (onward (record s { vcc = bits; exec = kept; live = active kept }))
+meaning (v-cndmask-b32 n a b) s =
+  pure (onward (lanes-put n (λ l. if has s.vcc l then vsrc s b l else vsrc s a l) s))
+meaning (v-readfirstlane-b32 n a) s = pure (onward (put (sgpr n) (lane s (first s.live) a) s))
+meaning (v-load-dword n sp a off) s = do
+  t ← load-lanes n sp a off s.live s
+  pure (onward t)
+meaning (v-store-dword sp a off b) s = do
+  t ← store-lanes sp a off b s.live s
+  pure (onward t)
+meaning (v-atomic n sp a off op b) s = do
+  t ← atomic-lanes n sp a off op b s.live s
+  pure (onward t)
+
+-- The wave's step at the instruction that `at` finds, or none: nothing where there is none, or where the instruction
+-- ends the kernel; else what the instruction asks, and then `go` with the wave as it is then. `run` is `go` with the
+-- code and what is left of the fuel.
+unfoldable pub step-at : (go : State → Work) → State → Option Insn → Work
+step-at go s none = stuck
+step-at go s (some i) = if ends i then pure tt else do
+  t ← meaning i s
+  go t
+
+-- The wave runs `code` from `s` for at most `fuel` instructions, until `s_endpgm`, which ends its kernel in nothing.
+unfoldable pub run : (code : List Insn) → (fuel : Nat) → State → Work
+run code zero s = stuck
+run code (suc fuel) s = step-at (run code fuel) s (at code s.pc)

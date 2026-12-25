@@ -1,0 +1,96 @@
+-- Copyright 2026
+-- SPDX-License-Identifier: Apache-2.0
+-- What one request takes from the memory with scopes, as the checker computes it, where no kernel of `Kernels` asks
+-- it: a fence of work-group scope and one of system scope, a write of one work-group that a wave of another may
+-- find, a write that makes its way within a work-group and stays the work-group's, and an atomic, which may show what
+-- its wave wrote first and may show nothing of it, where it finds the memory as every wave has it and where it finds
+-- the write of another wave on its way. Each is `refl`.
+use X86.Base.Table.{get}
+use X86.Init.{List, Nat, [], eqNat, false, none, refl, some, true, ◌&&◌, ◌==◌, ◌≡◌, ◌∷◌}
+use X86.Std.List
+use Dcu.Base.Event.{Answer, Atom.{add as atom-add}, Event, Event.{fence, load, rmw, store}, Scope.{system, workgroup}, Space.{vm}}
+use Dcu.Examples.Checked.{apart, empty, pair}
+use Dcu.Memory.Mem.{first}
+use Dcu.Memory.Scoped.{Scoped, SState, shown}
+use Dcu.Memory.Waves.{Launch}
+
+-- What the memory with scopes of the launch `L` answers the wave `a` that asks `e` of the state `s`, with what the
+-- memory is then.
+unfoldable pub answers : (L : Launch Nat) (a : Nat) (e : Event) → SState Nat → List (Answer e × SState Nat)
+answers L a e s = (Scoped L).ask L a e s
+
+-- The memory with scopes of the launch `L` once the wave `a` has made the requests `es` in turn, each answered in the
+-- first way the memory may answer it.
+unfoldable pub asking : (L : Launch Nat) (a : Nat) → List Event → SState Nat → SState Nat
+asking L a [] s = s
+asking L a (e ∷ rest) s = elim (answers L a e s) [ [] ↦ s | p ∷ _ ↦ asking L a rest p.1 ]
+
+-- A fence of work-group scope shows the wave's writes to its work-group: after the wave 0 wrote 1 to the word at 0
+-- of device memory and asked a fence of work-group scope, that write is the newest its work-group has been shown.
+pub wg-fence-shows : first vm 0 (shown 0 (asking pair 0 [ store 0 vm 0 1, fence workgroup ] ((Scoped pair).start empty))) ≡ some 1
+unfolding first get asking answers Dcu.Memory.Scoped.s-ask Dcu.Memory.Scoped.show X86.Base.Table.set Dcu.Memory.Scoped.held Dcu.Memory.Scoped.keep Dcu.Memory.Scoped.lanes-keeping X86.Base.Table.const shown Dcu.Memory.Scoped.of-wave
+wg-fence-shows = refl
+
+-- What a work-group has been shown may make its way to a wave of another work-group: after the wave 0, of the
+-- work-group 0, wrote 1 to the word at 0 and showed it to its work-group, the wave 1, of the work-group 1, may read
+-- 1 there.
+pub other-group-may-see : List.any (answers apart 1 (load 0 vm 0)
+    (asking apart 0 [ store 0 vm 0 1, fence workgroup ] ((Scoped apart).start empty))) (λ p. p.0 == 1) ≡ true
+unfolding answers Dcu.Memory.Scoped.s-ask Dcu.Memory.Scoped.s-read first get asking Dcu.Memory.Scoped.show Dcu.Memory.Scoped.keep Dcu.Memory.Scoped.lanes-keeping X86.Base.Table.const X86.Base.Table.set Dcu.Memory.Mem.words empty Dcu.Memory.Scoped.sighted Dcu.Memory.Scoped.logged Dcu.Memory.Scoped.others Dcu.Memory.Scoped.firsts Dcu.Base.Event.applied Dcu.Base.Word.add Dcu.Base.Word.and Dcu.Base.Word.eq Dcu.Base.Word.or Dcu.Base.Word.sub Dcu.Base.Word.wrap Dcu.Base.Word.xor Dcu.Memory.Mem.put Dcu.Memory.Mem.puts Dcu.Memory.Scoped.combines Dcu.Memory.Scoped.departed Dcu.Memory.Scoped.departures Dcu.Memory.Scoped.held Dcu.Memory.Scoped.landed Dcu.Memory.Scoped.publishes Dcu.Memory.Scoped.s-came Dcu.Memory.Scoped.s-image Dcu.Memory.Waves.all-wait Dcu.Memory.Waves.knock Dcu.Memory.Waves.mates Dcu.Memory.Waves.opens Dcu.Memory.Waves.shut Dcu.Memory.Scoped.reach shown Dcu.Memory.Scoped.of-wave Dcu.Memory.Scoped.shown-ways Dcu.Memory.Scoped.heads-at Dcu.Memory.Scoped.heads Dcu.Memory.Scoped.settles Dcu.Memory.Scoped.settles-with
+other-group-may-see = refl
+
+-- What makes its way within a work-group stays the work-group's. After the wave 0 wrote 1 to the word at 0 of device
+-- memory and showed it to its work-group, and the wave 1 wrote 2 to the word at 1, the wave 0 may read 2 at the word
+-- at 1, the write of the wave 1 having made its way to it.
+pub sighting-may-see : List.any (answers pair 0 (load 0 vm 1)
+    (asking pair 1 [ store 0 vm 1 2 ] (asking pair 0 [ store 0 vm 0 1, fence workgroup ] ((Scoped pair).start empty))))
+    (λ p. p.0 == 2) ≡ true
+unfolding answers Dcu.Memory.Scoped.s-ask Dcu.Memory.Scoped.s-read first get asking Dcu.Memory.Scoped.show Dcu.Memory.Scoped.keep Dcu.Memory.Scoped.lanes-keeping X86.Base.Table.const X86.Base.Table.set Dcu.Memory.Mem.words empty Dcu.Memory.Scoped.sighted Dcu.Memory.Scoped.logged Dcu.Memory.Scoped.others Dcu.Memory.Scoped.firsts Dcu.Base.Event.applied Dcu.Base.Word.add Dcu.Base.Word.and Dcu.Base.Word.eq Dcu.Base.Word.or Dcu.Base.Word.sub Dcu.Base.Word.wrap Dcu.Base.Word.xor Dcu.Memory.Mem.put Dcu.Memory.Mem.puts Dcu.Memory.Scoped.combines Dcu.Memory.Scoped.departed Dcu.Memory.Scoped.departures Dcu.Memory.Scoped.held Dcu.Memory.Scoped.landed Dcu.Memory.Scoped.publishes Dcu.Memory.Scoped.s-came Dcu.Memory.Scoped.s-image Dcu.Memory.Waves.all-wait Dcu.Memory.Waves.knock Dcu.Memory.Waves.mates Dcu.Memory.Waves.opens Dcu.Memory.Waves.shut Dcu.Memory.Scoped.reach shown Dcu.Memory.Scoped.of-wave Dcu.Memory.Scoped.shown-ways Dcu.Memory.Scoped.heads-at Dcu.Memory.Scoped.heads
+sighting-may-see = refl
+
+-- And in every way that load goes, the write of the wave 0 is where the work-group alone has it: not in the memory
+-- every wave sees. The write of the wave 1 making its way shows it to no one: a write that shows what a work-group was
+-- shown to every wave is one of another work-group's, or a fence of system scope.
+pub sighting-stays : List.all (answers pair 0 (load 0 vm 1)
+    (asking pair 1 [ store 0 vm 1 2 ] (asking pair 0 [ store 0 vm 0 1, fence workgroup ] ((Scoped pair).start empty))))
+    (λ p. get p.1.glob.vm 0 == 0 && elim (first vm 0 (shown 0 p.1)) [ none ↦ false | some v ↦ v == 1 ]) ≡ true
+unfolding answers Dcu.Memory.Scoped.s-ask Dcu.Memory.Scoped.s-read first get asking Dcu.Memory.Scoped.show Dcu.Memory.Scoped.keep Dcu.Memory.Scoped.lanes-keeping X86.Base.Table.const X86.Base.Table.set Dcu.Memory.Mem.words empty Dcu.Memory.Scoped.sighted Dcu.Memory.Scoped.logged Dcu.Memory.Scoped.others Dcu.Memory.Scoped.firsts Dcu.Base.Event.applied Dcu.Base.Word.add Dcu.Base.Word.and Dcu.Base.Word.eq Dcu.Base.Word.or Dcu.Base.Word.sub Dcu.Base.Word.wrap Dcu.Base.Word.xor Dcu.Memory.Mem.put Dcu.Memory.Mem.puts Dcu.Memory.Scoped.combines Dcu.Memory.Scoped.departed Dcu.Memory.Scoped.departures Dcu.Memory.Scoped.held Dcu.Memory.Scoped.landed Dcu.Memory.Scoped.publishes Dcu.Memory.Scoped.s-came Dcu.Memory.Scoped.s-image Dcu.Memory.Waves.all-wait Dcu.Memory.Waves.knock Dcu.Memory.Waves.mates Dcu.Memory.Waves.opens Dcu.Memory.Waves.shut Dcu.Memory.Scoped.reach shown Dcu.Memory.Scoped.of-wave Dcu.Memory.Scoped.shown-ways Dcu.Memory.Scoped.heads-at Dcu.Memory.Scoped.heads
+sighting-stays = refl
+
+-- An atomic may show what its wave wrote first: after the wave 0 wrote 1 to the word at 0, one way its atomic on the
+-- word at 1 goes leaves 1 at the word at 0 for every wave, as a fence of system scope before it would.
+pub atomic-may-show : List.any (answers pair 0 (rmw 0 vm 1 (atom-add 1))
+    (asking pair 0 [ store 0 vm 0 1 ] ((Scoped pair).start empty))) (λ p. get p.1.glob.vm 0 == 1) ≡ true
+unfolding answers Dcu.Memory.Scoped.s-ask Dcu.Memory.Scoped.s-read first get asking Dcu.Memory.Scoped.show Dcu.Memory.Scoped.keep Dcu.Memory.Scoped.lanes-keeping X86.Base.Table.const X86.Base.Table.set Dcu.Memory.Mem.words empty Dcu.Memory.Scoped.sighted Dcu.Memory.Scoped.logged Dcu.Memory.Scoped.others Dcu.Memory.Scoped.firsts Dcu.Base.Event.applied Dcu.Base.Word.add Dcu.Base.Word.and Dcu.Base.Word.eq Dcu.Base.Word.or Dcu.Base.Word.sub Dcu.Base.Word.wrap Dcu.Base.Word.xor Dcu.Memory.Mem.put Dcu.Memory.Mem.puts Dcu.Memory.Scoped.combines Dcu.Memory.Scoped.departed Dcu.Memory.Scoped.departures Dcu.Memory.Scoped.held Dcu.Memory.Scoped.landed Dcu.Memory.Scoped.publishes Dcu.Memory.Scoped.s-came Dcu.Memory.Scoped.s-image Dcu.Memory.Waves.all-wait Dcu.Memory.Waves.knock Dcu.Memory.Waves.mates Dcu.Memory.Waves.opens Dcu.Memory.Waves.shut shown Dcu.Memory.Scoped.of-wave Dcu.Memory.Scoped.settles Dcu.Memory.Scoped.settles-with Dcu.Memory.Scoped.heads
+atomic-may-show = refl
+
+-- And one way shows nothing of it: the wave's write is still its own after the atomic. An atomic of a device does not
+-- show what its wave wrote, unless it is one that does.
+pub atomic-may-hold : List.any (answers pair 0 (rmw 0 vm 1 (atom-add 1))
+    (asking pair 0 [ store 0 vm 0 1 ] ((Scoped pair).start empty))) (λ p. get p.1.glob.vm 0 == 0) ≡ true
+unfolding answers Dcu.Memory.Scoped.s-ask Dcu.Memory.Scoped.s-read first get asking Dcu.Memory.Scoped.show Dcu.Memory.Scoped.keep Dcu.Memory.Scoped.lanes-keeping X86.Base.Table.const X86.Base.Table.set Dcu.Memory.Mem.words empty Dcu.Memory.Scoped.sighted Dcu.Memory.Scoped.logged Dcu.Memory.Scoped.others Dcu.Memory.Scoped.firsts Dcu.Base.Event.applied Dcu.Base.Word.add Dcu.Base.Word.and Dcu.Base.Word.eq Dcu.Base.Word.or Dcu.Base.Word.sub Dcu.Base.Word.wrap Dcu.Base.Word.xor Dcu.Memory.Mem.put Dcu.Memory.Mem.puts Dcu.Memory.Scoped.combines Dcu.Memory.Scoped.departed Dcu.Memory.Scoped.departures Dcu.Memory.Scoped.held Dcu.Memory.Scoped.landed Dcu.Memory.Scoped.publishes Dcu.Memory.Scoped.s-came Dcu.Memory.Scoped.s-image Dcu.Memory.Waves.all-wait Dcu.Memory.Waves.knock Dcu.Memory.Waves.mates Dcu.Memory.Waves.opens Dcu.Memory.Waves.shut Dcu.Memory.Scoped.quiet Dcu.Memory.Scoped.reach shown Dcu.Memory.Scoped.of-wave Dcu.Memory.Scoped.settles Dcu.Memory.Scoped.settles-with Dcu.Memory.Scoped.heads
+atomic-may-hold = refl
+
+-- A fence of system scope shows what the wave wrote to every wave: after the wave 0, of the work-group 0, wrote 1
+-- to the word at 0 and asked a fence of system scope, the wave 1, of the work-group 1, reads 1 there, in every way
+-- its load may go.
+pub system-fence-shows : List.all (answers apart 1 (load 0 vm 0)
+    (asking apart 0 [ store 0 vm 0 1, fence system ] ((Scoped apart).start empty))) (λ p. p.0 == 1) ≡ true
+unfolding answers Dcu.Memory.Scoped.s-ask Dcu.Memory.Scoped.s-read first get asking Dcu.Memory.Scoped.show Dcu.Memory.Scoped.keep Dcu.Memory.Scoped.lanes-keeping X86.Base.Table.const X86.Base.Table.set Dcu.Memory.Mem.words empty Dcu.Memory.Scoped.sighted Dcu.Memory.Scoped.logged Dcu.Memory.Scoped.others Dcu.Memory.Scoped.firsts Dcu.Base.Event.applied Dcu.Base.Word.add Dcu.Base.Word.and Dcu.Base.Word.eq Dcu.Base.Word.or Dcu.Base.Word.sub Dcu.Base.Word.wrap Dcu.Base.Word.xor Dcu.Memory.Mem.put Dcu.Memory.Mem.puts Dcu.Memory.Scoped.combines Dcu.Memory.Scoped.departed Dcu.Memory.Scoped.departures Dcu.Memory.Scoped.held Dcu.Memory.Scoped.landed Dcu.Memory.Scoped.publishes Dcu.Memory.Scoped.s-came Dcu.Memory.Scoped.s-image Dcu.Memory.Waves.all-wait Dcu.Memory.Waves.knock Dcu.Memory.Waves.mates Dcu.Memory.Waves.opens Dcu.Memory.Waves.shut Dcu.Memory.Scoped.reach shown Dcu.Memory.Scoped.of-wave Dcu.Memory.Scoped.settles Dcu.Memory.Scoped.settles-with Dcu.Memory.Scoped.heads Dcu.Memory.Scoped.shown-ways Dcu.Memory.Scoped.heads-at
+system-fence-shows = refl
+
+-- And so where it finds the write of another wave on its way: after the wave 0 wrote 1 to the word at 0 and the wave 1
+-- wrote 1 to the word at 1, one way the atomic of the wave 0 on the word at 1 goes finds 1 there, and shows the wave
+-- 0's write to every wave.
+pub atomic-way-may-show : List.any (answers pair 0 (rmw 0 vm 1 (atom-add 1))
+    (asking pair 1 [ store 0 vm 1 1 ] (asking pair 0 [ store 0 vm 0 1 ] ((Scoped pair).start empty))))
+    (λ p. p.0 == 1 && get p.1.glob.vm 0 == 1) ≡ true
+unfolding answers Dcu.Memory.Scoped.s-ask Dcu.Memory.Scoped.s-read first get asking Dcu.Memory.Scoped.show Dcu.Memory.Scoped.keep Dcu.Memory.Scoped.lanes-keeping X86.Base.Table.const X86.Base.Table.set Dcu.Memory.Mem.words empty Dcu.Memory.Scoped.sighted Dcu.Memory.Scoped.logged Dcu.Memory.Scoped.others Dcu.Memory.Scoped.firsts Dcu.Base.Event.applied Dcu.Base.Word.add Dcu.Base.Word.and Dcu.Base.Word.eq Dcu.Base.Word.or Dcu.Base.Word.sub Dcu.Base.Word.wrap Dcu.Base.Word.xor Dcu.Memory.Mem.put Dcu.Memory.Mem.puts Dcu.Memory.Scoped.combines Dcu.Memory.Scoped.departed Dcu.Memory.Scoped.departures Dcu.Memory.Scoped.held Dcu.Memory.Scoped.landed Dcu.Memory.Scoped.publishes Dcu.Memory.Scoped.s-came Dcu.Memory.Scoped.s-image Dcu.Memory.Waves.all-wait Dcu.Memory.Waves.knock Dcu.Memory.Waves.mates Dcu.Memory.Waves.opens Dcu.Memory.Waves.shut Dcu.Memory.Scoped.quiet Dcu.Memory.Scoped.reach shown Dcu.Memory.Scoped.of-wave Dcu.Memory.Scoped.dropping Dcu.Memory.Scoped.settles Dcu.Memory.Scoped.settles-with Dcu.Memory.Scoped.heads Dcu.Memory.Scoped.at-same
+atomic-way-may-show = refl
+
+-- And one way finds 1 there and shows nothing of what the wave 0 wrote, which stays its own.
+pub atomic-way-may-hold : List.any (answers pair 0 (rmw 0 vm 1 (atom-add 1))
+    (asking pair 1 [ store 0 vm 1 1 ] (asking pair 0 [ store 0 vm 0 1 ] ((Scoped pair).start empty))))
+    (λ p. p.0 == 1 && get p.1.glob.vm 0 == 0) ≡ true
+unfolding answers Dcu.Memory.Scoped.s-ask Dcu.Memory.Scoped.s-read first get asking Dcu.Memory.Scoped.show Dcu.Memory.Scoped.keep Dcu.Memory.Scoped.lanes-keeping X86.Base.Table.const X86.Base.Table.set Dcu.Memory.Mem.words empty Dcu.Memory.Scoped.sighted Dcu.Memory.Scoped.logged Dcu.Memory.Scoped.others Dcu.Memory.Scoped.firsts Dcu.Base.Event.applied Dcu.Base.Word.add Dcu.Base.Word.and Dcu.Base.Word.eq Dcu.Base.Word.or Dcu.Base.Word.sub Dcu.Base.Word.wrap Dcu.Base.Word.xor Dcu.Memory.Mem.put Dcu.Memory.Mem.puts Dcu.Memory.Scoped.combines Dcu.Memory.Scoped.departed Dcu.Memory.Scoped.departures Dcu.Memory.Scoped.held Dcu.Memory.Scoped.landed Dcu.Memory.Scoped.publishes Dcu.Memory.Scoped.s-came Dcu.Memory.Scoped.s-image Dcu.Memory.Waves.all-wait Dcu.Memory.Waves.knock Dcu.Memory.Waves.mates Dcu.Memory.Waves.opens Dcu.Memory.Waves.shut Dcu.Memory.Scoped.quiet Dcu.Memory.Scoped.reach shown Dcu.Memory.Scoped.of-wave Dcu.Memory.Scoped.dropping Dcu.Memory.Scoped.settles Dcu.Memory.Scoped.settles-with Dcu.Memory.Scoped.heads Dcu.Memory.Scoped.at-same
+atomic-way-may-hold = refl

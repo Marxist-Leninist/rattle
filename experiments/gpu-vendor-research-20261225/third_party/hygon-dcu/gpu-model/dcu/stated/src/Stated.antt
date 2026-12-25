@@ -1,0 +1,93 @@
+-- Copyright 2026
+-- SPDX-License-Identifier: Apache-2.0
+-- What the model of `Dcu` is for, stated against it and not proved. Each declaration here type-checks, so its statement
+-- is well-formed in the model and says what it seems to; each body is a hole. `antt check src` refuses every one of
+-- them, and nothing in `Dcu` or in a Rattle proof may use this file until a body stands in place of its hole.
+-- `antt check --allow-holes src` accepts the file and lists the holes. `README.md` says of each why it is believed,
+-- what a proof takes, and how far `Dcu` already goes towards it.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌^◌, ◌*◌
+use X86.Init.{Bool, DecidableEq, List, Nat, [], eqNat, if◌then◌else◌, suc, true, ◌≤◌, ◌<◌, ◌==◌, ◌≡◌, ◌∷◌}
+use X86.Std.List
+use Dcu.Base.Event.{Atom.{add as atom-add}, Event.{rmw}, Space.{lds}}
+use Dcu.Base.Prog.{Work, bind, pure, request}
+use Dcu.Examples.Checked.{alike, empty, launch-of, leaves, pair, within}
+use Dcu.Examples.Code.{count-code, count-racy-code, lds-sum-code, running, sb-code, vadd-code}
+use Dcu.Examples.Kernels.{count, lds-sum, report, vadd-simd}
+use Dcu.Exec.Interp.{run}
+use Dcu.Memory.Interleave.{Interleave}
+use Dcu.Memory.Mem.{Mem}
+use Dcu.Memory.Running.{all-ended}
+use Dcu.Memory.Scoped.{Scoped}
+use Dcu.Memory.Waves.{Launch}
+use Dcu.State.State.{entry}
+
+-- 1. The code of each kernel is its kernel: one program, request for request, for every wave it is written for, every
+-- place and every fuel past what the run takes. `Examples.Programs` finds it for the waves 0 and 1 and the places of
+-- the examples. `Theory.Vadd` proves it for `vadd` and `Theory.Sb` for `sb`. For the three others it is not proved.
+
+-- The sum of the share for the waves 0 and 1, with `src` and `out` below `2 ^ 30`. Thirty-four instructions, for the
+-- wave 0; the wave 1 takes fourteen.
+pub run-lds-sum-code : (src out : ℕ) → src < 2 ^ 30 → out < 2 ^ 30 → (w : ℕ) → w ≤ 1 → (fuel : Nat) →
+    run (lds-sum-code src out) (suc 33 + suc fuel) (entry w 0 1) ≡ lds-sum [ 0, 1 ] [ 0 ] src out w
+run-lds-sum-code src out hs ho w hw fuel = ?walk-the-thirty-four
+
+-- The atomic count. Sixteen, for the wave 0.
+pub run-count-code : (out : ℕ) → out < 2 ^ 30 → (w : ℕ) → w ≤ 1 → (fuel : Nat) →
+    run (count-code out) (suc 15 + suc fuel) (entry w 0 1) ≡ count out w
+run-count-code out ho w hw fuel = ?walk-the-sixteen
+
+-- The same without the barrier: the wave 0 adds and reports at once, the wave 1 adds and ends. Fifteen, for the
+-- wave 0.
+pub run-count-racy-code : (out : ℕ) → out < 2 ^ 30 → (w : ℕ) → w ≤ 1 → (fuel : Nat) →
+    run (count-racy-code out) (suc 14 + suc fuel) (entry w 0 1) ≡
+    bind (request (rmw 0 lds 0 (atom-add 1))) (λ _. if w == 0 then report out else pure tt)
+run-count-racy-code out ho w hw fuel = ?walk-the-fifteen
+
+-- 2. `vadd` with every lane at work is its code in the order in which the instructions ask: every lane's first load,
+-- then every lane's second, then every lane's store. No word of the three arrays lies at or past `2 ^ 30`.
+pub run-vadd-code-64 : (a b c w : ℕ) → a ≤ b → a ≤ c → 64 * w + c + 63 < 2 ^ 30 → (fuel : Nat) →
+    run (vadd-code a b c) (suc 13 + suc fuel) (entry w 0 64) ≡ vadd-simd (List.range 64) a b c w
+run-vadd-code-64 a b c w hab hac h fuel = ?sixty-four-places
+
+-- 3. The two memories. A launch with no race, here `vadd` on two waves with every lane at work and three arrays that
+-- do not meet, leaves the same words on both, once every run has ended. The code stands on both sides: this is about
+-- the memories, not about the code.
+pub vadd-code-64-alike : (a b c : ℕ) (cells : List Nat) (m : Mem) (fuel : Nat) → a + 128 ≤ b → b + 128 ≤ c →
+    all-ended {M = Interleave} fuel (launch-of {M = Interleave} pair (running 64 (vadd-code a b c) (suc 13 + suc fuel)) m) ≡ true →
+    all-ended {M = Scoped pair} fuel (launch-of {M = Scoped pair} pair (running 64 (vadd-code a b c) (suc 13 + suc fuel)) m) ≡ true →
+    alike (leaves {M = Interleave} fuel cells pair (running 64 (vadd-code a b c) (suc 13 + suc fuel)) m)
+          (leaves {M = Scoped pair} fuel cells pair (running 64 (vadd-code a b c) (suc 13 + suc fuel)) m) ≡ true
+vadd-code-64-alike a b c cells m fuel hab hbc e1 e2 = ?no-race
+
+-- Every run that the interleaving memory shows, the memory with scopes shows too, whatever the program: the scopes
+-- make the device weaker than the order of the turns, and never stronger.
+pub scoped-covers : (fuel : Nat) (cells : List Nat) (L : Launch Nat) (k : Nat → Work) (m : Mem) →
+    all-ended {M = Interleave} fuel (launch-of {M = Interleave} L k m) ≡ true →
+    all-ended {M = Scoped L} fuel (launch-of {M = Scoped L} L k m) ≡ true →
+    within (leaves {M = Interleave} fuel cells L k m) (leaves {M = Scoped L} fuel cells L k m) ≡ true
+scoped-covers fuel cells L k m e1 e2 = ?every-run
+
+-- 4. The store-buffering test as code, at every fuel. On the interleaving memory the two waves never both read 0; on
+-- the memory with scopes they may, and each of the other orders is still a run. `Examples.Checked` finds it for the
+-- kernel and `Examples.Compiled` for the code, at the fuel 20 and 24. This is every fuel from there, which needs that a
+-- run that has ended stays among the outcomes, and that no order of the turns takes both loads past both stores.
+pub sb-code-sc : (fuel : Nat) → 20 ≤ fuel →
+    within (leaves {M = Interleave} fuel [ 2, 3 ] pair (running 1 sb-code (suc 11 + suc fuel)) empty)
+      [ [ 1, 0 ], [ 0, 1 ], [ 1, 1 ] ] ≡ true
+sb-code-sc fuel h = ?not-both-zero
+
+pub sb-code-weak : (fuel : Nat) → 24 ≤ fuel →
+    alike (leaves {M = Scoped pair} fuel [ 2, 3 ] pair (running 1 sb-code (suc 11 + suc fuel)) empty)
+      [ [ 1, 0 ], [ 0, 1 ], [ 1, 1 ], [ 0, 0 ] ] ≡ true
+sb-code-weak fuel h = ?both-zero-under-scopes
+
+-- 5. The barrier of the count, as code, at every fuel on the interleaving memory: with it the wave 0 reports both
+-- additions, wherever `out` is below `2 ^ 30`; without it, one or both.
+pub count-code-sc : (out : ℕ) → out < 2 ^ 30 → (fuel : Nat) → 20 ≤ fuel →
+    within (leaves {M = Interleave} fuel [ out ] pair (running 1 (count-code out) (suc 15 + suc fuel)) empty) [ [ 2 ] ] ≡ true
+count-code-sc out ho fuel h = ?the-barrier-makes-it-two
+
+pub count-racy-code-sc : (out : ℕ) → out < 2 ^ 30 → (fuel : Nat) → 20 ≤ fuel →
+    within (leaves {M = Interleave} fuel [ out ] pair (running 1 (count-racy-code out) (suc 14 + suc fuel)) empty)
+      [ [ 1 ], [ 2 ] ] ≡ true
+count-racy-code-sc out ho fuel h = ?a-race-is-one-or-two

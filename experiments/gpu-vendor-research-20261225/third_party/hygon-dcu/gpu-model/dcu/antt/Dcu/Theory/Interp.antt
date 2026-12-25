@@ -1,0 +1,387 @@
+-- Copyright 2026
+-- SPDX-License-Identifier: Apache-2.0
+-- What the interpreter does with one instruction, as lemmas that hold for every code. An instruction that asks
+-- nothing moves the wave on to the state it gives. One that asks shows its request, and the run goes on from where
+-- the instruction leaves the wave. A load or a store of a wave with the one lane 0 at work is one request. With these
+-- a code is shown to be a kernel without running it: `Straight` uses them to show that the code of any straight-line
+-- program for one lane is the program, and `Vadd` and `Sb` stand on that. At the end, what each of the 26 instruction
+-- forms does to the wave, for every operand and every state.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, bit_and
+from native.Nat use mul-div_cancel_left, mul-mod_right
+use X86.Base.Table.{get, set}
+use X86.Init.{Bool, List, Nat, [], eqNat, eqPair, false, if◌then◌else◌, none, refl, some, suc, true, ◌&&◌, ◌==◌, ◌∷◌}
+use std.Path.{ap, fun_ext, ◌∙◌, ◌≡◌}
+use Dcu.Base.Event.{
+  Answer, Atom, Event, Event.{arrive, fence, leave, load, rmw, store}, Scope, Space, Space.{vm},
+}
+use Dcu.Base.Prog.{Prog, Work, bind, pure, request, stuck, ◌>>=◌, ◌>>◌}
+use Dcu.Base.Prog.Prog.{ask}
+use Dcu.Base.Word.{Word, add, has, high, low, mul as w-mul, pair}
+use Dcu.Exec.Interp.{
+  at, ends, first, holds, load-lanes, lanes-put, meaning, onward, run, step-at, store-lanes, atomic-lanes,
+}
+use Dcu.Insn.Arith.{alu, carried, nonzero, salu, tested}
+use Dcu.Insn.Insn.{
+  Cmp, Cond, Cond.{scc0, scc1, vccz, vccnz, execz, execnz}, Dst.{sgpr}, Dst64.{dpair, exec-to, vcc-to}, Insn,
+  Insn.{
+    s-alu, s-mul-i32, s-add-u32, s-addc-u32, s-mov-b32, s-cmp, s-mov-b64, s-and-saveexec-b64, s-branch, s-cbranch,
+    s-fence, s-waitcnt, s-barrier, s-nop, s-endpgm, s-load-dwordx2, v-alu, v-add-co-u32, v-addc-co-u32, v-mov-b32,
+    v-cmp, v-cndmask-b32, v-readfirstlane-b32, v-load-dword, v-store-dword, v-atomic,
+  },
+  SOp, SOp.{and, andn, ashr, lshl, lshr, or, xor}, Op, Src, Src64, Src64.{spair}, VSrc, op-of,
+}
+use Dcu.State.State.{State, active, address, bit, lane, mask, place, put, put64, put-lane, src, src64, vsrc}
+
+-- Four bytes to a word: at the byte address `4 * x` the word `x` lies.
+pub place-four : (x : ℕ) → place (4 * x) ≡ some x
+unfolding place
+place-four x = rw (mul-mod_right 4 x, mul-div_cancel_left x omega) refl
+
+-- What the interpreter does with the lane `l` and the lanes `rest`, where the place of `l` is the word `x`.
+pub load-lanes-at : (n : Nat) (sp : Space) (a off x : Nat) (l : Nat) (rest : List Nat) (s : State) →
+    place (address s a off l) ≡ some x →
+    load-lanes n sp a off (l ∷ rest) s ≡ do
+      v ← request (load l sp x)
+      load-lanes n sp a off rest (put-lane l n v s)
+unfolding load-lanes Dcu.Base.Prog.bind
+load-lanes-at n sp a off x l rest s h =
+  ap (λ o. elim o [ none ↦ stuck | some y ↦ do
+    v ← request (load l sp y)
+    load-lanes n sp a off rest (put-lane l n v s) ]) h
+
+pub store-lanes-at : (sp : Space) (a off x : Nat) (b : VSrc) (l : Nat) (rest : List Nat) (s : State) →
+    place (address s a off l) ≡ some x →
+    store-lanes sp a off b (l ∷ rest) s ≡ do
+      request (store l sp x (vsrc s b l))
+      store-lanes sp a off b rest s
+unfolding store-lanes Dcu.Base.Prog.bind
+store-lanes-at sp a off x b l rest s h =
+  ap (λ o. elim o [ none ↦ stuck | some y ↦ do
+    request (store l sp y (vsrc s b l))
+    store-lanes sp a off b rest s ]) h
+
+-- The atomics of the lane `l` and the lanes `rest`, where the place of `l` is the word `x`: the place is the lane's
+-- own, past the offset of the instruction.
+pub atomic-lanes-at : (n : Nat) (sp : Space) (a off x : Nat) (op : Word → Atom) (b : VSrc) (l : Nat) (rest : List Nat) →
+    (s : State) → place (address s a off l) ≡ some x →
+    atomic-lanes n sp a off op b (l ∷ rest) s ≡ do
+      v ← request (rmw l sp x (op (vsrc s b l)))
+      atomic-lanes n sp a off op b rest (put-lane l n v s)
+unfolding atomic-lanes Dcu.Base.Prog.bind
+atomic-lanes-at n sp a off x op b l rest s h =
+  ap (λ o. elim o [ none ↦ stuck | some y ↦ do
+    v ← request (rmw l sp y (op (vsrc s b l)))
+    atomic-lanes n sp a off op b rest (put-lane l n v s) ]) h
+
+-- A load of the one lane at work, lane 0, from the word `x`: one request, and the word in `v[n]`.
+pub load-one : (n : Nat) (sp : Space) (a off x : Nat) (s : State) → s.live ≡ [ 0 ] → place (address s a off 0) ≡ some x →
+    meaning (v-load-dword n sp a off) s ≡ do
+      v ← request (load 0 sp x)
+      pure (onward (put-lane 0 n v s))
+unfolding meaning Dcu.Base.Prog.bind request put-lane load-lanes
+load-one n sp a off x s live pl =
+  ap (λ ls. bind (load-lanes n sp a off ls s) (λ t. pure (onward t))) live ∙
+  ap (λ p. bind p (λ t. pure (onward t))) (load-lanes-at n sp a off x 0 [] s pl)
+
+-- A store of it, of `b`, to the word `x`: one request, of what `b` gives the lane 0.
+pub store-one : (sp : Space) (a off x : Nat) (b : VSrc) (s : State) → s.live ≡ [ 0 ] → place (address s a off 0) ≡ some x →
+    meaning (v-store-dword sp a off b) s ≡ do
+      request (store 0 sp x (vsrc s b 0))
+      pure (onward s)
+unfolding meaning Dcu.Base.Prog.bind request onward store-lanes
+store-one sp a off x b s live pl =
+  ap (λ ls. bind (store-lanes sp a off b ls s) (λ t. pure (onward t))) live ∙
+  ap (λ p. bind p (λ t. pure (onward t))) (store-lanes-at sp a off x b 0 [] s pl)
+
+-- An atomic of the one lane at work, lane 0, on the word `x`: one request, of the change `op` makes to the word `b`
+-- gives the lane 0, and the word that was there in `v[n]`.
+pub atomic-one : (n : Nat) (sp : Space) (a off x : Nat) (op : Word → Atom) (b : VSrc) (s : State) →
+    s.live ≡ [ 0 ] → place (address s a off 0) ≡ some x →
+    meaning (v-atomic n sp a off op b) s ≡ do
+      v ← request (rmw 0 sp x (op (vsrc s b 0)))
+      pure (onward (put-lane 0 n v s))
+unfolding meaning Dcu.Base.Prog.bind request put-lane atomic-lanes
+atomic-one n sp a off x op b s live pl =
+  ap (λ ls. bind (atomic-lanes n sp a off op b ls s) (λ t. pure (onward t))) live ∙
+  ap (λ p. bind p (λ t. pure (onward t))) (atomic-lanes-at n sp a off x op b 0 [] s pl)
+
+-- An instruction that asks nothing and gives `t`: the step is `go` with `t`.
+pub step-at-pure : (go : State → Work) (s : State) (i : Insn) (t : State) →
+    ends i ≡ false → meaning i s ≡ pure t → step-at go s (some i) ≡ go t
+unfolding step-at Dcu.Base.Prog.bind
+step-at-pure go s i t e m = rw (e, m) refl
+
+-- One that asks `e` once, and goes on with `c` of the answer: the step asks `e`, and is then `go` with `c` of it.
+pub step-at-ask : (go : State → Work) (s : State) (i : Insn) (e : Event) (c : Answer e → State) →
+    ends i ≡ false → meaning i s ≡ bind (request e) (λ v. pure (c v)) → step-at go s (some i) ≡ ask e (λ v. go (c v))
+unfolding step-at Dcu.Base.Prog.bind Dcu.Base.Prog.request
+step-at-ask go s i e c m h = rw (m, h) refl
+
+-- Any instruction that does not end the kernel, by what it means, `p`: the step is `p`, and then `go` with wherever
+-- `p` leaves the wave.
+pub step-at-meaning : (go : State → Work) (s : State) (i : Insn) (p : Prog State) →
+    ends i ≡ false → meaning i s ≡ p → step-at go s (some i) ≡ bind p (λ t. go t)
+unfolding step-at Dcu.Base.Prog.bind
+step-at-meaning go s i p e m = rw (e, m) refl
+
+-- A run of `suc fuel` instructions over an instruction that asks nothing and gives `t` is a run of `fuel` from `t`.
+pub run-pure : (code : List Insn) (fuel : Nat) (s : State) (i : Insn) (t : State) →
+    at code s.pc ≡ some i → ends i ≡ false → meaning i s ≡ pure t → run code (suc fuel) s ≡ run code fuel t
+unfolding run
+run-pure code fuel s i t a e m = ap (step-at (run code fuel) s) a ∙ step-at-pure (run code fuel) s i t e m
+
+-- Over one that asks `e` once: it asks `e`, and is then the run of `fuel` from `c` of the answer.
+pub run-ask : (code : List Insn) (fuel : Nat) (s : State) (i : Insn) (e : Event) (c : Answer e → State) →
+    at code s.pc ≡ some i → ends i ≡ false → meaning i s ≡ bind (request e) (λ v. pure (c v)) →
+    run code (suc fuel) s ≡ ask e (λ v. run code fuel (c v))
+unfolding run
+run-ask code fuel s i e c a m h = ap (step-at (run code fuel) s) a ∙ step-at-ask (run code fuel) s i e c m h
+
+-- Over `s_endpgm`: it ends, in nothing.
+pub run-end : (code : List Insn) (fuel : Nat) (s : State) → at code s.pc ≡ some s-endpgm → run code (suc fuel) s ≡ pure tt
+unfolding run step-at ends
+run-end code fuel s a = ap (step-at (run code fuel) s) a
+
+-- Over any instruction that does not end the kernel: what the instruction means, and then the run of `fuel` from
+-- wherever it leaves the wave.
+pub run-meaning : (code : List Insn) (fuel : Nat) (s : State) (i : Insn) (p : Prog State) →
+    at code s.pc ≡ some i → ends i ≡ false → meaning i s ≡ p → run code (suc fuel) s ≡ bind p (λ t. run code fuel t)
+unfolding run
+run-meaning code fuel s i p a e m =
+  ap (step-at (run code fuel) s) a ∙ step-at-meaning (run code fuel) s i p e m
+
+-- Two asks of one request, whose continuations agree on every answer, are one program.
+pub ask-alike : (e : Event) (f g : Answer e → Work) → ((v : Answer e) → f v ≡ g v) → ask e f ≡ ask e g
+ask-alike e f g h = ap (ask e) (fun_ext h)
+
+-- What each instruction does to the wave, for every operand and every state. Said in a line, so that a change in what
+-- `Exec` makes of an instruction is refused here, and not only where a kernel happens to run it. Each line restates the
+-- interpreter, with what its helpers do written out where the destination is a scalar register or VCC and EXEC: its
+-- proof term is `refl`, and nothing here says that the device does the same.
+
+-- `s_and_b32` to `s_ashr_i32`: `s[n]` takes `a op b` as the scalar arithmetic has it (`Arith.salu`, said apart from the
+-- interpreter, so that `salu` and the `Op` that `op-of` names are held to it), `scc` says whether that is not 0, and
+-- the wave goes on to the next instruction.
+pub alu-show : (op : SOp) (n : Nat) (a b : Src) (s : State) →
+    meaning (s-alu op (sgpr n) a b) s ≡ pure
+      (record s { pc = suc s.pc; sgpr = set s.sgpr n (salu op (src s a) (src s b));
+        scc = nonzero (salu op (src s a) (src s b)) })
+unfolding meaning Dcu.Exec.Interp.flagged onward put set op-of salu alu nonzero
+alu-show and n a b s = refl
+alu-show or n a b s = refl
+alu-show xor n a b s = refl
+alu-show andn n a b s = refl
+alu-show lshl n a b s = refl
+alu-show lshr n a b s = refl
+alu-show ashr n a b s = refl
+
+-- What `nonzero` says of 0 and of 1. `alu-show` says `scc` by `nonzero` itself, so a `nonzero` that said anything
+-- would do there: these two hold it.
+pub nonzero-0 : nonzero 0 ≡ false
+unfolding nonzero Dcu.Base.Word.eq
+nonzero-0 = refl
+
+pub nonzero-1 : nonzero 1 ≡ true
+unfolding nonzero Dcu.Base.Word.eq
+nonzero-1 = refl
+
+-- `s_mul_i32`: `s[n]` takes the low word of the product, as `Word.mul` has it, and `scc` stays.
+pub mul-show : (n : Nat) (a b : Src) (s : State) →
+    meaning (s-mul-i32 (sgpr n) a b) s ≡ pure (record s { pc = suc s.pc; sgpr = set s.sgpr n (w-mul (src s a) (src s b)) })
+unfolding meaning onward put set alu
+mul-show n a b s = refl
+
+-- `s_add_u32`: `s[n]` takes the sum, and `scc` says whether it went past a word.
+pub add-show : (n : Nat) (a b : Src) (s : State) →
+    meaning (s-add-u32 (sgpr n) a b) s ≡ pure
+      (record s { pc = suc s.pc; sgpr = set s.sgpr n (add (src s a) (src s b)); scc = carried (src s a) (src s b) 0 })
+unfolding meaning Dcu.Exec.Interp.flagged onward set put
+add-show n a b s = refl
+
+-- `s_addc_u32`: the sum with `scc` added in, and `scc` says whether that went past a word.
+pub addc-show : (n : Nat) (a b : Src) (s : State) →
+    meaning (s-addc-u32 (sgpr n) a b) s ≡ pure
+      (record s { pc = suc s.pc;
+        sgpr = set s.sgpr n (add (add (src s a) (src s b)) (if s.scc then 1 else 0));
+        scc = carried (src s a) (src s b) (if s.scc then 1 else 0) })
+unfolding meaning Dcu.Exec.Interp.flagged onward set put
+addc-show n a b s = refl
+
+-- `s_mov_b32`: `s[n]` takes `a`.
+pub mov-show : (n : Nat) (a : Src) (s : State) →
+    meaning (s-mov-b32 (sgpr n) a) s ≡ pure (record s { pc = suc s.pc; sgpr = set s.sgpr n (src s a) })
+unfolding meaning onward put set
+mov-show n a s = refl
+
+-- `s_mov_b64`: the 64-bit register takes `a`: VCC, EXEC with the lanes at work following, or the pair `s[n] s[n + 1]`.
+pub mov64-vcc-show : (a : Src64) (s : State) →
+    meaning (s-mov-b64 vcc-to a) s ≡ pure (record s { pc = suc s.pc; vcc = src64 s a })
+unfolding meaning onward put64 src64
+mov64-vcc-show a s = refl
+
+pub mov64-exec-show : (a : Src64) (s : State) →
+    meaning (s-mov-b64 exec-to a) s ≡ pure (record s { pc = suc s.pc; exec = src64 s a; live = active (src64 s a) })
+unfolding meaning onward put64 src64 active
+mov64-exec-show a s = refl
+
+pub mov64-pair-show : (n : Nat) (a : Src64) (s : State) →
+    meaning (s-mov-b64 (dpair n) a) s ≡ pure
+      (record s { pc = suc s.pc; sgpr = set (set s.sgpr n (low (src64 s a))) (suc n) (high (src64 s a)) })
+unfolding meaning onward put64 set
+mov64-pair-show n a s = refl
+
+-- What a pair of SGPRs holds as one register of 64 bits: `s[n]` the low word and `s[n + 1]` the high.
+pub src64-pair-show : (n : Nat) (s : State) → src64 s (spair n) ≡ pair (get s.sgpr (suc n)) (get s.sgpr n)
+unfolding src64
+src64-pair-show n s = refl
+
+-- `s_cmp`: `scc` says whether `a c b`, the first operand against the second. Nothing else moves but the place in the
+-- code.
+pub cmp-show : (c : Cmp) (a b : Src) (s : State) →
+    meaning (s-cmp c a b) s ≡ pure (record s { pc = suc s.pc; scc = tested c (src s a) (src s b) })
+unfolding meaning Dcu.Exec.Interp.flagged onward
+cmp-show c a b s = refl
+
+-- `s_and_saveexec_b64`: the pair `s[n] s[n + 1]` takes EXEC, EXEC takes EXEC and `a`, the lanes at work follow, and
+-- `scc` says whether any lane is left at work.
+pub saveexec-show : (n : Nat) (a : Src64) (s : State) →
+    meaning (s-and-saveexec-b64 n a) s ≡ pure
+      (record s { pc = suc s.pc; sgpr = set (set s.sgpr n (low s.exec)) (suc n) (high s.exec);
+        exec = bit_and s.exec (src64 s a); live = active (bit_and s.exec (src64 s a));
+        scc = if bit_and s.exec (src64 s a) == 0 then false else true })
+unfolding meaning Dcu.Exec.Interp.flagged onward put64 set src64 active
+saveexec-show n a s = refl
+
+-- `s_branch`: the wave goes on at the instruction of index `at`. Nothing else moves.
+pub branch-show : (i : Nat) (s : State) → meaning (s-branch i) s ≡ pure (record s { pc = i })
+unfolding meaning
+branch-show i s = refl
+
+-- What a conditional branch waits for: `scc` clear, `scc` set, VCC clear, VCC set, no lane at work, some lane at work.
+pub holds-scc0 : (s : State) → holds scc0 s ≡ (if s.scc then false else true)
+unfolding holds
+holds-scc0 s = refl
+
+pub holds-scc1 : (s : State) → holds scc1 s ≡ s.scc
+unfolding holds
+holds-scc1 s = refl
+
+pub holds-vccz : (s : State) → holds vccz s ≡ (if s.vcc == 0 then true else false)
+unfolding holds
+holds-vccz s = refl
+
+pub holds-vccnz : (s : State) → holds vccnz s ≡ (if s.vcc == 0 then false else true)
+unfolding holds
+holds-vccnz s = refl
+
+pub holds-execz : (s : State) → holds execz s ≡ (if s.exec == 0 then true else false)
+unfolding holds
+holds-execz s = refl
+
+pub holds-execnz : (s : State) → holds execnz s ≡ (if s.exec == 0 then false else true)
+unfolding holds
+holds-execnz s = refl
+
+-- `s_cbranch`: at the instruction of index `at` if `c` holds, and else at the next instruction. Nothing else moves.
+pub cbranch-show : (c : Cond) (i : Nat) (s : State) →
+    meaning (s-cbranch c i) s ≡ pure (if holds c s then record s { pc = i } else record s { pc = suc s.pc })
+unfolding meaning onward
+cbranch-show c i s = refl
+
+-- `s_fence`: the one request, and the wave goes on to the next instruction.
+pub fence-show : (scope : Scope) (s : State) →
+    meaning (s-fence scope) s ≡ bind (request (fence scope)) (λ _. pure (record s { pc = suc s.pc }))
+unfolding meaning Dcu.Base.Prog.bind onward
+fence-show scope s = refl
+
+-- `s_waitcnt` and `s_nop` move the place in the code and nothing else.
+pub waitcnt-show : (s : State) → meaning s-waitcnt s ≡ pure (record s { pc = suc s.pc })
+unfolding meaning onward
+waitcnt-show s = refl
+
+pub nop-show : (s : State) → meaning s-nop s ≡ pure (record s { pc = suc s.pc })
+unfolding meaning onward
+nop-show s = refl
+
+-- `s_barrier`: the wave comes to the barrier of the phase it is in, goes on from it, and the next barrier it comes to
+-- is the phase after. A second barrier is a second coming.
+pub barrier-show : (s : State) → meaning s-barrier s ≡ do
+  request (arrive s.bar)
+  request (leave s.bar)
+  pure (record s { pc = suc s.pc; bar = suc s.bar })
+unfolding meaning Dcu.Base.Prog.bind onward
+barrier-show s = refl
+
+-- `s_endpgm` ends the kernel, and moves nothing.
+pub end-show : (s : State) → meaning s-endpgm s ≡ pure s
+unfolding meaning
+end-show s = refl
+
+-- `s_load_dwordx2`, where the place `s[b] s[b + 1]` names, past `off` bytes, is the word `x`: two requests, and the
+-- two words in `s[n]` and `s[n + 1]`.
+pub loaddq-show : (n b off x : Nat) (s : State) → place (pair (get s.sgpr (suc b)) (get s.sgpr b) + off) ≡ some x →
+    meaning (s-load-dwordx2 n b off) s ≡ do
+      v ← request (load 0 vm x)
+      w ← request (load 0 vm (suc x))
+      pure (record s { pc = suc s.pc; sgpr = set (set s.sgpr n v) (suc n) w })
+unfolding meaning Dcu.Base.Prog.bind onward put set
+loaddq-show n b off x s h =
+  ap (λ o. elim o [ none ↦ stuck | some y ↦ do
+    v ← request (load 0 vm y)
+    w ← request (load 0 vm (suc y))
+    pure (onward (put (sgpr (suc n)) w (put (sgpr n) v s))) ]) h
+
+-- `v_alu`: each lane at work holds `a op b` of itself in `v[n]`, in the order of the lanes.
+pub v-alu-show : (op : Op) (n : Nat) (a b : VSrc) (s : State) →
+    meaning (v-alu op n a b) s ≡ pure (onward (lanes-put n (λ l. alu op (vsrc s a l) (vsrc s b l)) s))
+unfolding meaning
+v-alu-show op n a b s = refl
+
+-- `v_add_co_u32`: the sums in `v[n]`, and VCC's bit of each lane at work says whether its sum went past a word.
+pub v-add-co-show : (n : Nat) (a b : VSrc) (s : State) →
+    meaning (v-add-co-u32 n a b) s ≡ pure
+      (onward (record (lanes-put n (λ l. add (vsrc s a l) (vsrc s b l)) s) {
+        vcc = mask (λ l. has s.exec l && carried (vsrc s a l) (vsrc s b l) 0) }))
+unfolding meaning
+v-add-co-show n a b s = refl
+
+-- `v_addc_co_u32`: the same, with the lane's bit of VCC added in.
+pub v-addc-co-show : (n : Nat) (a b : VSrc) (s : State) →
+    meaning (v-addc-co-u32 n a b) s ≡ pure
+      (onward (record (lanes-put n (λ l. add (add (vsrc s a l) (vsrc s b l)) (bit s.vcc l)) s) {
+        vcc = mask (λ l. has s.exec l && carried (vsrc s a l) (vsrc s b l) (bit s.vcc l)) }))
+unfolding meaning
+v-addc-co-show n a b s = refl
+
+-- `v_mov_b32`: each lane at work holds `a` of itself in `v[n]`.
+pub v-mov-show : (n : Nat) (a : VSrc) (s : State) →
+    meaning (v-mov-b32 n a) s ≡ pure (onward (lanes-put n (λ l. vsrc s a l) s))
+unfolding meaning
+v-mov-show n a s = refl
+
+-- `v_cmp`: VCC says, of the lanes EXEC marks active, whether `a c b` holds there. With `x`, EXEC is cut to those
+-- lanes, and the lanes at work follow.
+pub v-cmp-show : (x : Bool) (c : Cmp) (a b : VSrc) (s : State) →
+    meaning (v-cmp x c a b) s ≡ pure
+      (record s {
+        vcc = mask (λ l. has s.exec l && tested c (vsrc s a l) (vsrc s b l));
+        exec = (if x then bit_and s.exec (mask (λ l. has s.exec l && tested c (vsrc s a l) (vsrc s b l))) else s.exec);
+        live = active (if x then bit_and s.exec (mask (λ l. has s.exec l && tested c (vsrc s a l) (vsrc s b l))) else s.exec);
+        pc = suc s.pc })
+unfolding meaning onward
+v-cmp-show x c a b s = refl
+
+-- `v_cndmask_b32`: in the lanes VCC marks, `v[n]` takes `b`, and in the others `a`.
+pub v-cndmask-show : (n : Nat) (a b : VSrc) (s : State) →
+    meaning (v-cndmask-b32 n a b) s ≡ pure
+      (onward (lanes-put n (λ l. if has s.vcc l then vsrc s b l else vsrc s a l) s))
+unfolding meaning
+v-cndmask-show n a b s = refl
+
+-- `v_readfirstlane_b32`: `s[n]` is `v[a]` of the first lane at work.
+pub v-readfirst-show : (n a : Nat) (s : State) →
+    meaning (v-readfirstlane-b32 n a) s ≡ pure
+      (record s { pc = suc s.pc; sgpr = set s.sgpr n (lane s (first s.live) a) })
+unfolding meaning onward put set
+v-readfirst-show n a s = refl
+

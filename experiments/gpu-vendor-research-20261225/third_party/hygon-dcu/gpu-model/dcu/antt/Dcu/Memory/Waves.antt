@@ -1,0 +1,41 @@
+-- Copyright 2026
+-- SPDX-License-Identifier: Apache-2.0
+-- The waves of one kernel launch, and the barrier that orders the waves of a work-group.
+use X86.Base.Table.{Table, const, get, set}
+use X86.Init.{Bool, DecidableEq, List, Nat, Option, eqNat, eqOption, none, some, suc, ◌==◌}
+use X86.Std.List
+
+-- The waves of a kernel launch, and which work-group each is in.
+pub record Launch (A : Type 0) : Type 0 where
+  pub waves : List A
+  pub group : A → Nat
+
+-- Where the barriers of the work-groups stand: which phase each wave has gone on to, and at which barrier it waits.
+pub record Barrier (A : Type 0) : Type 0 where
+  pub waiting : Table A (Option Nat)
+  pub passed : Table A Nat
+
+mod _ {A : Type 0} ⦃eq : DecidableEq A⦄ where
+  -- The waves of the work-group that `a` is in.
+  unfoldable pub mates : (L : Launch A) (a : A) → List A
+  mates L a = List.filter (λ b. L.group b == L.group a) L.waves
+
+  -- Every wave in phase 0, at no barrier.
+  unfoldable pub shut : Barrier A
+  shut = record { waiting = const none; passed = const 0 }
+
+  -- Whether every wave of `a`'s work-group waits at the barrier of phase `k`.
+  unfoldable pub all-wait : (L : Launch A) (k : Nat) (a : A) → Barrier A → Bool
+  all-wait L k a b = List.all (mates L a) (λ c. get b.waiting c == some k)
+
+  -- Opens the barrier of phase `k` to `a`'s work-group: each of its waves stops waiting, and is in phase `k + 1`.
+  unfoldable pub opens : (L : Launch A) (k : Nat) (a : A) → Barrier A → Barrier A
+  opens L k a b =
+    List.foldl (λ c w. record c { waiting = set c.waiting w none; passed = set c.passed w (suc k) }) b (mates L a)
+
+  -- The barrier once `a`, in phase `k`, comes to the barrier of phase `k`, and whether every wave of its work-group has
+  -- then come: the barrier is to open.
+  unfoldable pub knock : (L : Launch A) (a : A) (k : Nat) → Barrier A → Barrier A × Bool
+  knock L a k b =
+    let w = (record b { waiting = set b.waiting a (some k) }) in
+    (w, all-wait L k a w)

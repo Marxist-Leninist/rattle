@@ -1,0 +1,155 @@
+-- Copyright 2026
+-- SPDX-License-Identifier: Apache-2.0
+-- The code of `sb` is the kernel `sb`, for the lane 0 of the wave 0 and of the wave 1: one program, request for
+-- request. As `Vadd` does for `vadd`, the kernel is a program of `Stmt` (`sb-p`), the theorem about straight-line code
+-- (`Straight`) runs its code as the program says, and what is left is that the code of `Examples.Code` is the code of
+-- it (`sb-code-to-code`) and that the program is the kernel (`exec-sb`). The wave has no register with its own number:
+-- the program takes it from `v[0]`, the lane's work-item id `64 * w`, by a shift right by 4 (`sb-bytes-word`). What
+-- is new here is a place made by a subtraction: the word at `1 - w` is `4 - 4 * w` in bytes, which wraps past `2 ^ 32`
+-- for the wave 1 and comes back (`sb-minus`). The third place, the word at `2 + w`, is an addition that must not wrap,
+-- which is a hypothesis of its own (`sb-plus`): the theorem has it of `w ≤ 1`. The launch `running 1` sets EXEC to the
+-- lane 0. What the other lanes would do, and any wave past the wave 1, this does not prove.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌^◌, ◌*◌
+from native.Nat use add-mod_right, div-eq_of_eq-mul_left, mod-eq_of_lt
+use X86.Init.{DecidableEq, List, Nat, [], refl, suc, ◌≤◌, ◌<◌, ◌≡◌, ◌∷◌}
+use std.Path.{ap, fun_ext, ◌∙◌}
+use X86.Std.Fin.{Fin}
+use Dcu.Base.Event.{Event.{fence, load, store}, Scope.{system}, Space.{vm}}
+use Dcu.Base.Prog.{bind, pure, request}
+use Dcu.Base.Prog.Prog.{ask}
+use Dcu.Examples.Checked.{leaves}
+use Dcu.Examples.Code.{running, sb-code}
+use Dcu.Examples.Kernels.{sb}
+use Dcu.Exec.Interp.{run}
+use Dcu.Insn.Arith.{alu}
+use Dcu.Insn.Insn.{Op.{add, lshr, sub}, Src.{k, one, zero}}
+use Dcu.Memory.Mem.{Mem}
+use Dcu.Memory.Memory.{Memory}
+use Dcu.Memory.Waves.{Launch}
+use Dcu.State.State.{entry}
+use Dcu.Theory.Interp.{ask-alike}
+use Dcu.Theory.Launch.{leaves-alike}
+use Dcu.Theory.Straight.{
+  Reg, Stmt, Stmt.{alu-r, alu-s, mov, read, show, write}, entry-S, entry-V, exec, exec-read, exec-write, insn-of,
+  reg-put, run-straight, scalar, step, straight-leaves, to-code,
+}
+
+-- `sb` for the lane 0 of the wave `w`, as a program of `Stmt`: the place of the wave's own word in bytes in `v[0]`,
+-- which is `v[0] >> 4` of the work-item id `64 * w`; 1 in `v[2]`; the place of the other wave's word in `v[3]`; then
+-- the word read there, and the place of the word `2 + w` in `v[4]`.
+unfoldable pub sb-p : List Stmt
+sb-p = [
+  alu-s 0 lshr 0 (k 4),
+  mov 1 zero,
+  mov 2 one,
+  write vm 0 2,
+  mov 3 (k 4),
+  alu-r 3 sub 3 0,
+  read 3 vm 3,
+  alu-s 4 add 0 (k 8),
+  write vm 4 3,
+  show ]
+
+-- The code of `sb` is the code of that program, instruction for instruction.
+pub sb-code-to-code : sb-code ≡ to-code sb-p
+unfolding sb-code to-code insn-of sb-p
+sb-code-to-code = refl
+
+-- The place of the word at `w`, in bytes, as the program makes it: the work-item id of the lane 0, `64 * w`, shifted
+-- right by 4.
+unfoldable pub sb-bytes : (w : ℕ) → ℕ
+sb-bytes w = alu lshr (64 * w) 4
+
+-- The wave below `2 ^ 26`, so that the id is below `2 ^ 32` and nothing is shifted out: it is `4 * w`.
+pub sb-bytes-word : (w : ℕ) → w < 2 ^ 26 → sb-bytes w ≡ 4 * w
+unfolding sb-bytes alu Dcu.Base.Word.shr Dcu.Base.Word.count
+sb-bytes-word w h = div-eq_of_eq-mul_left omega omega
+
+-- `4 - 4 * w` as the program makes it, for the wave 0 or the wave 1: for the wave 1 the subtraction goes below 0
+-- and wraps past `2 ^ 32`, and comes back at `4 * (1 - w)`.
+pub sb-minus : (w : ℕ) → w ≤ 1 → alu sub 4 (sb-bytes w) ≡ 4 * (1 - w)
+unfolding alu Dcu.Base.Word.sub Dcu.Base.Word.wrap
+sb-minus w hw =
+  let h26 : w < 2 ^ 26 = omega in
+  let h : 4 + 2 ^ 32 - 4 * w ≡ 4 * (1 - w) + 2 ^ 32 = omega in
+  rw ( sb-bytes-word w h26, h, add-mod_right (4 * (1 - w)) (2 ^ 32), mod-eq_of_lt {n = 4 * (1 - w)} omega ) omega
+
+-- `4 * w + 8`, where that is below `2 ^ 32`: the place of the word at `2 + w` does not wrap. The wave 0 and the wave 1
+-- have it; a wave near `2 ^ 30` would not.
+pub sb-plus : (w : ℕ) → w < 2 ^ 26 → 4 * w + 8 < 2 ^ 32 → alu add (sb-bytes w) 8 ≡ 4 * (2 + w)
+unfolding alu Dcu.Base.Word.add Dcu.Base.Word.wrap
+sb-plus w h h8 = rw (sb-bytes-word w h, mod-eq_of_lt {n = 4 * w + 8} h8) omega
+
+-- The registers of the lane 0 at the three memory statements of `sb-p`: at the first store; at the load, with the
+-- place of the other wave's word in `v[3]`; at the second store, with `p` the word the load answered in `v[3]`.
+unfoldable pub sb-v4 : (w : ℕ) → Reg
+sb-v4 w = reg-put 2 1 (reg-put 1 0 (reg-put 0 (sb-bytes w) (entry-V w)))
+
+unfoldable pub sb-v7 : (w : ℕ) → Reg
+sb-v7 w = reg-put 3 (alu sub 4 (sb-bytes w)) (reg-put 3 4 (sb-v4 w))
+
+unfoldable pub sb-v9 : (w p : ℕ) → Reg
+sb-v9 w p = reg-put 4 (alu add (sb-bytes w) 8) (reg-put 3 p (sb-v7 w))
+
+-- The program `sb-p` is the kernel `sb` for the lane 0 of the wave `w`: one program, request for request. What it
+-- takes is that `w` is the wave 0 or the wave 1 (`sb-minus`) and that the place of the word `2 + w` does not wrap
+-- (`sb-plus`).
+pub exec-sb : (w : ℕ) → w ≤ 1 → 4 * w + 8 < 2 ^ 32 → exec sb-p (entry-S w 0) (entry-V w) ≡ sb 0 w
+unfolding exec step insn-of reg-put scalar alu entry-S entry-V sb-bytes sb-p sb-v4 sb-v7 sb-v9 sb Dcu.Base.Prog.bind Dcu.Base.Prog.request
+exec-sb w hw h8 =
+  let h26 : w < 2 ^ 26 = omega in
+  let S = entry-S w 0 in
+  let r1 : List Stmt = [ mov 3 (k 4), alu-r 3 sub 3 0, read 3 vm 3, alu-s 4 add 0 (k 8), write vm 4 3, show ] in
+  let r2 : List Stmt = [ alu-s 4 add 0 (k 8), write vm 4 3, show ] in
+  let r4 : List Stmt = [ show ] in
+  let e1 : exec sb-p S (entry-V w) ≡ exec (write vm 0 2 ∷ r1) S (sb-v4 w) = refl in
+  let e2 : exec r1 S (sb-v4 w) ≡ exec (read 3 vm 3 ∷ r2) S (sb-v7 w) = refl in
+  let e3 : (p : ℕ) → exec r2 S (reg-put 3 p (sb-v7 w)) ≡ exec (write vm 4 3 ∷ r4) S (sb-v9 w p) = λ p. refl in
+  let e4 : (p : ℕ) → exec r4 S (sb-v9 w p) ≡ ask (fence system) (λ _. pure tt) = λ p. refl in
+  -- From the second store on: the store of the word read, then the fence.
+  let from-store2 : (p : ℕ) → exec (write vm 4 3 ∷ r4) S (sb-v9 w p) ≡
+      ask (store 0 vm (2 + w) p) (λ _. ask (fence system) (λ _. pure tt)) =
+    λ p.
+      exec-write S (sb-v9 w p) vm 4 3 r4 (2 + w) refl (sb-plus w h26 h8) ∙
+      ask-alike (store 0 vm (2 + w) p) (λ _. exec r4 S (sb-v9 w p))
+        (λ _. ask (fence system) (λ _. pure tt)) (λ _. e4 p) in
+  -- From the load on.
+  let from-load : exec (read 3 vm 3 ∷ r2) S (sb-v7 w) ≡
+      ask (load 0 vm (1 - w)) (λ p. ask (store 0 vm (2 + w) p) (λ _. ask (fence system) (λ _. pure tt))) =
+    exec-read S (sb-v7 w) 3 vm 3 r2 (1 - w) refl (sb-minus w hw) ∙
+    ask-alike (load 0 vm (1 - w)) (λ p. exec r2 S (reg-put 3 p (sb-v7 w)))
+      (λ p. ask (store 0 vm (2 + w) p) (λ _. ask (fence system) (λ _. pure tt)))
+      (λ p. e3 p ∙ from-store2 p) in
+  -- From the first store on.
+  let from-store1 : exec (write vm 0 2 ∷ r1) S (sb-v4 w) ≡
+      ask (store 0 vm w 1) (λ _. ask (load 0 vm (1 - w)) (λ p. ask (store 0 vm (2 + w) p) (λ _. ask (fence system) (λ _. pure tt)))) =
+    exec-write S (sb-v4 w) vm 0 2 r1 w refl (sb-bytes-word w h26) ∙
+    ask-alike (store 0 vm w 1) (λ _. exec r1 S (sb-v4 w))
+      (λ _. ask (load 0 vm (1 - w)) (λ p. ask (store 0 vm (2 + w) p) (λ _. ask (fence system) (λ _. pure tt))))
+      (λ _. e2 ∙ from-load) in
+  e1 ∙ from-store1
+
+-- `sb-code`, run by lane 0 of the wave `w`, which is the wave 0 or the wave 1, is `sb` for that lane: by the theorem
+-- about straight-line code (`Straight`) the code is the program `sb-p`, and by `exec-sb` the program is the kernel.
+-- Whatever the words of memory hold and in any order the waves run in. The run takes 11 instructions; any fuel past
+-- that is the same.
+pub run-sb-code : (w : ℕ) → w ≤ 1 → (fuel : Nat) → run sb-code (suc 10 + suc fuel) (entry w 0 1) ≡ sb 0 w
+unfolding run entry sb-p
+run-sb-code w hw fuel =
+  ap (λ c. run c (suc 10 + suc fuel) (entry w 0 1)) sb-code-to-code ∙
+  (run-straight sb-p w 0 (suc fuel) ∙ exec-sb w hw omega)
+
+-- Every wave of a launch of at most two waves runs the code of `sb` into the kernel: where even the last wave is the
+-- wave 0 or the wave 1, the two leave the same words at `cells`, on any memory and from any memory that holds them.
+mod _ {n : Nat} ⦃eq : DecidableEq (Fin n)⦄ {M : Memory (Fin n)} where
+  pub sb-code-leaves : (fuel : Nat) (cells : List Nat) (L : Launch (Fin n)) → n ≤ 2 → (m : Mem) →
+      leaves {M = M} fuel cells L (λ w. running 1 sb-code (suc 10 + suc fuel) w.val) m ≡
+      leaves {M = M} fuel cells L (λ w. sb 0 w.val) m
+  unfolding running run sb-p
+  sb-code-leaves fuel cells L hn m =
+    ap (λ k. leaves {M = M} fuel cells L k m)
+      (fun_ext λ w. ap (λ c. running 1 c (suc 10 + suc fuel) w.val) sb-code-to-code) ∙
+    straight-leaves sb-p fuel cells L m ∙
+    leaves-alike fuel cells L _ _ m λ w.
+      let lt : w.val < n = w.isLt in
+      exec-sb w.val omega omega

@@ -1,0 +1,82 @@
+#![dialect(Rattle)]
+// Fixed B4/T256/W256, H4, 8 dyads. Exact geometry contract is enforced by host.
+// Each thread owns its output, deterministic gather/reduction; no atomic or FMA.
+#[unsafe(no_mangle)]
+pub extern "C" fn emit_temporal_ptx(out:&mut[u8],arch:u32)->i64 {
+ if arch!=75 && arch!=86{return -2;}
+ let ptx=b".version 7.5
+.target sm_75
+.address_size 64
+.visible .entry dyad_fwd(.param .u64 pe,.param .u64 pg,.param .u64 pw,.param .u64 pm,.param .u64 po){
+.reg .pred %p<4>; .reg .u32 %r<16>; .reg .u64 %a<10>; .reg .f32 %f<8>;
+ld.param.u64 %a0,[pe];ld.param.u64 %a1,[pg];ld.param.u64 %a2,[pw];ld.param.u64 %a3,[pm];ld.param.u64 %a4,[po];
+mov.u32 %r0,%ctaid.x;mov.u32 %r1,%ntid.x;mov.u32 %r2,%tid.x;mad.lo.u32 %r3,%r0,%r1,%r2;
+setp.ge.u32 %p0,%r3,262144;@%p0 ret;
+and.b32 %r4,%r3,255;shr.u32 %r5,%r3,8;and.b32 %r5,%r5,255;
+mov.u32 %r6,0;mov.f32 %f0,0f00000000;
+Floop: shl.b32 %r7,1,%r6;setp.gt.u32 %p1,%r7,%r5;@%p1 bra Fskip;
+shl.b32 %r8,%r7,8;sub.u32 %r8,%r3,%r8;mul.wide.u32 %a5,%r8,4;add.u64 %a5,%a0,%a5;ld.global.f32 %f1,[%a5];
+shl.b32 %r9,%r6,8;add.u32 %r9,%r9,%r4;mul.wide.u32 %a6,%r9,4;add.u64 %a6,%a2,%a6;ld.global.f32 %f2,[%a6];
+mul.rn.f32 %f3,%f1,%f2;add.rn.f32 %f0,%f0,%f3;
+Fskip: add.u32 %r6,%r6,1;setp.lt.u32 %p2,%r6,8;@%p2 bra Floop;
+mul.wide.u32 %a5,%r3,4;add.u64 %a6,%a1,%a5;ld.global.f32 %f4,[%a6];mul.rn.f32 %f5,%f4,%f0;
+add.u64 %a7,%a3,%a5;st.global.f32 [%a7],%f0;add.u64 %a8,%a4,%a5;st.global.f32 [%a8],%f5;ret;}
+.visible .entry dyad_back(.param .u64 pg,.param .u64 pw,.param .u64 pm,.param .u64 pd,.param .u64 peo,.param .u64 pgo){
+.reg .pred %p<4>; .reg .u32 %r<16>; .reg .u64 %a<12>; .reg .f32 %f<8>;
+ld.param.u64 %a0,[pg];ld.param.u64 %a1,[pw];ld.param.u64 %a2,[pm];ld.param.u64 %a3,[pd];ld.param.u64 %a4,[peo];ld.param.u64 %a5,[pgo];
+mov.u32 %r0,%ctaid.x;mov.u32 %r1,%ntid.x;mov.u32 %r2,%tid.x;mad.lo.u32 %r3,%r0,%r1,%r2;
+setp.ge.u32 %p0,%r3,262144;@%p0 ret;
+and.b32 %r4,%r3,255;shr.u32 %r5,%r3,8;and.b32 %r5,%r5,255;
+mul.wide.u32 %a6,%r3,4;add.u64 %a7,%a2,%a6;ld.global.f32 %f1,[%a7];add.u64 %a8,%a3,%a6;ld.global.f32 %f2,[%a8];
+mul.rn.f32 %f3,%f1,%f2;add.u64 %a9,%a5,%a6;st.global.f32 [%a9],%f3;
+mov.u32 %r6,0;mov.f32 %f0,0f00000000;
+Bloop: shl.b32 %r7,1,%r6;add.u32 %r8,%r7,%r5;setp.ge.u32 %p1,%r8,256;@%p1 bra Bskip;
+shl.b32 %r8,%r7,8;add.u32 %r8,%r3,%r8;mul.wide.u32 %a7,%r8,4;add.u64 %a8,%a0,%a7;ld.global.f32 %f1,[%a8];add.u64 %a9,%a3,%a7;ld.global.f32 %f2,[%a9];
+shl.b32 %r9,%r6,8;add.u32 %r9,%r9,%r4;mul.wide.u32 %a8,%r9,4;add.u64 %a8,%a1,%a8;ld.global.f32 %f3,[%a8];
+mul.rn.f32 %f4,%f1,%f2;mul.rn.f32 %f5,%f4,%f3;add.rn.f32 %f0,%f0,%f5;
+Bskip: add.u32 %r6,%r6,1;setp.lt.u32 %p2,%r6,8;@%p2 bra Bloop;
+add.u64 %a7,%a4,%a6;st.global.f32 [%a7],%f0;ret;}
+.visible .entry dyad_dw(.param .u64 pe,.param .u64 pg,.param .u64 pd,.param .u64 po){
+.reg .pred %p<4>; .reg .u32 %r<18>; .reg .u64 %a<10>; .reg .f32 %f<8>;
+ld.param.u64 %a0,[pe];ld.param.u64 %a1,[pg];ld.param.u64 %a2,[pd];ld.param.u64 %a3,[po];
+mov.u32 %r0,%ctaid.x;mov.u32 %r1,%ntid.x;mov.u32 %r2,%tid.x;mad.lo.u32 %r3,%r0,%r1,%r2;
+setp.ge.u32 %p0,%r3,2048;@%p0 ret;
+and.b32 %r4,%r3,255;shr.u32 %r5,%r3,8;shl.b32 %r6,1,%r5;
+mov.u32 %r7,0;mov.f32 %f0,0f00000000;
+Wbatch: mov.u32 %r8,%r6;
+Wtime: shl.b32 %r9,%r7,16;shl.b32 %r10,%r8,8;add.u32 %r9,%r9,%r10;add.u32 %r9,%r9,%r4;
+shl.b32 %r11,%r6,8;sub.u32 %r11,%r9,%r11;
+mul.wide.u32 %a4,%r9,4;mul.wide.u32 %a5,%r11,4;
+add.u64 %a6,%a0,%a5;ld.global.f32 %f1,[%a6];add.u64 %a6,%a1,%a4;ld.global.f32 %f2,[%a6];add.u64 %a6,%a2,%a4;ld.global.f32 %f3,[%a6];
+mul.rn.f32 %f4,%f3,%f2;mul.rn.f32 %f5,%f4,%f1;add.rn.f32 %f0,%f0,%f5;
+add.u32 %r8,%r8,1;setp.lt.u32 %p1,%r8,256;@%p1 bra Wtime;
+add.u32 %r7,%r7,1;setp.lt.u32 %p2,%r7,4;@%p2 bra Wbatch;
+mul.wide.u32 %a4,%r3,4;add.u64 %a4,%a3,%a4;st.global.f32 [%a4],%f0;ret;}
+.visible .entry temporal_bias(.param .u64 ps,.param .u64 po){
+.reg .pred %p<3>; .reg .u32 %r<12>; .reg .u64 %a<5>; .reg .f32 %f<4>;
+ld.param.u64 %a0,[ps];ld.param.u64 %a1,[po];
+mov.u32 %r0,%ctaid.x;mov.u32 %r1,%ntid.x;mov.u32 %r2,%tid.x;mad.lo.u32 %r3,%r0,%r1,%r2;
+setp.ge.u32 %p0,%r3,262144;@%p0 ret;
+and.b32 %r4,%r3,255;shr.u32 %r5,%r3,8;and.b32 %r5,%r5,255;shr.u32 %r6,%r3,16;
+mov.f32 %f0,0f00000000;setp.gt.u32 %p1,%r4,%r5;@%p1 bra TS;
+sub.u32 %r7,%r5,%r4;cvt.rn.f32.u32 %f1,%r7;mul.wide.u32 %a2,%r6,4;add.u64 %a2,%a0,%a2;ld.global.f32 %f2,[%a2];neg.f32 %f2,%f2;mul.rn.f32 %f0,%f2,%f1;
+TS:mul.wide.u32 %a2,%r3,4;add.u64 %a2,%a1,%a2;st.global.f32 [%a2],%f0;ret;}
+.visible .entry temporal_back(.param .u64 pg,.param .u64 po){
+.reg .pred %p<3>; .reg .u32 %r<12>; .reg .u64 %a<5>; .reg .f32 %f<5>;
+ld.param.u64 %a0,[pg];ld.param.u64 %a1,[po];
+mov.u32 %r0,%ctaid.x;mov.u32 %r1,%ntid.x;mov.u32 %r2,%tid.x;mad.lo.u32 %r3,%r0,%r1,%r2;
+setp.ge.u32 %p0,%r3,4;@%p0 ret;
+mov.u32 %r4,0;mov.f32 %f0,0f00000000;
+TI: mov.u32 %r5,0;
+TJ: shl.b32 %r6,%r3,16;shl.b32 %r7,%r4,8;add.u32 %r6,%r6,%r7;add.u32 %r6,%r6,%r5;
+mul.wide.u32 %a2,%r6,4;add.u64 %a2,%a0,%a2;ld.global.f32 %f1,[%a2];
+sub.u32 %r8,%r4,%r5;cvt.rn.f32.u32 %f2,%r8;neg.f32 %f2,%f2;mul.rn.f32 %f3,%f1,%f2;add.rn.f32 %f0,%f0,%f3;
+add.u32 %r5,%r5,1;setp.le.u32 %p1,%r5,%r4;@%p1 bra TJ;
+add.u32 %r4,%r4,1;setp.lt.u32 %p2,%r4,256;@%p2 bra TI;
+mul.wide.u32 %a2,%r3,4;add.u64 %a2,%a1,%a2;st.global.f32 [%a2],%f0;ret;}
+";
+ if ptx.len()>out.len(){return -1;}
+ let mut i=0usize;while i<ptx.len(){out[i]=ptx[i];i+=1;}
+ if arch==86 {out[24]=b'8';out[25]=b'6';}
+ i as i64
+}

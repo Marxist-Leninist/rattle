@@ -1,0 +1,307 @@
+-- Copyright 2026
+-- SPDX-License-Identifier: Apache-2.0
+-- Kernels as work: what each wave asks of the memory, in order. A wave is `w`; `l` is one of its lanes. These are what
+-- the instruction set of `Insn` compiles a kernel to, one request at a time, and what `Checked` runs on both memories.
+use X86.Init.{List, Nat, [], addNat, eqNat, if◌then◌else◌, mulNat, subNat, ◌+◌, ◌*◌, ◌-◌, ◌==◌, ◌∷◌}
+use X86.Std.List
+use X86.Std.Nat.{blt}
+use Dcu.Base.Event.{
+  Atom.{add as atom-add, maximum as atom-max, minimum as atom-min, sub as atom-sub},
+  Event.{arrive, fence, leave, load, rmw, store}, Scope.{system, workgroup}, Space, Space.{lds, vm},
+}
+use Dcu.Base.Prog.{Work, forM, mapM, pure, request, ◌>>◌, ◌>>=◌}
+use Dcu.Base.Word.{Word, add}
+
+-- One lane's part of `vadd`.
+unfoldable pub vadd-lane : Nat → Nat → Nat → Nat → Nat → Work
+vadd-lane a b c w l = do
+  x ← request (load l vm (a + 64 * w + l))
+  y ← request (load l vm (b + 64 * w + l))
+  request (store l vm (c + 64 * w + l) (add x y))
+
+-- `c[i] = a[i] + b[i]` for the lanes `ls` of each wave `w`, at `i = 64 * w + l`. A lane's two loads and its store come in
+-- order, and no two lanes touch a place: the kernel has no race. The fence shows what the wave wrote to every wave.
+unfoldable pub vadd : List Nat → Nat → Nat → Nat → Nat → Work
+vadd ls a b c w = do
+  forM (vadd-lane a b c w) ls
+  request (fence system)
+
+-- The lanes `ls`, each with its word of `xs` and its word of `ys`, where each list has a word for every lane.
+unfoldable pub vadd-triples : List Nat → List Word → List Word → List (Nat × Word × Word)
+vadd-triples [] xs ys = []
+vadd-triples (l ∷ rest) xs ys = elim xs [
+  [] ↦ []
+  | x ∷ xt ↦ elim ys [
+      [] ↦ []
+      | y ∷ yt ↦ (l, x, y) ∷ vadd-triples rest xt yt ] ]
+
+-- The stores of `vadd`: the lane `l` puts the sum of its words `x` and `y` at `c + 64 * w + l`.
+unfoldable pub vadd-stores : List (Nat × Word × Word) → Nat → Nat → Work
+vadd-stores [] c w = pure tt
+vadd-stores ((l, x, y) ∷ rest) c w = do
+  request (store l vm (c + 64 * w + l) (add x y))
+  vadd-stores rest c w
+
+-- `vadd` as a wave's instructions ask it: each vector instruction for its lanes in order, least first. The loads of the
+-- first array come for every lane, then those of the second, then the stores. This is what the code of `vadd` is with
+-- every lane at work; `vadd` above is what it comes to with the lanes' requests taken lane by lane.
+unfoldable pub vadd-simd : List Nat → Nat → Nat → Nat → Nat → Work
+vadd-simd ls a b c w = do
+  xs ← mapM (λ l. request (load l vm (a + 64 * w + l))) ls
+  ys ← mapM (λ l. request (load l vm (b + 64 * w + l))) ls
+  vadd-stores (vadd-triples ls xs ys) c w
+  request (fence system)
+
+-- The store-buffering test. Lane `l` of wave `w` (`w` is 0 or 1) writes 1 to its own place `w`, reads the other wave's
+-- place, and writes what it read to the place `2 + w`. The interleaving memory cannot let both reads see 0; the memory
+-- with scopes can, as each wave's write stays its own until its fence.
+unfoldable pub sb : (l : Nat) → Nat → Work
+sb l w = do
+  request (store l vm w 1)
+  v ← request (load l vm (1 - w))
+  request (store l vm (2 + w) v)
+  request (fence system)
+
+-- Lane `l` of wave `w` brings the word at `src + l` of device memory to the place `64 * w + l` of the share, which is
+-- that wave's lane's own: no two waves write a place.
+unfoldable pub bring : Nat → Nat → Nat → Work
+bring src w l = do
+  x ← request (load l vm (src + l))
+  request (store l lds (64 * w + l) x)
+
+-- The places of the share at which the lanes `ls` of the waves `ws` put their words.
+unfoldable pub spread : List Nat → List Nat → List Nat
+spread ws ls = List.flatMap (λ v. List.map (λ l. 64 * v + l) ls) ws
+
+-- Lane 0 adds the share's word at `at` to the one at `acc`.
+unfoldable pub bump : Nat → Nat → Work
+bump acc at = do
+  x ← request (load 0 lds at)
+  s ← request (load 0 lds acc)
+  request (store 0 lds acc (add s x))
+
+-- Lane 0 adds the words of the share at `places`, and writes the sum from the place `63` to `out` of device memory.
+unfoldable pub sum-up : List Nat → Nat → Work
+sum-up places out = do
+  forM (bump 63) places
+  s ← request (load 0 lds 63)
+  request (store 0 vm out s)
+  request (fence system)
+
+-- The waves `ws` of one work-group sum the words that their lanes `ls` bring: every wave brings its lanes' words to the
+-- share, every wave comes to the barrier, and lane 0 of wave 0 adds them. No lane reads what another wave wrote before
+-- the barrier, and the barrier shows each wave's writes to the work-group: the kernel has no race.
+unfoldable pub lds-sum : List Nat → List Nat → Nat → Nat → Nat → Work
+lds-sum ws ls src out w = do
+  forM (bring src w) ls
+  request (arrive 0)
+  request (leave 0)
+  if w == 0 then sum-up (spread ws ls) out else pure tt
+
+-- The same without the barrier. Lane 0 of wave 0 may read a place of the share before the wave that brings its word has
+-- written it: a race.
+unfoldable pub lds-sum-racy : List Nat → List Nat → Nat → Nat → Nat → Work
+lds-sum-racy ws ls src out w = do
+  forM (bring src w) ls
+  if w == 0 then sum-up (spread ws ls) out else pure tt
+
+-- Lane 0 writes the share's word at 0 to `out`.
+unfoldable pub report : Nat → Work
+report out = do
+  n ← request (load 0 lds 0)
+  request (store 0 vm out n)
+  request (fence system)
+
+-- Lane 0 of each wave adds 1 to the share's word at 0, as an atomic. Past a barrier, lane 0 of wave 0 writes the
+-- count to `out`.
+unfoldable pub count : Nat → Nat → Work
+count out w = do
+  _ ← request (rmw 0 lds 0 (atom-add 1))
+  request (arrive 0)
+  request (leave 0)
+  if w == 0 then report out else pure tt
+
+-- A store and nothing else, of every wave alike: 1 to the word at 0 of device memory. No fence shows it, and nothing
+-- follows it: what the wave wrote is still held back when its kernel ends.
+unfoldable pub plain : Nat → Work
+plain w = do
+  request (store 0 vm 0 1)
+
+-- Lane 0 adds 1 to the share's word at 0, as an atomic, and writes the word that was there to `out + w`. An atomic
+-- answers the word it found, not the word it left.
+unfoldable pub fetch : Nat → Nat → Work
+fetch out w = do
+  n ← request (rmw 0 lds 0 (atom-add 1))
+  request (store 0 vm (out + w) n)
+  request (fence system)
+
+-- Every wave writes 1 more than its number to the word at 0 of device memory, and no fence: what each wave wrote is
+-- still held back when its kernel ends, and which of the two lands last is not the program's to choose.
+unfoldable pub clash : Nat → Work
+clash w = do
+  request (store 0 vm 0 (add w 1))
+
+-- Lane 0 writes the words at `src` and `src + 1` of the share to `out` and `out + 1` of device memory.
+unfoldable pub carry : Nat → Nat → Work
+carry src out = do
+  a ← request (load 0 lds src)
+  b ← request (load 0 lds (src + 1))
+  request (store 0 vm out a)
+  request (store 0 vm (out + 1) b)
+  request (fence system)
+
+-- What a lane wrote, it reads itself, and no lane of its wave is shown it. The lanes 0 and 1 of the one wave write
+-- their number to the word at 0 of device memory, then each reads the word at 0, and writes what it read to the word
+-- at `1 + lane`. The interleaving memory has one place and no lanes: both read 1. The memory with scopes lets each
+-- lane read what it wrote, and lets the write of one make its way to the other: all four pairs are runs.
+unfoldable pub own : Nat → Work
+own w = do
+  request (store 0 vm 0 0)
+  request (store 1 vm 0 1)
+  x ← request (load 0 vm 0)
+  y ← request (load 1 vm 0)
+  request (store 0 vm 1 x)
+  request (store 1 vm 2 y)
+  request (fence system)
+
+-- A lane reads what it wrote last, though its work-group has been shown an older word of its place: the lane 0
+-- writes 5 to the word at 0 of device memory and shows it to its work-group, then writes 6 and 7 without showing
+-- them, and reads the word. It reads 7, on both memories.
+unfoldable pub own-latest : Nat → Nat → Work
+own-latest out w = do
+  request (store 0 vm 0 5)
+  request (fence workgroup)
+  request (store 0 vm 0 6)
+  request (store 0 vm 0 7)
+  v ← request (load 0 vm 0)
+  request (store 0 vm out v)
+  request (fence system)
+
+-- The wave 1 writes 1 to the word at 0 of device memory and ends, with no fence. The wave 0 adds 1 to the word as
+-- an atomic. It may find the write of the wave 1, though nothing showed it, or not: the word ends at 2 or at 1.
+unfoldable pub racy-atomic : Nat → Work
+racy-atomic w = do
+  _ ← if w == 0 then request (rmw 0 vm 0 (atom-add 1)) else pure 0
+  if w == 1 then request (store 0 vm 0 1) else pure tt
+
+-- Two barriers in a row. Each wave writes its number to the word `w` of the share; past the first barrier each reads
+-- the other's word, and writes what it read to the word `2 + w`; past the second, the wave 0 writes the words at 2
+-- and 3 of the share to `out` and `out + 1` of device memory: 1 and 0. A wave that came to the second barrier as if
+-- it were the first would find one that has opened, and would go on from it without the other's word: or, finding no
+-- barrier to come to, would never go on.
+unfoldable pub twice : Nat → Nat → Work
+twice out w = do
+  request (store 0 lds w w)
+  request (arrive 0)
+  request (leave 0)
+  v ← request (load 0 lds (1 - w))
+  request (store 0 lds (2 + w) v)
+  request (arrive 1)
+  request (leave 1)
+  if w == 0 then carry 2 out else pure tt
+
+-- Lane 0 of each wave adds 1, as an atomic, to the word at 1 of the share: the place that the registers name, 0,
+-- past the offset of 4 bytes. Past a barrier the wave 0 writes the words at 0 and at 1 of the share to `out` and
+-- `out + 1` of device memory. The first is untouched: the atomic went past the offset.
+unfoldable pub offset : Nat → Nat → Work
+offset out w = do
+  _ ← request (rmw 0 lds 1 (atom-add 1))
+  request (arrive 0)
+  request (leave 0)
+  if w == 0 then carry 0 out else pure tt
+
+-- Lane 0 of each wave adds 1 to the word at 0 of the share, as an atomic, and both come to the barrier. The wave
+-- whose number is less than 1, and no other, writes the word to `out`: the compare is of the wave's number with 1,
+-- that way round. The other way round no wave is less, and nothing is written.
+unfoldable pub least : Nat → Nat → Work
+least out w = do
+  _ ← request (rmw 0 lds 0 (atom-add 1))
+  request (arrive 0)
+  request (leave 0)
+  if blt w 1 then report out else pure tt
+
+-- What a wave writes to the share is its work-group's alone. The wave 0 writes 7 to the word at 0 of its work-group's
+-- share; past a barrier each wave reads the word at 0 of its own share, and writes it to its own place `out + w` of
+-- device memory. In one work-group both find 7; in a work-group each, the wave 1 finds 0.
+unfoldable pub share : Nat → Nat → Work
+share out w = do
+  _ ← if w == 0 then request (store 0 lds 0 7) else pure tt
+  request (arrive 0)
+  request (leave 0)
+  v ← request (load 0 lds 0)
+  request (store 0 vm (out + w) v)
+  request (fence system)
+
+-- Each wave writes 7 to the word at 0 of its work-group's share, shows it to every wave, reads the word at 0 of its own
+-- share, and writes what it read to `out + w`. In a work-group each, both find 7: a write to the share lands in the share
+-- of the writer's work-group, and stays there once shown.
+unfoldable pub both : Nat → Nat → Work
+both out w = do
+  request (store 0 lds 0 7)
+  request (fence system)
+  v ← request (load 0 lds 0)
+  request (store 0 vm (out + w) v)
+  request (fence system)
+
+-- Lane 0 reads the word at 0 of `sp`, and writes it to `out`.
+unfoldable pub peek : Space → Nat → Work
+peek sp out = do
+  v ← request (load 0 sp 0)
+  request (store 0 vm out v)
+  request (fence system)
+
+-- What a wave still holds of device memory may make its way to a wave of another work-group: what it holds of its share
+-- may not. The wave 0 writes 7 to the word at 0 of `sp` and shows it to no one; the wave 1 reads the word at 0 of `sp`,
+-- and writes what it read to `out + 1`. In a work-group each, the wave 1 finds 7 or 0 in device memory, and 0 in the
+-- share.
+unfoldable pub held : Space → Nat → Nat → Work
+held sp out w = do
+  if w == 0 then request (store 0 sp 0 7) else pure tt
+  if w == 1 then peek sp (out + 1) else pure tt
+
+-- A lane's writes to one place keep their order. The lane 0 of the wave 0 writes 5, 6 and 7 to the word at 0 of device
+-- memory, and shows them to no one: what it still holds when its kernel ends lands as it wrote, with 7 last.
+unfoldable pub latest : Nat → Work
+latest w = do
+  if w == 0 then request (store 0 vm 0 5) else pure tt
+  if w == 0 then request (store 0 vm 0 6) else pure tt
+  if w == 0 then request (store 0 vm 0 7) else pure tt
+
+-- The same as another wave reads the place, so that the writes make their way one at a time, oldest first. The wave 0
+-- writes 5 and then 7 to the word at 0 of device memory, reads the word, and writes what it read to the word at 1. The
+-- wave 1 reads the word at 0, and writes what it read to the word at 2. The wave 1 finds 0, 5 or 7; the wave 0 finds 7,
+-- as its write of 5 does not stay behind its write of 7.
+unfoldable pub in-turn : Nat → Work
+in-turn w = do
+  if w == 0 then request (store 0 vm 0 5) else pure tt
+  if w == 0 then request (store 0 vm 0 7) else pure tt
+  v ← if w == 0 then request (load 0 vm 0) else pure 0
+  if w == 0 then request (store 0 vm 1 v) else pure tt
+  u ← if w == 1 then request (load 0 vm 0) else pure 0
+  if w == 1 then request (store 0 vm 2 u) else pure tt
+
+-- The wave 0 alone makes three words of device memory change as three atomics change a word: it takes 3 from the word
+-- at 10, makes the word at 11 the lesser of 4 and what was there, and the word at 12 the greater of 12 and what was
+-- there. The wave 1 ends at once.
+unfoldable pub lower : Work
+lower = do
+  _ ← request (rmw 0 vm 10 (atom-sub 3))
+  _ ← request (rmw 0 vm 11 (atom-min 4))
+  _ ← request (rmw 0 vm 12 (atom-max 12))
+  pure tt
+
+unfoldable pub atoms : Nat → Work
+atoms w = if w == 0 then lower else pure tt
+
+-- Each wave writes 1 more than its number to the word at 0 of device memory; past a barrier each reads the word, and
+-- writes what it read to its own word `1 + w`; a fence of system scope. The barrier shows both writes to the work-group,
+-- and two waves' writes to one place have no order between them until they land: each wave reads its own or the other's,
+-- and either lands last. The interleaving memory has one word, which both read.
+unfoldable pub clash-read : Nat → Work
+clash-read w = do
+  request (store 0 vm 0 (add w 1))
+  request (arrive 0)
+  request (leave 0)
+  v ← request (load 0 vm 0)
+  request (store 0 vm (1 + w) v)
+  request (fence system)

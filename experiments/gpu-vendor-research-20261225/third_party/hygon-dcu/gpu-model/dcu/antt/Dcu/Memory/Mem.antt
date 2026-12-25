@@ -1,0 +1,47 @@
+-- Copyright 2026
+-- SPDX-License-Identifier: Apache-2.0
+-- The words of the two memories that a wave's lanes address, and a word on its way from the lane that wrote it. The share
+-- is the work-group's own: each work-group has one, and a wave addresses that of its work-group and no other.
+use X86.Base.Table.{Table, get, set}
+use X86.Init.{Bool, List, Nat, Option, [], eqNat, if◌then◌else◌, none, some, true, ◌&&◌, ◌==◌, ◌∷◌}
+use Dcu.Base.Event.{Space, Space.{lds, vm}, eqSpace}
+use Dcu.Base.Word.{Word}
+
+-- What a memory holds: a word at each place of device memory, and at each place of the share of each work-group.
+pub record Mem : Type 0 where
+  pub vm : Table Nat Word
+  -- By work-group, then by word.
+  pub lds : Table Nat (Table Nat Word)
+
+-- The words of memory `m` that the work-group `g` addresses in `s`: all of device memory, or the share of `g`.
+unfoldable pub words : Nat → Space → Mem → Table Nat Word
+words _ vm m = m.vm
+words g lds m = get m.lds g
+
+-- One word that a lane wrote: in the share of which work-group, where, what, and by which of its lanes.
+pub record Write : Type 0 where
+  pub group : Nat
+  pub lane : Nat
+  pub space : Space
+  pub at : Nat
+  pub val : Word
+
+-- The first word at `x` in `s` among `ws`, which lie newest first.
+unfoldable pub first : (s : Space) (x : Nat) → List Write → Option Word
+first s x [] = none
+first s x (w ∷ rest) = if w.space == s && w.at == x then some w.val else first s x rest
+
+-- `m` with `v` at `x` in `s`, as the work-group `g` addresses it.
+unfoldable pub put : Nat → (s : Space) (x : Nat) (v : Word) → Mem → Mem
+put _ vm x v m = record m { vm = set m.vm x v }
+put g lds x v m = record m { lds = set m.lds g (set (get m.lds g) x v) }
+
+-- `m` with the words of `ws` written, the last of the list first: so the first of it ends the newest.
+unfoldable pub puts : List Write → Mem → Mem
+puts [] m = m
+puts (w ∷ rest) m = put w.group w.space w.at w.val (puts rest m)
+
+-- Whether two memories agree at the places `xs` of `s`, as the work-group `g` addresses them: all that a test reads.
+unfoldable pub agrees : Nat → (s : Space) (xs : List Nat) → Mem → Mem → Bool
+agrees _ s [] m n = true
+agrees g s (x ∷ rest) m n = (get (words g s m) x == get (words g s n) x) && agrees g s rest m n
