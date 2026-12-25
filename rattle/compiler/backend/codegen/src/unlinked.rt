@@ -8,7 +8,7 @@ use crate::{BuildError, fills};
 use base::ItemId;
 use limits::CompilationConfig;
 use link::Rope;
-use object::{Batch, Declaration, Object};
+use object::{Batch, Declaration, Definition, Object};
 use pool::Pool;
 use runtime::RuntimeConfig;
 
@@ -41,12 +41,56 @@ impl Unlinked {
         foreign_stack: u64,
         pool: &Pool,
     ) -> Result<Rope, BuildError> {
-        let objects = vec![Object::from_batches(self.batches, Vec::new())];
+        self.link_hosted_with(false, Vec::new(), Vec::new(), limits, config, foreign_stack, pool)
+    }
+
+    /// Links it as a hosted executable or shared library (`hosted::library_runtime`), placing
+    /// export C-ABI adapters and export stubs into the proved program's object alongside its
+    /// proved functions and declaring any runtime imports (such as `_enter`).
+    /// No theorem covers the C-ABI adapter boundary or hosted link.
+    #[never_panics]
+    pub fn link_hosted_library(
+        self,
+        is_library: bool,
+        extra_defs: Vec<Definition>,
+        extra_imports: Vec<Declaration>,
+        limits: CompilationConfig,
+        config: RuntimeConfig,
+        foreign_stack: u64,
+        pool: &Pool,
+    ) -> Result<Rope, BuildError> {
+        self.link_hosted_with(
+            is_library,
+            extra_defs,
+            extra_imports,
+            limits,
+            config,
+            foreign_stack,
+            pool,
+        )
+    }
+
+    #[never_panics]
+    fn link_hosted_with(
+        mut self,
+        is_library: bool,
+        extra_defs: Vec<Definition>,
+        extra_imports: Vec<Declaration>,
+        limits: CompilationConfig,
+        config: RuntimeConfig,
+        foreign_stack: u64,
+        pool: &Pool,
+    ) -> Result<Rope, BuildError> {
+        let entry = if is_library { None } else { Some(self.entry) };
+        if !extra_defs.is_empty() {
+            self.batches.push(Batch::new(extra_defs));
+        }
+        let objects = vec![Object::from_batches(self.batches, extra_imports)];
         let (fills, _) = fills::of_statics(&objects, self.copies)?;
         fills::check_short(&fills)?;
         link_with_libc(
             objects,
-            Some(self.entry),
+            entry,
             &fills,
             limits,
             config,

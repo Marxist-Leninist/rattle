@@ -20,10 +20,10 @@ use crate::select::find_missing;
 use crate::target::{all_for_the_build, for_the_build};
 use crate::theorem::foreign::foreign_library;
 use crate::{Error, Prover, Theorem};
-use antt::{Fields, Module, Project, StoredInterface, Term};
-use base::{ItemId, Name};
+use antt::{Fields, Level, Module, Project, StoredInterface, Term};
+use base::{ItemId, ItemPath, Name};
 use codegen::{Named, Unit};
-use foreign::Crossing;
+use foreign::{Crossing, Role};
 use goals::Library;
 use limits::CompilationConfig;
 use mir::{BodyBuf, Function, List, PackedFunction, Statement};
@@ -38,7 +38,17 @@ pub struct ConditionalVerdict {
     main: ItemId,
     limits: CompilationConfig,
     imports: Vec<Import>,
+    exports: Vec<Export>,
     axioms: Vec<String>,
+}
+
+#[derive(Drop)]
+pub struct Export {
+    krate: Name,
+    function: Named<PackedFunction>,
+    crossing: Crossing,
+    symbol: Name,
+    text: Name,
 }
 
 #[derive(Drop)]
@@ -73,6 +83,12 @@ impl ConditionalVerdict {
         self.imports.as_slice()
     }
 
+    /// Proved safe unconditional C-ABI entry points exported by the crate.
+    #[total]
+    pub fn exports(&self) -> &[Export] {
+        self.exports.as_slice()
+    }
+
     /// Those of the logic that the proofs may use.
     #[total]
     pub fn axioms(&self) -> &[String] {
@@ -105,6 +121,33 @@ impl Import {
     }
 }
 
+impl Export {
+    #[total]
+    pub fn function(&self) -> &Named<PackedFunction> {
+        &self.function
+    }
+
+    #[total]
+    pub fn crossing(&self) -> &Crossing {
+        &self.crossing
+    }
+
+    #[total]
+    pub fn symbol(&self) -> &Name {
+        &self.symbol
+    }
+
+    #[total]
+    pub fn text(&self) -> &str {
+        self.text.as_str()
+    }
+
+    #[total]
+    pub fn adapter_name(&self) -> Name {
+        foreign::adapter_name(self.crossing.name().as_str())
+    }
+}
+
 impl Prover {
     /// Each theorem comes after those of its crate's dependencies. `proved` has each crate's interface.
     pub fn check_assuming(
@@ -118,7 +161,7 @@ impl Prover {
     {
         owners::check_program(&theorems)?;
         cut_to_slices(&mut theorems);
-        let imports = find_imports(&theorems)?;
+        let (imports, exports) = find_boundary(&theorems)?;
 
         let mut missing = find_missing(&theorems, main_crate);
         missing.retain(|error| !is_for_an_import(error, &imports));
@@ -159,6 +202,7 @@ impl Prover {
             main: main_of(main_crate),
             limits,
             imports,
+            exports,
             axioms,
         })
     }
@@ -166,8 +210,9 @@ impl Prover {
 
 /// Those that the program's MIR or proofs name. antt refuses the link if one is left out.
 #[never_panics]
-fn find_imports(theorems: &[Theorem]) -> Result<Vec<Import>, Vec<Error>> {
-    let (mut named, mut imports, mut errors) = (BTreeSet::new(), Vec::new(), Vec::new());
+fn find_boundary(theorems: &[Theorem]) -> Result<(Vec<Import>, Vec<Export>), Vec<Error>> {
+    let (mut named, mut imports, mut exports, mut errors) =
+        (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new());
     'naming: for theorem in theorems {
         named.extend(theorem.mir.ids());
         named.extend(theorem.named.as_slice().iter().copied());
@@ -187,13 +232,23 @@ fn find_imports(theorems: &[Theorem]) -> Result<Vec<Import>, Vec<Error>> {
                 && let Some(crossing) = Crossing::from_bytes(bytes.as_slice())
                 && let Some(symbol) = crossing.symbol().cloned()
             {
-                imports.push(Import {
-                    krate: theorem.krate.clone(),
-                    function: Named::new(it.id(), it.name().clone(), function.clone()),
-                    crossing,
-                    symbol,
-                    text: text.clone(),
-                });
+                if matches!(crossing.role(), Role::Entry) {
+                    exports.push(Export {
+                        krate: theorem.krate.clone(),
+                        function: Named::new(it.id(), it.name().clone(), function.clone()),
+                        crossing,
+                        symbol,
+                        text: text.clone(),
+                    });
+                } else {
+                    imports.push(Import {
+                        krate: theorem.krate.clone(),
+                        function: Named::new(it.id(), it.name().clone(), function.clone()),
+                        crossing,
+                        symbol,
+                        text: text.clone(),
+                    });
+                }
             } else {
                 errors.push(Error::NoAxiom(it.name().clone(), text.clone()));
             }
@@ -205,10 +260,10 @@ fn find_imports(theorems: &[Theorem]) -> Result<Vec<Import>, Vec<Error>> {
             }
         }
     }
-    if errors.is_empty() && imports.is_empty() {
+    if errors.is_empty() && imports.is_empty() && exports.is_empty() {
         Err(vec![Error::NoImports])
     } else if errors.is_empty() {
-        Ok(imports)
+        Ok((imports, exports))
     } else {
         Err(errors)
     }
@@ -356,10 +411,22 @@ fn define_axioms(
     let linked: Vec<&Theorem> = theorems.iter().collect();
     let contents = linking("contents_of").apply(staged::staged_crates(stacked));
     program.define("contents", goals::linking("Contents"), contents, None);
+    let axiom_body = if imports.is_empty() {
+        let mut level = Level::number(0);
+        level.raise_to_logic(2);
+        Term::global_at(
+            &ItemPath::root("std").child("Logic"),
+            "Lift",
+            vec![Level::number(0), level],
+        )
+        .apply(Term::RecordType(Box::new(fields)))
+    } else {
+        Term::RecordType(Box::new(fields))
+    };
     let axioms = staged::with_all_parts(
         &linked,
         added,
-        Term::lambda("foreign", Term::RecordType(Box::new(fields))),
+        Term::lambda("foreign", axiom_body),
     );
     program.define("Axioms", verified("Assumption"), axioms, None);
 

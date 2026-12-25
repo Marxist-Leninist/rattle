@@ -8,13 +8,14 @@
 use crate::ids::Ids;
 use crate::{axioms, bodies, config, proved};
 use backend::Program;
+use base::ItemId;
 use cli::arguments::Arguments;
 use cli::steps::{image_error, link_error};
 use cli::{disk, messages};
 use codegen::Unlinked;
 use hosted::{Boundary, Image};
 use layout::{ItemMap, Types};
-use object::{Definition, Object, Rope};
+use object::{Definition, Object, Rope, foreign_id};
 use pool::Pool;
 use prover::ConditionalVerdict;
 
@@ -32,7 +33,7 @@ pub fn write_executable(
     ids.with_own()?;
 
     // No executable is left without its list.
-    let list = axioms::list(verdict.imports(), logic_axioms);
+    let list = axioms::list(verdict.imports(), verdict.exports(), logic_axioms);
     disk::note(list.trim_end())?;
     disk::write(&disk::axioms_beside(arguments.output), list.as_bytes())?;
     if let Err(message) = disk::write_executable(arguments.output, &bytes) {
@@ -55,19 +56,52 @@ fn executable(
     let mut image = Image::new(disk::read(path)?).map_err(|error| image_error(path, &error))?;
 
     // No type is aligned to more than a page, so the stubs don't depend on the program's code.
-    let symbols = verdict.imports().iter().map(|it| it.symbol().clone());
+    let is_library = image.is_library();
+    let symbols = verdict.imports().iter().map(|it| it.symbol().clone()).collect();
+    let exports = verdict
+        .exports()
+        .iter()
+        .map(|it| (it.symbol().clone(), foreign_id(it.adapter_name().as_str())))
+        .collect();
+    let entry = if is_library { None } else { Some(verdict.main()) };
+    let boundary = Boundary::for_verdict(symbols, exports, entry)
+        .map_err(|error| format!("error: {}", messages::export_error(&error)))?;
+
+    let (import_adapters, export_adapters) = split_adapters_of(verdict)?;
+    let mut all_adapters = import_adapters.clone();
+    all_adapters.extend(export_adapters.iter().cloned());
+    let adapter_object = Object::new(all_adapters, Vec::new());
     let stubs = image
-        .stubs(&Boundary::importing(symbols.collect(), verdict.main()), &[])
+        .stubs(&boundary, &[adapter_object])
         .map_err(|error| image_error(path, &error))?;
 
-    let program = compile(arguments, verdict, &stubs, pool)?
-        .link_hosted(
-            verdict.limits(),
-            arguments.runtime(),
-            arguments.foreign_stack,
-            pool,
-        )
-        .map_err(|error| link_error(arguments, &error))?;
+    let (mut import_stubs, mut hosted_only) = (Vec::new(), export_adapters);
+    'stub_batches: for batch in stubs.batches() {
+        'stub_defs: for def in batch.definitions() {
+            if def.declaration().name().as_str().starts_with("export ") {
+                hosted_only.push(def.clone());
+            } else {
+                import_stubs.push(def.clone());
+            }
+        }
+    }
+    let import_stubs_obj = Object::new(import_stubs, Vec::new());
+    let mut hosted_imports = stubs.imports().to_vec();
+    if !verdict.exports().is_empty() {
+        hosted_imports.push(adapters::enter());
+    }
+
+    let unlinked = compile(arguments, verdict, import_adapters, &import_stubs_obj, pool)?;
+    let program = unlinked.link_hosted_library(
+        is_library,
+        hosted_only,
+        hosted_imports,
+        verdict.limits(),
+        arguments.runtime(),
+        arguments.foreign_stack,
+        pool,
+    )
+    .map_err(|error| link_error(arguments, &error))?;
     image
         .join(program)
         .map_err(|error| image_error(path, &error))
@@ -78,20 +112,26 @@ fn executable(
 fn compile(
     arguments: &Arguments<'_>,
     verdict: &ConditionalVerdict,
+    mut foreign: Vec<Definition>,
     stubs: &Object,
     pool: &Pool,
 ) -> Result<Unlinked, String> {
-    let mut foreign = adapters_of(verdict)?;
     'stubs: for batch in stubs.batches() {
         foreign.append(&mut batch.definitions().to_vec());
     }
 
     let hints = bodies::read_all(&arguments.bodies, verdict.limits())?;
+    let extra_roots: Vec<ItemId> = verdict
+        .exports()
+        .iter()
+        .map(|it| it.function().id())
+        .collect();
     let program = Program {
         crates: verdict.crates(),
         hints: &hints,
         assembly: &foreign,
         main: verdict.main(),
+        extra_roots: &extra_roots,
         limits: verdict.limits(),
         runtime: arguments.runtime(),
     };
@@ -100,7 +140,9 @@ fn compile(
 }
 
 #[never_panics]
-fn adapters_of(verdict: &ConditionalVerdict) -> Result<Vec<Definition>, String> {
+fn split_adapters_of(
+    verdict: &ConditionalVerdict,
+) -> Result<(Vec<Definition>, Vec<Definition>), String> {
     let mut items = ItemMap::new(verdict.limits());
     'crates: for unit in verdict.crates() {
         'declarations: for it in unit.declarations() {
@@ -108,12 +150,18 @@ fn adapters_of(verdict: &ConditionalVerdict) -> Result<Vec<Definition>, String> 
         }
     }
 
-    let (mut types, mut all) = (Types::new(&items), Vec::new());
+    let (mut types, mut imports, mut exports) = (Types::new(&items), Vec::new(), Vec::new());
     'imports: for import in verdict.imports() {
         match adapters::define(&mut types, import.crossing()) {
-            Ok(adapter) => all.push(adapter),
+            Ok(adapter) => imports.push(adapter),
             Err(error) => return Err(format!("error: {}", messages::adapter_error(&error))),
         }
     }
-    Ok(all)
+    'exports: for export in verdict.exports() {
+        match adapters::define(&mut types, export.crossing()) {
+            Ok(adapter) => exports.push(adapter),
+            Err(error) => return Err(format!("error: {}", messages::adapter_error(&error))),
+        }
+    }
+    Ok((imports, exports))
 }

@@ -15,7 +15,7 @@ use antt::{Module, Project};
 use base::{IdVec, ItemId, ItemPath, Name, Span};
 use codegen::{Named, Unit};
 use descriptions::{Written, terms_around, texts_of};
-use foreign::Crossing;
+use foreign::{Crossing, Role};
 use goals::{Offer, Plan};
 use mir::PackedFunction;
 use statements::{Scope, Sort};
@@ -53,7 +53,11 @@ const ABOUT_CLAUSES: &str =
 pub fn find_declarations(all: &BTreeMap<ItemId, Written<'_>>) -> Declarations {
     let mut found = BTreeMap::new();
     for written in all.values() {
-        if written.item.get().is_foreign_function() {
+        let is_boundary = matches!(
+            written.item.get().kind(),
+            ItemKind::Function(sig) if sig.is_foreign() || sig.is_extern_c()
+        );
+        if is_boundary {
             let texts = texts_of(*written);
             let has_terms = !texts.is_empty() && !terms_around(*written).is_empty();
             let declaration = (written.file, written.syntax.span(), texts, has_terms);
@@ -154,9 +158,6 @@ fn heading(plan: &Plan<'_>, item: &Item, signature: &Signature) -> Result<String
 
 #[never_panics]
 fn refusal(plan: &Plan<'_>, item: &Item, signature: &Signature) -> Option<&'static str> {
-    if !signature.is_foreign() {
-        return Some("foreign code may call it, and nothing holds that to its `requires`");
-    }
     if matches!(signature.implementation(), Implementation::Pointed) {
         return Some("it calls through a pointer, which has no contract");
     }
@@ -164,9 +165,15 @@ fn refusal(plan: &Plan<'_>, item: &Item, signature: &Signature) -> Option<&'stat
         return Some("it has no contract");
     };
 
-    if callee.lacks_requires() {
-        Some("it is unsafe, and no `requires` says when it may be called")
-    } else if !matches!(callee.offers().as_slice(), [Offer::Plain])
+    if !signature.is_foreign() {
+        if !callee.is_safe_unconditional_export() {
+            return Some("foreign code may call it, and nothing holds that to its `requires`");
+        }
+    } else if callee.lacks_requires() {
+        return Some("it is unsafe, and no `requires` says when it may be called");
+    }
+
+    if !matches!(callee.offers().as_slice(), [Offer::Plain])
         || plan.level_count(item.id()) > 0
     {
         Some("its contract is about IO or locks, or takes a level")
@@ -399,7 +406,9 @@ fn text_of(source: &Crate<'_>, declarations: &Declarations, id: ItemId) -> Optio
 fn state_contracts(plan: &Plan<'_>, all: &[Foreign]) -> Option<(ItemPath, Module)> {
     let (mut contracts, mut has_any) = (statements::module_for_any_target(), false);
     for it in all {
-        if it.item().0.is_some()
+        if let Some((_, bytes)) = &it.item().0
+            && let Some(crossing) = Crossing::from_bytes(bytes.as_slice())
+            && !matches!(crossing.role(), Role::Entry)
             && let Some(contract) = plan.contract(it.id(), Offer::Plain)
         {
             let ty = statements::logic("FunctionContract");

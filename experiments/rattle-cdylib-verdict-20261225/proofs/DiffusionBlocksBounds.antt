@@ -1,0 +1,77 @@
+-- Formal Space, Per-Step Compute, and Break-Even Proofs
+-- Comparing Conventional Looped Transformer (K-step BPTT) vs Sakana Looped DiffusionBlocks (1-pass & p-pass).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Nat use mul-le-mul_left, mul-le-mul_right
+from std.Path use refl, ◌≡◌
+
+-- 1. Asymptotic Big-O over unbounded natural numbers.
+abbrev pub BigO : (ℕ → ℕ) → (ℕ → ℕ) → Type 0
+BigO f g = (c : ℕ) × (n0 : ℕ) × (0 < c) × ((n : ℕ) → n0 ≤ n → f n ≤ c * g n)
+
+-- 2. Recurrent-depth training activation space:
+--    BPTT stores K copies of the recurrent block activations (K * A).
+--    DiffusionBlocks trains with O(1) recurrent activation depth (A = O(1) in K, including p-pass detached).
+abbrev pub BpttActSpace : ℕ → ℕ → ℕ
+BpttActSpace k a = k * a
+
+abbrev pub DiffBlockActSpace : ℕ → ℕ → ℕ
+DiffBlockActSpace _ a = a
+
+pub diffblock-act-strictly-smaller :
+    (k a : ℕ) → 2 ≤ k → 1 ≤ a → DiffBlockActSpace k a < BpttActSpace k a
+diffblock-act-strictly-smaller k a hk ha =
+    let hmul : 2 * a ≤ k * a = mul-le-mul_right a hk in
+    omega (ha, hmul)
+
+pub bptt-act-not-big-o-diffblock :
+    (a : ℕ) → 1 ≤ a → BigO (λ k. BpttActSpace k a) (λ k. DiffBlockActSpace k a) → ⊥
+bptt-act-not-big-o-diffblock a ha (c, n0, _, bound) =
+    let k = n0 + c + 1 in
+    let hge : n0 ≤ k = omega in
+    let hbound : k * a ≤ c * a = bound k hge in
+    let hlt : c + 1 ≤ k = omega in
+    let hmul : (c + 1) * a ≤ k * a = mul-le-mul_right a hlt in
+    omega (ha, hbound, hmul)
+
+-- 3. Per-step recurrent training compute:
+--    BPTT evaluates K forward+backward passes per step (K * C).
+--    1-pass DiffusionBlocks evaluates 1 pass per step (C); p-pass detached evaluates p * C.
+abbrev pub BpttStepCost : ℕ → ℕ → ℕ
+BpttStepCost k c = k * c
+
+abbrev pub DiffBlockStepCost : ℕ → ℕ → ℕ
+DiffBlockStepCost _ c = c
+
+pub bptt-step-not-big-o-diffblock :
+    (c : ℕ) → 1 ≤ c → BigO (λ k. BpttStepCost k c) (λ k. DiffBlockStepCost k c) → ⊥
+bptt-step-not-big-o-diffblock c hc (m, n0, _, bound) =
+    let k = n0 + m + 1 in
+    let hge : n0 ≤ k = omega in
+    let hbound : k * c ≤ m * c = bound k hge in
+    let hlt : m + 1 ≤ k = omega in
+    let hmul : (m + 1) * c ≤ k * c = mul-le-mul_right c hlt in
+    omega (hc, hbound, hmul)
+
+-- 4. Honest total-compute break-even theorems (for 1-pass multiplier m and p-pass detached p * m vs K):
+pub diffblock-total-compute-wins-below-k :
+    (m k c : ℕ) → m < k → 1 ≤ c → m * c < k * c
+diffblock-total-compute-wins-below-k m k c hmk hc =
+    let h1 : m + 1 ≤ k = omega hmk in
+    let hmul : (m + 1) * c ≤ k * c = mul-le-mul_right c h1 in
+    omega (hc, hmul)
+
+pub diffblock-total-compute-loses-at-or-above-k :
+    (m k c : ℕ) → k ≤ m → k * c ≤ m * c
+diffblock-total-compute-loses-at-or-above-k m k c hkm =
+    mul-le-mul_right c hkm
+
+pub diffblock-p-pass-wins-below-k :
+    (p m k c : ℕ) → p * m < k → 1 ≤ c → (p * m) * c < k * c
+diffblock-p-pass-wins-below-k p m k c hpmk hc =
+    diffblock-total-compute-wins-below-k (p * m) k c hpmk hc
+
+pub diffblock-p-pass-loses-at-or-above-k :
+    (p m k c : ℕ) → k ≤ p * m → k * c ≤ (p * m) * c
+diffblock-p-pass-loses-at-or-above-k p m k c hkpm =
+    diffblock-total-compute-loses-at-or-above-k (p * m) k c hkpm
