@@ -1,0 +1,27 @@
+//! Actual released 9,772-int8 RNN, fixed weights and original saturating recurrence.
+//! Rattle compiler, Rust dialect; no C computation. Framed stdio input and output.
+#![dialect(Rust)]
+mod weights;
+use weights::{E,W,O,B,VOCAB};
+use std::io::{self,Read,Write};
+fn token(c:u8)->usize {let c=if c>=65&&c<=90{c+32}else{c};for i in 0..44usize {if VOCAB[i]==c{return i;}}0}
+fn step(h:&mut [i8;64],c:u8,l:&mut [i32;44]) {
+ let x=token(c);let mut next=[0i8;64];
+ for j in 0..64usize {let mut a=(E[x*64+j] as i32)*127;for i in 0..64usize {a+=(W[j*64+i] as i32)*(h[i] as i32);}let mag=if a<0{-a}else{a};next[j]=((127*a)/(8128+mag)) as i8;}
+ *h=next;
+ for t in 0..44usize {let mut s=(B[t] as i32)*127;for j in 0..64usize{s+=(O[t*64+j] as i32)*(h[j] as i32);}l[t]=s;}
+}
+fn pick(l:&[i32;44])->u8{let mut a=0usize;for i in 1..44usize{if l[i]>l[a]{a=i;}}VOCAB[a]}
+fn sample(l:&[i32;44],state:&mut u32)->u8{
+ let mut ids=[0usize;6];let mut w=[0u32;6];let mut sum=0u32;
+ for k in 0..6usize {let mut a=44usize;for i in 0..44usize {let mut used=false;for j in 0..k{if ids[j]==i{used=true;}}if !used&&(a==44||l[i]>l[a]){a=i;}}ids[k]=a;let diff=(l[ids[0]] as i64-l[a] as i64) as u32;let bucket=diff/5634;let frac=diff%5634;let mut v=if bucket<11{(2048-(frac*1024)/5634)>>bucket}else{1};if v==0{v=1;}w[k]=v;sum+=v;}
+ let mut x=if *state==0{1}else{*state};x^=x<<13;x^=x>>17;x^=x<<5;*state=x;let mut z=x%sum;
+ for k in 0..6usize{if z<w[k]{return VOCAB[ids[k]];}z-=w[k];}VOCAB[ids[5]]
+}
+fn emit_state(out:&mut Vec<u8>,h:&[i8;64],l:&[i32;44],c:u8){out.push(c);for i in 0..64usize{out.push(h[i] as u8);}for i in 0..44usize{out.extend_from_slice(&l[i].to_le_bytes());}}
+fn respond(req:&[u8])->Vec<u8>{if req.len()<5||req.len()>261||req[0]>2{return vec![1];}
+ let mode=req[0];let mut seed=u32::from_le_bytes([req[1],req[2],req[3],req[4]]);let mut h=[0i8;64];let mut l=[0i32;44];let mut out=vec![0u8];
+ if req.len()==5{step(&mut h,32,&mut l);emit_state(&mut out,&h,&l,32);}else{for i in 5..req.len(){step(&mut h,req[i],&mut l);emit_state(&mut out,&h,&l,req[i]);}}
+ if mode!=0{for _ in 0..80{let c=if mode==1{pick(&l)}else{sample(&l,&mut seed)};step(&mut h,c,&mut l);emit_state(&mut out,&h,&l,c);}}out
+}
+fn main(){let mut input=io::stdin();loop{let mut head=[0u8;4];if input.read_exact(&mut head).is_err(){return;}let n=u32::from_le_bytes(head) as usize;if n==0||n>4096{return;}let mut req=vec![0u8;n];if input.read_exact(&mut req).is_err(){return;}let ans=respond(&req);let mut o=io::stdout();if o.write_all(&(ans.len() as u32).to_le_bytes()).is_err()||o.write_all(&ans).is_err()||o.flush().is_err(){return;}}}
