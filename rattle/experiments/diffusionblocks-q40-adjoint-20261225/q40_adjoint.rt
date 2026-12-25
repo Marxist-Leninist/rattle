@@ -1,0 +1,76 @@
+#![dialect(Rattle)]
+// Exact rational softmax adjoint for normalized positive Q31 mass and signed
+// Q40 incoming gradient encoded with bias 2^48. Not derivative of floor.
+pub struct Weighted {mass:u128,weighted:u128}
+#[total]
+pub fn weighted_step(mass:u128,weighted:u128,w:u128,g:u128)->Weighted
+ requires { mass ≤ 274877906944 × w ≤ 2147483648 × mass + w ≤ 274877906944 × g ≤ 562949953421311 × weighted ≤ mass * 562949953421311 }
+ ensures mass_exact { result.mass ≡ mass + w }
+ ensures weighted_exact { result.weighted ≡ weighted + w * g }
+ ensures weighted_bound { result.weighted ≤ result.mass * 562949953421311 }
+ ensures mass_bound { result.mass ≤ 274877906944 }
+{ Weighted {mass:mass+w,weighted:weighted+w*g} }
+
+pub struct Magnitude {negative:u128,d:u128}
+#[total]
+pub fn abs_gradient(z:u128,s:u128,g:u128)->Magnitude
+ requires { z ≤ 274877906944 × g ≤ 562949953421311 × s ≤ z * 562949953421311 }
+ ensures positive { s ≤ z * g → result.d ≡ z * g - s × result.negative ≡ 0 }
+ ensures negative { z * g < s → result.d ≡ s - z * g × result.negative ≡ 1 }
+ ensures bound { result.d ≤ z * 562949953421311 }
+{
+ let a=z*g;
+ if a<s {Magnitude {negative:1,d:s-a}}else{Magnitude {negative:0,d:a-s}}
+}
+pub struct Quotient {q:u128,r:u128}
+#[total]
+pub fn divide_adjoint(num:u128,den:u128)->Quotient
+ requires { 1 ≤ den × num ≤ den * 562949953421311 }
+ ensures exact_q { result.q ≡ num / den }
+ ensures exact_remainder { result.q * den + result.r ≡ num × result.r < den }
+ ensures quotient_bound { result.q ≤ 562949953421311 }
+{Quotient {q:num/den,r:num%den}}
+
+pub struct Adjoint {negative:u128,mag:u128,den:u128,q:u128,r:u128}
+#[total]
+pub fn adjoint(z:u128,s:u128,w:u128,g:u128)->Adjoint
+ requires { 2147483648 ≤ z × z ≤ 274877906944 × w ≤ 2147483648 × w ≤ z × g ≤ 562949953421311 × s ≤ z * 562949953421311 }
+ ensures exact_den { result.den ≡ z * z }
+ ensures positive { s ≤ z * g → result.mag ≡ w * (z * g - s) × result.negative ≡ 0 }
+ ensures negative { z * g < s → result.mag ≡ w * (s - z * g) × result.negative ≡ 1 }
+ ensures masked { w ≡ 0 → result.mag ≡ 0 × result.q ≡ 0 × result.r ≡ 0 }
+ ensures quotient { result.q * result.den + result.r ≡ result.mag }
+ ensures remainder { result.r < result.den }
+ ensures quotient_bound { result.q ≤ 562949953421311 }
+{
+ let Magnitude {negative,d}=abs_gradient(z,s,g);
+ let mag=w*d;
+ let den=z*z;
+ let Quotient {q,r}=divide_adjoint(mag,den);
+ Adjoint {negative,mag,den,q,r}
+}
+
+// Row gradient numerator sums to zero when the finite fold consumes exactly
+// the same masses and weighted gradient as the forward row. Positive and
+// negative algebraic terms accumulated separately before any quotient.
+pub struct Balance {pos:u128,neg:u128,consumed_mass:u128,consumed_weighted:u128}
+#[total]
+pub fn balance_step(z:u128,s:u128,mass:u128,weighted:u128,w:u128,g:u128)->Balance
+ requires { 2147483648 ≤ z × z ≤ 274877906944 × s ≤ z * 562949953421311 × w ≤ 2147483648 × g ≤ 562949953421311 × mass + w ≤ z × weighted + w * g ≤ s }
+ ensures consumed_mass { result.consumed_mass ≡ mass + w }
+ ensures consumed_weighted { result.consumed_weighted ≡ weighted + w * g }
+ ensures pos_exact { result.pos ≡ z * result.consumed_weighted }
+ ensures neg_exact { result.neg ≡ s * result.consumed_mass }
+ ensures zero_sum { result.consumed_mass ≡ z → result.consumed_weighted ≡ s → result.pos ≡ result.neg }
+{
+ let consumed_mass=mass+w;
+ let consumed_weighted=weighted+w*g;
+ let pos=z*consumed_weighted;
+ let neg=s*consumed_mass;
+ Balance {pos,neg,consumed_mass,consumed_weighted}
+}
+pub fn main() {
+ let Weighted {mass,weighted}=weighted_step(0,0,2147483648,281474976710656);
+ let Adjoint {negative,mag,den,q,r}=adjoint(mass,weighted,mass,281474976710656);
+ let Balance {pos,neg,consumed_mass,consumed_weighted}=balance_step(mass,weighted,0,0,mass,281474976710656);
+}
