@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure-Rattle CPU verification runner for the self-calibrating bottleneck
+//! classifier & candidate selector.
+#![dialect(Rattle)]
+
+use self_calibrating_selector_verify::{
+    bottleneck_share_bps, candidate_admit, classify_bottleneck,
+    dominant_phase_us, dynamic_ram_budget_kib, dynamic_vram_budget_kib,
+    is_storage_bottleneck, needs_recalibration, select_best_of_4_id,
+    select_best_of_4_us, self_calibrating_step,
+    witness_all_rejected_fallback, witness_drift_and_cache_reuse,
+    witness_dynamic_ram_no_8gib_cap, witness_io_chunk_64kib_vs_full_buffer,
+    witness_rtx2060_160step_backends,
+};
+
+fn main() -> u8 {
+    // 1. Verify all proved witnesses
+    if !witness_io_chunk_64kib_vs_full_buffer() {
+        return 1;
+    }
+    if !witness_rtx2060_160step_backends() {
+        return 2;
+    }
+    if !witness_dynamic_ram_no_8gib_cap() {
+        return 3;
+    }
+    if !witness_drift_and_cache_reuse() {
+        return 4;
+    }
+    if !witness_all_rejected_fallback() {
+        return 5;
+    }
+
+    // 2. Compute-bound phase check
+    if classify_bottleneck(90000, 20000, 5000) != 1 {
+        return 6;
+    }
+    if dominant_phase_us(90000, 20000, 5000) != 90000 {
+        return 7;
+    }
+    if is_storage_bottleneck(90000, 20000, 5000) != 0 {
+        return 8;
+    }
+    // 90000 / 115000 * 10000 = 7826 bps
+    if bottleneck_share_bps(90000, 20000, 5000) != 7826 {
+        return 9;
+    }
+
+    // 3. Full self-calibrating step: cache reuse when unchanged
+    let reused = self_calibrating_step(
+        33554432, 6291456, 500,
+        33554432, 6291456, 500,
+        160, 64, 8,
+        160, 64, 8,
+        500,
+        10, 1, 4194304, 4718592,
+        4194304, 524288,
+        10, 827000, 1, 4194304, 4718592,
+        20, 12060000, 1, 8388608, 0,
+        30, 13530000, 1, 6291456, 2097152,
+        40, 200000, 0, 1048576, 1048576,
+    );
+    if reused != 10 {
+        return 10;
+    }
+
+    // 4. Full self-calibrating step: VRAM shrink triggers recalibration from GPU(10) -> CPU(20)
+    let recal = self_calibrating_step(
+        33554432, 6291456, 500,
+        33554432, 2621440, 500,
+        160, 64, 8,
+        160, 64, 8,
+        500,
+        10, 1, 4194304, 4718592,
+        4194304, 524288,
+        10, 827000, 1, 4194304, 4718592,
+        20, 12060000, 1, 8388608, 0,
+        30, 13530000, 1, 6291456, 2097152,
+        40, 200000, 0, 1048576, 1048576,
+    );
+    if recal != 20 {
+        return 11;
+    }
+
+    // 5. Dynamic budget sanity check (32 GiB - 4 GiB = 28 GiB; 20 GiB admitted)
+    let ram_b = dynamic_ram_budget_kib(33554432, 4194304);
+    let vram_b = dynamic_vram_budget_kib(6291456, 524288);
+    if candidate_admit(1, 20971520, ram_b, 4718592, vram_b) != 1 {
+        return 12;
+    }
+    if needs_recalibration(
+        33554432, 6291456, 500,
+        33554432, 6291456, 500,
+        160, 64, 8,
+        160, 64, 8,
+        500,
+        10, 1, 4194304, 4718592,
+        ram_b, vram_b,
+    ) != 0 {
+        return 13;
+    }
+
+    0
+}

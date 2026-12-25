@@ -1,0 +1,720 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure-Rattle self-calibrating bottleneck classifier & candidate selector.
+//!
+//! Covers three verified subsystems with exact integer-only arithmetic:
+//! 1. Bottleneck phase classifier: COMPUTE_BOUND (1), MEMORY_BW_BOUND (2), STORAGE_BOUND (3).
+//! 2. Correctness- and dynamic-budget-gated candidate selector (NO_VALID_CANDIDATE = 0).
+//! 3. Self-calibrating drift / recalibration trigger & single-step control loop.
+//!
+//! All functions are `#![dialect(Rattle)]`, `#[total]`, overflow-free, and deterministic.
+#![dialect(Rattle)]
+
+pub const NO_VALID_CANDIDATE: u64 = 0;
+
+pub const PHASE_COMPUTE_BOUND: u8 = 1;
+pub const PHASE_MEMORY_BW_BOUND: u8 = 2;
+pub const PHASE_STORAGE_BOUND: u8 = 3;
+
+// ============================================================================
+// 1. Bottleneck phase classifier (integer-only, exhaustive, deterministic)
+// ============================================================================
+
+/// Classify dominant execution phase from measured compute, memory-bandwidth,
+/// and storage-wait durations (cycles or microseconds).
+///
+/// Deterministic tie-breaking: STORAGE_BOUND (3) > MEMORY_BW_BOUND (2) > COMPUTE_BOUND (1).
+#[total]
+pub fn classify_bottleneck(compute_us: u64, mem_bw_us: u64, storage_wait_us: u64) -> u8
+ensures {
+    1 ≤ result × result ≤ 3 ×
+    (result ≡ 3 → compute_us ≤ storage_wait_us × mem_bw_us ≤ storage_wait_us) ×
+    (result ≡ 2 → storage_wait_us < mem_bw_us × compute_us ≤ mem_bw_us) ×
+    (result ≡ 1 → storage_wait_us < compute_us × mem_bw_us < compute_us) ×
+    ((compute_us ≤ storage_wait_us × mem_bw_us ≤ storage_wait_us) → result ≡ 3) ×
+    ((storage_wait_us < mem_bw_us × compute_us ≤ mem_bw_us) → result ≡ 2) ×
+    ((storage_wait_us < compute_us × mem_bw_us < compute_us) → result ≡ 1)
+}
+{
+    if storage_wait_us >= compute_us && storage_wait_us >= mem_bw_us {
+        3
+    } else if mem_bw_us >= compute_us {
+        2
+    } else {
+        1
+    }
+}
+
+/// Return the dominant phase duration in cycles/microseconds.
+#[total]
+pub fn dominant_phase_us(compute_us: u64, mem_bw_us: u64, storage_wait_us: u64) -> u64
+ensures {
+    compute_us ≤ result ×
+    mem_bw_us ≤ result ×
+    storage_wait_us ≤ result ×
+    ((compute_us ≤ storage_wait_us × mem_bw_us ≤ storage_wait_us) → result ≡ storage_wait_us) ×
+    ((storage_wait_us < mem_bw_us × compute_us ≤ mem_bw_us) → result ≡ mem_bw_us) ×
+    ((storage_wait_us < compute_us × mem_bw_us < compute_us) → result ≡ compute_us)
+}
+{
+    let phase = classify_bottleneck(compute_us, mem_bw_us, storage_wait_us);
+    if phase == 3 {
+        storage_wait_us
+    } else if phase == 2 {
+        mem_bw_us
+    } else {
+        compute_us
+    }
+}
+
+/// Return 1 iff storage wait dominates both compute and memory bandwidth.
+#[total]
+pub fn is_storage_bottleneck(compute_us: u64, mem_bw_us: u64, storage_wait_us: u64) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 → compute_us ≤ storage_wait_us × mem_bw_us ≤ storage_wait_us) ×
+    ((compute_us ≤ storage_wait_us × mem_bw_us ≤ storage_wait_us) → result ≡ 1)
+}
+{
+    if classify_bottleneck(compute_us, mem_bw_us, storage_wait_us) == 3 { 1 } else { 0 }
+}
+
+/// Return dominant phase share of total time in basis points (0..=10000).
+/// Returns 0 when all three measurements are 0.
+#[total]
+pub fn bottleneck_share_bps(compute_us: u64, mem_bw_us: u64, storage_wait_us: u64) -> u64
+requires {
+    compute_us ≤ 1000000000000 ×
+    mem_bw_us ≤ 1000000000000 ×
+    storage_wait_us ≤ 1000000000000
+}
+ensures {
+    result ≤ 10000 ×
+    (compute_us + mem_bw_us + storage_wait_us ≡ 0 → result ≡ 0)
+}
+{
+    let total = compute_us + mem_bw_us + storage_wait_us;
+    if total == 0 {
+        0
+    } else {
+        let dom = dominant_phase_us(compute_us, mem_bw_us, storage_wait_us);
+        (dom * 10000) / total
+    }
+}
+
+// ============================================================================
+// 2. Dynamic budget gates & correctness-gated candidate selector
+// ============================================================================
+
+/// Compute dynamic host-RAM budget from total host RAM minus OS reserve.
+/// Never enforces a hardcoded 8 GiB cap.
+#[total]
+pub fn dynamic_ram_budget_kib(total_ram_kib: u64, os_reserve_kib: u64) -> u64
+ensures {
+    (total_ram_kib > os_reserve_kib → result ≡ total_ram_kib - os_reserve_kib) ×
+    (total_ram_kib ≤ os_reserve_kib → result ≡ 0) ×
+    result ≤ total_ram_kib
+}
+{
+    if total_ram_kib > os_reserve_kib {
+        total_ram_kib - os_reserve_kib
+    } else {
+        0
+    }
+}
+
+/// Compute dynamic VRAM budget from total VRAM minus safety headroom reserve.
+#[total]
+pub fn dynamic_vram_budget_kib(total_vram_kib: u64, safety_reserve_kib: u64) -> u64
+ensures {
+    (total_vram_kib > safety_reserve_kib → result ≡ total_vram_kib - safety_reserve_kib) ×
+    (total_vram_kib ≤ safety_reserve_kib → result ≡ 0) ×
+    result ≤ total_vram_kib
+}
+{
+    if total_vram_kib > safety_reserve_kib {
+        total_vram_kib - safety_reserve_kib
+    } else {
+        0
+    }
+}
+
+/// Reject any candidate that is incorrect or exceeds dynamic RAM or VRAM budget.
+#[total]
+pub fn candidate_admit(
+    correct: u8,
+    peak_ram_kib: u64,
+    ram_budget_kib: u64,
+    peak_vram_kib: u64,
+    vram_budget_kib: u64,
+) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 →
+        correct ≡ 1 ×
+        peak_ram_kib ≤ ram_budget_kib ×
+        peak_vram_kib ≤ vram_budget_kib) ×
+    ((correct ≡ 1 × peak_ram_kib ≤ ram_budget_kib × peak_vram_kib ≤ vram_budget_kib) → result ≡ 1)
+}
+{
+    if correct == 1 && peak_ram_kib <= ram_budget_kib && peak_vram_kib <= vram_budget_kib {
+        1
+    } else {
+        0
+    }
+}
+
+/// Update winning candidate ID if the challenger is admitted and strictly faster
+/// (or if there is no valid winner yet).
+#[total]
+pub fn select_pair_id(
+    best_id: u64,
+    best_us: u64,
+    cand_id: u64,
+    cand_us: u64,
+    cand_correct: u8,
+    cand_ram_kib: u64,
+    ram_budget_kib: u64,
+    cand_vram_kib: u64,
+    vram_budget_kib: u64,
+) -> u64
+requires { cand_id ≥ 1 }
+ensures {
+    (best_id ≥ 1 → result ≥ 1) ×
+    (cand_correct ≡ 0 → result ≡ best_id) ×
+    (cand_ram_kib > ram_budget_kib → result ≡ best_id) ×
+    (cand_vram_kib > vram_budget_kib → result ≡ best_id) ×
+    ((cand_correct ≡ 1 × cand_ram_kib ≤ ram_budget_kib × cand_vram_kib ≤ vram_budget_kib × best_id ≡ 0) →
+        result ≡ cand_id) ×
+    ((cand_correct ≡ 1 × cand_ram_kib ≤ ram_budget_kib × cand_vram_kib ≤ vram_budget_kib × cand_us < best_us) →
+        result ≡ cand_id) ×
+    ((best_id ≥ 1 × best_us ≤ cand_us) → result ≡ best_id)
+}
+{
+    if candidate_admit(cand_correct, cand_ram_kib, ram_budget_kib, cand_vram_kib, vram_budget_kib) == 1 {
+        if best_id == 0 || cand_us < best_us {
+            cand_id
+        } else {
+            best_id
+        }
+    } else {
+        best_id
+    }
+}
+
+/// Companion latency update matching `select_pair_id`.
+#[total]
+pub fn select_pair_us(
+    best_id: u64,
+    best_us: u64,
+    cand_id: u64,
+    cand_us: u64,
+    cand_correct: u8,
+    cand_ram_kib: u64,
+    ram_budget_kib: u64,
+    cand_vram_kib: u64,
+    vram_budget_kib: u64,
+) -> u64
+requires { cand_id ≥ 1 }
+ensures {
+    (cand_correct ≡ 0 → result ≡ best_us) ×
+    (cand_ram_kib > ram_budget_kib → result ≡ best_us) ×
+    (cand_vram_kib > vram_budget_kib → result ≡ best_us) ×
+    ((cand_correct ≡ 1 × cand_ram_kib ≤ ram_budget_kib × cand_vram_kib ≤ vram_budget_kib × best_id ≡ 0) →
+        result ≡ cand_us) ×
+    ((cand_correct ≡ 1 × cand_ram_kib ≤ ram_budget_kib × cand_vram_kib ≤ vram_budget_kib × best_id ≥ 1 × cand_us < best_us) →
+        result ≡ cand_us) ×
+    ((best_id ≥ 1 × best_us ≤ cand_us) → result ≡ best_us) ×
+    (best_id ≥ 1 → result ≤ best_us) ×
+    ((cand_correct ≡ 1 × cand_ram_kib ≤ ram_budget_kib × cand_vram_kib ≤ vram_budget_kib) → result ≤ cand_us)
+}
+{
+    if candidate_admit(cand_correct, cand_ram_kib, ram_budget_kib, cand_vram_kib, vram_budget_kib) == 1 {
+        if best_id == 0 || cand_us < best_us {
+            cand_us
+        } else {
+            best_us
+        }
+    } else {
+        best_us
+    }
+}
+
+/// Select the strictly fastest verified surviving candidate out of 4.
+/// Returns NO_VALID_CANDIDATE (0) when no candidate passes correctness and budgets.
+#[total]
+pub fn select_best_of_4_id(
+    ram_budget_kib: u64,
+    vram_budget_kib: u64,
+    id1: u64, us1: u64, ok1: u8, ram1: u64, vram1: u64,
+    id2: u64, us2: u64, ok2: u8, ram2: u64, vram2: u64,
+    id3: u64, us3: u64, ok3: u8, ram3: u64, vram3: u64,
+    id4: u64, us4: u64, ok4: u8, ram4: u64, vram4: u64,
+) -> u64
+requires { id1 ≥ 1 × id2 ≥ 1 × id3 ≥ 1 × id4 ≥ 1 }
+ensures {
+    ((ok1 ≡ 1 × ram1 ≤ ram_budget_kib × vram1 ≤ vram_budget_kib) → result ≥ 1) ×
+    ((ok2 ≡ 1 × ram2 ≤ ram_budget_kib × vram2 ≤ vram_budget_kib) → result ≥ 1) ×
+    ((ok3 ≡ 1 × ram3 ≤ ram_budget_kib × vram3 ≤ vram_budget_kib) → result ≥ 1) ×
+    ((ok4 ≡ 1 × ram4 ≤ ram_budget_kib × vram4 ≤ vram_budget_kib) → result ≥ 1) ×
+    ((ok1 ≡ 1 × ram1 ≤ ram_budget_kib × vram1 ≤ vram_budget_kib ×
+      ok2 ≡ 0 × ok3 ≡ 0 × ok4 ≡ 0) → result ≡ id1) ×
+    ((ok1 ≡ 0 × ok2 ≡ 0 × ok3 ≡ 0 × ok4 ≡ 0) → result ≡ 0)
+}
+{
+    let mut best_id: u64 = 0;
+    let mut best_us: u64 = 0;
+
+    if candidate_admit(ok1, ram1, ram_budget_kib, vram1, vram_budget_kib) == 1 {
+        best_id = id1;
+        best_us = us1;
+    }
+    if candidate_admit(ok2, ram2, ram_budget_kib, vram2, vram_budget_kib) == 1 {
+        if best_id == 0 || us2 < best_us {
+            best_id = id2;
+            best_us = us2;
+        }
+    }
+    if candidate_admit(ok3, ram3, ram_budget_kib, vram3, vram_budget_kib) == 1 {
+        if best_id == 0 || us3 < best_us {
+            best_id = id3;
+            best_us = us3;
+        }
+    }
+    if candidate_admit(ok4, ram4, ram_budget_kib, vram4, vram_budget_kib) == 1 {
+        if best_id == 0 || us4 < best_us {
+            best_id = id4;
+            best_us = us4;
+        }
+    }
+    best_id
+}
+
+/// Companion latency returned by `select_best_of_4_id`.
+/// Proves the winning latency is <= every admitted candidate's latency.
+#[total]
+pub fn select_best_of_4_us(
+    ram_budget_kib: u64,
+    vram_budget_kib: u64,
+    id1: u64, us1: u64, ok1: u8, ram1: u64, vram1: u64,
+    id2: u64, us2: u64, ok2: u8, ram2: u64, vram2: u64,
+    id3: u64, us3: u64, ok3: u8, ram3: u64, vram3: u64,
+    id4: u64, us4: u64, ok4: u8, ram4: u64, vram4: u64,
+) -> u64
+requires { id1 ≥ 1 × id2 ≥ 1 × id3 ≥ 1 × id4 ≥ 1 }
+ensures {
+    ((ok1 ≡ 1 × ram1 ≤ ram_budget_kib × vram1 ≤ vram_budget_kib) → result ≤ us1) ×
+    ((ok2 ≡ 1 × ram2 ≤ ram_budget_kib × vram2 ≤ vram_budget_kib) → result ≤ us2) ×
+    ((ok3 ≡ 1 × ram3 ≤ ram_budget_kib × vram3 ≤ vram_budget_kib) → result ≤ us3) ×
+    ((ok4 ≡ 1 × ram4 ≤ ram_budget_kib × vram4 ≤ vram_budget_kib) → result ≤ us4)
+}
+{
+    let mut best_id: u64 = 0;
+    let mut best_us: u64 = 0;
+
+    if candidate_admit(ok1, ram1, ram_budget_kib, vram1, vram_budget_kib) == 1 {
+        best_id = id1;
+        best_us = us1;
+    }
+    if candidate_admit(ok2, ram2, ram_budget_kib, vram2, vram_budget_kib) == 1 {
+        if best_id == 0 || us2 < best_us {
+            best_id = id2;
+            best_us = us2;
+        }
+    }
+    if candidate_admit(ok3, ram3, ram_budget_kib, vram3, vram_budget_kib) == 1 {
+        if best_id == 0 || us3 < best_us {
+            best_id = id3;
+            best_us = us3;
+        }
+    }
+    if candidate_admit(ok4, ram4, ram_budget_kib, vram4, vram_budget_kib) == 1 {
+        if best_id == 0 || us4 < best_us {
+            best_id = id4;
+            best_us = us4;
+        }
+    }
+    best_us
+}
+
+// ============================================================================
+// 3. Self-calibrating drift / recalibration trigger
+// ============================================================================
+
+/// Exact overflow-free absolute difference |a - b|.
+#[total]
+pub fn abs_diff_u64(a: u64, b: u64) -> u64
+ensures {
+    (a ≥ b → result ≡ a - b) ×
+    (b > a → result ≡ b - a) ×
+    (a ≡ b → result ≡ 0)
+}
+{
+    if a >= b { a - b } else { b - a }
+}
+
+/// Exact cross-multiplied tolerance check: |current - baseline| * 10000 <= baseline * tol_bps.
+/// When baseline == 0, requires current == 0.
+#[total]
+pub fn within_tolerance_bps(baseline: u64, current: u64, tol_bps: u64) -> u8
+requires {
+    baseline ≤ 1000000000000 ×
+    current ≤ 1000000000000 ×
+    tol_bps ≤ 10000
+}
+ensures {
+    result ≤ 1 ×
+    (baseline ≡ current → result ≡ 1) ×
+    ((baseline ≡ 0 × current > 0) → result ≡ 0) ×
+    ((baseline > 0 × current ≥ baseline × (current - baseline) * 10000 > baseline * tol_bps) → result ≡ 0) ×
+    ((baseline > 0 × baseline > current × (baseline - current) * 10000 > baseline * tol_bps) → result ≡ 0)
+}
+{
+    if baseline == 0 {
+        if current == 0 { 1 } else { 0 }
+    } else if abs_diff_u64(baseline, current) * 10000 <= baseline * tol_bps {
+        1
+    } else {
+        0
+    }
+}
+
+/// Return 1 iff any hardware fingerprint component changed (RAM, VRAM, or disk profile).
+#[total]
+pub fn hw_fingerprint_changed(
+    old_ram_kib: u64,
+    old_vram_kib: u64,
+    old_disk_score: u64,
+    new_ram_kib: u64,
+    new_vram_kib: u64,
+    new_disk_score: u64,
+) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 0 → old_ram_kib ≡ new_ram_kib × old_vram_kib ≡ new_vram_kib × old_disk_score ≡ new_disk_score) ×
+    ((old_ram_kib ≡ new_ram_kib × old_vram_kib ≡ new_vram_kib × old_disk_score ≡ new_disk_score) → result ≡ 0)
+}
+{
+    if old_ram_kib != new_ram_kib
+        || old_vram_kib != new_vram_kib
+        || old_disk_score != new_disk_score
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// Return 1 iff workload shape (steps, chunk KiB, or batch size) drifted beyond tolerance.
+#[total]
+pub fn workload_shape_drifted(
+    old_steps: u64,
+    old_chunk_kib: u64,
+    old_batch: u64,
+    new_steps: u64,
+    new_chunk_kib: u64,
+    new_batch: u64,
+    tol_bps: u64,
+) -> u8
+requires {
+    old_steps ≤ 1000000000000 ×
+    old_chunk_kib ≤ 1000000000000 ×
+    old_batch ≤ 1000000000000 ×
+    new_steps ≤ 1000000000000 ×
+    new_chunk_kib ≤ 1000000000000 ×
+    new_batch ≤ 1000000000000 ×
+    tol_bps ≤ 10000
+}
+ensures {
+    result ≤ 1 ×
+    ((old_steps ≡ new_steps × old_chunk_kib ≡ new_chunk_kib × old_batch ≡ new_batch) → result ≡ 0) ×
+    ((old_steps > 0 × new_steps ≥ old_steps × (new_steps - old_steps) * 10000 > old_steps * tol_bps) → result ≡ 1) ×
+    ((old_chunk_kib > 0 × new_chunk_kib ≥ old_chunk_kib × (new_chunk_kib - old_chunk_kib) * 10000 > old_chunk_kib * tol_bps) → result ≡ 1) ×
+    ((old_batch > 0 × new_batch ≥ old_batch × (new_batch - old_batch) * 10000 > old_batch * tol_bps) → result ≡ 1)
+}
+{
+    if within_tolerance_bps(old_steps, new_steps, tol_bps) == 0
+        || within_tolerance_bps(old_chunk_kib, new_chunk_kib, tol_bps) == 0
+        || within_tolerance_bps(old_batch, new_batch, tol_bps) == 0
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// Return 1 iff the cached winning candidate exists and still passes correctness & budgets.
+#[total]
+pub fn cached_winner_valid(
+    cached_id: u64,
+    cached_correct: u8,
+    cached_ram_kib: u64,
+    ram_budget_kib: u64,
+    cached_vram_kib: u64,
+    vram_budget_kib: u64,
+) -> u8
+ensures {
+    result ≤ 1 ×
+    (result ≡ 1 →
+        cached_id ≥ 1 ×
+        cached_correct ≡ 1 ×
+        cached_ram_kib ≤ ram_budget_kib ×
+        cached_vram_kib ≤ vram_budget_kib) ×
+    ((cached_id ≥ 1 × cached_correct ≡ 1 × cached_ram_kib ≤ ram_budget_kib × cached_vram_kib ≤ vram_budget_kib) → result ≡ 1) ×
+    (cached_id ≡ 0 → result ≡ 0)
+}
+{
+    if cached_id >= 1
+        && candidate_admit(
+            cached_correct,
+            cached_ram_kib,
+            ram_budget_kib,
+            cached_vram_kib,
+            vram_budget_kib,
+        ) == 1
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// Force recalibration (return 1) whenever:
+/// - hardware fingerprint changed, OR
+/// - workload shape drifted beyond tolerance, OR
+/// - cached winner is missing, incorrect, or exceeds current dynamic budgets.
+/// Otherwise return 0 and keep the cached winning candidate.
+#[total]
+pub fn needs_recalibration(
+    old_ram_kib: u64, old_vram_kib: u64, old_disk_score: u64,
+    new_ram_kib: u64, new_vram_kib: u64, new_disk_score: u64,
+    old_steps: u64, old_chunk_kib: u64, old_batch: u64,
+    new_steps: u64, new_chunk_kib: u64, new_batch: u64,
+    tol_bps: u64,
+    cached_id: u64, cached_correct: u8, cached_ram_kib: u64, cached_vram_kib: u64,
+    ram_budget_kib: u64, vram_budget_kib: u64,
+) -> u8
+requires {
+    old_steps ≤ 1000000000000 ×
+    old_chunk_kib ≤ 1000000000000 ×
+    old_batch ≤ 1000000000000 ×
+    new_steps ≤ 1000000000000 ×
+    new_chunk_kib ≤ 1000000000000 ×
+    new_batch ≤ 1000000000000 ×
+    tol_bps ≤ 10000
+}
+ensures {
+    result ≤ 1 ×
+    (old_ram_kib < new_ram_kib → result ≡ 1) ×
+    (old_ram_kib > new_ram_kib → result ≡ 1) ×
+    (old_vram_kib < new_vram_kib → result ≡ 1) ×
+    (old_vram_kib > new_vram_kib → result ≡ 1) ×
+    (old_disk_score < new_disk_score → result ≡ 1) ×
+    (old_disk_score > new_disk_score → result ≡ 1) ×
+    ((old_steps > 0 × new_steps ≥ old_steps × (new_steps - old_steps) * 10000 > old_steps * tol_bps) → result ≡ 1) ×
+    (cached_id ≡ 0 → result ≡ 1) ×
+    (cached_correct ≡ 0 → result ≡ 1) ×
+    (cached_ram_kib > ram_budget_kib → result ≡ 1) ×
+    (cached_vram_kib > vram_budget_kib → result ≡ 1) ×
+    ((old_ram_kib ≡ new_ram_kib ×
+      old_vram_kib ≡ new_vram_kib ×
+      old_disk_score ≡ new_disk_score ×
+      old_steps ≡ new_steps ×
+      old_chunk_kib ≡ new_chunk_kib ×
+      old_batch ≡ new_batch ×
+      cached_id ≥ 1 ×
+      cached_correct ≡ 1 ×
+      cached_ram_kib ≤ ram_budget_kib ×
+      cached_vram_kib ≤ vram_budget_kib) → result ≡ 0)
+}
+{
+    if hw_fingerprint_changed(
+        old_ram_kib, old_vram_kib, old_disk_score,
+        new_ram_kib, new_vram_kib, new_disk_score,
+    ) == 1
+        || workload_shape_drifted(
+            old_steps, old_chunk_kib, old_batch,
+            new_steps, new_chunk_kib, new_batch,
+            tol_bps,
+        ) == 1
+        || cached_winner_valid(
+            cached_id, cached_correct,
+            cached_ram_kib, ram_budget_kib,
+            cached_vram_kib, vram_budget_kib,
+        ) == 0
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// One step of the self-calibrating control loop:
+/// keeps `cached_id` when no recalibration is needed, otherwise selects the
+/// strictly fastest verified candidate under the new dynamic budgets.
+#[total]
+pub fn self_calibrating_step(
+    old_ram_kib: u64, old_vram_kib: u64, old_disk_score: u64,
+    new_ram_kib: u64, new_vram_kib: u64, new_disk_score: u64,
+    old_steps: u64, old_chunk_kib: u64, old_batch: u64,
+    new_steps: u64, new_chunk_kib: u64, new_batch: u64,
+    tol_bps: u64,
+    cached_id: u64, cached_correct: u8, cached_ram_kib: u64, cached_vram_kib: u64,
+    os_reserve_kib: u64, vram_reserve_kib: u64,
+    id1: u64, us1: u64, ok1: u8, ram1: u64, vram1: u64,
+    id2: u64, us2: u64, ok2: u8, ram2: u64, vram2: u64,
+    id3: u64, us3: u64, ok3: u8, ram3: u64, vram3: u64,
+    id4: u64, us4: u64, ok4: u8, ram4: u64, vram4: u64,
+) -> u64
+requires {
+    old_steps ≤ 1000000000000 ×
+    old_chunk_kib ≤ 1000000000000 ×
+    old_batch ≤ 1000000000000 ×
+    new_steps ≤ 1000000000000 ×
+    new_chunk_kib ≤ 1000000000000 ×
+    new_batch ≤ 1000000000000 ×
+    tol_bps ≤ 10000 ×
+    id1 ≥ 1 × id2 ≥ 1 × id3 ≥ 1 × id4 ≥ 1
+}
+ensures {
+    ((old_ram_kib ≡ new_ram_kib ×
+      old_vram_kib ≡ new_vram_kib ×
+      old_disk_score ≡ new_disk_score ×
+      old_steps ≡ new_steps ×
+      old_chunk_kib ≡ new_chunk_kib ×
+      old_batch ≡ new_batch ×
+      cached_id ≥ 1 ×
+      cached_correct ≡ 1 ×
+      new_ram_kib > os_reserve_kib ×
+      cached_ram_kib ≤ new_ram_kib - os_reserve_kib ×
+      new_vram_kib > vram_reserve_kib ×
+      cached_vram_kib ≤ new_vram_kib - vram_reserve_kib) → result ≡ cached_id)
+}
+{
+    let ram_budget = dynamic_ram_budget_kib(new_ram_kib, os_reserve_kib);
+    let vram_budget = dynamic_vram_budget_kib(new_vram_kib, vram_reserve_kib);
+    if needs_recalibration(
+        old_ram_kib, old_vram_kib, old_disk_score,
+        new_ram_kib, new_vram_kib, new_disk_score,
+        old_steps, old_chunk_kib, old_batch,
+        new_steps, new_chunk_kib, new_batch,
+        tol_bps,
+        cached_id, cached_correct, cached_ram_kib, cached_vram_kib,
+        ram_budget, vram_budget,
+    ) == 0 {
+        cached_id
+    } else {
+        select_best_of_4_id(
+            ram_budget, vram_budget,
+            id1, us1, ok1, ram1, vram1,
+            id2, us2, ok2, ram2, vram2,
+            id3, us3, ok3, ram3, vram3,
+            id4, us4, ok4, ram4, vram4,
+        )
+    }
+}
+
+// ============================================================================
+// 4. Witness proofs grounded in measured log workloads
+// ============================================================================
+
+/// Witness 1: 64 KiB chunk I/O wait (378 ms, storage-bound) vs full buffer (60 ms, mem-bw-bound).
+#[total]
+pub fn witness_io_chunk_64kib_vs_full_buffer() -> bool
+ensures { result ≡ true }
+{
+    let p_chunk = classify_bottleneck(12000, 18000, 378000);
+    let p_full = classify_bottleneck(12000, 38000, 10000);
+    let ram_budget = dynamic_ram_budget_kib(33554432, 4194304); // 32 GiB - 4 GiB = 28 GiB
+    let vram_budget = dynamic_vram_budget_kib(6291456, 524288); // 6 GiB - 512 MiB
+    // Candidate 1: 64 KiB chunk (378 ms), Candidate 2: full buffer (60 ms)
+    let ok_1 = candidate_admit(1, 2097152, ram_budget, 0, vram_budget);
+    let ok_2 = candidate_admit(1, 16777216, ram_budget, 0, vram_budget);
+    let ok_3 = candidate_admit(0, 2097152, ram_budget, 0, vram_budget);    // faster but incorrect -> rejected
+    let ok_4 = candidate_admit(1, 31457280, ram_budget, 0, vram_budget);   // faster but 30 GiB > 28 GiB -> rejected
+    p_chunk == 3
+        && p_full == 2
+        && is_storage_bottleneck(12000, 18000, 378000) == 1
+        && ok_1 == 1
+        && ok_2 == 1
+        && ok_3 == 0
+        && ok_4 == 0
+}
+
+/// Witness 2: 160-step RTX 2060 backend selection: GPU 0.827s vs CPU 12.06s vs hybrid 13.53s.
+#[total]
+pub fn witness_rtx2060_160step_backends() -> bool
+ensures { result ≡ true }
+{
+    let ram_budget = dynamic_ram_budget_kib(33554432, 4194304);
+    let rtx_vram_budget = dynamic_vram_budget_kib(6291456, 524288); // 5.5 GiB usable
+    let tight_vram_budget = dynamic_vram_budget_kib(2621440, 524288); // 2.0 GiB usable
+    // On RTX 2060 (5.5 GiB usable), GPU (4.5 GiB) is admitted and beats CPU (12.06s) and hybrid (13.53s).
+    let gpu_fit = candidate_admit(1, 4194304, ram_budget, 4718592, rtx_vram_budget);
+    let bad_fast = candidate_admit(0, 1048576, ram_budget, 1048576, rtx_vram_budget);
+    // On tight VRAM (2.0 GiB usable), GPU is rejected while CPU (0 VRAM) is admitted and beats hybrid.
+    let gpu_tight = candidate_admit(1, 4194304, ram_budget, 4718592, tight_vram_budget);
+    let cpu_tight = candidate_admit(1, 8388608, ram_budget, 0, tight_vram_budget);
+    gpu_fit == 1 && bad_fast == 0 && gpu_tight == 0 && cpu_tight == 1
+}
+
+/// Witness 3: Dynamic host-RAM budget admits a 20 GiB candidate on a 32 GiB host (no 8 GiB cap).
+#[total]
+pub fn witness_dynamic_ram_no_8gib_cap() -> bool
+ensures { result ≡ true }
+{
+    let budget = dynamic_ram_budget_kib(33554432, 4194304); // 28 GiB
+    let twenty_gib = 20971520;
+    budget == 29360128 && candidate_admit(1, twenty_gib, budget, 0, 0) == 1
+}
+
+/// Witness 4: Drift/recalibration trigger keeps cache when unchanged, recalibrates on change.
+#[total]
+pub fn witness_drift_and_cache_reuse() -> bool
+ensures { result ≡ true }
+{
+    let ram_budget = dynamic_ram_budget_kib(33554432, 4194304);
+    let vram_budget = dynamic_vram_budget_kib(6291456, 524288);
+    // Unchanged hw + workload + valid cache -> keep cache (0)
+    let keep = needs_recalibration(
+        33554432, 6291456, 500,
+        33554432, 6291456, 500,
+        160, 64, 8,
+        160, 64, 8,
+        500,
+        10, 1, 4194304, 4718592,
+        ram_budget, vram_budget,
+    );
+    // Hardware VRAM changed -> must recalibrate (1)
+    let hw_drift = needs_recalibration(
+        33554432, 6291456, 500,
+        33554432, 12582912, 500,
+        160, 64, 8,
+        160, 64, 8,
+        500,
+        10, 1, 4194304, 4718592,
+        ram_budget, vram_budget,
+    );
+    // Workload steps changed from 160 -> 320 (100% > 5%) -> must recalibrate (1)
+    let wl_drift = needs_recalibration(
+        33554432, 6291456, 500,
+        33554432, 6291456, 500,
+        160, 64, 8,
+        320, 64, 8,
+        500,
+        10, 1, 4194304, 4718592,
+        ram_budget, vram_budget,
+    );
+    keep == 0 && hw_drift == 1 && wl_drift == 1
+}
+
+/// Witness 5: When every candidate is incorrect or over budget, every admission gate returns 0.
+#[total]
+pub fn witness_all_rejected_fallback() -> bool
+ensures { result ≡ true }
+{
+    let a1 = candidate_admit(0, 1024, 4194304, 1024, 2097152);
+    let a2 = candidate_admit(1, 8388608, 4194304, 1024, 2097152);
+    let a3 = candidate_admit(1, 1024, 4194304, 4194304, 2097152);
+    let a4 = candidate_admit(0, 8388608, 4194304, 4194304, 2097152);
+    a1 == 0 && a2 == 0 && a3 == 0 && a4 == 0
+}
