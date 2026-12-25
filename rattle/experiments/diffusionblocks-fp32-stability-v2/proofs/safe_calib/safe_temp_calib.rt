@@ -1,0 +1,147 @@
+#![dialect(Rattle)]
+
+// Contract 1: Bi-directional Rattle Safe-Calibration Gate (prevents n=16 noise overfitting!)
+// All gains & SEs are non-negative micro-bpb (1e-6 bpb) magnitudes; cnf_improved=0 encodes negative gain.
+#[total]
+pub fn rattle_safe_temp_gate(
+    n_fit: u64,
+    n_confirm: u64,
+    tau_q16: u64,
+    fit_improved: u64,
+    fit_gain_ubpb: u64,
+    cnf_improved: u64,
+    cnf_gain_ubpb: u64,
+    cnf_se_ubpb: u64,
+    z_q8: u64,
+    eps_ubpb: u64,
+) -> u64
+    requires {
+        n_fit ≤ 1048576
+        × n_confirm ≤ 1048576
+        × tau_q16 ≤ 1048576
+        × fit_improved ≤ 1
+        × cnf_improved ≤ 1
+        × fit_gain_ubpb ≤ 100000000
+        × cnf_gain_ubpb ≤ 100000000
+        × cnf_se_ubpb ≤ 100000000
+        × z_q8 ≤ 4096
+        × eps_ubpb ≤ 10000000
+    }
+    ensures {
+        result ≤ 1
+        × (n_fit < 128 → result ≡ 0)
+        × (n_confirm < 128 → result ≡ 0)
+        × (tau_q16 < 32768 → result ≡ 0)
+        × (262144 < tau_q16 → result ≡ 0)
+        × (fit_improved ≡ 0 → result ≡ 0)
+        × (fit_gain_ubpb < eps_ubpb → result ≡ 0)
+        × (cnf_improved ≡ 0 → result ≡ 0)
+        × (cnf_gain_ubpb < eps_ubpb → result ≡ 0)
+        × (cnf_gain_ubpb * 256 < z_q8 * cnf_se_ubpb → result ≡ 0)
+        × (128 ≤ n_fit × 128 ≤ n_confirm × 32768 ≤ tau_q16 × tau_q16 ≤ 262144
+           × fit_improved ≡ 1 × eps_ubpb ≤ fit_gain_ubpb
+           × cnf_improved ≡ 1 × eps_ubpb ≤ cnf_gain_ubpb
+           × z_q8 * cnf_se_ubpb ≤ cnf_gain_ubpb * 256 → result ≡ 1)
+    }
+{
+    if n_fit < 128 || n_confirm < 128 {
+        0
+    } else if tau_q16 < 32768 || tau_q16 > 262144 {
+        0
+    } else if fit_improved == 0 || fit_gain_ubpb < eps_ubpb {
+        0
+    } else if cnf_improved == 0 || cnf_gain_ubpb < eps_ubpb {
+        0
+    } else if cnf_gain_ubpb * 256 < z_q8 * cnf_se_ubpb {
+        0
+    } else {
+        1
+    }
+}
+
+// Contract 2: Safe Temperature Selector (guarantees unit fallback tau=65536 whenever gate rejects)
+#[total]
+pub fn rattle_select_safe_tau(gate_admit: u64, tau_cand_q16: u64) -> u64
+    requires {
+        gate_admit ≤ 1
+        × 32768 ≤ tau_cand_q16
+        × tau_cand_q16 ≤ 262144
+    }
+    ensures {
+        32768 ≤ result
+        × result ≤ 262144
+        × (gate_admit ≡ 0 → result ≡ 65536)
+        × (gate_admit ≡ 1 → result ≡ tau_cand_q16)
+    }
+{
+    if gate_admit == 1 {
+        tau_cand_q16
+    } else {
+        65536
+    }
+}
+
+// Contract 3: Convex Empirical-Bayes Shrinkage Numerator toward tau=1.0 (65536 Q16)
+#[total]
+pub fn rattle_shrink_tau_num(tau_q16: u64, w_q8: u64) -> u64
+    requires {
+        32768 ≤ tau_q16
+        × tau_q16 ≤ 262144
+        × w_q8 ≤ 256
+    }
+    ensures {
+        result ≡ w_q8 * tau_q16 + (256 - w_q8) * 65536
+        × 8388608 ≤ result
+        × result ≤ 67108864
+    }
+{
+    w_q8 * tau_q16 + (256 - w_q8) * 65536
+}
+
+// Contract 4: Rattle PTX v2 GPU Tile Bounds Guard (prevents scaled_log_softmax rows > 16384 OOB!)
+#[total]
+pub fn rattle_ptx_calib_tile_guard(draws: u64, chunk_w: u64) -> u64
+    requires {
+        1 ≤ draws × draws ≤ 16
+        × 1 ≤ chunk_w × chunk_w ≤ 8
+    }
+    ensures {
+        result ≡ draws * chunk_w * 32
+        × result ≤ 16384
+        × chunk_w * 32 * 256 ≤ 131072
+    }
+{
+    draws * chunk_w * 32
+}
+
+#[total]
+pub fn main() -> u8
+    ensures { result ≡ 0 }
+{
+    // Case A: Old 16-window noise wiggle (seed 6201: n=16, gain=167 ubpb) MUST REJECT -> fallback 65536
+    let g_old_n16 = rattle_safe_temp_gate(16, 16, 49152, 1, 167, 1, 167, 5000, 512, 2000);
+    let t_old = rattle_select_safe_tau(g_old_n16, 49152);
+
+    // Case B: Large n=128+128 but insignificant confirm gain (t < 2.0) MUST REJECT -> fallback 65536
+    let g_noisy = rattle_safe_temp_gate(128, 128, 60293, 1, 3000, 1, 2500, 2000, 512, 2000);
+    let t_noisy = rattle_select_safe_tau(g_noisy, 60293);
+
+    // Case C: Genuine miscalibration (e.g. K=16 raw baseline tau=1.83 -> 119931 Q16, massive gain) MUST ADMIT
+    let g_real = rattle_safe_temp_gate(128, 128, 119931, 1, 350000, 1, 340000, 12000, 512, 2000);
+    let t_real = rattle_select_safe_tau(g_real, 119931);
+
+    // Case D: Shrinkage & PTX tile check
+    let sh = rattle_shrink_tau_num(119931, 128);
+    let tile = rattle_ptx_calib_tile_guard(16, 8);
+
+    if g_old_n16 == 0 && t_old == 65536
+        && g_noisy == 0 && t_noisy == 65536
+        && g_real == 1 && t_real == 119931
+        && sh == 23739776
+        && tile == 4096
+    {
+        0
+    } else {
+        1
+    }
+}

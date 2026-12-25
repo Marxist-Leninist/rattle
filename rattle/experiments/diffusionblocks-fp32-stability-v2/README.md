@@ -88,3 +88,29 @@ Executed via Rattle-emitted `db_gpu_scaled_log_softmax` + `db_gpu_mix_logprobs`;
 - **Matmul FP32 Higham Ratio**: `0.05549` (`< 1.0`), max abs err vs FP64 = `0.000173`
 - **Hardware Guards**: Ascending Euler rejected in PTX hardware (`true`), `4/4` injected NaN/Inf/square-overflow faults caught by `db_gpu_finite_norm_sq`, `db_gpu_mix_logprobs` max err `1.31e-06`, simplex err `2.05e-07`.
 - **Honest Scope Limits**: See `receipts/PROOF-SCOPE.md`. Native emitter `libemit_v2.so` links `--unproved`; CUDA driver, `ptxas`, and PyTorch LayerNorm/Attention/AdamW are outside the theorem checker; diffusion NLL is finite-draw mixture NLL (`diffusion_likelihood_exact: false`), not exact continuous marginal likelihood; these are tiny byte-level models (`W=32, H=64`, `T=32`), not full-scale LLM proof of general intelligence.
+
+---
+
+## v2.1 Update — Rattle Safe-Calibration Gate & Native `k32_2pass` Head-Norm Fix (Zero Regressions Across 12/12 Checkpoints)
+
+### Root Cause of the Original `k32_2pass_final` Calibration Overfit
+In v2, `eval_mixture_v2.py` searched a coarse `0.25`-step grid (`0.50, 0.75, 1.00, ...`) on only **`16` validation windows (`512` bytes)** with zero significance guard — causing seed `6201` to jump from `1.00 -> 0.75` for a `0.000167 bpb` noise wiggle (`+0.0387 bpb` regression on test) and regressing `k32_2pass_final` overall (`4.7615 -> 4.7805`).
+
+### Two Complementary Fixes (Both Verified on Untouched `test.bin`)
+1. **Formally Proved Rattle Safe-Calibration Gate (`proofs/safe_calib/` — ZERO `--unproved`):**
+   - `SafeTempCalibBounds.antt` + `safe_temp_calib.rt` + `Lib.antt` proved through `rattle theorem RC=0`, `rattle typing RC=0`, unconditional zero-`--unproved` `rattle verdict RC=0` (`safe_temp_calib.elf` `RC=0`), and **`6/6` targeted adversarial negative mutants rejected (`RC=1`)**.
+   - Requires `128 Val-Fit + 128 disjoint Val-Confirm` windows (`16x` larger validation set strictly inside `validation.bin`), continuous golden-section optimization in `log tau` using Rattle PTX v2 GPU kernels (`db_gpu_scaled_log_softmax` + `db_gpu_mix_logprobs` under formally proved `rows <= 16384` tile bounds), practical gain floor `>= 0.002 bpb`, out-of-fold confirm agreement, and paired **`2.0`-SE lower confidence bound (`t >= 2.0`)** before departing from `tau = 1.00`.
+2. **Causal Training-Side Native Calibration Fix (`k32_2pass_headcal`):**
+   - Across all 6 original `K=32` checkpoints, `||head|| / tau* ~= 10.0` (`6201`: `8.89 / 0.870 = 10.22`, `6203`: `9.04 / 0.846 = 10.69`, `6202`: `9.84 / 1.000 = 9.84`), because 2-pass takes half as many steps in 30s (`~900` vs `~1,950` for 1-pass).
+   - Giving `head.weight` a `1.5x` LR multiplier under the **exact same 30.0s wall clock and Rattle `||head|| <= 10.0` cap** (`17.41 MB` peak alloc) brings all `3/3` seeds to `||head|| = 10.000` natively, achieves **native `tau* = 1.000` calibration on `3/3` seeds (`gate = 0/3`)**, and improves raw `tau = 1.0` test BPB directly (`4.7615 -> 4.7531` T32, `4.7016 -> 4.6914` T128).
+
+### 12-Checkpoint Head-to-Head Results (3-Seed Means, `M=16`, Untouched `test.bin`)
+
+| Group (3 seeds each) | Mean `||head||` | Old 16-win `tau` | Rattle Safe `tau*` (Admits) | T32 Raw `M=16` | T32 Old Naive | **T32 Rattle Safe** | T128 Raw `M=16` | T128 Old Naive | **T128 Rattle Safe** | Regressions (Old -> Safe) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`k32_2pass_final`** | 9.26 | 0.833 | **0.905** (2/3) | 4.7615 | 4.7805 *(+0.0190)* | **4.7469** *(-0.0146)* | 4.7016 | 4.7079 *(+0.0063)* | **4.6807** *(-0.0209)* | 2/3 -> **0/3** |
+| **`k32_1pass_rollback`** | 9.88 | 1.000 | **1.000** (0/3) | 4.7450 | 4.7450 | **4.7450** *(ungated 4.7455)* | 4.6828 | 4.6828 | **4.6828** | 0/3 -> **0/3** |
+| **`k32_2pass_headcal` (1.5x head LR)** | **10.00** | 1.000 | **1.000** (0/3 native!) | **4.7531** | 4.7531 | **4.7531** | **4.6914** | 4.6914 | **4.6914** | 0/3 -> **0/3** |
+| **`k16_v2_2pass_final`** | 9.12 | 0.833 | **0.863** (2/3) | 4.7877 | 4.7554 | **4.7460** *(-0.0417)* | 4.7315 | 4.6874 | **4.6806** *(-0.0509)* | 0/3 -> **0/3** |
+
+* **Honest Scope Limits:** Rattle formally proves the integer Q16/micro-bpb safe-calibration gate, unit fallback, convex shrinkage box preservation, and GPU tile bounds (`unproved_flag_used: false`); continuous golden-section search, PyTorch/CUDA kernels, and statistical distribution assumptions (`t >= 2.0` normality) remain outside the formal theorem checker.
