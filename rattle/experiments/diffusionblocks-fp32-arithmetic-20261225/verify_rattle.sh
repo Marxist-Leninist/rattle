@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+D="$(cd "$(dirname "$0")" && pwd)"
+: "${RATTLE_COMPILER:?exact compiler binary}"
+: "${RATTLE_LOGIC_BUNDLE:?validated host-closure logic, core.rt/core.rti/core.contracts/core.theorem}"
+: "${RATTLE_LOGIC_ARGS:?absolute or relative path to newline separated --logic args}"
+RATTLE_COMPILER="$(realpath "$RATTLE_COMPILER")"
+RATTLE_LOGIC_ARGS="$(realpath "$RATTLE_LOGIC_ARGS")"
+cd "$RATTLE_LOGIC_BUNDLE"
+mapfile -t LOGIC < "$RATTLE_LOGIC_ARGS"
+common=(--threads 1 --crate-name diffusion_fp32_arithmetic --library-crates core --checked-logic checked --logic-hashes logic.hashes "${LOGIC[@]}")
+withcore=("${common[@]}" --interface core.rti --contracts core.contracts)
+ulimit -v 4194304
+run(){ timeout 60s nice -n19 "$RATTLE_COMPILER" "$@"; }
+run theorem "${withcore[@]}" --antt Lib.antt="$D/Lib.antt" --output "$D/fp32.theorem" "$D/fp32_arithmetic.rt"
+run typing "${withcore[@]}" --output "$D/fp32.typing" "$D/fp32.theorem"
+for m in "$D"/mutants/*.rt;do
+ name="$(basename "$m" .rt)"
+ set +e
+ run theorem "${withcore[@]}" --antt Lib.antt="$D/Lib.antt" --output "$D/$name.theorem" "$m" >"$D/$name.log" 2>&1
+ rc=$?
+ set -e
+ echo "$name rc=$rc";test "$rc" = 1
+ grep 'has goals that its tactic' "$D/$name.log"
+done
+run verdict "${common[@]}" --output "$D/fp32.elf" core.theorem "$D/fp32.theorem"
+timeout 5s "$D/fp32.elf"
+sha256sum "$RATTLE_COMPILER" logic.hashes core.theorem "$D/fp32_arithmetic.rt" "$D/fp32.theorem" "$D/fp32.typing" "$D/fp32.elf"

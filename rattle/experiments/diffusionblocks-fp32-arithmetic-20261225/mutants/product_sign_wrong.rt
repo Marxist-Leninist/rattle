@@ -1,0 +1,106 @@
+#![dialect(Rattle)]
+// Explicit round-to-nearest ties-even for an exact integer quotient/remainder.
+// Conditional finite-normal IEEE binary32 path; no arbitrary driver/ATen claim.
+#[total]
+pub fn round_nearest_even(q:u64,rem:u64,half:u64)->u64
+ requires { q ≤ 16777215 × 1 ≤ half × half ≤ 8388608 × rem < 2 * half }
+ ensures bounded { q ≤ result × result ≤ q + 1 × result ≤ 16777216 }
+ ensures below_half { rem < half → result ≡ q }
+ ensures above_half { half < rem → result ≡ q + 1 }
+ ensures tie_even { rem ≡ half → q % 2 ≡ 0 → result ≡ q }
+ ensures tie_odd { rem ≡ half → q % 2 ≡ 1 → result ≡ q + 1 }
+{
+ if half < rem {q + 1} else {
+  if rem == half {if q % 2 == 1 {q + 1} else {q}} else {q}
+ }
+}
+
+#[total]
+pub fn normal_raw_product(a:u64,b:u64)->u64
+ requires { 8388608 ≤ a × a ≤ 16777215 × 8388608 ≤ b × b ≤ 16777215 }
+ ensures exact { result ≡ a * b }
+ ensures bounded { 70368744177664 ≤ result × result < 281474976710656 }
+{ a * b }
+
+#[total]
+pub fn product_round_shift23(p:u64)->u64
+ requires { 70368744177664 ≤ p × p < 140737488355328 }
+ ensures mantissa { 8388608 ≤ result × result ≤ 16777216 }
+ ensures lower { p % 8388608 < 4194304 → result ≡ p / 8388608 }
+ ensures upper { 4194304 < p % 8388608 → result ≡ p / 8388608 + 1 }
+ ensures tie_even { p % 8388608 ≡ 4194304 → (p / 8388608) % 2 ≡ 0 → result ≡ p / 8388608 }
+ ensures tie_odd { p % 8388608 ≡ 4194304 → (p / 8388608) % 2 ≡ 1 → result ≡ p / 8388608 + 1 }
+{ round_nearest_even(p / 8388608, p % 8388608, 4194304) }
+
+#[total]
+pub fn product_round_shift24(p:u64)->u64
+ requires { 140737488355328 ≤ p × p < 281474976710656 }
+ ensures mantissa { 8388608 ≤ result × result ≤ 16777216 }
+ ensures lower { p % 16777216 < 8388608 → result ≡ p / 16777216 }
+ ensures upper { 8388608 < p % 16777216 → result ≡ p / 16777216 + 1 }
+ ensures tie_even { p % 16777216 ≡ 8388608 → (p / 16777216) % 2 ≡ 0 → result ≡ p / 16777216 }
+ ensures tie_odd { p % 16777216 ≡ 8388608 → (p / 16777216) % 2 ≡ 1 → result ≡ p / 16777216 + 1 }
+{ round_nearest_even(p / 16777216, p % 16777216, 8388608) }
+
+#[total]
+pub fn encode_normal(sign:u64,exp:u64,sig:u64)->u64
+ requires { sign ≤ 1 × 1 ≤ exp × exp ≤ 254 × 8388608 ≤ sig × sig < 16777216 }
+ ensures exact { result ≡ sign * 2147483648 + exp * 8388608 + (sig - 8388608) }
+ ensures bound { result < 4294967296 }
+ ensures sign_field { result / 2147483648 ≡ sign }
+ ensures exp_field { (result / 8388608) % 256 ≡ exp }
+ ensures frac_field { result % 8388608 ≡ sig - 8388608 }
+{ sign * 2147483648 + exp * 8388608 + (sig - 8388608) }
+
+pub struct MulNormalState {
+ raw:u64,
+ rounded:u64,
+ exponent:u64,
+ significand:u64,
+ sign:u64,
+ bits:u64,
+}
+#[total]
+pub fn multiply_normal_state(sa:u64,sb:u64,ea:u64,eb:u64,ma:u64,mb:u64)->MulNormalState
+ requires { sa ≤ 1 × sb ≤ 1 × 1 ≤ ea × ea ≤ 254 × 1 ≤ eb × eb ≤ 254 × 128 ≤ ea + eb × ea + eb ≤ 379 × 8388608 ≤ ma × ma ≤ 16777215 × 8388608 ≤ mb × mb ≤ 16777215 }
+ ensures raw { result.raw ≡ ma * mb }
+ ensures rounded_range { 8388608 ≤ result.rounded × result.rounded ≤ 16777216 }
+ ensures sign_equal { sa ≡ sb → result.sign ≡ 0 }
+ ensures sign_a { sa < sb → result.sign ≡ 1 }
+ ensures sign_b { sb < sa → result.sign ≡ 1 }
+ ensures exponent_range { 1 ≤ result.exponent × result.exponent ≤ 254 }
+ ensures normal_range { 8388608 ≤ result.significand × result.significand < 16777216 }
+ ensures carry { result.rounded ≡ 16777216 → result.significand ≡ 8388608 }
+ ensures no_carry { result.rounded < 16777216 → result.significand ≡ result.rounded }
+ ensures bits { result.bits ≡ result.sign * 2147483648 + result.exponent * 8388608 + (result.significand - 8388608) }
+ ensures bits_bound { result.bits < 4294967296 }
+{
+ let raw = normal_raw_product(ma,mb);
+ let base_exp = ea + eb - 127;
+ let bump = if raw < 140737488355328 {0} else {1};
+ let rounded = if raw < 140737488355328 {product_round_shift23(raw)} else {product_round_shift24(raw)};
+ let carry = if rounded == 16777216 {1} else {0};
+ let significand = if rounded == 16777216 {8388608} else {rounded};
+ let exponent = base_exp + bump + carry;
+ let sign = if sa == sb {1} else {0};
+ let bits = encode_normal(sign,exponent,significand);
+ MulNormalState {raw,rounded,exponent,significand,sign,bits}
+}
+
+// Same-sign, same-biased-exponent normal addition slice, not arbitrary cancellation.
+#[total]
+pub fn add_same_sign_e(sign:u64,e:u64,a:u64,b:u64)->u64
+ requires { sign ≤ 1 × 1 ≤ e × e ≤ 253 × 8388608 ≤ a × a ≤ 16777215 × 8388608 ≤ b × b ≤ 16777215 }
+ ensures bits_bound { result < 4294967296 }
+ ensures sign_field { result / 2147483648 ≡ sign }
+ ensures exp_field { (result / 8388608) % 256 ≡ e + 1 }
+{
+ let sum = a + b;
+ let q = round_nearest_even(sum / 2, sum % 2, 1);
+ encode_normal(sign,e + 1,q)
+}
+pub fn main() {
+ let _a = round_nearest_even(8388609,4194304,4194304);
+ let MulNormalState {raw,rounded,exponent,significand,sign,bits} = multiply_normal_state(0,1,127,127,8388608,8388608);
+ let _c = add_same_sign_e(0,127,8388608,8388608);
+}
