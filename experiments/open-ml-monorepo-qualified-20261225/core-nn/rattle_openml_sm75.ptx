@@ -1,0 +1,227 @@
+.version 7.0
+.target sm_75
+.address_size 64
+
+.visible .entry rattle_gpu_broadcast_binop(
+    .param .u64 p_a, .param .u64 p_b, .param .u64 p_y,
+    .param .u64 p_a0, .param .u64 p_a1, .param .u64 p_a2, .param .u64 p_a3,
+    .param .u64 p_b0, .param .u64 p_b1, .param .u64 p_b2, .param .u64 p_b3,
+    .param .u64 p_o0, .param .u64 p_o1, .param .u64 p_o2, .param .u64 p_o3,
+    .param .u64 p_no, .param .u64 p_op
+) {
+    .reg .pred %p<12>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<36>;
+    .reg .f32 %f<4>;
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    cvt.u64.u32 %rd0, %r3;
+    ld.param.u64 %rd1, [p_no];
+    setp.ge.u64 %p0, %rd0, %rd1;
+    @%p0 bra L_BCAST_DONE;
+    ld.param.u64 %rd2, [p_a];
+    ld.param.u64 %rd3, [p_b];
+    ld.param.u64 %rd4, [p_y];
+    ld.param.u64 %rd5, [p_a1];
+    ld.param.u64 %rd6, [p_a2];
+    ld.param.u64 %rd7, [p_a3];
+    ld.param.u64 %rd8, [p_b1];
+    ld.param.u64 %rd9, [p_b2];
+    ld.param.u64 %rd10, [p_b3];
+    ld.param.u64 %rd11, [p_o1];
+    ld.param.u64 %rd12, [p_o2];
+    ld.param.u64 %rd13, [p_o3];
+    ld.param.u64 %rd14, [p_a0];
+    ld.param.u64 %rd15, [p_b0];
+    // Decode coordinates c3, c2, c1, c0 from %rd0
+    rem.u64 %rd16, %rd0, %rd13;
+    div.u64 %rd17, %rd0, %rd13;
+    rem.u64 %rd18, %rd17, %rd12;
+    div.u64 %rd17, %rd17, %rd12;
+    rem.u64 %rd19, %rd17, %rd11;
+    div.u64 %rd20, %rd17, %rd11;
+    // Compute index ia
+    setp.eq.u64 %p1, %rd14, 1; selp.u64 %rd21, 0, %rd20, %p1;
+    setp.eq.u64 %p2, %rd5,  1; selp.u64 %rd22, 0, %rd19, %p2;
+    setp.eq.u64 %p3, %rd6,  1; selp.u64 %rd23, 0, %rd18, %p3;
+    setp.eq.u64 %p4, %rd7,  1; selp.u64 %rd24, 0, %rd16, %p4;
+    mad.lo.u64 %rd25, %rd21, %rd5, %rd22;
+    mad.lo.u64 %rd25, %rd25, %rd6, %rd23;
+    mad.lo.u64 %rd25, %rd25, %rd7, %rd24;
+    // Compute index ib
+    setp.eq.u64 %p5, %rd15, 1; selp.u64 %rd26, 0, %rd20, %p5;
+    setp.eq.u64 %p6, %rd8,  1; selp.u64 %rd27, 0, %rd19, %p6;
+    setp.eq.u64 %p7, %rd9,  1; selp.u64 %rd28, 0, %rd18, %p7;
+    setp.eq.u64 %p8, %rd10, 1; selp.u64 %rd29, 0, %rd16, %p8;
+    mad.lo.u64 %rd30, %rd26, %rd8,  %rd27;
+    mad.lo.u64 %rd30, %rd30, %rd9,  %rd28;
+    mad.lo.u64 %rd30, %rd30, %rd10, %rd29;
+    // Load a[ia], b[ib]
+    shl.b64 %rd31, %rd25, 2; add.u64 %rd31, %rd2, %rd31; ld.global.f32 %f0, [%rd31];
+    shl.b64 %rd32, %rd30, 2; add.u64 %rd32, %rd3, %rd32; ld.global.f32 %f1, [%rd32];
+    ld.param.u64 %rd33, [p_op];
+    setp.eq.u64 %p9, %rd33, 0;
+    @%p9 add.rn.f32 %f2, %f0, %f1;
+    @!%p9 mul.rn.f32 %f2, %f0, %f1;
+    shl.b64 %rd34, %rd0, 2; add.u64 %rd34, %rd4, %rd34; st.global.f32 [%rd34], %f2;
+L_BCAST_DONE:
+    ret;
+}
+
+.visible .entry rattle_gpu_gemm_fwd(
+    .param .u64 p_a, .param .u64 p_b, .param .u64 p_c,
+    .param .u64 p_m, .param .u64 p_k, .param .u64 p_n
+) {
+    .reg .pred %p<4>;
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<18>;
+    .reg .f32 %f<4>;
+    mov.u32 %r0, %ctaid.y; mov.u32 %r1, %ntid.y; mov.u32 %r2, %tid.y;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    mov.u32 %r4, %ctaid.x; mov.u32 %r5, %ntid.x; mov.u32 %r6, %tid.x;
+    mad.lo.u32 %r7, %r4, %r5, %r6;
+    cvt.u64.u32 %rd0, %r3; // row
+    cvt.u64.u32 %rd1, %r7; // col
+    ld.param.u64 %rd2, [p_m];
+    ld.param.u64 %rd3, [p_k];
+    ld.param.u64 %rd4, [p_n];
+    setp.ge.u64 %p0, %rd0, %rd2; @%p0 bra L_GEMM_DONE;
+    setp.ge.u64 %p1, %rd1, %rd4; @%p1 bra L_GEMM_DONE;
+    ld.param.u64 %rd5, [p_a];
+    ld.param.u64 %rd6, [p_b];
+    ld.param.u64 %rd7, [p_c];
+    mul.lo.u64 %rd8, %rd0, %rd3; // row*K
+    shl.b64 %rd8, %rd8, 2; add.u64 %rd9, %rd5, %rd8; // &A[row,0]
+    shl.b64 %rd10, %rd1, 2; add.u64 %rd11, %rd6, %rd10; // &B[0,col]
+    shl.b64 %rd12, %rd4, 2; // N*4 bytes stride
+    mov.f32 %f0, 0f00000000;
+    mov.u64 %rd13, 0;
+L_GEMM_LOOP:
+    setp.ge.u64 %p2, %rd13, %rd3; @%p2 bra L_GEMM_STORE;
+    ld.global.f32 %f1, [%rd9];
+    ld.global.f32 %f2, [%rd11];
+    fma.rn.f32 %f0, %f1, %f2, %f0;
+    add.u64 %rd9, %rd9, 4;
+    add.u64 %rd11, %rd11, %rd12;
+    add.u64 %rd13, %rd13, 1;
+    bra L_GEMM_LOOP;
+L_GEMM_STORE:
+    mad.lo.u64 %rd14, %rd0, %rd4, %rd1;
+    shl.b64 %rd14, %rd14, 2; add.u64 %rd15, %rd7, %rd14;
+    st.global.f32 [%rd15], %f0;
+L_GEMM_DONE:
+    ret;
+}
+
+.visible .entry rattle_gpu_rmsnorm_fwd(
+    .param .u64 p_x, .param .u64 p_w, .param .u64 p_y, .param .u64 p_rstd,
+    .param .u64 p_rows, .param .u64 p_cols, .param .f32 p_eps
+) {
+    .reg .pred %p<4>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<16>;
+    .reg .f32 %f<9>;
+    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    cvt.u64.u32 %rd0, %r3; // row
+    ld.param.u64 %rd1, [p_rows];
+    setp.ge.u64 %p0, %rd0, %rd1; @%p0 bra L_RMS_DONE;
+    ld.param.u64 %rd2, [p_cols];
+    ld.param.u64 %rd3, [p_x];
+    ld.param.u64 %rd4, [p_w];
+    ld.param.u64 %rd5, [p_y];
+    ld.param.u64 %rd6, [p_rstd];
+    ld.param.f32 %f1, [p_eps];
+    mul.lo.u64 %rd7, %rd0, %rd2; shl.b64 %rd7, %rd7, 2;
+    add.u64 %rd8, %rd3, %rd7; // xr
+    add.u64 %rd9, %rd5, %rd7; // yr
+    mov.f32 %f0, 0f00000000;
+    mov.u64 %rd10, 0;
+    mov.u64 %rd11, %rd8;
+L_RMS_SUM:
+    setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_RMS_SCALE;
+    ld.global.f32 %f2, [%rd11];
+    fma.rn.f32 %f0, %f2, %f2, %f0;
+    add.u64 %rd11, %rd11, 4; add.u64 %rd10, %rd10, 1;
+    bra L_RMS_SUM;
+L_RMS_SCALE:
+    cvt.rn.f32.u64 %f3, %rd2;
+    div.rn.f32 %f4, %f0, %f3;
+    add.rn.f32 %f4, %f4, %f1;
+    sqrt.rn.f32 %f5, %f4;
+    mov.f32 %f6, 0f3f800000;
+    div.rn.f32 %f5, %f6, %f5; // inv_rms
+    shl.b64 %rd12, %rd0, 2; add.u64 %rd12, %rd6, %rd12;
+    st.global.f32 [%rd12], %f5;
+    mov.u64 %rd10, 0; mov.u64 %rd11, %rd8; mov.u64 %rd13, %rd4; mov.u64 %rd14, %rd9;
+L_RMS_OUT:
+    setp.ge.u64 %p2, %rd10, %rd2; @%p2 bra L_RMS_DONE;
+    ld.global.f32 %f2, [%rd11];
+    ld.global.f32 %f7, [%rd13];
+    mul.rn.f32 %f8, %f2, %f5;
+    mul.rn.f32 %f8, %f8, %f7;
+    st.global.f32 [%rd14], %f8;
+    add.u64 %rd11, %rd11, 4; add.u64 %rd13, %rd13, 4; add.u64 %rd14, %rd14, 4;
+    add.u64 %rd10, %rd10, 1;
+    bra L_RMS_OUT;
+L_RMS_DONE:
+    ret;
+}
+
+.visible .entry rattle_gpu_adamw_step(
+    .param .u64 p_p, .param .u64 p_g, .param .u64 p_m, .param .u64 p_v,
+    .param .u64 p_n,
+    .param .f32 p_lr, .param .f32 p_b1, .param .f32 p_b2,
+    .param .f32 p_eps, .param .f32 p_wd, .param .f32 p_bc1, .param .f32 p_bc2
+) {
+    .reg .pred %p<2>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<12>;
+    .reg .f32 %f<20>;
+    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    cvt.u64.u32 %rd0, %r3;
+    ld.param.u64 %rd1, [p_n];
+    setp.ge.u64 %p0, %rd0, %rd1; @%p0 bra L_ADAM_DONE;
+    shl.b64 %rd2, %rd0, 2;
+    ld.param.u64 %rd3, [p_p]; add.u64 %rd3, %rd3, %rd2;
+    ld.param.u64 %rd4, [p_g]; add.u64 %rd4, %rd4, %rd2;
+    ld.param.u64 %rd5, [p_m]; add.u64 %rd5, %rd5, %rd2;
+    ld.param.u64 %rd6, [p_v]; add.u64 %rd6, %rd6, %rd2;
+    ld.global.f32 %f0, [%rd3]; // p
+    ld.global.f32 %f1, [%rd4]; // g
+    ld.global.f32 %f2, [%rd5]; // m
+    ld.global.f32 %f3, [%rd6]; // v
+    ld.param.f32 %f4,  [p_lr];
+    ld.param.f32 %f5,  [p_b1];
+    ld.param.f32 %f6,  [p_b2];
+    ld.param.f32 %f7,  [p_eps];
+    ld.param.f32 %f8,  [p_wd];
+    ld.param.f32 %f9,  [p_bc1];
+    ld.param.f32 %f10, [p_bc2];
+    mov.f32 %f11, 0f3f800000; // 1.0
+    sub.rn.f32 %f12, %f11, %f5; // 1-b1
+    sub.rn.f32 %f13, %f11, %f6; // 1-b2
+    mul.rn.f32 %f14, %f12, %f1;
+    fma.rn.f32 %f2, %f5, %f2, %f14; // mv
+    mul.rn.f32 %f15, %f1, %f1; // g*g
+    mul.rn.f32 %f15, %f13, %f15;
+    fma.rn.f32 %f3, %f6, %f3, %f15; // vv
+    st.global.f32 [%rd5], %f2;
+    st.global.f32 [%rd6], %f3;
+    mul.rn.f32 %f16, %f2, %f9;  // mhat
+    mul.rn.f32 %f17, %f3, %f10; // vhat
+    sqrt.rn.f32 %f17, %f17;
+    add.rn.f32 %f17, %f17, %f7;
+    div.rn.f32 %f16, %f16, %f17;
+    mul.rn.f32 %f16, %f4, %f16; // step
+    mul.rn.f32 %f18, %f4, %f8;
+    sub.rn.f32 %f18, %f11, %f18; // decay
+    mul.rn.f32 %f0, %f0, %f18;
+    sub.rn.f32 %f0, %f0, %f16;
+    st.global.f32 [%rd3], %f0;
+L_ADAM_DONE:
+    ret;
+}

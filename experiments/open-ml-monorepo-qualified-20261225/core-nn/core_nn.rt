@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure Rattle core neural tensor forward/backward & optimizer kernels (no C/libm fallback).
+// Covers: FP32 GEMM (fwd/bwd, SIMD f32x4), RMSNorm (fwd/bwd), Softmax (fwd/bwd),
+// fused Cross-Entropy (fwd/bwd), and decoupled AdamW.
+#![targets("x86_64-linux")]
+use core::simd::Simd;
+use core::simd::num::StdFloat;
+
+type V4 = Simd<f32, 4>;
+
+#[inline(always)]
+unsafe fn lv4(p: *const f32) -> V4 {
+    unsafe { V4::from_array([*p, *p.add(1), *p.add(2), *p.add(3)]) }
+}
+
+#[inline(always)]
+unsafe fn sv4(p: *mut f32, v: V4) {
+    let a = v.to_array();
+    unsafe {
+        *p = a[0];
+        *p.add(1) = a[1];
+        *p.add(2) = a[2];
+        *p.add(3) = a[3];
+    }
+}
+
+// Accurate pure-Rattle IEEE-754 f32 exp(x): Cody-Waite range reduction + degree-6 minimax polynomial.
+#[inline(always)]
+fn fast_expf(x_in: f32) -> f32 {
+    let x = if x_in < -88.0 { -88.0 } else if x_in > 88.0 { 88.0 } else { x_in };
+    let kf = x * 1.4426950408889634_f32;
+    let k = if kf >= 0.0 { (kf + 0.5) as i32 } else { (kf - 0.5) as i32 };
+    let kd = k as f32;
+    let r = (x - kd * 0.693359375_f32) + kd * 2.12194440e-4_f32;
+    let p = 1.0_f32 + r * (1.0_f32 + r * (0.5_f32 + r * (0.16666667_f32 + r * (0.041666668_f32 + r * (0.008333334_f32 + r * 0.0013888889_f32)))));
+    let pow2 = f32::from_bits(((k + 127) as u32) << 23);
+    p * pow2
+}
+
+// Accurate pure-Rattle IEEE-754 f32 ln(x) for x > 0.
+#[inline(always)]
+fn fast_lnf(x_in: f32) -> f32 {
+    let x = if x_in < 1.1754944e-38_f32 { 1.1754944e-38_f32 } else { x_in };
+    let bits = x.to_bits();
+    let mut e = ((bits >> 23) & 0xff) as i32 - 127;
+    let mut m = f32::from_bits((bits & 0x007fffff) | 0x3f800000);
+    if m > 1.41421356_f32 {
+        m *= 0.5_f32;
+        e += 1;
+    }
+    let u = (m - 1.0_f32) / (m + 1.0_f32);
+    let u2 = u * u;
+    let poly = 1.0_f32 + u2 * (0.33333334_f32 + u2 * (0.2_f32 + u2 * (0.14285715_f32 + u2 * (0.11111111_f32 + u2 * 0.09090909_f32))));
+    (e as f32) * 0.6931471805599453_f32 + 2.0_f32 * u * poly
+}
+
+// 1. FP32 GEMM Forward: C[M, N] = A[M, K] @ B[K, N] (SIMD f32x4 along N)
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_gemm_fwd(
+    a: *const f32, b: *const f32, c: *mut f32,
+    m: u64, k: u64, n: u64,
+) -> u64 {
+    if m == 0 || k == 0 || n == 0 || m > 4096 || k > 4096 || n > 4096 { return 0; }
+    let mu = m as usize;
+    let ku = k as usize;
+    let nu = n as usize;
+    let n4 = nu & !3usize;
+    unsafe {
+        for i in 0..mu {
+            let crow = c.add(i * nu);
+            for j in 0..nu { *crow.add(j) = 0.0_f32; }
+            let arow = a.add(i * ku);
+            for p in 0..ku {
+                let av = *arow.add(p);
+                let av4 = V4::splat(av);
+                let brow = b.add(p * nu);
+                let mut j = 0usize;
+                while j < n4 {
+                    let cv = lv4(crow.add(j));
+                    let bv = lv4(brow.add(j));
+                    sv4(crow.add(j), bv.mul_add(av4, cv));
+                    j += 4;
+                }
+                while j < nu {
+                    *crow.add(j) += av * *brow.add(j);
+                    j += 1;
+                }
+            }
+        }
+    }
+    1
+}
+
+// 2. FP32 GEMM Backward: dA[M, K] = dC[M, N] @ B^T, dB[K, N] = A^T @ dC
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_gemm_bwd(
+    a: *const f32, b: *const f32, dc: *const f32,
+    da: *mut f32, db: *mut f32,
+    m: u64, k: u64, n: u64,
+) -> u64 {
+    if m == 0 || k == 0 || n == 0 || m > 4096 || k > 4096 || n > 4096 { return 0; }
+    let mu = m as usize;
+    let ku = k as usize;
+    let nu = n as usize;
+    let n4 = nu & !3usize;
+    unsafe {
+        for idx in 0..(mu * ku) { *da.add(idx) = 0.0_f32; }
+        for idx in 0..(ku * nu) { *db.add(idx) = 0.0_f32; }
+        for i in 0..mu {
+            let dcrow = dc.add(i * nu);
+            let arow = a.add(i * ku);
+            let darow = da.add(i * ku);
+            for p in 0..ku {
+                let brow = b.add(p * nu);
+                let dbrow = db.add(p * nu);
+                let av = *arow.add(p);
+                let av4 = V4::splat(av);
+                let mut acc4 = V4::splat(0.0_f32);
+                let mut j = 0usize;
+                while j < n4 {
+                    let dcv = lv4(dcrow.add(j));
+                    let bv = lv4(brow.add(j));
+                    acc4 = dcv.mul_add(bv, acc4);
+                    let dbv = lv4(dbrow.add(j));
+                    sv4(dbrow.add(j), dcv.mul_add(av4, dbv));
+                    j += 4;
+                }
+                let arr = acc4.to_array();
+                let mut acc = (arr[0] + arr[1]) + (arr[2] + arr[3]);
+                while j < nu {
+                    let dcv = *dcrow.add(j);
+                    acc += dcv * *brow.add(j);
+                    *dbrow.add(j) += av * dcv;
+                    j += 1;
+                }
+                *darow.add(p) = acc;
+            }
+        }
+    }
+    1
+}
+
+// 3. FP32 RMSNorm Forward
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_rmsnorm_fwd(
+    x: *const f32, w: *const f32, y: *mut f32, rstd: *mut f32,
+    rows: u64, cols: u64, eps: f32,
+) -> u64 {
+    if rows == 0 || cols == 0 || rows > 65536 || cols > 65536 || eps < 0.0_f32 { return 0; }
+    let ru = rows as usize;
+    let cu = cols as usize;
+    let inv_c = 1.0_f32 / (cu as f32);
+    unsafe {
+        for r in 0..ru {
+            let xr = x.add(r * cu);
+            let yr = y.add(r * cu);
+            let mut ss = 0.0_f32;
+            for c in 0..cu {
+                let v = *xr.add(c);
+                ss += v * v;
+            }
+            let s = 1.0_f32 / (ss * inv_c + eps).sqrt();
+            *rstd.add(r) = s;
+            for c in 0..cu {
+                *yr.add(c) = (*xr.add(c) * s) * *w.add(c);
+            }
+        }
+    }
+    1
+}
+
+// 4. FP32 RMSNorm Backward
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_rmsnorm_bwd(
+    x: *const f32, w: *const f32, rstd: *const f32, dy: *const f32,
+    dx: *mut f32, dw: *mut f32,
+    rows: u64, cols: u64,
+) -> u64 {
+    if rows == 0 || cols == 0 || rows > 65536 || cols > 65536 { return 0; }
+    let ru = rows as usize;
+    let cu = cols as usize;
+    let inv_c = 1.0_f32 / (cu as f32);
+    unsafe {
+        for c in 0..cu { *dw.add(c) = 0.0_f32; }
+        for r in 0..ru {
+            let xr = x.add(r * cu);
+            let dyr = dy.add(r * cu);
+            let dxr = dx.add(r * cu);
+            let s = *rstd.add(r);
+            let mut dot = 0.0_f32;
+            for c in 0..cu {
+                let xv = *xr.add(c);
+                let dyv = *dyr.add(c);
+                let wv = *w.add(c);
+                *dw.add(c) += dyv * (xv * s);
+                dot += (dyv * wv) * xv;
+            }
+            let coeff = dot * s * s * s * inv_c;
+            for c in 0..cu {
+                *dxr.add(c) = (*dyr.add(c) * *w.add(c)) * s - *xr.add(c) * coeff;
+            }
+        }
+    }
+    1
+}
+
+// 5. FP32 Numerically Stable Softmax Forward
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_softmax_fwd(
+    x: *const f32, y: *mut f32, rows: u64, cols: u64,
+) -> u64 {
+    if rows == 0 || cols == 0 || rows > 65536 || cols > 65536 { return 0; }
+    let ru = rows as usize;
+    let cu = cols as usize;
+    unsafe {
+        for r in 0..ru {
+            let xr = x.add(r * cu);
+            let yr = y.add(r * cu);
+            let mut mx = *xr;
+            for c in 1..cu {
+                let v = *xr.add(c);
+                if v > mx { mx = v; }
+            }
+            let mut sum = 0.0_f32;
+            for c in 0..cu {
+                let e = fast_expf(*xr.add(c) - mx);
+                *yr.add(c) = e;
+                sum += e;
+            }
+            let inv = 1.0_f32 / sum;
+            for c in 0..cu {
+                *yr.add(c) *= inv;
+            }
+        }
+    }
+    1
+}
+
+// 6. FP32 Softmax Backward
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_softmax_bwd(
+    y: *const f32, dy: *const f32, dx: *mut f32, rows: u64, cols: u64,
+) -> u64 {
+    if rows == 0 || cols == 0 || rows > 65536 || cols > 65536 { return 0; }
+    let ru = rows as usize;
+    let cu = cols as usize;
+    unsafe {
+        for r in 0..ru {
+            let yr = y.add(r * cu);
+            let dyr = dy.add(r * cu);
+            let dxr = dx.add(r * cu);
+            let mut dot = 0.0_f32;
+            for c in 0..cu { dot += *yr.add(c) * *dyr.add(c); }
+            for c in 0..cu { *dxr.add(c) = *yr.add(c) * (*dyr.add(c) - dot); }
+        }
+    }
+    1
+}
+
+// 7. FP32 Fused Cross-Entropy Forward + Backward (mean reduction)
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_xent_fwd_bwd(
+    logits: *const f32, targets: *const u64, dlogits: *mut f32, loss_out: *mut f32,
+    rows: u64, vocab: u64,
+) -> u64 {
+    if rows == 0 || vocab == 0 || rows > 65536 || vocab > 65536 { return 0; }
+    let ru = rows as usize;
+    let vu = vocab as usize;
+    unsafe {
+        for r in 0..ru {
+            if *targets.add(r) >= vocab { return 0; }
+        }
+        let inv_r = 1.0_f32 / (ru as f32);
+        let mut total_loss = 0.0_f32;
+        for r in 0..ru {
+            let lr = logits.add(r * vu);
+            let dr = dlogits.add(r * vu);
+            let t = *targets.add(r) as usize;
+            let mut mx = *lr;
+            for c in 1..vu {
+                let v = *lr.add(c);
+                if v > mx { mx = v; }
+            }
+            let mut sum = 0.0_f32;
+            for c in 0..vu {
+                let e = fast_expf(*lr.add(c) - mx);
+                *dr.add(c) = e;
+                sum += e;
+            }
+            let lse = mx + fast_lnf(sum);
+            total_loss += lse - *lr.add(t);
+            let inv_s = 1.0_f32 / sum;
+            for c in 0..vu {
+                let prob = *dr.add(c) * inv_s;
+                *dr.add(c) = if c == t { (prob - 1.0_f32) * inv_r } else { prob * inv_r };
+            }
+        }
+        *loss_out = total_loss * inv_r;
+    }
+    1
+}
+
+// 8. FP32 Fused Decoupled AdamW Optimizer Step
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_adamw_step(
+    p: *mut f32, g: *const f32, m: *mut f32, v: *mut f32,
+    n: u64, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32, bc1_inv: f32, bc2_inv: f32,
+) -> u64 {
+    if n == 0 || n > 16777216 { return 0; }
+    let nu = n as usize;
+    let decay = 1.0_f32 - lr * wd;
+    let ob1 = 1.0_f32 - beta1;
+    let ob2 = 1.0_f32 - beta2;
+    unsafe {
+        for i in 0..nu {
+            let gv = *g.add(i);
+            let mv = beta1 * *m.add(i) + ob1 * gv;
+            let vv = beta2 * *v.add(i) + ob2 * (gv * gv);
+            *m.add(i) = mv;
+            *v.add(i) = vv;
+            let mhat = mv * bc1_inv;
+            let vhat = vv * bc2_inv;
+            *p.add(i) = *p.add(i) * decay - lr * (mhat / (vhat.sqrt() + eps));
+        }
+    }
+    1
+}

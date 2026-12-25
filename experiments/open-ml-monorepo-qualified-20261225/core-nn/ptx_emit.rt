@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure Rattle native PTX 7.0 (sm_75) GPU kernel emitter for open-ML tensor ops.
+// Generates NVIDIA Driver-API (libcuda.so / LibreCUDA-compatible) PTX kernels:
+//   1. rattle_gpu_broadcast_binop (rank-4 broadcast FP32 add & mul)
+//   2. rattle_gpu_gemm_fwd        (FP32 GEMM C = A @ B)
+//   3. rattle_gpu_rmsnorm_fwd     (FP32 RMSNorm forward)
+//   4. rattle_gpu_adamw_step      (fused decoupled FP32 AdamW update)
+#![targets("x86_64-linux")]
+
+struct Buf {
+    ptr: *mut u8,
+    cap: usize,
+    len: usize,
+    overflow: bool,
+}
+
+impl Buf {
+    #[inline(always)]
+    fn push(&mut self, s: &[u8]) {
+        let n = s.len();
+        if self.len + n > self.cap {
+            self.overflow = true;
+            return;
+        }
+        unsafe {
+            for i in 0..n {
+                *self.ptr.add(self.len + i) = s[i];
+            }
+        }
+        self.len += n;
+    }
+}
+
+fn emit_header(b: &mut Buf) {
+    b.push(b".version 7.0\n");
+    b.push(b".target sm_75\n");
+    b.push(b".address_size 64\n\n");
+}
+
+fn emit_broadcast_binop(b: &mut Buf) {
+    b.push(b".visible .entry rattle_gpu_broadcast_binop(\n");
+    b.push(b"    .param .u64 p_a, .param .u64 p_b, .param .u64 p_y,\n");
+    b.push(b"    .param .u64 p_a0, .param .u64 p_a1, .param .u64 p_a2, .param .u64 p_a3,\n");
+    b.push(b"    .param .u64 p_b0, .param .u64 p_b1, .param .u64 p_b2, .param .u64 p_b3,\n");
+    b.push(b"    .param .u64 p_o0, .param .u64 p_o1, .param .u64 p_o2, .param .u64 p_o3,\n");
+    b.push(b"    .param .u64 p_no, .param .u64 p_op\n");
+    b.push(b") {\n");
+    b.push(b"    .reg .pred %p<12>;\n");
+    b.push(b"    .reg .b32 %r<4>;\n");
+    b.push(b"    .reg .b64 %rd<36>;\n");
+    b.push(b"    .reg .f32 %f<4>;\n");
+    b.push(b"    mov.u32 %r0, %ctaid.x;\n");
+    b.push(b"    mov.u32 %r1, %ntid.x;\n");
+    b.push(b"    mov.u32 %r2, %tid.x;\n");
+    b.push(b"    mad.lo.u32 %r3, %r0, %r1, %r2;\n");
+    b.push(b"    cvt.u64.u32 %rd0, %r3;\n");
+    b.push(b"    ld.param.u64 %rd1, [p_no];\n");
+    b.push(b"    setp.ge.u64 %p0, %rd0, %rd1;\n");
+    b.push(b"    @%p0 bra L_BCAST_DONE;\n");
+    b.push(b"    ld.param.u64 %rd2, [p_a];\n");
+    b.push(b"    ld.param.u64 %rd3, [p_b];\n");
+    b.push(b"    ld.param.u64 %rd4, [p_y];\n");
+    b.push(b"    ld.param.u64 %rd5, [p_a1];\n");
+    b.push(b"    ld.param.u64 %rd6, [p_a2];\n");
+    b.push(b"    ld.param.u64 %rd7, [p_a3];\n");
+    b.push(b"    ld.param.u64 %rd8, [p_b1];\n");
+    b.push(b"    ld.param.u64 %rd9, [p_b2];\n");
+    b.push(b"    ld.param.u64 %rd10, [p_b3];\n");
+    b.push(b"    ld.param.u64 %rd11, [p_o1];\n");
+    b.push(b"    ld.param.u64 %rd12, [p_o2];\n");
+    b.push(b"    ld.param.u64 %rd13, [p_o3];\n");
+    b.push(b"    ld.param.u64 %rd14, [p_a0];\n");
+    b.push(b"    ld.param.u64 %rd15, [p_b0];\n");
+    b.push(b"    // Decode coordinates c3, c2, c1, c0 from %rd0\n");
+    b.push(b"    rem.u64 %rd16, %rd0, %rd13;\n");
+    b.push(b"    div.u64 %rd17, %rd0, %rd13;\n");
+    b.push(b"    rem.u64 %rd18, %rd17, %rd12;\n");
+    b.push(b"    div.u64 %rd17, %rd17, %rd12;\n");
+    b.push(b"    rem.u64 %rd19, %rd17, %rd11;\n");
+    b.push(b"    div.u64 %rd20, %rd17, %rd11;\n");
+    b.push(b"    // Compute index ia\n");
+    b.push(b"    setp.eq.u64 %p1, %rd14, 1; selp.u64 %rd21, 0, %rd20, %p1;\n");
+    b.push(b"    setp.eq.u64 %p2, %rd5,  1; selp.u64 %rd22, 0, %rd19, %p2;\n");
+    b.push(b"    setp.eq.u64 %p3, %rd6,  1; selp.u64 %rd23, 0, %rd18, %p3;\n");
+    b.push(b"    setp.eq.u64 %p4, %rd7,  1; selp.u64 %rd24, 0, %rd16, %p4;\n");
+    b.push(b"    mad.lo.u64 %rd25, %rd21, %rd5, %rd22;\n");
+    b.push(b"    mad.lo.u64 %rd25, %rd25, %rd6, %rd23;\n");
+    b.push(b"    mad.lo.u64 %rd25, %rd25, %rd7, %rd24;\n");
+    b.push(b"    // Compute index ib\n");
+    b.push(b"    setp.eq.u64 %p5, %rd15, 1; selp.u64 %rd26, 0, %rd20, %p5;\n");
+    b.push(b"    setp.eq.u64 %p6, %rd8,  1; selp.u64 %rd27, 0, %rd19, %p6;\n");
+    b.push(b"    setp.eq.u64 %p7, %rd9,  1; selp.u64 %rd28, 0, %rd18, %p7;\n");
+    b.push(b"    setp.eq.u64 %p8, %rd10, 1; selp.u64 %rd29, 0, %rd16, %p8;\n");
+    b.push(b"    mad.lo.u64 %rd30, %rd26, %rd8,  %rd27;\n");
+    b.push(b"    mad.lo.u64 %rd30, %rd30, %rd9,  %rd28;\n");
+    b.push(b"    mad.lo.u64 %rd30, %rd30, %rd10, %rd29;\n");
+    b.push(b"    // Load a[ia], b[ib]\n");
+    b.push(b"    shl.b64 %rd31, %rd25, 2; add.u64 %rd31, %rd2, %rd31; ld.global.f32 %f0, [%rd31];\n");
+    b.push(b"    shl.b64 %rd32, %rd30, 2; add.u64 %rd32, %rd3, %rd32; ld.global.f32 %f1, [%rd32];\n");
+    b.push(b"    ld.param.u64 %rd33, [p_op];\n");
+    b.push(b"    setp.eq.u64 %p9, %rd33, 0;\n");
+    b.push(b"    @%p9 add.rn.f32 %f2, %f0, %f1;\n");
+    b.push(b"    @!%p9 mul.rn.f32 %f2, %f0, %f1;\n");
+    b.push(b"    shl.b64 %rd34, %rd0, 2; add.u64 %rd34, %rd4, %rd34; st.global.f32 [%rd34], %f2;\n");
+    b.push(b"L_BCAST_DONE:\n");
+    b.push(b"    ret;\n");
+    b.push(b"}\n\n");
+}
+
+fn emit_gemm_fwd(b: &mut Buf) {
+    b.push(b".visible .entry rattle_gpu_gemm_fwd(\n");
+    b.push(b"    .param .u64 p_a, .param .u64 p_b, .param .u64 p_c,\n");
+    b.push(b"    .param .u64 p_m, .param .u64 p_k, .param .u64 p_n\n");
+    b.push(b") {\n");
+    b.push(b"    .reg .pred %p<4>;\n");
+    b.push(b"    .reg .b32 %r<8>;\n");
+    b.push(b"    .reg .b64 %rd<18>;\n");
+    b.push(b"    .reg .f32 %f<4>;\n");
+    b.push(b"    mov.u32 %r0, %ctaid.y; mov.u32 %r1, %ntid.y; mov.u32 %r2, %tid.y;\n");
+    b.push(b"    mad.lo.u32 %r3, %r0, %r1, %r2;\n");
+    b.push(b"    mov.u32 %r4, %ctaid.x; mov.u32 %r5, %ntid.x; mov.u32 %r6, %tid.x;\n");
+    b.push(b"    mad.lo.u32 %r7, %r4, %r5, %r6;\n");
+    b.push(b"    cvt.u64.u32 %rd0, %r3; // row\n");
+    b.push(b"    cvt.u64.u32 %rd1, %r7; // col\n");
+    b.push(b"    ld.param.u64 %rd2, [p_m];\n");
+    b.push(b"    ld.param.u64 %rd3, [p_k];\n");
+    b.push(b"    ld.param.u64 %rd4, [p_n];\n");
+    b.push(b"    setp.ge.u64 %p0, %rd0, %rd2; @%p0 bra L_GEMM_DONE;\n");
+    b.push(b"    setp.ge.u64 %p1, %rd1, %rd4; @%p1 bra L_GEMM_DONE;\n");
+    b.push(b"    ld.param.u64 %rd5, [p_a];\n");
+    b.push(b"    ld.param.u64 %rd6, [p_b];\n");
+    b.push(b"    ld.param.u64 %rd7, [p_c];\n");
+    b.push(b"    mul.lo.u64 %rd8, %rd0, %rd3; // row*K\n");
+    b.push(b"    shl.b64 %rd8, %rd8, 2; add.u64 %rd9, %rd5, %rd8; // &A[row,0]\n");
+    b.push(b"    shl.b64 %rd10, %rd1, 2; add.u64 %rd11, %rd6, %rd10; // &B[0,col]\n");
+    b.push(b"    shl.b64 %rd12, %rd4, 2; // N*4 bytes stride\n");
+    b.push(b"    mov.f32 %f0, 0f00000000;\n");
+    b.push(b"    mov.u64 %rd13, 0;\n");
+    b.push(b"L_GEMM_LOOP:\n");
+    b.push(b"    setp.ge.u64 %p2, %rd13, %rd3; @%p2 bra L_GEMM_STORE;\n");
+    b.push(b"    ld.global.f32 %f1, [%rd9];\n");
+    b.push(b"    ld.global.f32 %f2, [%rd11];\n");
+    b.push(b"    fma.rn.f32 %f0, %f1, %f2, %f0;\n");
+    b.push(b"    add.u64 %rd9, %rd9, 4;\n");
+    b.push(b"    add.u64 %rd11, %rd11, %rd12;\n");
+    b.push(b"    add.u64 %rd13, %rd13, 1;\n");
+    b.push(b"    bra L_GEMM_LOOP;\n");
+    b.push(b"L_GEMM_STORE:\n");
+    b.push(b"    mad.lo.u64 %rd14, %rd0, %rd4, %rd1;\n");
+    b.push(b"    shl.b64 %rd14, %rd14, 2; add.u64 %rd15, %rd7, %rd14;\n");
+    b.push(b"    st.global.f32 [%rd15], %f0;\n");
+    b.push(b"L_GEMM_DONE:\n");
+    b.push(b"    ret;\n");
+    b.push(b"}\n\n");
+}
+
+fn emit_rmsnorm_fwd(b: &mut Buf) {
+    b.push(b".visible .entry rattle_gpu_rmsnorm_fwd(\n");
+    b.push(b"    .param .u64 p_x, .param .u64 p_w, .param .u64 p_y, .param .u64 p_rstd,\n");
+    b.push(b"    .param .u64 p_rows, .param .u64 p_cols, .param .f32 p_eps\n");
+    b.push(b") {\n");
+    b.push(b"    .reg .pred %p<4>;\n");
+    b.push(b"    .reg .b32 %r<4>;\n");
+    b.push(b"    .reg .b64 %rd<16>;\n");
+    b.push(b"    .reg .f32 %f<9>;\n");
+    b.push(b"    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n");
+    b.push(b"    mad.lo.u32 %r3, %r0, %r1, %r2;\n");
+    b.push(b"    cvt.u64.u32 %rd0, %r3; // row\n");
+    b.push(b"    ld.param.u64 %rd1, [p_rows];\n");
+    b.push(b"    setp.ge.u64 %p0, %rd0, %rd1; @%p0 bra L_RMS_DONE;\n");
+    b.push(b"    ld.param.u64 %rd2, [p_cols];\n");
+    b.push(b"    ld.param.u64 %rd3, [p_x];\n");
+    b.push(b"    ld.param.u64 %rd4, [p_w];\n");
+    b.push(b"    ld.param.u64 %rd5, [p_y];\n");
+    b.push(b"    ld.param.u64 %rd6, [p_rstd];\n");
+    b.push(b"    ld.param.f32 %f1, [p_eps];\n");
+    b.push(b"    mul.lo.u64 %rd7, %rd0, %rd2; shl.b64 %rd7, %rd7, 2;\n");
+    b.push(b"    add.u64 %rd8, %rd3, %rd7; // xr\n");
+    b.push(b"    add.u64 %rd9, %rd5, %rd7; // yr\n");
+    b.push(b"    mov.f32 %f0, 0f00000000;\n");
+    b.push(b"    mov.u64 %rd10, 0;\n");
+    b.push(b"    mov.u64 %rd11, %rd8;\n");
+    b.push(b"L_RMS_SUM:\n");
+    b.push(b"    setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_RMS_SCALE;\n");
+    b.push(b"    ld.global.f32 %f2, [%rd11];\n");
+    b.push(b"    fma.rn.f32 %f0, %f2, %f2, %f0;\n");
+    b.push(b"    add.u64 %rd11, %rd11, 4; add.u64 %rd10, %rd10, 1;\n");
+    b.push(b"    bra L_RMS_SUM;\n");
+    b.push(b"L_RMS_SCALE:\n");
+    b.push(b"    cvt.rn.f32.u64 %f3, %rd2;\n");
+    b.push(b"    div.rn.f32 %f4, %f0, %f3;\n");
+    b.push(b"    add.rn.f32 %f4, %f4, %f1;\n");
+    b.push(b"    sqrt.rn.f32 %f5, %f4;\n");
+    b.push(b"    mov.f32 %f6, 0f3f800000;\n");
+    b.push(b"    div.rn.f32 %f5, %f6, %f5; // inv_rms\n");
+    b.push(b"    shl.b64 %rd12, %rd0, 2; add.u64 %rd12, %rd6, %rd12;\n");
+    b.push(b"    st.global.f32 [%rd12], %f5;\n");
+    b.push(b"    mov.u64 %rd10, 0; mov.u64 %rd11, %rd8; mov.u64 %rd13, %rd4; mov.u64 %rd14, %rd9;\n");
+    b.push(b"L_RMS_OUT:\n");
+    b.push(b"    setp.ge.u64 %p2, %rd10, %rd2; @%p2 bra L_RMS_DONE;\n");
+    b.push(b"    ld.global.f32 %f2, [%rd11];\n");
+    b.push(b"    ld.global.f32 %f7, [%rd13];\n");
+    b.push(b"    mul.rn.f32 %f8, %f2, %f5;\n");
+    b.push(b"    mul.rn.f32 %f8, %f8, %f7;\n");
+    b.push(b"    st.global.f32 [%rd14], %f8;\n");
+    b.push(b"    add.u64 %rd11, %rd11, 4; add.u64 %rd13, %rd13, 4; add.u64 %rd14, %rd14, 4;\n");
+    b.push(b"    add.u64 %rd10, %rd10, 1;\n");
+    b.push(b"    bra L_RMS_OUT;\n");
+    b.push(b"L_RMS_DONE:\n");
+    b.push(b"    ret;\n");
+    b.push(b"}\n\n");
+}
+
+fn emit_adamw_step(b: &mut Buf) {
+    b.push(b".visible .entry rattle_gpu_adamw_step(\n");
+    b.push(b"    .param .u64 p_p, .param .u64 p_g, .param .u64 p_m, .param .u64 p_v,\n");
+    b.push(b"    .param .u64 p_n,\n");
+    b.push(b"    .param .f32 p_lr, .param .f32 p_b1, .param .f32 p_b2,\n");
+    b.push(b"    .param .f32 p_eps, .param .f32 p_wd, .param .f32 p_bc1, .param .f32 p_bc2\n");
+    b.push(b") {\n");
+    b.push(b"    .reg .pred %p<2>;\n");
+    b.push(b"    .reg .b32 %r<4>;\n");
+    b.push(b"    .reg .b64 %rd<12>;\n");
+    b.push(b"    .reg .f32 %f<20>;\n");
+    b.push(b"    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n");
+    b.push(b"    mad.lo.u32 %r3, %r0, %r1, %r2;\n");
+    b.push(b"    cvt.u64.u32 %rd0, %r3;\n");
+    b.push(b"    ld.param.u64 %rd1, [p_n];\n");
+    b.push(b"    setp.ge.u64 %p0, %rd0, %rd1; @%p0 bra L_ADAM_DONE;\n");
+    b.push(b"    shl.b64 %rd2, %rd0, 2;\n");
+    b.push(b"    ld.param.u64 %rd3, [p_p]; add.u64 %rd3, %rd3, %rd2;\n");
+    b.push(b"    ld.param.u64 %rd4, [p_g]; add.u64 %rd4, %rd4, %rd2;\n");
+    b.push(b"    ld.param.u64 %rd5, [p_m]; add.u64 %rd5, %rd5, %rd2;\n");
+    b.push(b"    ld.param.u64 %rd6, [p_v]; add.u64 %rd6, %rd6, %rd2;\n");
+    b.push(b"    ld.global.f32 %f0, [%rd3]; // p\n");
+    b.push(b"    ld.global.f32 %f1, [%rd4]; // g\n");
+    b.push(b"    ld.global.f32 %f2, [%rd5]; // m\n");
+    b.push(b"    ld.global.f32 %f3, [%rd6]; // v\n");
+    b.push(b"    ld.param.f32 %f4,  [p_lr];\n");
+    b.push(b"    ld.param.f32 %f5,  [p_b1];\n");
+    b.push(b"    ld.param.f32 %f6,  [p_b2];\n");
+    b.push(b"    ld.param.f32 %f7,  [p_eps];\n");
+    b.push(b"    ld.param.f32 %f8,  [p_wd];\n");
+    b.push(b"    ld.param.f32 %f9,  [p_bc1];\n");
+    b.push(b"    ld.param.f32 %f10, [p_bc2];\n");
+    b.push(b"    mov.f32 %f11, 0f3f800000; // 1.0\n");
+    b.push(b"    sub.rn.f32 %f12, %f11, %f5; // 1-b1\n");
+    b.push(b"    sub.rn.f32 %f13, %f11, %f6; // 1-b2\n");
+    b.push(b"    mul.rn.f32 %f14, %f12, %f1;\n");
+    b.push(b"    fma.rn.f32 %f2, %f5, %f2, %f14; // mv\n");
+    b.push(b"    mul.rn.f32 %f15, %f1, %f1; // g*g\n");
+    b.push(b"    mul.rn.f32 %f15, %f13, %f15;\n");
+    b.push(b"    fma.rn.f32 %f3, %f6, %f3, %f15; // vv\n");
+    b.push(b"    st.global.f32 [%rd5], %f2;\n");
+    b.push(b"    st.global.f32 [%rd6], %f3;\n");
+    b.push(b"    mul.rn.f32 %f16, %f2, %f9;  // mhat\n");
+    b.push(b"    mul.rn.f32 %f17, %f3, %f10; // vhat\n");
+    b.push(b"    sqrt.rn.f32 %f17, %f17;\n");
+    b.push(b"    add.rn.f32 %f17, %f17, %f7;\n");
+    b.push(b"    div.rn.f32 %f16, %f16, %f17;\n");
+    b.push(b"    mul.rn.f32 %f16, %f4, %f16; // step\n");
+    b.push(b"    mul.rn.f32 %f18, %f4, %f8;\n");
+    b.push(b"    sub.rn.f32 %f18, %f11, %f18; // decay\n");
+    b.push(b"    mul.rn.f32 %f0, %f0, %f18;\n");
+    b.push(b"    sub.rn.f32 %f0, %f0, %f16;\n");
+    b.push(b"    st.global.f32 [%rd3], %f0;\n");
+    b.push(b"L_ADAM_DONE:\n");
+    b.push(b"    ret;\n");
+    b.push(b"}\n");
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_emit_openml_ptx(out: *mut u8, cap: u64) -> u64 {
+    if cap == 0 || cap > 1048576 { return 0; }
+    let mut b = Buf { ptr: out, cap: cap as usize, len: 0, overflow: false };
+    emit_header(&mut b);
+    emit_broadcast_binop(&mut b);
+    emit_gemm_fwd(&mut b);
+    emit_rmsnorm_fwd(&mut b);
+    emit_adamw_step(&mut b);
+    let Buf { ptr: _, cap: _, len, overflow } = b;
+    if overflow { 0 } else { len as u64 }
+}
