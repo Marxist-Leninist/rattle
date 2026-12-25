@@ -77,9 +77,10 @@ def score_mixture_gpu(logits_stack, y_all, draws, tau):
     }
 
 
-def eval_checkpoint(ckpt_path, label, data):
+def eval_checkpoint(ckpt_path, label, data, depth=K):
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    m = ModelV2("diffusion", 32, 64, T, K, int(ck.get("seed", 6201))).cuda()
+    k_val = int(ck.get("depth", depth))
+    m = ModelV2("diffusion", 32, 64, T, k_val, int(ck.get("seed", 6201))).cuda()
     m.load_state_dict({k: v.cuda() for k, v in ck["model"].items()})
     head_norm = float(m.head.weight.data.norm().item())
 
@@ -106,6 +107,7 @@ def eval_checkpoint(ckpt_path, label, data):
     return {
         "label": label,
         "checkpoint": str(ckpt_path),
+        "depth_K": k_val,
         "step": int(ck.get("step", -1)),
         "head_norm": head_norm,
         "val_calibrated_tau": best_tau,
@@ -120,6 +122,7 @@ def eval_checkpoint(ckpt_path, label, data):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--manifest", required=True, help="JSON list of {label, path}")
+    ap.add_argument("--depth", type=int, default=K)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -132,7 +135,7 @@ def main():
     items = json.loads(pathlib.Path(args.manifest).read_text())
     results = []
     for it in items:
-        r = eval_checkpoint(it["path"], it["label"], data)
+        r = eval_checkpoint(it["path"], it["label"], data, depth=args.depth)
         results.append(r)
         print(
             f"{r['label']:32s} hnorm={r['head_norm']:5.2f} tau*={r['val_calibrated_tau']:4.2f} "
