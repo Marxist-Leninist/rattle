@@ -1,0 +1,55 @@
+#![dialect(Rattle)]
+// Numeric subset of pinned Linux fs/binfmt_elf.c, v6.18.64, elf_map/elf_load/padzero.
+// Preconditions restrict to valid user-space inputs, 4KiB pages, and successful mappings.
+// This does not implement the Linux call ABI, ownership, faults or virtual memory state.
+#[total]
+pub fn map_offset(fileoff:u64,pageoff:u64)->u64
+ requires { pageoff < 4096 × pageoff ≤ fileoff × fileoff % 4096 ≡ pageoff }
+ ensures exact { result + pageoff ≡ fileoff }
+ ensures aligned { result % 4096 ≡ 0 }
+{ fileoff - pageoff }
+#[total]
+pub fn page_ceil(x:u64)->u64
+ requires { x ≤ 281474976706560 }
+ ensures aligned { result % 4096 ≡ 0 }
+ ensures covers { x ≤ result × result < x + 4096 }
+{ ((x + 4095) / 4096) * 4096 }
+#[total]
+pub fn file_map_size(filesz:u64,pageoff:u64)->u64
+ requires { 0 < filesz × filesz < 4294967296 × pageoff < 4096 }
+ ensures exact { result ≡ ((filesz + pageoff + 4095) / 4096) * 4096 }
+ ensures covers { filesz + pageoff ≤ result × result < filesz + pageoff + 4096 }
+ ensures aligned { result % 4096 ≡ 0 }
+{ ((filesz + pageoff + 4095) / 4096) * 4096 }
+#[total]
+pub fn padzero_bytes(address:u64)->u64
+ requires { address ≤ 281474976706560 }
+ ensures bounded { result < 4096 }
+ ensures zero_if_aligned { address % 4096 ≡ 0 → result ≡ 0 }
+ ensures next_page { (address + result) % 4096 ≡ 0 }
+{ let n=address % 4096;if n == 0{0}else{4096 - n} }
+#[total]
+pub fn zero_start(mapbase:u64,pageoff:u64,filesz:u64)->u64
+ requires { mapbase % 4096 ≡ 0 × mapbase < 281470681735168 × pageoff < 4096 × filesz < 4294967296 }
+ ensures no_file { filesz ≡ 0 → result ≡ mapbase }
+ ensures file { 0 < filesz → result ≡ mapbase + pageoff + filesz }
+{ if filesz == 0{mapbase}else{mapbase + pageoff + filesz} }
+#[total]
+pub fn zero_end(mapbase:u64,pageoff:u64,memsz:u64)->u64
+ requires { mapbase % 4096 ≡ 0 × mapbase < 281470681735168 × pageoff < 4096 × memsz < 4294967296 }
+ ensures exact { result ≡ mapbase + pageoff + memsz }
+ ensures bound { result < 281474976710656 }
+{ mapbase + pageoff + memsz }
+#[total]
+pub fn anonymous_extent(start:u64,end:u64)->u64
+ requires { start ≤ end × end ≤ 281474976706560 }
+ ensures exact { result + ((start + 4095) / 4096) * 4096 ≡ ((end + 4095) / 4096) * 4096 }
+ ensures aligned { result % 4096 ≡ 0 }
+{ let lo=((start + 4095) / 4096) * 4096;let hi=((end + 4095) / 4096) * 4096;hi - lo }
+#[total]
+pub fn reservation_tail(total:u64,file_mapped:u64)->u64
+ requires { total % 4096 ≡ 0 × file_mapped % 4096 ≡ 0 × file_mapped ≤ total × total ≤ 281474976706560 }
+ ensures exact { result + file_mapped ≡ total }
+ ensures aligned { result % 4096 ≡ 0 }
+{ total - file_mapped }
+pub fn main(){let _a=map_offset(4223,127);let _b=page_ceil(4097);let _c=file_map_size(4095,127);let _d=padzero_bytes(4223);let _e=zero_start(6291456,127,0);let _f=zero_end(6291456,127,4095);let _g=anonymous_extent(6291456,6295679);let _h=reservation_tail(8192,4096);}
