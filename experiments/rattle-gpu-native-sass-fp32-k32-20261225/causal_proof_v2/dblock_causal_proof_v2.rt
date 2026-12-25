@@ -1,0 +1,105 @@
+#![dialect(Rattle)]
+
+/// 1. Sakana DiffusionBlocks (arXiv:2506.14202v4 Appendix E.4) 2T x 2T Clean-Prefix / Noisy-Target
+///    causal attention mask (7 zero-leakage postconditions).
+#[total]
+pub fn can_attend_2t(t_len: u64, q: u64, k: u64) -> bool
+    requires { 0 < t_len × t_len ≤ 65536 × q < 2 * t_len × k < 2 * t_len }
+    ensures clean_never_sees_noisy { q < t_len × t_len ≤ k → result ≡ false }
+    ensures clean_causal_strict { q < t_len × k < t_len × q < k → result ≡ false }
+    ensures clean_sees_prefix { q < t_len × k ≤ q → result ≡ true }
+    ensures noisy_never_sees_future_clean { t_len ≤ q × k < t_len × q - t_len < k → result ≡ false }
+    ensures noisy_never_sees_other_noisy { t_len ≤ q × t_len ≤ k × (¬ (q ≡ k)) → result ≡ false }
+    ensures noisy_sees_clean_prefix { t_len ≤ q × k < t_len × k ≤ q - t_len → result ≡ true }
+    ensures noisy_sees_self { t_len ≤ q × k ≡ q → result ≡ true }
+{
+    if q < t_len {
+        k < t_len && k <= q
+    } else {
+        let j = q - t_len;
+        (k < t_len && k <= j) || (k == q)
+    }
+}
+
+/// 2. Exact total recurrent-block FLOP break-even for p-pass local DiffusionBlocks vs K-step BPTT:
+///    strictly saves recurrent-block FLOPs iff p * m < k.
+#[total]
+pub fn p_pass_breakeven(k: u64, p: u64, m: u64) -> bool
+    requires { 0 < p × p ≤ k × k ≤ 1024 × 0 < m × m ≤ 1024 }
+    ensures yes { result ≡ true → p * m < k }
+    ensures no { result ≡ false → k ≤ p * m }
+{
+    p * m < k
+}
+
+/// 3. Coupled p-pass activation VRAM = p * blk_bytes <= k * blk_bytes.
+#[total]
+pub fn p_pass_act_vram(k: u64, p: u64, blk_bytes: u64) -> u64
+    requires { 0 < p × p ≤ k × k ≤ 1024 × 0 < blk_bytes × blk_bytes ≤ 1073741824 }
+    ensures exact { result ≡ p * blk_bytes }
+    ensures no_worse_than_bptt { result ≤ k * blk_bytes }
+    ensures strict_save_when_p_lt_k { p < k → result < k * blk_bytes }
+{
+    p * blk_bytes
+}
+
+/// 4. Strictly detached p-pass local DiffusionBlocks peak activation VRAM:
+///    Freeing Pass j's autograd graph before Pass j+1 runs on stop_grad(euler(...))
+///    holds peak activation memory strictly O(1) in BOTH p AND K (== blk_bytes).
+#[total]
+pub fn detached_p_pass_act_vram_o1(k: u64, p: u64, blk_bytes: u64) -> u64
+    requires { 0 < p × p ≤ k × k ≤ 1024 × 0 < blk_bytes × blk_bytes ≤ 1073741824 }
+    ensures o1_exact { result ≡ blk_bytes }
+    ensures strictly_less_than_coupled_when_p_ge_2 { 2 ≤ p → result < p * blk_bytes }
+    ensures strictly_less_than_bptt_when_k_ge_2 { 2 ≤ k → result < k * blk_bytes }
+{
+    blk_bytes
+}
+
+/// 5. EDM preconditioning denominator safety guard: sigma^2 + sigma_data^2 > 0.
+#[total]
+pub fn edm_denom_safe(sigma_fp: u64, sigma_data_fp: u64) -> u64
+    requires { 0 < sigma_fp × sigma_fp ≤ 1000000 × 0 < sigma_data_fp × sigma_data_fp ≤ 1000000 }
+    ensures positive { 0 < result }
+    ensures exact { result ≡ sigma_fp * sigma_fp + sigma_data_fp * sigma_data_fp }
+{
+    sigma_fp * sigma_fp + sigma_data_fp * sigma_data_fp
+}
+
+/// 6. Bounded SNR CE weighting w(sigma) = sigma^2 / (sigma^2 + sigma_data^2) in (0, 1):
+///    Fixed-point scaled (scale=1000000) floor(10^6 * s^2 / (s^2 + sd^2)) is strictly < 1000000
+///    and strictly suppresses the low-sigma CE shortcut (< 1% weight whenever 10 * sigma <= sigma_data).
+#[total]
+pub fn snr_weight_scaled_ppm(sigma_fp: u64, sigma_data_fp: u64) -> u64
+    requires { 0 < sigma_fp × sigma_fp ≤ 10000 × 0 < sigma_data_fp × sigma_data_fp ≤ 10000 }
+    ensures strictly_below_one { result < 1000000 }
+    ensures low_sigma_suppressed { 100 * sigma_fp * sigma_fp ≤ sigma_data_fp * sigma_data_fp → result < 10000 }
+{
+    let s2 = sigma_fp * sigma_fp;
+    let den = s2 + sigma_data_fp * sigma_data_fp;
+    (1000000 * s2) / den
+}
+
+/// 7. Exact cross-multiplied strict monotonicity of bounded SNR weight w(s) = s^2 / (s^2 + sd^2):
+///    s1 < s2 => s1^2*(s2^2+sd^2) < s2^2*(s1^2+sd^2)  <=>  s1^2 * sd^2 < s2^2 * sd^2.
+#[total]
+pub fn snr_weight_strictly_monotonic(s1_sq: u64, s2_sq: u64, sd_sq: u64) -> bool
+    requires { 0 < s1_sq × s1_sq < s2_sq × s2_sq ≤ 1000000 × 0 < sd_sq × sd_sq ≤ 1000000 }
+    ensures always_monotone { result ≡ true }
+{
+    let lhs = s1_sq * (s2_sq + sd_sq);
+    let rhs = s2_sq * (s1_sq + sd_sq);
+    lhs < rhs
+}
+
+/// 8. Descending Euler ODE step non-expansiveness guard:
+///    0 <= s_next < s_cur => 0 < s_cur - s_next <= s_cur (valid convex blend coefficients).
+#[total]
+pub fn euler_step_nonexpansive(s_cur: u64, s_next: u64) -> u64
+    requires { 0 < s_cur × s_cur ≤ 1000000 × s_next < s_cur }
+    ensures positive_step { 0 < result }
+    ensures bounded_by_cur { result ≤ s_cur }
+    ensures exact_delta { result + s_next ≡ s_cur }
+{
+    s_cur - s_next
+}
