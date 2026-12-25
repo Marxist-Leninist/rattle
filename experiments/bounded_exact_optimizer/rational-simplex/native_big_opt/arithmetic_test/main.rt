@@ -1,0 +1,25 @@
+#![dialect(Rust)]
+mod limb_guard;
+mod limb_scalar;
+mod big_rat;
+use big_rat::{R,Big,Lim,z,norm,neg,add,sub,mul,div,cmp};
+use std::io::{self,Read,Write};
+fn rd16(a:&[u8],i:usize)->usize{u16::from_le_bytes([a[i],a[i+1]]) as usize}
+fn rd32(a:&[u8],i:usize)->u32{u32::from_le_bytes([a[i],a[i+1],a[i+2],a[i+3]])}
+fn rr(a:&[u8],p:&mut usize,l:&mut Lim)->R{
+ if *p>a.len()||a.len()-*p<5{l.fail=4;return z();}let sign=a[*p];let nn=rd16(a,*p+1);let dn=rd16(a,*p+3);*p+=5;
+ if sign>1||dn==0||nn>128||dn>128||a.len()-*p<4*(nn+dn){l.fail=4;return z();}
+ let mut nw=Vec::new();let mut dw=Vec::new();for _ in 0..nn{nw.push(rd32(a,*p));*p+=4;}for _ in 0..dn{dw.push(rd32(a,*p));*p+=4;}
+ if (nn>0&&nw[nn-1]==0)||dw[dn-1]==0||(nn==0&&sign!=0){l.fail=4;return z();}
+ norm(Big::words(nw),Big::words(dw),sign==1,l)
+}
+fn wr(r:&R,o:&mut Vec<u8>){o.push(if r.neg{1}else{0});o.extend_from_slice(&(r.n.len() as u16).to_le_bytes());o.extend_from_slice(&(r.d.len() as u16).to_le_bytes());for i in 0..r.n.len(){o.extend_from_slice(&r.n.get(i).to_le_bytes());}for i in 0..r.d.len(){o.extend_from_slice(&r.d.get(i).to_le_bytes());}}
+fn respond(a:&[u8])->Vec<u8>{
+ if a.len()<3||a[0]>4{return vec![4];}let cap=rd16(a,1) as u64;if cap<64||cap>4096{return vec![4];}
+ let mut lim=Lim{fail:0,ops:0,opcap:10000000,peak:0,bitcap:cap};let mut p=3usize;let x=rr(a,&mut p,&mut lim);let y=rr(a,&mut p,&mut lim);
+ if p!=a.len(){return vec![4];}if lim.fail!=0{return vec![lim.fail];}
+ if a[0]==4{let c=cmp(&x,&y,&mut lim);return if lim.fail==0{vec![0,c as u8]}else{vec![lim.fail]};}
+ let r=if a[0]==0{add(x,y,&mut lim)}else{if a[0]==1{sub(x,y,&mut lim)}else{if a[0]==2{mul(x,y,&mut lim)}else{div(x,y,&mut lim)}}};
+ if lim.fail!=0{return vec![lim.fail];}let mut out=vec![0u8];wr(&r,&mut out);out
+}
+fn main(){let mut input=io::stdin();loop{let mut h=[0u8;4];if input.read_exact(&mut h).is_err(){return;}let n=u32::from_le_bytes(h) as usize;if n==0||n>10000{return;}let mut b=vec![0u8;n];if input.read_exact(&mut b).is_err(){return;}let o=respond(&b);let mut w=io::stdout();if w.write_all(&(o.len() as u32).to_le_bytes()).is_err()||w.write_all(&o).is_err()||w.flush().is_err(){return;}}}

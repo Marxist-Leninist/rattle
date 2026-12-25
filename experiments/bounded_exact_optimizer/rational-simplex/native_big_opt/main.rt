@@ -1,0 +1,121 @@
+#![dialect(Rust)]
+mod guard;
+mod limb_guard;
+mod limb_scalar;
+mod big_rat;
+use guard::safe_cells;
+use big_rat::{R,Big,Lim,z as zero,o as one,m as minus_one,norm,neg,add,sub,mul,div,cmp};
+use std::io::{self,Read,Write};
+struct Model{n:usize,m:usize,c:Vec<R>,lo:Vec<R>,hi:Vec<R>,rhs:Vec<R>,index:Vec<usize>,col:Vec<usize>,value:Vec<R>,pivcap:u64,opcap:u64,cellcap:u64}
+struct Tab{n:usize,m:usize,nr:usize,real:usize,cols:usize,a:Vec<R>,tr:Vec<R>,rhs:Vec<R>,basis:Vec<usize>,sign:Vec<bool>,active:Vec<bool>,lim:Lim,piv:u64,pivcap:u64,cells:u64}
+fn read16(a:&[u8],i:usize)->usize{u16::from_le_bytes([a[i],a[i+1]]) as usize}
+fn read32(a:&[u8],i:usize)->u64{u32::from_le_bytes([a[i],a[i+1],a[i+2],a[i+3]]) as u64}
+fn rr(a:&[u8],p:&mut usize,l:&mut Lim)->R{
+ if *p>a.len()||a.len()-*p<5{l.fail=4;return zero();}
+ let sign=a[*p];let nn=read16(a,*p+1);let dn=read16(a,*p+3);*p+=5;
+ if sign>1||dn==0||nn>128||dn>128||a.len()-*p<4*(nn+dn){l.fail=4;return zero();}
+ let mut nw=Vec::new();let mut dw=Vec::new();
+ for _ in 0..nn{nw.push(read32(a,*p) as u32);*p+=4;}
+ for _ in 0..dn{dw.push(read32(a,*p) as u32);*p+=4;}
+ if (nn>0&&nw[nn-1]==0)||dw[dn-1]==0||(nn==0&&sign!=0){l.fail=4;return zero();}
+ let n=Big::words(nw);let d=Big::words(dw);if n.bits()>l.bitcap||d.bits()>l.bitcap{l.fail=1;}norm(n,d,sign==1,l)
+}
+fn write_r(r:&R,out:&mut Vec<u8>){out.push(if r.neg{1}else{0});out.extend_from_slice(&(r.n.len() as u16).to_le_bytes());out.extend_from_slice(&(r.d.len() as u16).to_le_bytes());for i in 0..r.n.len(){out.extend_from_slice(&r.n.get(i).to_le_bytes());}for i in 0..r.d.len(){out.extend_from_slice(&r.d.get(i).to_le_bytes());}}
+fn failure(reason:u8,piv:u64,ops:u64,cells:u64,peak:u64)->Vec<u8>{let mut o=vec![0u8,0,reason];o.extend_from_slice(&piv.to_le_bytes());o.extend_from_slice(&ops.to_le_bytes());o.extend_from_slice(&cells.to_le_bytes());o.extend_from_slice(&peak.to_le_bytes());o}
+fn build(m:&Model,mut l:Lim)->Tab{
+ let n=m.n;let nr=m.m+n;let real=n+nr;let mut r=vec![zero();nr];let mut sign=vec![false;nr];let mut arts=0usize;
+ for i in 0..m.m{let mut z=m.rhs[i].clone();for j in m.index[i]..m.index[i+1]{let p=mul(m.value[j].clone(),m.lo[m.col[j]].clone(),&mut l);z=sub(z,p,&mut l);}sign[i]=z.neg;if z.neg{arts+=1;r[i]=neg(z);}else{r[i]=z;}}
+ for i in 0..n{r[m.m+i]=sub(m.hi[i].clone(),m.lo[i].clone(),&mut l);}
+ let cols=real+arts;let (ok,cells)=safe_cells(nr as u64,(cols+nr+1) as u64,m.cellcap);
+ if !ok||(ok&&cells*(96+2*((l.bitcap+7)/8))>536870912){l.fail=5;}
+ if l.fail!=0{return Tab{n,m:m.m,nr,real,cols,a:Vec::new(),tr:Vec::new(),rhs:Vec::new(),basis:Vec::new(),sign:Vec::new(),active:Vec::new(),lim:l,piv:0,pivcap:m.pivcap,cells:0};}
+ let mut a=vec![zero();nr*cols];let mut tr=vec![zero();nr*nr];let mut basis=vec![0usize;nr];let mut next=real;
+ for i in 0..nr{tr[i*nr+i]=one();
+  if i<m.m{for j in m.index[i]..m.index[i+1]{let v=m.value[j].clone();a[i*cols+m.col[j]]=if sign[i]{neg(v)}else{v};}}
+  else{a[i*cols+i-m.m]=one();}
+  a[i*cols+n+i]=if sign[i]{minus_one()}else{one()};
+  if sign[i]{basis[i]=next;a[i*cols+next]=one();next+=1;}else{basis[i]=n+i;}
+ }
+ Tab{n,m:m.m,nr,real,cols,a,tr,rhs:r,basis,sign,active:vec![true;nr],lim:l,piv:0,pivcap:m.pivcap,cells}
+}
+fn pivot(t:&mut Tab,i:usize,j:usize){
+ if t.lim.fail!=0{return;}if t.piv>=t.pivcap{t.lim.fail=6;return;}t.piv+=1;let d=t.a[i*t.cols+j].clone();if d.n.zero(){t.lim.fail=2;return;}
+ for k in 0..t.cols{let idx=i*t.cols+k;let z=t.a[idx].clone();if !z.n.zero(){t.a[idx]=div(z,d.clone(),&mut t.lim);}}
+ for k in 0..t.nr{let idx=i*t.nr+k;let z=t.tr[idx].clone();if !z.n.zero(){t.tr[idx]=div(z,d.clone(),&mut t.lim);}}
+ t.rhs[i]=div(t.rhs[i].clone(),d.clone(),&mut t.lim);
+ for q in 0..t.nr{if q==i||!t.active[q]{continue;}let f=t.a[q*t.cols+j].clone();if f.n.zero(){continue;}
+  for k in 0..t.cols{let z=t.a[i*t.cols+k].clone();if !z.n.zero(){let p=mul(f.clone(),z,&mut t.lim);let idx=q*t.cols+k;t.a[idx]=sub(t.a[idx].clone(),p,&mut t.lim);}}
+  for k in 0..t.nr{let z=t.tr[i*t.nr+k].clone();if !z.n.zero(){let p=mul(f.clone(),z,&mut t.lim);let idx=q*t.nr+k;t.tr[idx]=sub(t.tr[idx].clone(),p,&mut t.lim);}}
+  let p=mul(f,t.rhs[i].clone(),&mut t.lim);t.rhs[q]=sub(t.rhs[q].clone(),p,&mut t.lim);
+ }
+ t.basis[i]=j;
+}
+fn optimize(t:&mut Tab,c:&[R],allowed:usize)->R{
+ let mut history:Vec<Vec<usize>>=Vec::new();let mut bland=false;
+ loop{
+  if !bland{if history.len()>=256||history.len()*t.nr>t.cells as usize{bland=true;}else{for old in &history{if *old==t.basis{bland=true;break;}}if !bland{history.push(t.basis.clone());}}}
+  if t.lim.fail!=0{return zero();}
+  let mut red=c.to_vec();
+  for i in 0..t.nr{if !t.active[i]{continue;}let cb=c[t.basis[i]].clone();if cb.n.zero(){continue;}
+   for j in 0..allowed{let z=t.a[i*t.cols+j].clone();if !z.n.zero(){let p=mul(cb.clone(),z,&mut t.lim);red[j]=sub(red[j].clone(),p,&mut t.lim);}}
+  }
+  if t.lim.fail!=0{return zero();}
+  let mut enter=allowed;for j in 0..allowed{if !red[j].neg&&!red[j].n.zero(){if enter==allowed{enter=j;if bland{break;}}else if cmp(&red[j],&red[enter],&mut t.lim)>0{enter=j;}}}
+  if enter==allowed{let mut v=zero();for i in 0..t.nr{if t.active[i]{let p=mul(c[t.basis[i]].clone(),t.rhs[i].clone(),&mut t.lim);v=add(v,p,&mut t.lim);}}return v;}
+  let mut best=t.nr;let mut ratio=zero();
+  for i in 0..t.nr{if !t.active[i]{continue;}let a=t.a[i*t.cols+enter].clone();if a.neg||a.n.zero(){continue;}
+   let z=div(t.rhs[i].clone(),a,&mut t.lim);let cmp0=cmp(&z,&ratio,&mut t.lim);
+   if best==t.nr||cmp0<0||(cmp0==0&&t.basis[i]<t.basis[best]){best=i;ratio=z;}
+  }
+  if best==t.nr{t.lim.fail=2;return zero();}pivot(t,best,enter);
+ }
+}
+fn clean(t:&mut Tab){
+ for i in 0..t.nr{if !t.active[i]||t.basis[i]<t.real{continue;}if !t.rhs[i].n.zero(){t.lim.fail=2;return;}
+  let mut enter=t.real;
+  for j in 0..t.real{if !t.a[i*t.cols+j].n.zero(){let mut basic=false;for k in 0..t.nr{if t.active[k]&&t.basis[k]==j{basic=true;break;}}if !basic{enter=j;break;}}}
+  if enter<t.real{pivot(t,i,enter);}else{for j in 0..t.real{if !t.a[i*t.cols+j].n.zero(){t.lim.fail=2;return;}}t.active[i]=false;}
+ }
+}
+fn multiplier(m:&Model,t:&mut Tab,c:&[R],goal:&[R])->Vec<R>{
+ let mut y=vec![zero();t.nr];for i in 0..t.nr{if t.active[i]{let cb=c[t.basis[i]].clone();if !cb.n.zero(){for j in 0..t.nr{let z=t.tr[i*t.nr+j].clone();if !z.n.zero(){let p=mul(cb.clone(),z,&mut t.lim);y[j]=add(y[j].clone(),p,&mut t.lim);}}}}}
+ for i in 0..t.nr{if t.sign[i]{y[i]=neg(y[i].clone());}}
+ let mut lower=vec![zero();m.n];for j in 0..m.n{lower[j]=neg(goal[j].clone());}
+ for i in 0..m.m{for j in m.index[i]..m.index[i+1]{let k=m.col[j];let p=mul(y[i].clone(),m.value[j].clone(),&mut t.lim);lower[k]=add(lower[k].clone(),p,&mut t.lim);}}
+ for j in 0..m.n{lower[j]=add(lower[j].clone(),y[m.m+j].clone(),&mut t.lim);}
+ y.extend_from_slice(&lower);for i in 0..y.len(){if y[i].neg{t.lim.fail=2;}}y
+}
+fn output(t:&Tab,status:u8,x:&[R],y:&[R])->Vec<u8>{
+ if t.lim.fail!=0{return failure(t.lim.fail,t.piv,t.lim.ops,t.cells,t.lim.peak);}
+ let mut o=vec![0u8,status,0];o.extend_from_slice(&t.piv.to_le_bytes());o.extend_from_slice(&t.lim.ops.to_le_bytes());o.extend_from_slice(&t.cells.to_le_bytes());o.extend_from_slice(&t.lim.peak.to_le_bytes());
+ for z in x{write_r(z,&mut o);}for z in y{write_r(z,&mut o);}o
+}
+fn solve(m:&Model,l:Lim)->Vec<u8>{
+ let mut t=build(m,l);if t.lim.fail!=0{return output(&t,0,&[],&[]);}
+ let mut c=vec![zero();t.cols];for j in t.real..t.cols{c[j]=minus_one();}
+ if t.cols>t.real{let total=t.cols;let v=optimize(&mut t,&c,total);
+  if t.lim.fail!=0{return output(&t,0,&[],&[]);}
+  if v.neg&&!v.n.zero(){let y=multiplier(m,&mut t,&c,&vec![zero();m.n]);return output(&t,2,&[],&y);}
+  if !v.n.zero(){t.lim.fail=2;return output(&t,0,&[],&[]);}clean(&mut t);
+ }
+ for j in 0..t.cols{c[j]=if j<m.n{m.c[j].clone()}else{zero()};}
+ let real=t.real;let _v=optimize(&mut t,&c,real);
+ if t.lim.fail!=0{return output(&t,0,&[],&[]);}
+ let mut x=m.lo.to_vec();for i in 0..t.nr{let j=t.basis[i];if t.active[i]&&j<m.n{x[j]=add(x[j].clone(),t.rhs[i].clone(),&mut t.lim);}}
+ let y=multiplier(m,&mut t,&c,&m.c);output(&t,1,&x,&y)
+}
+fn respond(a:&[u8])->Vec<u8>{
+ if a.len()<19||a[0]!=2{return vec![1];}let n=read16(a,1);let m=read16(a,3);let pivcap=read32(a,5);let opcap=read32(a,9);let cellcap=read32(a,13);let bitcap=read16(a,17) as u64;
+ if n==0||n+m>4096||pivcap>100000||opcap>100000000||cellcap>1000000||bitcap<64||bitcap>4096||a.len()<19+15*n{return vec![1];}
+ let mut l=Lim{fail:0,ops:0,opcap,peak:0,bitcap};let mut p=19usize;let mut c=Vec::new();let mut lo=Vec::new();let mut hi=Vec::new();
+ for _ in 0..n{c.push(rr(a,&mut p,&mut l));let x=rr(a,&mut p,&mut l);let y=rr(a,&mut p,&mut l);if cmp(&x,&y,&mut l)>0{return vec![1];}lo.push(x);hi.push(y);}
+ let mut rhs=Vec::new();let mut index=vec![0usize];let mut col=Vec::new();let mut value=Vec::new();
+ for _ in 0..m{rhs.push(rr(a,&mut p,&mut l));if p>a.len()||a.len()-p<2{return vec![1];}let nn=read16(a,p);p+=2;
+  if nn>n||col.len()+nn>100000{return vec![1];}let mut prev=0usize;
+  for j in 0..nn{if p>a.len()||a.len()-p<2{return vec![1];}let k=read16(a,p);p+=2;if k>=n||(j>0&&k<=prev){return vec![1];}prev=k;let z=rr(a,&mut p,&mut l);if z.n.zero()&&l.fail==0{return vec![1];}col.push(k);value.push(z);}
+  index.push(col.len());
+ }
+ if p!=a.len()||l.fail==4{return vec![1];}if l.fail!=0{return failure(l.fail,0,l.ops,0,l.peak);}
+ solve(&Model{n,m,c,lo,hi,rhs,index,col,value,pivcap,opcap,cellcap},l)
+}
+fn main(){let mut input=io::stdin();loop{let mut head=[0u8;4];if input.read_exact(&mut head).is_err(){return;}let n=u32::from_le_bytes(head) as usize;if n==0||n>2000000{return;}let mut req=vec![0u8;n];if input.read_exact(&mut req).is_err(){return;}let ans=respond(&req);let mut o=io::stdout();if o.write_all(&(ans.len() as u32).to_le_bytes()).is_err(){return;}if o.write_all(&ans).is_err()||o.flush().is_err(){return;}}}
