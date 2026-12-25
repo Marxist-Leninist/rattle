@@ -1,0 +1,108 @@
+#![dialect(Rattle)]
+// Integer/rational conditional direct graph primitives; not full PyTorch CUDA.
+// Stable shift of Q16 signed logits encoded with bias 2^20.
+#[total]
+pub fn shifted_logit_gap(maximum:u64,x:u64,allowed:bool)->u64
+ requires { x ≤ maximum × maximum ≤ 2097152 }
+ ensures bound { result ≤ 2097153 }
+ ensures masked { allowed ≡ false → result ≡ 2097153 }
+ ensures active { allowed ≡ true → result ≡ maximum - x }
+{ if allowed {maximum - x} else {2097153} }
+
+// Rounded Q24 normalized probability from a Q24 positive mass.
+// Integer numerator excludes exp/log itself, denominator includes at least
+// one max term of 2^24, matching stable positive reduction.
+pub struct Probability {q:u64,r:u64}
+#[total]
+pub fn normalize_mass(w:u64,z:u64)->Probability
+ requires { w ≤ 16777216 × 16777216 ≤ z × z ≤ 2147483648 × w ≤ z }
+ ensures q_bound { result.q ≤ 16777216 }
+ ensures remainder { result.r < z }
+ ensures exact { result.q * z + result.r ≡ w * 16777216 }
+{
+ let n = w * 16777216;
+ Probability {q:n/z+1,r:n%z}
+}
+
+// Exact squared pair-difference and accumulation for W<=128 row, signed
+// activations encoded with bias 2^15. Difference unaffected by common bias.
+// 8128 unordered pairs; sum<=8128*(65535^2) fits u64.
+#[total]
+pub fn pair_diff_square(a:u64,b:u64)->u64
+ requires { a ≤ 65535 × b ≤ 65535 }
+ ensures a_ge_b { b ≤ a → result ≡ (a - b) * (a - b) }
+ ensures b_ge_a { a ≤ b → result ≡ (b - a) * (b - a) }
+ ensures bound { result ≤ 4294836225 }
+{
+ let d=if a>=b {a-b}else{b-a};
+ d*d
+}
+#[total]
+pub fn variance_pair_step(count:u64,acc:u64,a:u64,b:u64)->u64
+ requires { count < 8128 × acc ≤ count * 4294836225 × a ≤ 65535 × b ≤ 65535 }
+ ensures exact { b ≤ a → result ≡ acc + (a - b) * (a - b) }
+ ensures exact_rev { a ≤ b → result ≡ acc + (b - a) * (b - a) }
+ ensures bound { result ≤ (count + 1) * 4294836225 }
+{acc+pair_diff_square(a,b)}
+
+// Bias-free second moment rational numerator: v>=0 fixed Q24; gradient
+// magnitude <=2^24 in square-root units; actual beta2=999/1000.
+#[total]
+pub fn adamw_second_numerator(v:u64,gmag:u64)->u64
+ requires { v ≤ 281474976710656 × gmag ≤ 16777216 }
+ ensures exact { result ≡ 999 * v + gmag * gmag }
+ ensures bound { result ≤ 281474976710656000 }
+{999*v+gmag*gmag}
+
+// Machine-checkable integer square-root certificate (fixed-point scaling),
+// sound only with a supplied candidate root. Not a sqrt approximation theorem.
+#[total]
+pub fn root_certificate(n:u64,r:u64)->bool
+ requires { n ≤ 18446744065119617025 × r ≤ 4294967294 }
+ ensures accept { result ≡ true → r * r ≤ n × n < (r + 1) * (r + 1) }
+ ensures reject_low { n < r * r → result ≡ false }
+ ensures reject_high { (r + 1) * (r + 1) ≤ n → result ≡ false }
+{r*r<=n && n<(r+1)*(r+1)}
+
+// W128 Q24 signed inputs encoded with bias 2^31. Variance invariant under bias.
+// D=100000*(128*sum(o^2)-sum(o)^2)+128^2*2^48, epsilon=1/100000.
+#[total]
+pub fn layernorm_denominator(sum:u128,sumsq:u128)->u128
+ requires { sum ≤ 549755813760 × sumsq ≤ 2361183240335310979200 × sum * sum ≤ 128 * sumsq }
+ ensures exact { result ≡ 100000 * (128 * sumsq - sum * sum) + 4611686018427387904 }
+ ensures positive { 4611686018427387904 ≤ result }
+ ensures bound { result ≤ 30223145480903666552187387904 }
+{100000*(128*sumsq-sum*sum)+4611686018427387904}
+
+pub struct Center {mag:u128,negative:u128}
+#[total]
+pub fn layernorm_center(x:u128,sum:u128)->Center
+ requires { x ≤ 4294967295 × sum ≤ 549755813760 }
+ ensures low { 128 * x < sum → result.mag ≡ sum - 128 * x × result.negative ≡ 1 }
+ ensures high { sum ≤ 128 * x → result.mag ≡ 128 * x - sum × result.negative ≡ 0 }
+ ensures bound { result.mag ≤ 549755813760 × result.negative ≤ 1 }
+{
+ if 128*x<sum {Center {mag:sum-128*x,negative:1}} else {Center {mag:128*x-sum,negative:0}}
+}
+
+#[total]
+pub fn layernorm_sqrt_certificate(d:u128,r:u128)->bool
+ requires { d ≤ 30223145480903666552187387904 × r ≤ 281474976710655 }
+ ensures accept { result ≡ true → r * r ≤ d × d < (r + 1) * (r + 1) }
+ ensures reject_low { d < r * r → result ≡ false }
+ ensures reject_high { (r + 1) * (r + 1) ≤ d → result ≡ false }
+{r*r<=d && d<(r+1)*(r+1)}
+
+#[total]
+pub fn layernorm_q31_magnitude(d:u128,r:u128)->u128
+ requires { d ≤ 549755813760 × 2147483648 ≤ r × r ≤ 281474976710655 }
+ ensures exact { result ≡ (d * 5305421536 * 2147483648) / (r * 16777216) }
+{(d*5305421536*2147483648)/(r*16777216)}
+
+pub fn main() {
+ let _a=shifted_logit_gap(100,50,true);
+ let Probability {q,r}=normalize_mass(16777216,33554432);
+ let _v=variance_pair_step(0,0,100,50);
+ let _m=adamw_second_numerator(100,10);
+ let _s=root_certificate(25,5);
+}
