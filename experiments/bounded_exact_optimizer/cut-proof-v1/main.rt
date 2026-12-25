@@ -1,0 +1,53 @@
+#![dialect(Rust)]
+mod bound_math;
+use bound_math::{min3,card_possible};
+use std::io::{self,Read,Write};
+const N:usize=22;
+const CAP:usize=250000;
+struct Solver{n:usize,k:usize,m:[u64;484],order:[usize;22],ordn:usize,a:[u8;22],best:u64,mask:u64,proof:Vec<u8>,failed:bool}
+fn cut_value(s:&Solver)->(u64,u64){let mut z=0u64;let mut mask=0u64;
+ for i in 0..s.n{if s.a[i]==1{mask|=1u64<<i;}for j in i+1..s.n{if s.a[i]!=s.a[j]{z+=s.m[i*N+j];}}}(z,mask)}
+fn topk(mut x:[i64;22],n:usize,k:usize)->i64{
+ let mut z=0i64;
+ for i in 0..k{let mut best=i;for j in i+1..n{if x[j]>x[best]{best=j;}}let v=x[i];x[i]=x[best];x[best]=v;z+=x[i];}z
+}
+fn upper(s:&Solver,k:usize)->u64{
+ let mut fixed=0i64;let mut pending=0i64;let mut base=0i64;let mut dsum=0i64;
+ let mut x=[0i64;22];let mut y=[0i64;22];let mut z=[0i64;22];let mut u=0usize;
+ for i in 0..s.n{
+  if s.a[i]!=2{for j in i+1..s.n{if s.a[j]!=2&&s.a[i]!=s.a[j]{fixed+=s.m[i*N+j] as i64;}}continue;}
+  let mut one=0i64;let mut zero=0i64;let mut deg=0i64;
+  for j in 0..s.n{let w=s.m[i*N+j] as i64;if s.a[j]==0{one+=w;}else if s.a[j]==1{zero+=w;}else{deg+=w;if j>i{pending+=w;}}}
+  base+=zero;dsum+=deg;let d=one-zero;x[u]=d;y[u]=d+deg;z[u]=d-deg;u+=1;
+ }
+ let a=fixed+base+topk(x,u,k)+pending;
+ let b=fixed+base+topk(y,u,k);
+ let c=fixed+base+dsum+topk(z,u,k);
+ min3(a as u64,b as u64,c as u64)
+}
+fn visit(s:&mut Solver,depth:usize,used:usize){
+ if s.failed{return;}if s.proof.len()>=CAP{s.failed=true;return;}
+ let rem=s.ordn-depth;
+ if !card_possible(used as u64,rem as u64,s.k as u64){s.proof.push(0);return;}
+ if depth==s.ordn{let (v,m)=cut_value(s);if v>s.best{s.best=v;s.mask=m;}s.proof.push(2);return;}
+ let u=upper(s,s.k-used);
+ if u<=s.best{s.proof.push(1);return;}
+ s.proof.push(3);let i=s.order[depth];s.a[i]=0;visit(s,depth+1,used);s.a[i]=1;visit(s,depth+1,used+1);s.a[i]=2;
+}
+fn u16(a:&[u8],p:usize)->usize{u16::from_le_bytes([a[p],a[p+1]]) as usize}
+fn u32(a:&[u8],p:usize)->u64{u32::from_le_bytes([a[p],a[p+1],a[p+2],a[p+3]]) as u64}
+fn respond(a:&[u8])->Vec<u8>{
+ if a.len()<6||a[0]!=2{return vec![1];}let n=a[1] as usize;let k=a[2] as usize;let fix=a[3] as usize;let ne=u16(a,4);
+ if n<2||n>22||fix>1||k>n-fix||ne>231||a.len()!=6+6*ne{return vec![1];}
+ let mut s=Solver{n,k,m:[0u64;484],order:[0usize;22],ordn:n-fix,a:[2u8;22],best:0,mask:0,proof:Vec::new(),failed:false};let mut seen=[false;484];let mut deg=[0u64;22];
+ for e in 0..ne{let i=a[6+6*e] as usize;let j=a[7+6*e] as usize;let w=u32(a,8+6*e);if i>=j||j>=n||w>1000000||seen[i*N+j]{return vec![1];}seen[i*N+j]=true;s.m[i*N+j]=w;s.m[j*N+i]=w;deg[i]+=w;deg[j]+=w;}
+ for i in 0..s.ordn{s.order[i]=i+fix;}
+ for i in 0..s.ordn{let mut b=i;for j in i+1..s.ordn{let x=s.order[j];let y=s.order[b];if deg[x]>deg[y]||(deg[x]==deg[y]&&x<y){b=j;}}let x=s.order[i];s.order[i]=s.order[b];s.order[b]=x;}
+ if fix==1{s.a[0]=0;}for i in 0..s.ordn{s.a[s.order[i]]=if i<k{1}else{0};}
+ let (v,m)=cut_value(&s);s.best=v;s.mask=m;
+ for i in 0..s.ordn{s.a[s.order[i]]=2;}
+ visit(&mut s,0,0);if s.failed{return vec![2];}
+ let mut out=vec![0u8];out.extend_from_slice(&s.best.to_le_bytes());out.extend_from_slice(&s.mask.to_le_bytes());out.extend_from_slice(&(s.proof.len() as u64).to_le_bytes());
+ let mut i=0usize;while i<s.proof.len(){let mut b=0u8;for k in 0..4usize{if i+k<s.proof.len(){b|=s.proof[i+k]<<(2*k);}}out.push(b);i+=4;}out
+}
+fn main(){let mut input=io::stdin();loop{let mut head=[0u8;4];if input.read_exact(&mut head).is_err(){return;}let n=u32::from_le_bytes(head) as usize;if n==0||n>4096{return;}let mut req=vec![0u8;n];if input.read_exact(&mut req).is_err(){return;}let ans=respond(&req);let mut o=io::stdout();if o.write_all(&(ans.len() as u32).to_le_bytes()).is_err()||o.write_all(&ans).is_err()||o.flush().is_err(){return;}}}
