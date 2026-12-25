@@ -1,0 +1,110 @@
+#![dialect(Rattle)]
+// Bounded arithmetic and metric admission. Host mask/tensor/source checks,
+// analytical log/convexity, actual optimizer and data provenance remain separate.
+// All flags below must be independently attested by the host checker.
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn mask_2t(t:u64,q:u64,k:u64)->u8
+ensures bit {result ≤ 1}
+ensures domain {result ≡ 1 → 1 ≤ t × t ≤ 128 × q < 2 * t × k < 2 * t}
+ensures clean {result ≡ 1 → q < t → k < t × k ≤ q}
+ensures noisy_clean {result ≡ 1 → t ≤ q → k < t → k + t ≤ q}
+ensures noisy_isolated {result ≡ 1 → t ≤ q → t ≤ k → k ≡ q}
+ensures clean_complete {1 ≤ t → t ≤ 128 → q < t → k ≤ q → result ≡ 1}
+ensures noisy_self {1 ≤ t → t ≤ 128 → t ≤ q → q < 2 * t → k ≡ q → result ≡ 1}
+ensures noisy_prefix {1 ≤ t → t ≤ 128 → t ≤ q → q < 2 * t → k < t → k + t ≤ q → result ≡ 1}
+{
+ if t==0 || t>128 || q>=2 * t || k>=2 * t {0}
+ else if q<t {if k<t && k<=q {1}else{0}}
+ else if (k<t && k + t<=q) || k==q {1}else{0}
+}
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn noise_fraction_low(s2:u64,sd2:u64,num:u64,den:u64)->u8
+ensures bit {result ≤ 1}
+ensures checked {result ≡ 1 → 1 ≤ s2 × s2 ≤ 1000000000000 × sd2 ≤ 1000000000000 × 100 * s2 ≤ sd2 × num ≡ s2 × den ≡ s2 + sd2 × 100 * num < den}
+ensures complete {1 ≤ s2 → s2 ≤ 1000000000000 → sd2 ≤ 1000000000000 → 100 * s2 ≤ sd2 → num ≡ s2 → den ≡ s2 + sd2 → result ≡ 1}
+{
+ if s2==0 || s2>1000000000000 || sd2>1000000000000 {0}
+ else if 100 * s2<=sd2 && num==s2 && den==s2 + sd2 {1}else{0}
+}
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn pmf_four(a:u64,b:u64,c:u64,d:u64,den:u64)->u8
+ensures bit {result ≤ 1}
+ensures normalized {result ≡ 1 → 1 ≤ den × den ≤ 1000000 × a ≤ den × b ≤ den × c ≤ den × d ≤ den × a + b + c + d ≡ den}
+ensures complete {1 ≤ den → den ≤ 1000000 → a ≤ den → b ≤ den → c ≤ den → d ≤ den → a + b + c + d ≡ den → result ≡ 1}
+{
+ if den==0 || den>1000000 || a>den || b>den || c>den || d>den {0}
+ else if a + b + c + d==den {1}else{0}
+}
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn support_gate(q:u64,p:u64,den:u64)->u8
+ensures bit {result ≤ 1}
+ensures checked {result ≡ 1 → 1 ≤ den × q ≤ den × p ≤ den}
+ensures support {result ≡ 1 → 1 ≤ q → 1 ≤ p}
+ensures zero_complete {1 ≤ den → q ≡ 0 → p ≤ den → result ≡ 1}
+ensures positive_complete {1 ≤ den → q ≤ den → 1 ≤ p → p ≤ den → result ≡ 1}
+{if den>0 && q<=den && p<=den && (q==0 || p>0) {1}else{0}}
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn marginal_two(a:u64,b:u64,c:u64,d:u64,den:u64)->u64
+ensures value {1 ≤ den → den ≤ 1000000 → a ≤ den → b ≤ den → c ≤ den → d ≤ den → a + c ≡ den → result ≡ a * b + c * d}
+ensures bounded {result ≤ 2000000000000}
+{
+ if den==0 || den>1000000 || a>den || b>den || c>den || d>den {0}
+ else if a + c!=den {0}
+ else {a * b + c * d}
+}
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn mass_gap(den:u64,covered:u64)->u64
+ensures correct {covered ≤ den → result + covered ≡ den}
+ensures rejected {covered > den → result ≡ 0}
+{if covered<=den {den - covered}else{0}}
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn compare_bounds(same_data:u64,same_tokens:u64,same_denominator:u64,same_target:u64,normalized:u64,support:u64,test_unused:u64,upper_valid:u64,lower_valid:u64,upper:u64,lower:u64)->u8
+ensures bit {result ≤ 1}
+ensures checked {result ≡ 1 → same_data ≡ 1 × same_tokens ≡ 1 × same_denominator ≡ 1 × same_target ≡ 1 × normalized ≡ 1 × support ≡ 1 × test_unused ≡ 1 × upper_valid ≡ 1 × lower_valid ≡ 1 × upper < lower}
+ensures complete {same_data ≡ 1 → same_tokens ≡ 1 → same_denominator ≡ 1 → same_target ≡ 1 → normalized ≡ 1 → support ≡ 1 → test_unused ≡ 1 → upper_valid ≡ 1 → lower_valid ≡ 1 → upper < lower → result ≡ 1}
+{if same_data==1 && same_tokens==1 && same_denominator==1 && same_target==1 && normalized==1 && support==1 && test_unused==1 && upper_valid==1 && lower_valid==1 && upper<lower {1}else{0}}
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn block_breakeven(k:u64,p:u64,n_cand:u64,n_ref:u64)->u8
+ensures bit {result ≤ 1}
+ensures checked {result ≡ 1 → 1 ≤ p × p ≤ k × k ≤ 512 × 1 ≤ n_cand × n_cand ≤ 1000000000 × 1 ≤ n_ref × n_ref ≤ 1000000000 × p * n_cand < k * n_ref}
+ensures complete {1 ≤ p → p ≤ k → k ≤ 512 → 1 ≤ n_cand → n_cand ≤ 1000000000 → 1 ≤ n_ref → n_ref ≤ 1000000000 → p * n_cand < k * n_ref → result ≡ 1}
+{if p==0 || p>k || k>512 || n_cand==0 || n_ref==0 || n_cand>1000000000 || n_ref>1000000000 {0}
+ else if p * n_cand<k * n_ref {1}else{0}}
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn diagnostic_gate(source:u64,mask:u64,targetfree:u64,codebook:u64,schedule:u64,finite:u64,dev:u64)->u8
+ensures bit {result ≤ 1}
+ensures checked {result ≡ 1 → source ≡ 1 × mask ≡ 1 × targetfree ≡ 1 × codebook ≡ 1 × schedule ≡ 1 × finite ≡ 1 × dev ≡ 1}
+ensures complete {source ≡ 1 → mask ≡ 1 → targetfree ≡ 1 → codebook ≡ 1 → schedule ≡ 1 → finite ≡ 1 → dev ≡ 1 → result ≡ 1}
+{if source==1 && mask==1 && targetfree==1 && codebook==1 && schedule==1 && finite==1 && dev==1 {1}else{0}}
+
+ // For rational z=a/b in [0,1/3], one-term positive atanh-series envelope:
+ // 2a/b <= log((b+a)/(b-a)) <= 2a/b + 2a^3/[3b(b^2-a^2)].
+ // Analytical enclosure is derived separately; checked functions below establish
+ // exact bounded rational certificate arithmetic, not analytic real log itself.
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn log_lower_num(a:u64,b:u64)->u64
+requires {1 ≤ b × b ≤ 1000 × a ≤ 333 × 3 * a ≤ b}
+ensures exact {result ≡ 2 * a}
+{2 * a}
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn log_upper_num(a:u64,b:u64)->u64
+requires {1 ≤ b × b ≤ 1000 × a ≤ 333 × 3 * a ≤ b}
+ensures exact {result ≡ 6 * a * (b * b - a * a) + 2 * a * a * a}
+{6 * a * (b * b - a * a) + 2 * a * a * a}
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn log_upper_den(a:u64,b:u64)->u64
+requires {1 ≤ b × b ≤ 1000 × a ≤ 333 × 3 * a ≤ b}
+ensures exact {result ≡ 3 * b * (b * b - a * a)}
+{3 * b * (b * b - a * a)}
