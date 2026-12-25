@@ -1,0 +1,112 @@
+#![dialect(Rust)]
+// General bounded exact rational LP / mixed integer branch-and-bound prototype.
+// Canonical sparse input; tiny dense bases. No specialized problem family.
+use std::io::{self,Read,Write};
+mod arithmetic_bounds;
+use arithmetic_bounds::{cross_magnitude,negative_floor_magnitude};
+const VN:usize=5;
+const RN:usize=22;
+const STR:usize=6;
+const BCAP:u64=2000000;
+struct Model{n:usize,m:usize,c:[i64;5],a:[i64;110],b:[i64;22],int:[bool;5],lo:[i64;5],hi:[i64;5],budget:u64}
+#[derive(Clone,Copy)]
+struct Box5{lo:[i64;5],hi:[i64;5]}
+struct LP{code:u8,x:[i64;5],den:i64,yn:[i64;6],yd:i64,ids:[usize;6],k:usize}
+fn blank(code:u8)->LP{LP{code,x:[0;5],den:1,yn:[0;6],yd:1,ids:[0;6],k:0}}
+fn row(m:&Model,r:usize,j:usize)->i64{if r<m.m{m.a[r*VN+j]}else{let k=r-m.m;let idx=k/2;if j==idx{if k%2==0{1}else{-1}}else{0}}}
+fn rhs(m:&Model,b:&Box5,r:usize)->i64{if r<m.m{m.b[r]}else{let k=r-m.m;let j=k/2;if k%2==0{b.hi[j]}else{-b.lo[j]}}}
+fn det(a:&[i64;36],n:usize)->i64{
+ if n==1{return a[0];}let mut z=0i64;
+ for col in 0..n{let x=a[col];if x==0{continue;}let mut d=[0i64;36];
+  for i in 1..n{let mut q=0usize;for j in 0..n{if j!=col{d[(i-1)*STR+q]=a[i*STR+j];q+=1;}}}
+  let v=x*det(&d,n-1);if col%2==0{z+=v;}else{z-=v;}
+ }z
+}
+fn next(ids:&mut [usize;6],k:usize,n:usize)->bool{
+ let mut i=k;while i>0{i-=1;if ids[i]<n-k+i{ids[i]+=1;for j in i+1..k{ids[j]=ids[j-1]+1;}return true;}}false
+}
+fn dot(m:&Model,x:&[i64;5])->i64{let mut z=0i64;for i in 0..m.n{z+=m.c[i]*x[i];}z}
+fn feasible(m:&Model,b:&Box5,x:&[i64;5],den:i64)->bool{
+ for i in 0..m.m+2*m.n{let mut y=0i64;for j in 0..m.n{y+=row(m,i,j)*x[j];}if y>rhs(m,b,i)*den{return false;}}true
+}
+fn lp(m:&Model,b:&Box5,count:&mut u64)->LP{
+ let n=m.n;let nr=m.m+2*n;let mut ids=[0usize;6];for i in 0..n{ids[i]=i;}let mut saw=false;
+ loop{
+  if *count>=BCAP{return blank(2);}*count+=1;
+  let mut A=[0i64;36];for i in 0..n{for j in 0..n{A[i*STR+j]=row(m,ids[i],j);}}
+  let d=det(&A,n);
+  if d!=0{
+   let den=if d<0{-d}else{d};let s=if d<0{-1i64}else{1i64};let mut x=[0i64;5];
+   for col in 0..n{let mut D=A;for i in 0..n{D[i*STR+col]=rhs(m,b,ids[i]);}x[col]=s*det(&D,n);}
+   if feasible(m,b,&x,den){
+    saw=true;let mut At=[0i64;36];for i in 0..n{for j in 0..n{At[i*STR+j]=A[j*STR+i];}}
+    let mut yn=[0i64;6];let mut valid=true;
+    for col in 0..n{let mut D=At;for i in 0..n{D[i*STR+col]=m.c[i];}yn[col]=s*det(&D,n);if yn[col]<0{valid=false;}}
+    if valid{return LP{code:0,x,den,yn,yd:den,ids,k:n};}
+   }
+  }
+  if !next(&mut ids,n,nr){break;}
+ }
+ if saw{return blank(2);} // no false infeasibility if feasible basis was seen
+ // Exact Farkas witness via normalized multiplier simplex support n+1.
+ let k=n+1;for i in 0..k{ids[i]=i;}
+ loop{
+  if *count>=BCAP{return blank(2);}*count+=1;
+  let mut A=[0i64;36];for i in 0..n{for j in 0..k{A[i*STR+j]=row(m,ids[j],i);}}
+  for j in 0..k{A[n*STR+j]=1;}
+  let d=det(&A,k);
+  if d!=0{
+   let den=if d<0{-d}else{d};let s=if d<0{-1i64}else{1i64};let mut yn=[0i64;6];let mut valid=true;let mut yb=0i64;
+   for col in 0..k{let mut D=A;for i in 0..k{D[i*STR+col]=if i==n{1}else{0};}yn[col]=s*det(&D,k);if yn[col]<0{valid=false;}yb+=yn[col]*rhs(m,b,ids[col]);}
+   if valid&&yb<0{return LP{code:1,x:[0;5],den:1,yn,yd:den,ids,k};}
+  }
+  if !next(&mut ids,k,nr){break;}
+ }
+ blank(2)
+}
+fn floor(n:i64,d:i64)->i64{if n<0{-(negative_floor_magnitude((-n) as u64,d as u64) as i64)}else{n/d}}
+fn signed_cross(n:i64,d:i64)->i64{if n<0{-(cross_magnitude((-n) as u64,d as u64) as i64)}else{cross_magnitude(n as u64,d as u64) as i64}}
+fn upper(m:&Model,b:&Box5)->i64{let mut z=0i64;for i in 0..m.n{z+=m.c[i]*if m.c[i]>=0{b.hi[i]}else{b.lo[i]};}z}
+struct Search{expanded:u64,bases:u64,nodes:u64,has:bool,x:[i64;5],den:i64,value:i64,open:bool,open_max:i64,proof:Vec<u8>,bad:bool}
+fn record(s:&mut Search,tag:u8){s.nodes+=1;s.proof.push(tag);}
+fn dual(s:&mut Search,tag:u8,z:&LP){record(s,tag);s.proof.push(z.k as u8);s.proof.extend_from_slice(&z.yd.to_le_bytes());for i in 0..z.k{s.proof.push(z.ids[i] as u8);s.proof.extend_from_slice(&z.yn[i].to_le_bytes());}}
+fn opened(m:&Model,b:&Box5,s:&mut Search,tag:u8){let u=upper(m,b);if !s.open||u>s.open_max{s.open_max=u;}s.open=true;record(s,tag);}
+fn visit(m:&Model,b:&Box5,s:&mut Search){
+ if s.bad{return;}
+ if s.expanded>=m.budget||s.bases>=BCAP{opened(m,b,s,3);return;}
+ s.expanded+=1;let z=lp(m,b,&mut s.bases);
+ if z.code==1{dual(s,0,&z);return;}
+ if z.code!=0{opened(m,b,s,4);return;}
+ let v=dot(m,&z.x);
+ if s.has&&signed_cross(v,s.den)<=signed_cross(s.value,z.den){dual(s,1,&z);return;}
+ let mut idx=m.n;for i in 0..m.n{if m.int[i]&&z.x[i]%z.den!=0{idx=i;break;}}
+ if idx==m.n{s.has=true;s.x=z.x;s.den=z.den;s.value=v;dual(s,1,&z);return;}
+ let k=floor(z.x[idx],z.den);
+ if k<b.lo[idx]||k>=b.hi[idx]{s.bad=true;return;}
+ record(s,2);s.proof.push(idx as u8);s.proof.push(k as i8 as u8);
+ let mut left=*b;left.hi[idx]=k;let mut right=*b;right.lo[idx]=k+1;
+ visit(m,&left,s);visit(m,&right,s);
+}
+fn byte(a:&[u8],p:usize)->i64{(a[p] as i8) as i64}
+fn respond(a:&[u8])->Vec<u8>{
+ if a.len()<4{return vec![1];}let n=a[0] as usize;let rows=a[1] as usize;let budget=u16::from_le_bytes([a[2],a[3]]) as u64;
+ if n==0||n>5||rows>12||budget>20000||a.len()<4+4*n{return vec![1];}
+ let mut m=Model{n,m:rows,c:[0;5],a:[0;110],b:[0;22],int:[false;5],lo:[0;5],hi:[0;5],budget};
+ let mut p=4usize;
+ for j in 0..n{let c=byte(a,p);let l=byte(a,p+1);let u=byte(a,p+2);let int=a[p+3];p+=4;
+  if c< -16||c>16||l< -16||u>16||l>u||int>1{return vec![1];}m.c[j]=c;m.lo[j]=l;m.hi[j]=u;m.int[j]=int==1;}
+ for i in 0..rows{if p+2>a.len(){return vec![1];}let b=byte(a,p);let nn=a[p+1] as usize;p+=2;if b< -32||b>32||nn>n||p+2*nn>a.len(){return vec![1];}m.b[i]=b;
+  let mut prev=0usize;for j in 0..nn{let col=a[p] as usize;let v=byte(a,p+1);p+=2;if col>=n||(j>0&&col<=prev)||v==0||v< -16||v>16{return vec![1];}prev=col;m.a[i*VN+col]=v;}}
+ if p!=a.len(){return vec![1];}
+ let b=Box5{lo:m.lo,hi:m.hi};let mut s=Search{expanded:0,bases:0,nodes:0,has:false,x:[0;5],den:1,value:0,open:false,open_max:0,proof:Vec::new(),bad:false};
+ // Initial feasible box corners are admissible incumbents, no hidden optimum.
+ for mode in 0..2{let x=if mode==0{m.lo}else{m.hi};if feasible(&m,&b,&x,1){let v=dot(&m,&x);if !s.has||v>s.value{s.has=true;s.x=x;s.den=1;s.value=v;}}}
+ visit(&m,&b,&mut s);if s.bad{return vec![2];}
+ let open_gap=s.open&&(!s.has||signed_cross(s.open_max,s.den)>s.value);
+ let status=if open_gap{if s.has{1u8}else{0u8}}else{if s.has{2u8}else{3u8}};
+ let (uppernum,upperden)=if open_gap{(s.open_max,1i64)}else{if s.has{(s.value,s.den)}else{(0,0)}};
+ let mut r=vec![0u8,status,n as u8,if s.has{1u8}else{0u8}];
+ r.extend_from_slice(&s.expanded.to_le_bytes());r.extend_from_slice(&s.bases.to_le_bytes());r.extend_from_slice(&s.nodes.to_le_bytes());r.extend_from_slice(&s.value.to_le_bytes());r.extend_from_slice(&(if s.has{s.den}else{0}).to_le_bytes());r.extend_from_slice(&uppernum.to_le_bytes());r.extend_from_slice(&upperden.to_le_bytes());
+ for j in 0..n{r.extend_from_slice(&s.x[j].to_le_bytes());}r.extend_from_slice(&(s.proof.len() as u32).to_le_bytes());r.extend_from_slice(&s.proof);r
+}
+fn main(){let mut input=io::stdin();loop{let mut head=[0u8;4];if input.read_exact(&mut head).is_err(){return;}let n=u32::from_le_bytes(head) as usize;if n==0||n>4096{return;}let mut req=vec![0u8;n];if input.read_exact(&mut req).is_err(){return;}let ans=respond(&req);let mut o=io::stdout();if o.write_all(&(ans.len() as u32).to_le_bytes()).is_err()||o.write_all(&ans).is_err()||o.flush().is_err(){return;}}}
