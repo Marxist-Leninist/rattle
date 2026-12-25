@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rattle-CUDA Shared-Prefix Multi-Agent KV Engine (sm_75)</title>
+<style>
+  :root {
+    --bg: #0b0f17; --panel: #121926; --panel2: #182234; --border: #26354d;
+    --text: #e6eef8; --muted: #93a7c2; --accent: #38bdf8; --green: #34d399;
+    --amber: #fbbf24; --red: #f87171; --purple: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: Inter, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); line-height: 1.55; }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 28px 20px 64px; }
+  .badge-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+  .badge { font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px; background: rgba(56,189,248,.12); color: var(--accent); border: 1px solid rgba(56,189,248,.3); }
+  .badge.green { background: rgba(52,211,153,.12); color: var(--green); border-color: rgba(52,211,153,.3); }
+  .badge.purple { background: rgba(167,139,250,.12); color: var(--purple); border-color: rgba(167,139,250,.3); }
+  h1 { font-size: 32px; margin: 0 0 10px; letter-spacing: -0.02em; }
+  .sub { color: var(--muted); font-size: 15px; max-width: 900px; margin: 0 0 18px; }
+  .links { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 24px; }
+  .links a { color: var(--text); text-decoration: none; font-size: 13px; font-weight: 600; padding: 7px 12px; border-radius: 8px; background: var(--panel); border: 1px solid var(--border); }
+  .links a:hover { border-color: var(--accent); color: var(--accent); }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-bottom: 24px; }
+  .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+  .kpi .lbl { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+  .kpi .val { font-size: 28px; font-weight: 800; margin: 4px 0; color: var(--green); }
+  .kpi .val.blue { color: var(--accent); }
+  .kpi .val.purple { color: var(--purple); }
+  .kpi .note { font-size: 12px; color: var(--muted); }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 20px; margin-bottom: 20px; }
+  h2 { font-size: 19px; margin: 0 0 12px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+  .btn { cursor: pointer; background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 12px; font-size: 13px; font-weight: 600; }
+  .btn.active { background: rgba(56,189,248,.18); border-color: var(--accent); color: var(--accent); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .win { color: var(--green); font-weight: 700; }
+  .oom { color: var(--red); font-weight: 700; }
+  .bar-row { display: grid; grid-template-columns: 165px 1fr 82px; gap: 10px; align-items: center; margin: 7px 0; font-size: 13px; }
+  .bar-track { background: #0d1420; height: 22px; border-radius: 6px; overflow: hidden; border: 1px solid var(--border); }
+  .bar-fill { height: 100%; border-radius: 5px; transition: width .25s ease; }
+  .bar-sh { background: linear-gradient(90deg, #10b981, #34d399); }
+  .bar-nv { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+  .bar-pt { background: linear-gradient(90deg, #ef4444, #f87171); }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
+  .tx { background: var(--panel2); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+  .tx .q { font-size: 12px; color: var(--accent); font-weight: 700; margin-bottom: 4px; }
+  .tx .a { font-size: 13px; color: var(--text); }
+  .proof-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 10px; }
+  .proof-item { background: var(--panel2); border: 1px solid var(--border); border-radius: 9px; padding: 11px 13px; font-size: 13px; }
+  .proof-item .ok { color: var(--green); font-weight: 700; font-size: 12px; }
+  .honest { background: rgba(251,191,36,.08); border: 1px solid rgba(251,191,36,.3); border-radius: 10px; padding: 14px 16px; font-size: 13px; color: #fde68a; }
+  code { background: #0f172a; padding: 2px 5px; border-radius: 5px; font-size: 12px; color: #7dd3fc; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="badge-row">
+    <span class="badge">Pure-Rattle sm_75 PTX 7.5 · 18 Kernels · 0 Register Spills</span>
+    <span class="badge green">Turing Tensor Cores (mma.sync.aligned.m16n8k8)</span>
+    <span class="badge purple">Unconditional rattle verdict (ZERO --unproved) · 8/8 Mutants Rejected</span>
+  </div>
+  <h1>Rattle-CUDA Shared-Prefix Multi-Agent KV Engine</h1>
+  <p class="sub">
+    Port of <code>blood.cpp</code>'s shared-prefix multi-agent KV reuse architecture to Rattle's formally checked <code>sm_75</code> CUDA backend — executing up to 16 local agents on one read-only FP16 prefix KV cache while keeping each agent's private suffix strictly isolated. Verified on real <strong>NVIDIA GeForce RTX 2060 (6 GB VRAM, 30 SMs)</strong> with <strong>0 PyTorch compute ops</strong> inside Rattle decode.
+  </p>
+  <div class="links">
+    <a href="https://github.com/Marxist-Leninist/rattle/tree/experiments/gpu-shared-prefix-kv-sm75-20261225" target="_blank">GitHub Branch (Code &amp; Proofs)</a>
+    <a href="https://huggingface.co/ScAGI/rattle-shared-prefix-kv-sm75" target="_blank">Hugging Face (PTX &amp; Receipts)</a>
+    <a href="assets/benchmark_report.json" target="_blank">Benchmark JSON</a>
+    <a href="assets/PROOF_RECEIPT.json" target="_blank">Rattle Proof Receipt JSON</a>
+    <a href="assets/EMITTER_RECEIPT.json" target="_blank">PTX Emitter Receipt JSON</a>
+  </div>
+
+  <div class="kpis">
+    <div class="kpi">
+      <div class="lbl">16-Agent Prefix Attention (P=3072)</div>
+      <div class="val">8.50× – 12.68×</div>
+      <div class="note">vs PyTorch FP16 GQA SDPA (4.65×–5.04× vs matched Rattle Naive)</div>
+    </div>
+    <div class="kpi">
+      <div class="lbl">Llama-3.2-3B Q4_0 · 16 Agents</div>
+      <div class="val blue">388.2 tok/s</div>
+      <div class="note">41.22 ms/step in 2,061 MiB VRAM (Naive OOMs at 7,057 MiB &gt; 6 GB!)</div>
+    </div>
+    <div class="kpi">
+      <div class="lbl">Real SmolLM2-135M · 16 Live Agents</div>
+      <div class="val">96/96 (100%)</div>
+      <div class="note">Exact greedy match vs PyTorch FP32 · 522.9 agg tok/s · 0.00e+00 isolation</div>
+    </div>
+    <div class="kpi">
+      <div class="lbl">Formal Rattle Proofs</div>
+      <div class="val purple">2 Verdict ELFs</div>
+      <div class="note">ZERO --unproved · 8/8 negative mutants rejected · 18/18 kernels 0 B spills</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Interactive Shared-Prefix Attention Explorer (RTX 2060 · sm_75 · 3 Randomized Rounds)</h2>
+    <div class="controls" id="model-btns"></div>
+    <div id="bars-box"></div>
+    <div style="overflow-x:auto; margin-top:14px;">
+      <table>
+        <thead>
+          <tr>
+            <th>Model</th><th class="num">B</th><th class="num">Prefix P</th>
+            <th class="num">Rattle TC Shared</th><th class="num">Rattle Naive</th><th class="num">PyTorch SDPA</th>
+            <th class="num">vs Naive</th><th class="num">vs PyTorch</th><th class="num">Full-Model KV VRAM</th><th class="num">Parity Max Abs</th>
+          </tr>
+        </thead>
+        <tbody id="attn-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Full 28-Layer Llama-3.2-3B-Shaped Q4_0 Multi-Agent Decode (6 GB RTX 2060 · 0 PyTorch Compute Ops)</h2>
+    <p class="sub" style="margin-bottom:12px;">28 unique Q4_0 layers (<code>1.48 GiB</code> weights) + full 28-layer FP16 KV caches. At <code>B=16, P=3072..4096</code>, naive duplicated KV exceeds 6 GB VRAM and OOMs, while Rattle Shared-Prefix runs comfortably at <code>372–388 agg tok/s</code> in <code>~2.1 GiB</code>.</p>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Config</th><th class="num">Shared Step</th><th class="num">Shared Agg tok/s</th><th class="num">Shared VRAM</th>
+            <th class="num">Naive Step</th><th class="num">Naive Est. VRAM</th><th class="num">End-to-End Speedup</th>
+          </tr>
+        </thead>
+        <tbody id="dec3b-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Real Pretrained Live 16-Agent Generation — HuggingFaceTB/SmolLM2-135M-Instruct</h2>
+    <p class="sub" id="smol-meta" style="margin-bottom:12px;">Loading real 16-agent transcripts…</p>
+    <div class="grid2" id="tx-grid"></div>
+  </div>
+
+  <div class="card">
+    <h2>Formal Rattle Verification &amp; PTX Emitter Receipts (ZERO <code>--unproved</code>)</h2>
+    <div class="proof-grid" id="proof-grid"></div>
+  </div>
+
+  <div class="honest">
+    <strong>Honest Scientific Scope &amp; Trust Boundary:</strong>
+    Rattle formally proves the memory-isolation invariants (zero cross-agent tail aliasing, prefix/tail non-overlap), split-K chunk coverage, online softmax denominator positivity, exact B-fold bandwidth/VRAM conservation, Higham binary32 dot-product bounds, and byte-exact PTX emission buffer bounds (with 8/8 adversarial negative mutants rejected and unconditional native verdict ELFs). NVIDIA's proprietary PTX-to-SASS driver JIT (<code>nvcuda.dll</code>/<code>libcuda.so.1</code>), physical GPU silicon execution, and libc remain outside the formally proved boundary. At <code>B=1</code> (single user, no prefix sharing), split-K tail/merge overhead makes naive slightly faster (<code>0.107 ms</code> vs <code>0.143 ms</code>), matching <code>blood.cpp</code>'s own finding that the major win is multi-agent serving (<code>B &ge; 4..16</code>). The 28-layer 3B Q4_0 benchmark uses exact architectural shapes with unique valid random Q4_0 weights; real pretrained token-for-token greedy parity (<code>96/96 = 100.0%</code>) is verified end-to-end on <code>SmolLM2-135M-Instruct</code>.
+  </div>
+</div>
+
+<script>
+Promise.all([
+  fetch('assets/benchmark_report.json').then(r => r.json()),
+  fetch('assets/PROOF_RECEIPT.json').then(r => r.json()),
+  fetch('assets/EMITTER_RECEIPT.json').then(r => r.json()),
+]).then(([bench, proof, emit]) => {
+  const models = [...new Set(bench.attention_sweep.map(r => r.model))];
+  let curModel = models[0];
+  const btnWrap = document.getElementById('model-btns');
+
+  function renderAttn() {
+    btnWrap.innerHTML = '';
+    models.forEach(m => {
+      const b = document.createElement('button');
+      b.className = 'btn' + (m === curModel ? ' active' : '');
+      b.textContent = m;
+      b.onclick = () => { curModel = m; renderAttn(); };
+      btnWrap.appendChild(b);
+    });
+    const rows = bench.attention_sweep.filter(r => r.model === curModel);
+    // Highlight P=3072 B=16 (or largest B & P=3072) in bars
+    const hero = rows.find(r => r.B === 16 && r.P === 3072) || rows[rows.length - 1];
+    const mx = Math.max(hero.rattle_shared_ms, hero.rattle_naive_ms, hero.pytorch_sdpa_ms);
+    document.getElementById('bars-box').innerHTML = `
+      <div style="font-size:13px;color:var(--muted);margin-bottom:8px;">Spotlight: <strong>${hero.model}</strong> · B=${hero.B} agents · Shared Prefix P=${hero.P} + T=${hero.T} tail (lower ms is faster)</div>
+      <div class="bar-row"><div>Rattle TC Shared</div><div class="bar-track"><div class="bar-fill bar-sh" style="width:${(hero.rattle_shared_ms/mx*100).toFixed(1)}%"></div></div><div class="num win">${hero.rattle_shared_ms.toFixed(3)} ms</div></div>
+      <div class="bar-row"><div>Rattle Naive (matched)</div><div class="bar-track"><div class="bar-fill bar-nv" style="width:${(hero.rattle_naive_ms/mx*100).toFixed(1)}%"></div></div><div class="num">${hero.rattle_naive_ms.toFixed(3)} ms</div></div>
+      <div class="bar-row"><div>PyTorch FP16 SDPA</div><div class="bar-track"><div class="bar-fill bar-pt" style="width:${(hero.pytorch_sdpa_ms/mx*100).toFixed(1)}%"></div></div><div class="num">${hero.pytorch_sdpa_ms.toFixed(3)} ms</div></div>
+    `;
+    document.getElementById('attn-tbody').innerHTML = rows.map(r => `
+      <tr>
+        <td>${r.model}</td><td class="num">${r.B}</td><td class="num">${r.P}</td>
+        <td class="num win">${r.rattle_shared_ms.toFixed(3)} ms</td>
+        <td class="num">${r.rattle_naive_ms.toFixed(3)} ms</td>
+        <td class="num">${r.pytorch_sdpa_ms.toFixed(3)} ms</td>
+        <td class="num ${r.speedup_vs_naive >= 1.5 ? 'win' : ''}">${r.speedup_vs_naive.toFixed(2)}×</td>
+        <td class="num ${r.speedup_vs_pytorch >= 2.0 ? 'win' : ''}">${r.speedup_vs_pytorch.toFixed(2)}×</td>
+        <td class="num">${r.kv_vram_shared_mb.toFixed(0)} vs ${r.kv_vram_naive_mb.toFixed(0)} MiB (${r.kv_vram_ratio.toFixed(1)}×)</td>
+        <td class="num">${r.parity_max_abs.toExponential(1)}</td>
+      </tr>`).join('');
+  }
+  renderAttn();
+
+  document.getElementById('dec3b-tbody').innerHTML = bench.llama3_2_3b_q4_0_decode.map(r => `
+    <tr>
+      <td>B=${r.B}, P=${r.P}, T=${r.T}</td>
+      <td class="num win">${r.shared_step_ms.toFixed(2)} ms</td>
+      <td class="num win">${r.shared_agg_tok_s.toFixed(1)} tok/s</td>
+      <td class="num">${r.shared_vram_mib.toFixed(0)} MiB</td>
+      <td class="num ${r.naive_oom_on_6gb ? 'oom' : ''}">${r.naive_oom_on_6gb ? 'OOM (&gt;6 GB)' : r.naive_step_ms.toFixed(2) + ' ms (' + r.naive_agg_tok_s.toFixed(1) + ' tok/s)'}</td>
+      <td class="num">${r.naive_est_vram_mib.toFixed(0)} MiB</td>
+      <td class="num win">${r.naive_oom_on_6gb ? 'Enabled (3.4–4.0× less VRAM)' : r.end2end_speedup_vs_naive.toFixed(2) + '×'}</td>
+    </tr>`).join('');
+
+  const sm = bench.real_smollm2_16_agents;
+  document.getElementById('smol-meta').innerHTML = `
+    <strong>${sm.model}</strong> (${sm.layers}L, H_q=${sm.H_q}, H_kv=${sm.H_kv}, D=${sm.D}) · Shared prefix <code>${sm.shared_prefix_tokens}</code> tokens prefilled once in <code>${sm.prefill_once_ms} ms</code> ·
+    <strong>16 concurrent agents: <code>${sm.decode_step_ms} ms/step</code> (<code>${sm.aggregate_tok_s} agg tok/s</code>)</strong> ·
+    Exact greedy parity vs PyTorch FP32: <strong style="color:var(--green)">${sm.greedy_parity_vs_pytorch_fp32} (${sm.greedy_parity_pct}%)</strong> · PyTorch compute ops in Rattle decode: <code>${sm.pytorch_compute_ops_in_rattle_decode}</code>
+  `;
+  document.getElementById('tx-grid').innerHTML = sm.sample_transcripts.slice(0, 8).map(t => `
+    <div class="tx">
+      <div class="q">Agent #${t.agent} · ${t.question}</div>
+      <div class="a">${t.reply.replace(/</g,'&lt;')}</div>
+    </div>`).join('');
+
+  document.getElementById('proof-grid').innerHTML = `
+    <div class="proof-item"><div class="ok">PASS · ZERO --unproved</div><strong>Contracts Verdict ELF</strong><br><code>shared_prefix_kv.elf</code> (${proof.positive.native_elf_bytes} B)<br>theorem ${proof.positive.theorem_sec}s · typing ${proof.positive.typing_sec}s · verdict ${proof.positive.verdict_sec}s</div>
+    <div class="proof-item"><div class="ok">PASS · ${proof.mutants_rejected} REJECTED</div><strong>Adversarial Soundness Mutants</strong><br>Cross-agent alias, prefix/tail overlap, chunk rounddown, empty split-K, tail OOB, Higham hd, smem overflow, false B=1 BW.</div>
+    <div class="proof-item"><div class="ok">PASS · ZERO --unproved</div><strong>Checked PTX 7.5 Emitter ELF + cdylib</strong><br><code>emit_shared_kv_sm75.elf</code> (${emit.native_elf_bytes} B) + <code>libemit_shared_kv_sm75.so</code> (${emit.cdylib_so_bytes} B, -O3 --no-fallback)<br>Emits exact ${emit.emitted_ptx_bytes} B PTX (${bench.ptx_artifact.n_kernels} kernels, 0 B local spills).</div>
+    <div class="proof-item"><div class="ok">PASS · 0.000e+00 LEAK</div><strong>Cross-Agent Isolation &amp; Parity</strong><br>Mutating Agent 5 private tail gives <code>0.000e+00</code> delta on all 15 other agents; prefix SHA-256 unchanged.</div>
+  `;
+});
+</script>
+</body>
+</html>

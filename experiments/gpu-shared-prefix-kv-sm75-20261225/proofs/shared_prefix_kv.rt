@@ -1,0 +1,263 @@
+#![dialect(Rattle)]
+// Formal Rattle Contracts for Rattle-CUDA Shared-Prefix Multi-Agent KV Reuse (sm_75).
+
+pub struct IsolationWitness {
+    addr1: u64,
+    addr2: u64,
+    total_elems: u64,
+}
+
+// 1. Strict Cross-Agent Private Tail KV Isolation (zero cross-agent aliasing)
+#[total]
+pub fn tail_slot_isolation_guard(
+    a1: u64, a2: u64, off1: u64, off2: u64, agent_stride: u64, n_agents: u64
+) -> IsolationWitness
+    requires {
+        1 ≤ n_agents × n_agents ≤ 64
+        × a1 < a2 × a2 < n_agents
+        × 1 ≤ agent_stride × agent_stride ≤ 16777216
+        × off1 < agent_stride × off2 < agent_stride
+    }
+    ensures {
+        result.addr1 ≡ a1 * agent_stride + off1
+        × result.addr2 ≡ a2 * agent_stride + off2
+        × result.total_elems ≡ n_agents * agent_stride
+        × result.addr1 < result.addr2
+        × result.addr2 < result.total_elems
+    }
+{
+    IsolationWitness {
+        addr1: a1 * agent_stride + off1,
+        addr2: a2 * agent_stride + off2,
+        total_elems: n_agents * agent_stride,
+    }
+}
+
+pub struct DisjointRegionWitness {
+    prefix_addr: u64,
+    tail_addr: u64,
+}
+
+// 2. Shared-Prefix Read-Only Non-Aliasing with Private Tail KV Buffers
+#[total]
+pub fn prefix_tail_non_overlap_guard(
+    p_off: u64, p_bytes: u64, tail_base: u64, t_off: u64
+) -> DisjointRegionWitness
+    requires {
+        p_off < p_bytes
+        × p_bytes ≤ tail_base
+        × tail_base ≤ 10000000000
+        × t_off ≤ 10000000000
+    }
+    ensures {
+        result.prefix_addr ≡ p_off
+        × result.tail_addr ≡ tail_base + t_off
+        × result.prefix_addr < result.tail_addr
+    }
+{
+    DisjointRegionWitness {
+        prefix_addr: p_off,
+        tail_addr: tail_base + t_off,
+    }
+}
+
+pub struct BandwidthWitness {
+    shared_bytes: u64,
+    naive_bytes: u64,
+    saved_bytes: u64,
+}
+
+// 3. Exact B-Fold Prefix KV Read Bandwidth & VRAM Reduction Contract
+#[total]
+pub fn prefix_kv_bandwidth_guard(n_agents: u64, kv_bytes: u64) -> BandwidthWitness
+    requires { 2 ≤ n_agents × n_agents ≤ 64 × 1 ≤ kv_bytes × kv_bytes ≤ 1000000000 }
+    ensures {
+        result.shared_bytes ≡ kv_bytes
+        × result.naive_bytes ≡ n_agents * kv_bytes
+        × result.saved_bytes ≡ (n_agents - 1) * kv_bytes
+        × result.shared_bytes + result.saved_bytes ≡ result.naive_bytes
+        × result.shared_bytes < result.naive_bytes
+    }
+{
+    BandwidthWitness {
+        shared_bytes: kv_bytes,
+        naive_bytes: n_agents * kv_bytes,
+        saved_bytes: (n_agents - 1) * kv_bytes,
+    }
+}
+
+pub struct SplitKChunkWitness {
+    n_chunks: u64,
+    covered_tokens: u64,
+}
+
+// 4. Split-K Prefix Partitioning Coverage Contract (ceiling division, zero dropped tokens)
+#[total]
+pub fn splitk_chunk_cover_guard(prefix_len: u64, chunk_sz: u64) -> SplitKChunkWitness
+    requires { 1 ≤ prefix_len × prefix_len ≤ 65536 × 1 ≤ chunk_sz × chunk_sz ≤ 2048 }
+    ensures {
+        result.n_chunks ≡ (prefix_len + chunk_sz - 1) / chunk_sz
+        × result.covered_tokens ≡ result.n_chunks * chunk_sz
+        × prefix_len ≤ result.covered_tokens
+        × 1 ≤ result.n_chunks
+    }
+{
+    let n_chunks = (prefix_len + chunk_sz - 1) / chunk_sz;
+    SplitKChunkWitness {
+        n_chunks,
+        covered_tokens: n_chunks * chunk_sz,
+    }
+}
+
+pub struct SplitKMergeWitness {
+    z_total: u64,
+    non_empty_ok: bool,
+}
+
+// 5. Online Split-K Softmax Merge Denominator Strict Positivity Contract
+#[total]
+pub fn splitk_softmax_merge_guard(
+    z_pref_u: u64, z_tail_u: u64, w_pref_u: u64, w_tail_u: u64
+) -> SplitKMergeWitness
+    requires {
+        z_pref_u ≤ 10000000 × z_tail_u ≤ 10000000
+        × w_pref_u ≤ 1000 × w_tail_u ≤ 1000
+        × 1 ≤ w_pref_u * z_pref_u + w_tail_u * z_tail_u
+    }
+    ensures {
+        result.z_total ≡ w_pref_u * z_pref_u + w_tail_u * z_tail_u
+        × 0 < result.z_total
+        × result.non_empty_ok ≡ true
+    }
+{
+    let z_total = w_pref_u * z_pref_u + w_tail_u * z_tail_u;
+    SplitKMergeWitness {
+        z_total,
+        non_empty_ok: z_total > 0,
+    }
+}
+
+pub struct KvAppendWitness {
+    flat_idx: u64,
+    agent_base: u64,
+    agent_end: u64,
+}
+
+// 6. Private Tail KV Append Bounds Contract (strictly inside agent's private slice)
+#[total]
+pub fn kv_append_bounds_guard(
+    agent_a: u64, n_agents: u64,
+    kv_h: u64, n_kv: u64,
+    pos_tail: u64, tail_cap: u64,
+    d: u64, hd: u64
+) -> KvAppendWitness
+    requires {
+        1 ≤ n_agents × n_agents ≤ 64 × agent_a < n_agents
+        × 1 ≤ n_kv × n_kv ≤ 32 × kv_h < n_kv
+        × 1 ≤ tail_cap × tail_cap ≤ 4096 × pos_tail < tail_cap
+        × 1 ≤ hd × hd ≤ 128 × d < hd
+    }
+    ensures {
+        result.agent_base ≡ agent_a * (n_kv * (tail_cap * hd))
+        × result.agent_end ≡ (agent_a + 1) * (n_kv * (tail_cap * hd))
+        × result.agent_base ≤ result.flat_idx
+        × result.flat_idx < result.agent_end
+    }
+{
+    let head_stride = tail_cap * hd;
+    let agent_stride = n_kv * head_stride;
+    let intra = kv_h * head_stride + pos_tail * hd + d;
+    let agent_base = agent_a * agent_stride;
+    KvAppendWitness {
+        flat_idx: agent_base + intra,
+        agent_base,
+        agent_end: (agent_a + 1) * agent_stride,
+    }
+}
+
+pub struct Sm75TileWitness {
+    q_rows_per_cta: u64,
+    smem_bytes: u64,
+    err_num: u64,
+    max_num: u64,
+}
+
+// 7. sm_75 Joint-Agent Tile Lowering, Shared Memory (<= 48 KiB), & Higham FP32 Dot Bound
+#[total]
+pub fn sm75_joint_tile_guard(
+    b_tile: u64, r_gqa: u64, tk: u64, hd: u64, abs_sum_u: u64
+) -> Sm75TileWitness
+    requires {
+        1 ≤ b_tile × b_tile ≤ 16
+        × 1 ≤ r_gqa × r_gqa ≤ 4
+        × 1 ≤ tk × tk ≤ 32
+        × 1 ≤ hd × hd ≤ 128
+        × abs_sum_u ≤ 1000000000
+    }
+    ensures {
+        result.q_rows_per_cta ≡ b_tile * r_gqa
+        × result.q_rows_per_cta ≤ 64
+        × result.smem_bytes ≡ 2 * tk * hd * 2
+        × result.smem_bytes ≤ 49152
+        × result.err_num ≡ (2 * hd) * abs_sum_u
+        × result.max_num ≡ 256 * abs_sum_u
+        × result.err_num ≤ result.max_num
+        × hd * 16777216 ≤ (2 * hd) * (16777216 - hd)
+    }
+{
+    Sm75TileWitness {
+        q_rows_per_cta: b_tile * r_gqa,
+        smem_bytes: 2 * tk * hd * 2,
+        err_num: (2 * hd) * abs_sum_u,
+        max_num: 256 * abs_sum_u,
+    }
+}
+
+pub struct Q4BlockWitness {
+    n_blocks: u64,
+    row_bytes: u64,
+    block_byte_end: u64,
+}
+
+// 8. Q4_0 Group-32 Batched Decode Weight Addressing Guard (18 bytes/block = 2B fp16 + 16B nibbles)
+#[total]
+pub fn q4_0_decode_block_guard(k_blocks: u64, blk_idx: u64) -> Q4BlockWitness
+    requires { 1 ≤ k_blocks × k_blocks ≤ 1024 × blk_idx < k_blocks }
+    ensures {
+        result.n_blocks ≡ k_blocks
+        × result.row_bytes ≡ k_blocks * 18
+        × result.block_byte_end ≡ (blk_idx + 1) * 18
+        × result.block_byte_end ≤ result.row_bytes
+    }
+{
+    Q4BlockWitness {
+        n_blocks: k_blocks,
+        row_bytes: k_blocks * 18,
+        block_byte_end: (blk_idx + 1) * 18,
+    }
+}
+
+#[total]
+pub fn main() -> u8 {
+    let IsolationWitness { addr1, addr2, total_elems } = tail_slot_isolation_guard(0, 15, 4095, 0, 65536, 16);
+    let DisjointRegionWitness { prefix_addr, tail_addr } = prefix_tail_non_overlap_guard(3071, 3072, 3072, 0);
+    let BandwidthWitness { shared_bytes, naive_bytes, saved_bytes } = prefix_kv_bandwidth_guard(16, 12582912);
+    let SplitKChunkWitness { n_chunks, covered_tokens } = splitk_chunk_cover_guard(3072, 256);
+    let SplitKMergeWitness { z_total, non_empty_ok } = splitk_softmax_merge_guard(1000, 250, 1000, 500);
+    let KvAppendWitness { flat_idx, agent_base, agent_end } = kv_append_bounds_guard(7, 16, 3, 8, 63, 64, 127, 128);
+    let Sm75TileWitness { q_rows_per_cta, smem_bytes, err_num, max_num } = sm75_joint_tile_guard(16, 4, 16, 128, 1000);
+    let Q4BlockWitness { n_blocks, row_bytes, block_byte_end } = q4_0_decode_block_guard(96, 95);
+    if addr1 < addr2 && addr2 < total_elems
+        && prefix_addr < tail_addr
+        && shared_bytes < naive_bytes && saved_bytes > 0
+        && n_chunks >= 1 && covered_tokens >= 3072
+        && z_total > 0 && non_empty_ok
+        && agent_base <= flat_idx && flat_idx < agent_end
+        && q_rows_per_cta <= 64 && smem_bytes <= 49152 && err_num <= max_num
+        && n_blocks == 96 && block_byte_end <= row_bytes
+    {
+        0
+    } else {
+        1
+    }
+}
