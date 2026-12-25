@@ -1,0 +1,186 @@
+#![dialect(Rattle)]
+// SPDX-License-Identifier: Apache-2.0
+// Bounded conditional sm75 lane/address model. No driver, allocation lifetime,
+// scheduling, floating-point or entire-ISA proof. See README.
+#[total]
+pub fn lane_index(block:u64, thread:u64, blocks:u64, threads:u64)->u64
+requires { 1 ≤ blocks × blocks ≤ 65535 × 32 ≤ threads × threads ≤ 1024 × block < blocks × thread < threads }
+ensures exact { result ≡ block * threads + thread }
+ensures range { result < blocks * threads × result < 4294967296 }
+{ block*threads + thread }
+
+#[total]
+pub fn lane_active(index:u64, n:u64)->bool
+requires { index < 4294967296 × n ≤ 1073741824 }
+ensures yes { result ≡ true → index < n }
+ensures no { result ≡ false → n ≤ index }
+{ index < n }
+
+#[total]
+pub fn lane_owner(index:u64, threads:u64, blocks:u64)->u64
+requires { 1 ≤ blocks × blocks ≤ 65535 × 32 ≤ threads × threads ≤ 1024 × index < blocks * threads }
+ensures quotient { result ≡ index / threads }
+ensures block { result < blocks }
+{ index / threads }
+
+#[total]
+pub fn lane_tid(index:u64, threads:u64)->u64
+requires { 32 ≤ threads × threads ≤ 1024 × index < 4294967296 }
+ensures residue { result ≡ index % threads }
+ensures range { result < threads }
+{ index % threads }
+
+#[total]
+pub fn lane_disjoint(i:u64, j:u64, n:u64)->bool
+requires { i < n × j < n × n ≤ 1073741824 }
+ensures yes { result ≡ true → (4 * i + 4 ≤ 4 * j ⊎ 4 * j + 4 ≤ 4 * i) }
+ensures same_lane { result ≡ false → i ≡ j }
+{ i != j }
+
+#[total]
+pub fn byte_address(base:u64, n:u64, index:u64)->u64
+requires { 1 ≤ n × n ≤ 1073741824 × index < n × base % 4 ≡ 0 × base ≤ 18446744073709551615 - 4 * n }
+ensures exact { result ≡ base + 4 * index }
+ensures aligned { result % 4 ≡ 0 }
+ensures inside { base ≤ result × result + 4 ≤ base + 4 * n }
+{ base + 4 * index }
+
+#[total]
+pub fn wide_lo(address:u64)->u64
+ensures exact { result ≡ address % 4294967296 × result < 4294967296 }
+{ address % 4294967296 }
+
+#[total]
+pub fn wide_hi(address:u64)->u64
+ensures exact { result ≡ address / 4294967296 × result < 4294967296 }
+{ address / 4294967296 }
+
+#[total]
+pub fn combine_pair(lo:u64, hi:u64)->u64
+requires { lo < 4294967296 × hi < 4294967296 }
+ensures exact { result ≡ hi * 4294967296 + lo }
+ensures parts { result % 4294967296 ≡ lo × result / 4294967296 ≡ hi }
+{ hi * 4294967296 + lo }
+
+#[total]
+pub fn write_disjoint(out:u64, other:u64, n:u64)->bool
+requires { 1 ≤ n × n ≤ 1073741824 × out ≤ 18446744073709551615 - 4 * n × other ≤ 18446744073709551615 - 4 * n }
+ensures yes { result ≡ true → (out + 4 * n ≤ other ⊎ other + 4 * n ≤ out) }
+ensures no { result ≡ false → other < out + 4 * n × out < other + 4 * n }
+{ out+4*n <= other || other+4*n <= out }
+
+// Slot classification accepts only the actual fixed peer predicate instruction
+// words. This is a decoder, not a generalized instruction whitelist.
+#[total]
+pub fn opcode16(lo:u64)->u64
+ensures exact { result ≡ lo % 65536 × result < 65536 }
+{ lo % 65536 }
+
+#[total]
+pub fn register_dest(lo:u64)->u64
+ensures exact { result ≡ (lo / 65536) % 256 × result < 256 }
+{ (lo / 65536) % 256 }
+
+#[total]
+pub fn register_source(lo:u64)->u64
+ensures exact { result ≡ (lo / 16777216) % 256 × result < 256 }
+{ (lo / 16777216) % 256 }
+
+#[total]
+pub fn constant_slot(lo:u64)->u64
+ensures exact { result ≡ (lo / 1099511627776) * 4 }
+{ (lo / 1099511627776) * 4 }
+
+// Semantic tag 1 is early predicated EXIT, 2 is terminal unpredicated EXIT.
+// Both exact 128-bit instruction encodings, no unstated predicate aliases.
+#[total]
+pub fn exit_kind(lo:u64, hi:u64)->u64
+ensures range { result ≤ 2 }
+ensures predicated { result ≡ 1 → lo ≡ 0x094d × hi ≡ 0xfea0003800000 }
+ensures terminal { result ≡ 2 → lo ≡ 0x794d × hi ≡ 0xfea0003800000 }
+{
+ if hi != 0xfea0003800000 {0}
+ else if lo == 0x094d {2}
+ else if lo == 0x794d {2}
+ else {0}
+}
+
+#[total]
+pub fn should_exit(kind:u64, pred:bool)->bool
+requires { 1 ≤ kind × kind ≤ 2 }
+ensures predicated { kind ≡ 1 → result ≡ pred }
+ensures terminal { kind ≡ 2 → result ≡ true }
+{ kind == 2 || pred }
+
+// Mapping from CUDA thread index to warp/lane. Hardware scheduling is not
+// asserted: each decoded lane applies its independent predicate and EXIT.
+#[total]
+pub fn warp_id(thread:u64, threads:u64)->u64
+requires { 32 ≤ threads × threads ≤ 1024 × threads % 32 ≡ 0 × thread < threads }
+ensures exact { result ≡ thread / 32 × result < threads / 32 }
+{ thread / 32 }
+
+#[total]
+pub fn warp_lane(thread:u64)->u64
+requires { thread < 1024 }
+ensures exact { result ≡ thread % 32 × result < 32 }
+{ thread % 32 }
+
+#[total]
+pub fn warp_thread(warp:u64, lane:u64, threads:u64)->u64
+requires { 32 ≤ threads × threads ≤ 1024 × threads % 32 ≡ 0 × warp < threads / 32 × lane < 32 }
+ensures exact { result ≡ 32 * warp + lane }
+ensures range { result < threads × result / 32 ≡ warp × result % 32 ≡ lane }
+{ 32*warp + lane }
+
+// Six fixed prefix signatures taken from independent official nvdisasm of
+// all four cubins; both halves matched actual ELF .text, not source alone.
+#[total]
+pub fn prefix_slot(slot:u64, lo:u64, hi:u64)->bool
+requires { slot < 6 }
+ensures mov { result ≡ true → slot ≡ 0 → lo ≡ 0x00000a0000017a02 × hi ≡ 0x000fe40000000f00 }
+ensures cta { result ≡ true → slot ≡ 1 → lo ≡ 0x0000000000067919 × hi ≡ 0x000e280000002500 }
+ensures tid { result ≡ true → slot ≡ 2 → lo ≡ 0x0000000000037919 × hi ≡ 0x000e240000002100 }
+ensures imad { result ≡ true → slot ≡ 3 → lo ≡ 0x0000000006067a24 × hi ≡ 0x001fca00078e0203 }
+ensures isetp { result ≡ true → slot ≡ 4 → lo ≡ 0x0000600006007a0c × hi ≡ 0x000fd80003f06070 }
+ensures exit { result ≡ true → slot ≡ 5 → lo ≡ 0x000000000000094d × hi ≡ 0x000fea0003800000 }
+ensures full0 { slot ≡ 0 → lo ≡ 0x00000a0000017a02 → hi ≡ 0x000fe40000000f00 → result ≡ true }
+ensures full1 { slot ≡ 1 → lo ≡ 0x0000000000067919 → hi ≡ 0x000e280000002500 → result ≡ true }
+ensures full2 { slot ≡ 2 → lo ≡ 0x0000000000037919 → hi ≡ 0x000e240000002100 → result ≡ true }
+ensures full3 { slot ≡ 3 → lo ≡ 0x0000000006067a24 → hi ≡ 0x001fca00078e0203 → result ≡ true }
+ensures full4 { slot ≡ 4 → lo ≡ 0x0000600006007a0c → hi ≡ 0x000fd80003f06070 → result ≡ true }
+ensures full5 { slot ≡ 5 → lo ≡ 0x000000000000094d → hi ≡ 0x000fea0003800000 → result ≡ true }
+{
+ if slot==0 {lo==0x00000a0000017a02 && hi==0x000fe40000000f00}
+ else if slot==1 {lo==0x0000000000067919 && hi==0x000e280000002500}
+ else if slot==2 {lo==0x0000000000037919 && hi==0x000e240000002100}
+ else if slot==3 {lo==0x0000000006067a24 && hi==0x001fca00078e0203}
+ else if slot==4 {lo==0x0000600006007a0c && hi==0x000fd80003f06070}
+ else {lo==0x000000000000094d && hi==0x000fea0003800000}
+}
+
+// Decode exact ISETP.GE.U32 followed by @P0 EXIT. Return true only for
+// active lane after successful exact prefix encoding checks in caller.
+#[total]
+pub fn indexed_predicate(lo:u64,hi:u64,elo:u64,ehi:u64,index:u64,n:u64)->bool
+requires { index < 4294967296 × n ≤ 1073741824 }
+ensures yes { result ≡ true → lo ≡ 0x0000600006007a0c × hi ≡ 0x000fd80003f06070 × elo ≡ 0x000000000000094d × ehi ≡ 0x000fea0003800000 × index < n }
+ensures complete { lo ≡ 0x0000600006007a0c → hi ≡ 0x000fd80003f06070 → elo ≡ 0x000000000000094d → ehi ≡ 0x000fea0003800000 → index < n → result ≡ true }
+{
+ if !prefix_slot(4,lo,hi) || !prefix_slot(5,elo,ehi) {return false;}
+ lane_active(index,n)
+}
+
+#[total]
+fn main()->u8
+ensures { result ≡ 42 }
+{
+ let i=lane_index(2,31,3,32);
+ let a=byte_address(4294967264,96,i);
+ let low=wide_lo(a);
+ let high=wide_hi(a);
+ if i==95 && combine_pair(low,high)==a &&
+    indexed_predicate(0x0000600006007a0c,0x000fd80003f06070,0x094d,0x000fea0003800000,i,96) &&
+    !indexed_predicate(0x0000600006007a0c,0x000fd80003f06070,0x094d,0x000fea0003800000,i,95) &&
+    warp_thread(2,31,96)==95 {42} else {0}
+}
