@@ -1,0 +1,69 @@
+-- Formal AnTT Proofs for Isaac Healthcare Compact Buffers & Cosmos-H-Dreams sm_75 Offloading
+-- Anchored to RattleIeee.Float.binary16 / binary32 and native.Nat.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleIeee.Float use binary32, binary64, emax, prec
+from RattleIeee.Bits use hid, ones
+from native.Nat use mul-le-mul_left, mul-le-mul_right
+from std.Path use refl, ◌≡◌
+
+pub ieee-binary64-prec-eq : prec binary64 ≡ 53
+ieee-binary64-prec-eq = refl
+
+pub ieee-binary32-prec-eq : prec binary32 ≡ 24
+ieee-binary32-prec-eq = refl
+
+-- 1. Compact u16 index storage is strictly half of i32 storage (exact 2x byte conservation)
+pub compact-index-halves-bytes : (n : ℕ) → 2 * (2 * n) ≡ 4 * n
+compact-index-halves-bytes n = omega
+
+-- 2. Direct compact-face consumer stride bounds: 3*f + {0,1,2} < 3*n_faces
+pub compact-face-stride-bound : (n_faces max_faces : ℕ) → n_faces ≤ max_faces → 3 * n_faces ≤ 3 * max_faces
+compact-face-stride-bound n_faces max_faces h = omega h
+
+pub compact-face-idx2-lt : (f n_faces : ℕ) → f < n_faces → 3 * f + 2 < 3 * n_faces
+compact-face-idx2-lt f n_faces h = omega h
+
+-- 3. Cosmos-H-Dreams CPU block-offloading exact VRAM conservation identity:
+--    (non_block + block_mb) + (n_blocks - 1) * block_mb == non_block + n_blocks * block_mb
+pub cosmos-offload-vram-identity :
+    (non_block block_mb n_blocks : ℕ) → 1 ≤ n_blocks →
+    (non_block + block_mb) + (n_blocks - 1) * block_mb ≡ non_block + n_blocks * block_mb
+cosmos-offload-vram-identity non_block block_mb n_blocks h1 = grind h1
+
+-- Strictly positive VRAM savings whenever n_blocks >= 2 and block_mb > 0
+pub cosmos-offload-strictly-smaller :
+    (non_block block_mb n_blocks : ℕ) → 2 ≤ n_blocks → 0 < block_mb →
+    non_block + block_mb < non_block + n_blocks * block_mb
+cosmos-offload-strictly-smaller non_block block_mb n_blocks h2 hb = grind (h2, hb)
+
+-- 4. Cosmos-H-Dreams rolling KV cache sink/window strict non-overlap:
+--    Pinned first-frame sink [0, sink_t * S) never aliases rolling window [sink_t * S, (sink_t + window_t) * S)
+pub cosmos-rolling-kv-disjoint :
+    (sink_t t_sink t_win spatial_s s_off1 s_off2 : ℕ) →
+    t_sink < sink_t → sink_t ≤ t_win → s_off1 < spatial_s → s_off2 < spatial_s →
+    t_sink * spatial_s + s_off1 < t_win * spatial_s + s_off2
+cosmos-rolling-kv-disjoint sink_t t_sink t_win spatial_s s_off1 s_off2 hs hw ho1 ho2 =
+    let h1 : t_sink + 1 ≤ t_win = omega (hs, hw) in
+    let h2 : (t_sink + 1) * spatial_s ≤ t_win * spatial_s = mul-le-mul_right spatial_s h1 in
+    grind (h2, ho1, ho2)
+
+-- Rolling KV + incoming chunk tokens fit inside allocated capacity
+pub cosmos-rolling-kv-cap-fit :
+    (sink_t window_t chunk_t spatial_s kv_cap : ℕ) →
+    (sink_t + window_t + chunk_t) * spatial_s ≤ kv_cap →
+    (sink_t + window_t) * spatial_s ≤ kv_cap
+cosmos-rolling-kv-cap-fit sink_t window_t chunk_t spatial_s kv_cap h =
+    let h1 : sink_t + window_t ≤ sink_t + window_t + chunk_t = omega in
+    let h2 : (sink_t + window_t) * spatial_s ≤ (sink_t + window_t + chunk_t) * spatial_s =
+      mul-le-mul_right spatial_s h1 in
+    omega (h, h2)
+
+-- 5. dVRK surgical 44-dim action chunk row bound
+pub cosmos-dvrk-action-rows-bound :
+    (n_gen a_per_frame max_rows : ℕ) →
+    n_gen ≤ 12 → a_per_frame ≤ 4 → 48 ≤ max_rows →
+    n_gen * a_per_frame ≤ max_rows
+cosmos-dvrk-action-rows-bound n_gen a_per_frame max_rows hg ha hm =
+    let h1 : n_gen * a_per_frame ≤ n_gen * 4 = mul-le-mul_left n_gen ha in
+    omega (hg, h1, hm)
