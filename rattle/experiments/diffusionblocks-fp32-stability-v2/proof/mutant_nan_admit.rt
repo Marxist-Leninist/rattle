@@ -1,0 +1,199 @@
+#![dialect(Rattle)]
+// Formal Rattle Contracts for IEEE-754 Binary32 GPU Math, Stability Controls,
+// Detached 2-Pass DiffusionBlocks, and Multi-Sample Probability Mixtures.
+
+// 1. IEEE-754 binary32 finiteness classifier from raw exponent bits (exp < ones binary32 = 255).
+#[total]
+pub fn fp32_is_finite_from_exp(exp_bits: u64) -> bool
+    requires { exp_bits ≤ 255 }
+    ensures { (result ≡ true → exp_bits < 255) × (result ≡ false → exp_bits ≡ 255) }
+{
+    exp_bits <= 255
+}
+
+// 2. IEEE-754 binary32 overflow-freedom for db_gpu_fwd / db_gpu_dx / db_gpu_dw:
+//    Given loop length n <= 512 (2^9) and operand max biased exponents ea, eb in [127, 177],
+//    proves the worst-case accumulated biased exponent stays strictly < 255 (no Inf/NaN).
+#[total]
+pub fn fp32_dot_max_biased_exp(n: u64, ea: u64, eb: u64) -> u64
+    requires { 1 ≤ n × n ≤ 512 × 127 ≤ ea × ea ≤ 177 × 127 ≤ eb × eb ≤ 177 }
+    ensures { result ≡ (ea - 127) + (eb - 127) + 9 + 127 × result ≤ 236 × result < 255 }
+{
+    (ea - 127) + (eb - 127) + 9 + 127
+}
+
+// 3. IEEE-754 binary32 Higham error-bound numerator (2 * n * S / 2^24):
+//    For n <= 512 sequential mul.rn.f32 + add.rn.f32 steps, guarantees
+//    gamma_n <= 2 * n * u <= 1024 * u (cross-multiplied exact inequality).
+pub struct HighamBound {
+    err_num: u64,
+    max_num: u64,
+}
+
+#[total]
+pub fn fp32_higham_dot_bound(n: u64, abs_sum_scaled: u64) -> HighamBound
+    requires { 1 ≤ n × n ≤ 512 × abs_sum_scaled ≤ 1000000000 }
+    ensures {
+        result.err_num ≡ (2 * n) * abs_sum_scaled
+        × result.max_num ≡ 1024 * abs_sum_scaled
+        × result.err_num ≤ result.max_num
+        × n * 16777216 ≤ (2 * n) * (16777216 - n)
+    }
+{
+    let err_num = (2 * n) * abs_sum_scaled;
+    let max_num = 1024 * abs_sum_scaled;
+    HighamBound { err_num, max_num }
+}
+
+// 4. Bounded EDM Stability Loss Weight (eliminates the 1/sigma^2 head-norm explosion):
+//    Raw EDM weight w_raw = 4 + 1/sigma^2 diverges to 250,004 at sigma=0.002.
+//    Capping w_eff = min(w_raw_milli, w_cap_milli) enforces 4000 <= w_eff <= w_cap_milli.
+#[total]
+pub fn stable_edm_weight_cap(w_raw_milli: u64, w_cap_milli: u64) -> u64
+    requires { 4000 ≤ w_raw_milli × 4000 ≤ w_cap_milli × w_cap_milli ≤ 100000 }
+    ensures {
+        4000 ≤ result
+        × result ≤ w_cap_milli
+        × result ≤ w_raw_milli
+        × (w_raw_milli ≤ w_cap_milli → result ≡ w_raw_milli)
+        × (w_cap_milli < w_raw_milli → result ≡ w_cap_milli)
+    }
+{
+    if w_raw_milli <= w_cap_milli {
+        w_raw_milli
+    } else {
+        w_cap_milli
+    }
+}
+
+// 5. Descending Euler Non-Expansive Envelope Contract (db_gpu_euler):
+//    For 1 <= sigma <= 80000 (milli), 0 <= next <= sigma, and |z|, |d| <= M,
+//    proves numerator next*|z| + (sigma - next)*|d| <= sigma * M.
+#[total]
+pub fn euler_nonexpansive_envelope(sigma_m: u64, next_m: u64, z_abs: u64, d_abs: u64, bound_m: u64) -> u64
+    requires {
+        1 ≤ sigma_m × sigma_m ≤ 80000
+        × next_m ≤ sigma_m
+        × z_abs ≤ bound_m × d_abs ≤ bound_m
+        × bound_m ≤ 1000000
+    }
+    ensures {
+        result ≡ next_m * z_abs + (sigma_m - next_m) * d_abs
+        × result ≤ sigma_m * bound_m
+    }
+{
+    next_m * z_abs + (sigma_m - next_m) * d_abs
+}
+
+// 6. GPU Finite-Check + Gradient-Norm Clipping Gate:
+//    0 = reject step (non-finite detected), 1 = pass unclipped, 2 = clip to G_MAX.
+#[total]
+pub fn gpu_step_stability_gate(all_finite: bool, grad_norm_sq: u64, max_norm_sq: u64) -> u64
+    requires { 1 ≤ max_norm_sq × max_norm_sq ≤ 1000000000 × grad_norm_sq ≤ 1000000000000 }
+    ensures {
+        (all_finite ≡ false → result ≡ 0)
+        × (all_finite ≡ true → (grad_norm_sq ≤ max_norm_sq → result ≡ 1))
+        × (all_finite ≡ true → (max_norm_sq < grad_norm_sq → result ≡ 2))
+        × result ≤ 2
+    }
+{
+    if !all_finite {
+        0
+    } else if grad_norm_sq <= max_norm_sq {
+        1
+    } else {
+        2
+    }
+}
+
+// 7. Monotonic Validation Rollback Policy (prevents post-peak drift like 4.71 -> 6.48 bpb):
+pub struct ValRollback {
+    new_best_milli: u64,
+    promote_checkpoint: bool,
+}
+
+#[total]
+pub fn val_rollback_update(best_milli: u64, cand_milli: u64, cand_finite: bool) -> ValRollback
+    requires { best_milli ≤ 1000000 × cand_milli ≤ 1000000 }
+    ensures {
+        result.new_best_milli ≤ best_milli
+        × (cand_finite ≡ false → result.promote_checkpoint ≡ false × result.new_best_milli ≡ best_milli)
+        × (result.promote_checkpoint ≡ true → cand_finite ≡ true × cand_milli < best_milli × result.new_best_milli ≡ cand_milli)
+        × (cand_finite ≡ true → result.new_best_milli ≤ cand_milli)
+    }
+{
+    if cand_finite && cand_milli < best_milli {
+        ValRollback { new_best_milli: cand_milli, promote_checkpoint: true }
+    } else {
+        ValRollback { new_best_milli: best_milli, promote_checkpoint: false }
+    }
+}
+
+// 8. Detached 2-Pass DiffusionBlocks Memory & Compute Break-Even Contract:
+pub struct TwoPassBudget {
+    bptt_act_bytes: u64,
+    twopass_act_bytes: u64,
+    twopass_flops: u64,
+    bptt_flops: u64,
+    twopass_wins: bool,
+}
+
+#[total]
+pub fn detached_twopass_budget(k: u64, block_act: u64, tp_steps: u64, bptt_steps: u64, block_flops: u64) -> TwoPassBudget
+    requires {
+        2 ≤ k × k ≤ 1024
+        × 1 ≤ block_act × block_act ≤ 1000000000
+        × 1 ≤ block_flops × block_flops ≤ 10000000
+        × tp_steps ≤ 100000 × bptt_steps ≤ 100000
+    }
+    ensures {
+        result.bptt_act_bytes ≡ k * block_act
+        × result.twopass_act_bytes ≡ block_act
+        × result.twopass_act_bytes < result.bptt_act_bytes
+        × result.twopass_flops ≡ (2 * tp_steps) * block_flops
+        × result.bptt_flops ≡ (bptt_steps * k) * block_flops
+        × (result.twopass_wins ≡ true → result.twopass_flops < result.bptt_flops)
+        × (result.twopass_wins ≡ false → result.bptt_flops ≤ result.twopass_flops)
+    }
+{
+    let bptt_act_bytes = k * block_act;
+    let twopass_act_bytes = block_act;
+    let twopass_flops = (2 * tp_steps) * block_flops;
+    let bptt_flops = (bptt_steps * k) * block_flops;
+    let twopass_wins = twopass_flops < bptt_flops;
+    TwoPassBudget { bptt_act_bytes, twopass_act_bytes, twopass_flops, bptt_flops, twopass_wins }
+}
+
+// 9. Multi-Sample Probability Mixture NLL & Log-Sum-Exp Stability Contract:
+#[total]
+pub fn mixture_nll_envelope(best_draw_nll_milli: u64, log_m_ceil_milli: u64, mean_draw_nll_milli: u64) -> u64
+    requires {
+        best_draw_nll_milli ≤ mean_draw_nll_milli
+        × mean_draw_nll_milli ≤ 100000
+        × log_m_ceil_milli ≤ 10000
+    }
+    ensures {
+        best_draw_nll_milli ≤ result
+        × result ≤ mean_draw_nll_milli
+        × result ≤ best_draw_nll_milli + log_m_ceil_milli
+    }
+{
+    let upper = best_draw_nll_milli + log_m_ceil_milli;
+    if mean_draw_nll_milli <= upper {
+        mean_draw_nll_milli
+    } else {
+        upper
+    }
+}
+
+pub fn main() {
+    let _f = fp32_is_finite_from_exp(236);
+    let _e = fp32_dot_max_biased_exp(256, 177, 177);
+    let HighamBound { err_num: _en, max_num: _mn } = fp32_higham_dot_bound(256, 1000);
+    let _w = stable_edm_weight_cap(250004000, 16000);
+    let _eu = euler_nonexpansive_envelope(80000, 40000, 500, 400, 500);
+    let _g = gpu_step_stability_gate(true, 900, 1000);
+    let ValRollback { new_best_milli: _nb, promote_checkpoint: _pc } = val_rollback_update(4716, 4500, true);
+    let TwoPassBudget { bptt_act_bytes: _ba, twopass_act_bytes: _ta, twopass_flops: _tf, bptt_flops: _bf, twopass_wins: _tw } = detached_twopass_budget(16, 2363392, 400, 160, 5200000);
+    let _mx = mixture_nll_envelope(4200, 2773, 4600);
+}

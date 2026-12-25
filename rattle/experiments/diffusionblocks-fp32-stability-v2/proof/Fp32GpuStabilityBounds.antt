@@ -1,0 +1,106 @@
+-- Formal IEEE-754 Binary32 Rounding, Overflow-Freedom, Stability-Layer,
+-- and Detached 2-Pass DiffusionBlocks Proofs in AnTT / Rattle.
+--
+-- Anchored directly to Rattle's checked IEEE-754 library (RattleIeee.Float & RattleIeee.Bits):
+--   prec binary32 = 24  (unit roundoff u = 2^-24, U_INV = 2^24 = 16777216)
+--   emax binary32 = 127
+--   ones binary32 = 2 * emax binary32 + 1 = 255 (Inf/NaN exponent field)
+--   hid  binary32 = 2 ^ (prec binary32 - 1) = 8388608
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleIeee.Float use binary32, emax, prec
+from RattleIeee.Bits use hid, ones
+from native.Nat use mul-le-mul_left, mul-le-mul_right
+from std.Path use refl, ◌≡◌
+
+-- 0. Anchor constants directly to RattleIeee binary32 definitions.
+pub ieee-binary32-prec-eq : prec binary32 ≡ 24
+ieee-binary32-prec-eq = refl
+
+pub ieee-binary32-emax-eq : emax binary32 ≡ 127
+ieee-binary32-emax-eq = refl
+
+pub ieee-binary32-ones-eq : ones binary32 ≡ 255
+ieee-binary32-ones-eq = refl
+
+pub ieee-binary32-hid-eq : hid binary32 ≡ 8388608
+ieee-binary32-hid-eq = refl
+
+-- 1. Asymptotic Big-O over unbounded natural numbers.
+abbrev pub BigO : (ℕ → ℕ) → (ℕ → ℕ) → Type 0
+BigO f g = (c : ℕ) × (n0 : ℕ) × (0 < c) × ((n : ℕ) → n0 ≤ n → f n ≤ c * g n)
+
+-- 2. IEEE-754 binary32 Higham gamma_n <= 2*n*u bound for sequential mul.rn.f32 + add.rn.f32
+--    inner products (db_gpu_fwd / db_gpu_dx / db_gpu_dw):
+--    With u = 2^-(prec binary32) = 2^-24 (U_INV = 16777216), gamma_n = n*u / (1 - n*u) <= 2*n*u
+--    expressed in exact cross-multiplied integer form for all n <= hid binary32 (= 2^23):
+pub fp32-higham-gamma-le-2nu :
+    (n : ℕ) → n ≤ hid binary32 → n * 16777216 ≤ (2 * n) * (16777216 - n)
+fp32-higham-gamma-le-2nu n hn =
+    let h2 : 16777216 ≤ 2 * (16777216 - n) = omega hn in
+    let hmul : n * 16777216 ≤ n * (2 * (16777216 - n)) = mul-le-mul_left n h2 in
+    omega (hn, hmul)
+
+--    Specialized to our PTX kernel loop limit n <= 512 (db_gpu_fwd/dx/dw):
+--    (2 * n) * S <= 1024 * S (worst-case FP32 inner-product error <= 2^-14 * sum|a_k||b_k|).
+pub fp32-ptx-dot-gamma-bound :
+    (n s : ℕ) → n ≤ 512 → (2 * n) * s ≤ 1024 * s
+fp32-ptx-dot-gamma-bound n s hn =
+    let h2n : 2 * n ≤ 1024 = omega hn in
+    mul-le-mul_right s h2n
+
+-- 3. IEEE-754 binary32 exponent overflow-freedom for db_gpu_fwd / db_gpu_dx / db_gpu_dw:
+--    Biased exponents ea, eb in [emax binary32, emax binary32 + 50] (|operand| <= 2^50),
+--    n <= 512 = 2^9 terms: product unbiased exponent <= 100, sum adds <= 9,
+--    final biased exponent <= 236 < ones binary32 (= 255, strictly finite: no Inf/NaN).
+pub fp32-dot-exponent-no-overflow :
+    (ea eb : ℕ) → emax binary32 ≤ ea → ea ≤ 177 → emax binary32 ≤ eb → eb ≤ 177 →
+    (ea - emax binary32) + (eb - emax binary32) + 9 + emax binary32 < ones binary32
+fp32-dot-exponent-no-overflow ea eb h1 h2 h3 h4 = omega (h1, h2, h3, h4)
+
+-- 4. Convex non-expansiveness of descending Euler step (db_gpu_euler):
+--    For 0 <= t <= s and |z| <= M, |d| <= M: t*|z| + (s - t)*|d| <= s*M.
+pub euler-convex-nonexpansive :
+    (s t z d m : ℕ) → t ≤ s → z ≤ m → d ≤ m →
+    t * z + (s - t) * d ≤ s * m
+euler-convex-nonexpansive s t z d m hts hzm hdm =
+    let h1 : t * z ≤ t * m = mul-le-mul_left t hzm in
+    let h2 : (s - t) * d ≤ (s - t) * m = mul-le-mul_left (s - t) hdm in
+    grind (hts, h1, h2)
+
+-- 5. Detached 2-Pass DiffusionBlocks activation memory is strictly O(1) in recurrence depth K:
+abbrev pub BpttActSpace : ℕ → ℕ → ℕ
+BpttActSpace k a = k * a
+
+abbrev pub Detached2PassActSpace : ℕ → ℕ → ℕ
+Detached2PassActSpace _ a = a
+
+pub twopass-act-strictly-smaller :
+    (k a : ℕ) → 2 ≤ k → 1 ≤ a → Detached2PassActSpace k a < BpttActSpace k a
+twopass-act-strictly-smaller k a hk ha =
+    let hmul : 2 * a ≤ k * a = mul-le-mul_right a hk in
+    omega (ha, hmul)
+
+pub bptt-act-not-big-o-twopass :
+    (a : ℕ) → 1 ≤ a → BigO (λ k. BpttActSpace k a) (λ k. Detached2PassActSpace k a) → ⊥
+bptt-act-not-big-o-twopass a ha (c, n0, _, bound) =
+    let k = n0 + c + 1 in
+    let hge : n0 ≤ k = omega in
+    let hbound : k * a ≤ c * a = bound k hge in
+    let hlt : c + 1 ≤ k = omega in
+    let hmul : (c + 1) * a ≤ k * a = mul-le-mul_right a hlt in
+    omega (ha, hbound, hmul)
+
+-- 6. Exact total-compute break-even for Detached 2-Pass DiffusionBlocks vs K-step BPTT:
+--    2-pass evaluates 2 block passes/step, so it beats K-step BPTT iff 2 * m < K.
+pub twopass-total-compute-wins-below-half-k :
+    (m k c : ℕ) → 2 * m < k → 1 ≤ c → (2 * m) * c < k * c
+twopass-total-compute-wins-below-half-k m k c hmk hc =
+    let h1 : 2 * m + 1 ≤ k = omega hmk in
+    let hmul : (2 * m + 1) * c ≤ k * c = mul-le-mul_right c h1 in
+    omega (hc, hmul)
+
+pub twopass-total-compute-loses-at-or-above-half-k :
+    (m k c : ℕ) → k ≤ 2 * m → k * c ≤ (2 * m) * c
+twopass-total-compute-loses-at-or-above-half-k m k c hkm =
+    mul-le-mul_right c hkm
