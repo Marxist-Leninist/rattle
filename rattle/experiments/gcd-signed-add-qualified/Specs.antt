@@ -1,0 +1,60 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌, ap, sym, ◌∙◌
+from native.Nat use mod-add-div, add-mul-mod_self_left
+from native.Bool use ltb
+from std.Bool use cond
+from native.List use length, get_or
+
+abbrev pub ShiftAt : List ℕ → ℕ → ℕ → ℕ
+ShiftAt poly shift k =
+ cond (ltb k shift) 0
+  (cond (ltb (k - shift) (length poly)) (get_or poly (k - shift) 0) 0)
+
+abbrev pub LeftRow : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+LeftRow x y z na nb nc = (1 - na) * x + (1 - nb) * y + nc * z
+abbrev pub RightRow : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+RightRow x y z na nb nc = na * x + nb * y + (1 - nc) * z
+
+-- Each output row evaluates actual zero-extended input digits.
+abbrev pub AddOK : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → List ℕ → Type 0
+AddOK cl cr i na nb nc a b [] = cl ≡ cr
+AddOK cl cr i na nb nc a b (z ∷ rest) =
+ let l = LeftRow (ShiftAt a 0 i) (ShiftAt b 0 i) z na nb nc + cl in
+ let r = RightRow (ShiftAt a 0 i) (ShiftAt b 0 i) z na nb nc + cr in
+ ((l % 65536) ≡ (r % 65536)) × AddOK (l / 65536) (r / 65536) (i + 1) na nb nc a b rest
+
+abbrev pub LeftValue : ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → List ℕ → ℕ
+LeftValue i na nb nc a b [] = 0
+LeftValue i na nb nc a b (z ∷ rest) =
+ LeftRow (ShiftAt a 0 i) (ShiftAt b 0 i) z na nb nc + 65536 * LeftValue (i + 1) na nb nc a b rest
+abbrev pub RightValue : ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → List ℕ → ℕ
+RightValue i na nb nc a b [] = 0
+RightValue i na nb nc a b (z ∷ rest) =
+ RightRow (ShiftAt a 0 i) (ShiftAt b 0 i) z na nb nc + 65536 * RightValue (i + 1) na nb nc a b rest
+
+pub add_sound : (cl cr i na nb nc : ℕ) (a b c : List ℕ) →
+ AddOK cl cr i na nb nc a b c →
+ cl + LeftValue i na nb nc a b c ≡ cr + RightValue i na nb nc a b c
+add_sound cl cr i na nb nc a b [] known = omega known
+add_sound cl cr i na nb nc a b (z ∷ rest) known =
+ let l = LeftRow (ShiftAt a 0 i) (ShiftAt b 0 i) z na nb nc + cl in
+ let r = RightRow (ShiftAt a 0 i) (ShiftAt b 0 i) z na nb nc + cr in
+ let tail = add_sound (l / 65536) (r / 65536) (i + 1) na nb nc a b rest known.1 in
+ omega (known.0, tail, mod-add-div l 65536, mod-add-div r 65536)
+
+pub add_complete : (cl cr i na nb nc : ℕ) (a b c : List ℕ) →
+ cl + LeftValue i na nb nc a b c ≡ cr + RightValue i na nb nc a b c →
+ AddOK cl cr i na nb nc a b c
+add_complete cl cr i na nb nc a b [] known = omega known
+add_complete cl cr i na nb nc a b (z ∷ rest) known =
+ let l = LeftRow (ShiftAt a 0 i) (ShiftAt b 0 i) z na nb nc + cl in
+ let r = RightRow (ShiftAt a 0 i) (ShiftAt b 0 i) z na nb nc + cr in
+ let joined : l + 65536 * LeftValue (i + 1) na nb nc a b rest ≡ r + 65536 * RightValue (i + 1) na nb nc a b rest = omega known in
+ let low : l % 65536 ≡ r % 65536 =
+  sym (add-mul-mod_self_left l 65536 (LeftValue (i + 1) na nb nc a b rest))
+  ∙ ap (λ k. k % 65536) joined
+  ∙ add-mul-mod_self_left r 65536 (RightValue (i + 1) na nb nc a b rest) in
+ let high : l / 65536 + LeftValue (i + 1) na nb nc a b rest ≡ r / 65536 + RightValue (i + 1) na nb nc a b rest =
+  omega (joined, low, mod-add-div l 65536, mod-add-div r 65536) in
+ (low, add_complete (l / 65536) (r / 65536) (i + 1) na nb nc a b rest high)

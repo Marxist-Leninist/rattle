@@ -1,0 +1,59 @@
+#![dialect(Rattle)]
+// Zero-extended coefficient of X^shift * poly. No shift-sized allocation.
+#[total]
+pub fn shifted_at(poly:&[u16],shift:usize,k:usize) -> u16
+ ensures exact { result ≡ specs.ShiftAt poly.now shift k }
+{
+ if k < shift { return 0; }
+ let j = k - shift;
+ if j >= poly.len() { return 0; }
+ poly[j]
+}
+
+// Three magnitude digits; flags 0=nonnegative,1=negative.
+// A+B=C becomes equality of nonnegative cross sums (no signed overflow).
+#[total]
+pub fn left_row(x:u16,y:u16,z:u16,na:u64,nb:u64,nc:u64) -> u64
+ requires { na ≤ 1 × nb ≤ 1 × nc ≤ 1 }
+ ensures exact { result ≡ specs.LeftRow x y z na nb nc }
+ ensures bound { result ≤ 196605 }
+{ (1-na)*(x as u64) + (1-nb)*(y as u64) + nc*(z as u64) }
+
+#[total]
+pub fn right_row(x:u16,y:u16,z:u16,na:u64,nb:u64,nc:u64) -> u64
+ requires { na ≤ 1 × nb ≤ 1 × nc ≤ 1 }
+ ensures exact { result ≡ specs.RightRow x y z na nb nc }
+ ensures bound { result ≤ 196605 }
+{ na*(x as u64) + nb*(y as u64) + (1-nc)*(z as u64) }
+
+// Direct three-slice addition certificate. Output may be zero-padded but must
+// cover all input positions. Negative zero denotes the same numerical zero.
+#[total]
+pub fn verify_add(a:&[u16],b:&[u16],c:&[u16],na:u64,nb:u64,nc:u64) -> bool
+ requires { na ≤ 1 × nb ≤ 1 × nc ≤ 1 }
+ ensures sound { result ≡ true → (length a.now ≤ length c.now) × (length b.now ≤ length c.now) × specs.AddOK 0 0 0 na nb nc a.now b.now c.now }
+ ensures complete { ((length a.now ≤ length c.now) × (length b.now ≤ length c.now) × specs.AddOK 0 0 0 na nb nc a.now b.now c.now) → result ≡ true }
+{
+ let mut i=0usize;
+ let mut cl=0u64;
+ let mut cr=0u64;
+ for &z in c {
+  let x=shifted_at(a,0,i);
+  let y=shifted_at(b,0,i);
+  let l=left_row(x,y,z,na,nb,nc)+cl;
+  let r=right_row(x,y,z,na,nb,nc)+cr;
+  if l % 65536 != r % 65536 { return false; }
+  cl=l/65536;
+  cr=r/65536;
+  i+=1;
+ }
+ cl==cr
+}
+
+// A-B=C exactly when A+(-B)=C: verified sign bit transformation.
+#[total]
+pub fn verify_sub(a:&[u16],b:&[u16],c:&[u16],na:u64,nb:u64,nc:u64) -> bool
+ requires { na ≤ 1 × nb ≤ 1 × nc ≤ 1 }
+ ensures sound { result ≡ true → (length a.now ≤ length c.now) × (length b.now ≤ length c.now) × specs.AddOK 0 0 0 na (1 - nb) nc a.now b.now c.now }
+ ensures complete { ((length a.now ≤ length c.now) × (length b.now ≤ length c.now) × specs.AddOK 0 0 0 na (1 - nb) nc a.now b.now c.now) → result ≡ true }
+{ verify_add(a,b,c,na,1-nb,nc) }
