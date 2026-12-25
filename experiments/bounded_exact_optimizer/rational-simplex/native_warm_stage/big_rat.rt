@@ -1,0 +1,205 @@
+#![dialect(Rust)]
+use crate::limb_guard::{limb_add,limb_mac,limb_sub};
+// Small-value inline representation, dynamic little-endian 32-bit limbs only
+// when required. A configurable resource bit cap, not a fixed machine-word limit.
+#[derive(Clone)]
+pub struct Big{small:u64,w:Vec<u32>}
+impl Big{
+ pub fn from_u64(x:u64)->Big{Big{small:x,w:Vec::new()}}
+ pub fn words(mut w:Vec<u32>)->Big{
+  while w.len()>0&&w[w.len()-1]==0{w.pop();}
+  if w.len()<=2{let a=if w.len()>0{w[0] as u64}else{0};let b=if w.len()>1{(w[1] as u64)<<32}else{0};Big::from_u64(a|b)}
+  else{Big{small:0,w}}
+ }
+ pub fn len(&self)->usize{if self.w.len()>0{self.w.len()}else{if self.small==0{0}else{if self.small>>32==0{1}else{2}}}}
+ pub fn get(&self,i:usize)->u32{
+  if self.w.len()>0{if i<self.w.len(){self.w[i]}else{0}}else{if i==0{self.small as u32}else{if i==1{(self.small>>32) as u32}else{0}}}
+ }
+ pub fn zero(&self)->bool{self.w.len()==0&&self.small==0}
+ pub fn bits(&self)->u64{
+  if self.zero(){return 0;}let n=self.len();let mut d=self.get(n-1);let mut k=0u64;while d!=0{k+=1;d>>=1;}(n as u64-1)*32+k
+ }
+}
+#[derive(Clone)]
+pub struct R{pub neg:bool,pub n:Big,pub d:Big}
+pub fn z()->R{R{neg:false,n:Big::from_u64(0),d:Big::from_u64(1)}}
+pub fn o()->R{R{neg:false,n:Big::from_u64(1),d:Big::from_u64(1)}}
+pub fn m()->R{R{neg:true,n:Big::from_u64(1),d:Big::from_u64(1)}}
+pub struct Lim{pub fail:u8,pub ops:u64,pub opcap:u64,pub peak:u64,pub bitcap:u64}
+impl Lim{
+ pub fn charge(&mut self,k:u64)->bool{if self.fail!=0{return false;}if k>self.opcap-self.ops{self.fail=3;return false;}self.ops+=k;true}
+ pub fn check_temp(&mut self,bits:u64)->bool{if bits>2*self.bitcap+64{self.fail=1;return false;}true}
+}
+pub fn cmpb(a:&Big,b:&Big)->i8{
+ let n=a.len();let m=b.len();if n!=m{return if n<m{-1}else{1};}
+ let mut i=n;while i>0{i-=1;let x=a.get(i);let y=b.get(i);if x!=y{return if x<y{-1}else{1};}}0
+}
+fn badd(a:&Big,b:&Big,l:&mut Lim)->Big{
+ let n=if a.len()>b.len(){a.len()}else{b.len()};if !l.charge(n as u64+1)||!l.check_temp(32*(n as u64+1)){return Big::from_u64(0);}
+ if a.w.len()==0&&b.w.len()==0&&a.small<=u64::MAX-b.small{return Big::from_u64(a.small+b.small);}
+ let mut w=vec![0u32;n+1];let mut c=0u64;
+ for i in 0..n{let (v,q)=limb_add(a.get(i) as u64,b.get(i) as u64,c);w[i]=v as u32;c=q;}w[n]=c as u32;Big::words(w)
+}
+fn bsub(a:&Big,b:&Big,l:&mut Lim)->Big{
+ if l.fail!=0{return Big::from_u64(0);}if cmpb(a,b)<0{l.fail=2;return Big::from_u64(0);}let n=a.len();if !l.charge(n as u64+1){return Big::from_u64(0);}
+ if a.w.len()==0&&b.w.len()==0{return Big::from_u64(a.small-b.small);}
+ let mut w=vec![0u32;n];let mut c=0u64;
+ for i in 0..n{let (v,q)=limb_sub(a.get(i) as u64,b.get(i) as u64,c);w[i]=v as u32;c=q;}
+ if c!=0{l.fail=2;}Big::words(w)
+}
+fn bmul(a:&Big,b:&Big,l:&mut Lim)->Big{
+ if a.zero()||b.zero(){return Big::from_u64(0);}
+ if a.w.len()==0&&a.small==1{if !l.charge(1){return Big::from_u64(0);}return b.clone();}
+ if b.w.len()==0&&b.small==1{if !l.charge(1){return Big::from_u64(0);}return a.clone();}
+ let n=a.len();let m=b.len();
+ if !l.charge((n*m) as u64+1)||!l.check_temp(32*((n+m) as u64)){return Big::from_u64(0);}
+ if a.w.len()==0&&b.w.len()==0&&a.small<=u64::MAX/b.small{return Big::from_u64(a.small*b.small);}
+ let mut w=vec![0u32;n+m];
+ for i in 0..n{let mut carry=0u64;for j in 0..m{let (v,q)=limb_mac(a.get(i) as u64,b.get(j) as u64,w[i+j] as u64,carry);w[i+j]=v as u32;carry=q;}w[i+m]=carry as u32;}
+ Big::words(w)
+}
+fn shl1(a:&Big,bit:u32,l:&mut Lim)->Big{
+ if !l.charge(a.len() as u64+1){return Big::from_u64(0);}if a.w.len()==0&&a.small<=u64::MAX/2{return Big::from_u64(a.small*2+bit as u64);}
+ let n=a.len();if !l.check_temp(32*(n as u64+1)){return Big::from_u64(0);}
+ let mut w=vec![0u32;n+1];let mut carry=bit as u64;for i in 0..n{let v=(a.get(i) as u64)*2+carry;w[i]=v as u32;carry=v>>32;}w[n]=carry as u32;Big::words(w)
+}
+pub fn divmod(a:&Big,b:&Big,l:&mut Lim)->(Big,Big){
+ if l.fail!=0{return (Big::from_u64(0),Big::from_u64(0));}if b.zero(){l.fail=2;return (Big::from_u64(0),Big::from_u64(0));}
+ if !l.charge(1){return (Big::from_u64(0),Big::from_u64(0));}
+ if cmpb(a,b)<0{return (Big::from_u64(0),a.clone());}
+ if a.w.len()==0&&b.w.len()==0{return (Big::from_u64(a.small/b.small),Big::from_u64(a.small%b.small));}
+ if b.len()==1{
+  let n=a.len();let d=b.get(0) as u64;let mut q=vec![0u32;n];let mut r=0u64;let mut j=n;
+  if !l.charge(n as u64){return (Big::from_u64(0),Big::from_u64(0));}
+  while j>0{j-=1;let x=(r<<32)|(a.get(j) as u64);q[j]=(x/d) as u32;r=x%d;}
+  return (Big::words(q),Big::from_u64(r));
+ }
+ // Shift-subtract division visits only nonzero quotient bits. At each step,
+ // choose maximal k such that b*2^k <= r; subtract it and set that q bit.
+ // r+b*q=a invariant; chosen k strictly decreases; final r<b.
+ let mut q=vec![0u32;a.len()];let mut r=a.clone();
+ while cmpb(&r,b)>=0{
+  if !l.charge(1){return (Big::from_u64(0),Big::from_u64(0));}
+  let mut k=(r.bits()-b.bits()) as usize;let mut d=shl(b,k,l);
+  if l.fail!=0{return (Big::from_u64(0),Big::from_u64(0));}
+  if cmpb(&d,&r)>0{if k==0{l.fail=2;return (Big::from_u64(0),Big::from_u64(0));}k-=1;d=shl(b,k,l);}
+  if l.fail!=0{return (Big::from_u64(0),Big::from_u64(0));}
+  let mask=1u32<<(k%32);if q[k/32]&mask!=0{l.fail=2;return (Big::from_u64(0),Big::from_u64(0));}
+  q[k/32]|=mask;r=bsub(&r,&d,l);
+ }
+
+ (Big::words(q),r)
+}
+fn exact_div(a:&Big,b:&Big,l:&mut Lim)->Big{
+ if l.fail!=0{return Big::from_u64(0);}
+ if b.zero(){l.fail=2;return Big::from_u64(0);}
+ if b.w.len()==0&&b.small==1{return a.clone();}
+ if cmpb(a,b)==0{return Big::from_u64(1);}
+ let (q,r)=divmod(a,b,l);if !r.zero(){l.fail=2;}q
+}
+fn trailing(a:&Big)->usize{
+ let mut i=0usize;while i<a.len()&&a.get(i)==0{i+=1;}
+ if i==a.len(){return i*32;}
+ let mut v=a.get(i);let mut t=0usize;while v&1==0{v>>=1;t+=1;}i*32+t
+}
+fn shr(a:&Big,k:usize,l:&mut Lim)->Big{
+ if k==0{return a.clone();}let word=k/32;let off=k%32;let n=a.len();
+ if word>=n{return Big::from_u64(0);}if !l.charge((n-word) as u64){return Big::from_u64(0);}
+ if a.w.len()==0{return Big::from_u64(if k>=64{0}else{a.small>>k});}
+ let mut out=vec![0u32;n-word];
+ for i in 0..out.len(){let j=i+word;out[i]=a.get(j)>>off;if off!=0{out[i]|=a.get(j+1)<<(32-off);}}
+ Big::words(out)
+}
+fn shl(a:&Big,k:usize,l:&mut Lim)->Big{
+ if k==0||a.zero(){return a.clone();}let word=k/32;let off=k%32;let n=a.len();
+ if !l.check_temp(a.bits()+k as u64)||!l.charge((n+word+1) as u64){return Big::from_u64(0);}
+ if a.w.len()==0&&k<64&&a.small<=u64::MAX>>k{return Big::from_u64(a.small<<k);}
+ let mut out=vec![0u32;n+word+1];
+ for i in 0..n{let v=(a.get(i) as u64)<<off;out[i+word]|=v as u32;out[i+word+1]|=(v>>32) as u32;}
+ Big::words(out)
+}
+fn gcd_small(mut a:u64,mut b:u64,l:&mut Lim)->u64{
+ while b!=0{if !l.charge(1){return 1;}let r=a%b;a=b;b=r;}a
+}
+fn gcd(mut a:Big,mut b:Big,l:&mut Lim)->Big{
+ if l.fail!=0{return Big::from_u64(1);}
+ if a.zero(){return b;}if b.zero(){return a;}
+ if a.w.len()==0&&b.w.len()==0{return Big::from_u64(gcd_small(a.small,b.small,l));}
+ let ta=trailing(&a);let tb=trailing(&b);let common=if ta<tb{ta}else{tb};
+ a=shr(&a,ta,l);b=shr(&b,tb,l);
+ while !b.zero(){
+  if l.fail!=0{return Big::from_u64(1);}
+  if a.w.len()==0&&b.w.len()==0{let q=Big::from_u64(gcd_small(a.small,b.small,l));return shl(&q,common,l);}
+  if cmpb(&a,&b)>0{let t=a;a=b;b=t;}
+  b=bsub(&b,&a,l);if !b.zero(){let k=trailing(&b);b=shr(&b,k,l);}
+ }
+ shl(&a,common,l)
+}
+fn reduced(n:Big,d:Big,neg:bool,l:&mut Lim)->R{
+ if l.fail!=0{return z();}if d.zero(){l.fail=2;return z();}if n.zero(){return z();}
+ let ab=n.bits();let bb=d.bits();let mx=if ab>bb{ab}else{bb};if mx>l.peak{l.peak=mx;}if mx>l.bitcap{l.fail=1;return z();}
+ R{neg,n,d}
+}
+pub fn norm(n:Big,d:Big,neg:bool,l:&mut Lim)->R{
+ if l.fail!=0{return z();}if d.zero(){l.fail=2;return z();}if n.zero(){return z();}
+ if d.w.len()==0&&d.small==1{return reduced(n,d,neg,l);}
+ let g=gcd(n.clone(),d.clone(),l);if l.fail!=0{return z();}
+ let a=exact_div(&n,&g,l);let b=exact_div(&d,&g,l);reduced(a,b,neg,l)
+}
+pub fn neg(a:R)->R{if a.n.zero(){z()}else{R{neg:!a.neg,n:a.n,d:a.d}}}
+pub fn add(a:R,b:R,l:&mut Lim)->R{
+ if l.fail!=0{return z();}if a.n.zero(){return b;}if b.n.zero(){return a;}
+ if cmpb(&a.d,&b.d)==0{
+  // Equal denominator: exact signed numerator sum, reduce only once.
+  let (n,sgn)=if a.neg==b.neg{(badd(&a.n,&b.n,l),a.neg)}else{if cmpb(&a.n,&b.n)>=0{(bsub(&a.n,&b.n,l),a.neg)}else{(bsub(&b.n,&a.n,l),b.neg)}};
+  return norm(n,a.d,sgn,l);
+ }
+ // Inputs canonical. If g=gcd(ad,bd), u=bd/g, v=ad/g,
+ // gcd(an*u +/- bn*v, u*v)=1. Only gcd(t,g) can cancel.
+ let g=gcd(a.d.clone(),b.d.clone(),l);
+ let u=exact_div(&b.d,&g,l);let v=exact_div(&a.d,&g,l);
+ let x=bmul(&a.n,&u,l);let y=bmul(&b.n,&v,l);let d=bmul(&a.d,&u,l);
+ let (t,sgn)=if a.neg==b.neg{(badd(&x,&y,l),a.neg)}else{if cmpb(&x,&y)>=0{(bsub(&x,&y,l),a.neg)}else{(bsub(&y,&x,l),b.neg)}};
+ if l.fail!=0||t.zero(){return z();}
+ let h=gcd(t.clone(),g,l);let num=exact_div(&t,&h,l);let den=exact_div(&d,&h,l);reduced(num,den,sgn,l)
+}
+pub fn sub(a:R,b:R,l:&mut Lim)->R{add(a,neg(b),l)}
+pub fn mul(a:R,b:R,l:&mut Lim)->R{
+ if l.fail!=0||a.n.zero()||b.n.zero(){return z();}
+ if cmpb(&a.n,&a.d)==0{if !l.charge(1){return z();}return if a.neg{neg(b)}else{b};}
+ if cmpb(&b.n,&b.d)==0{if !l.charge(1){return z();}return if b.neg{neg(a)}else{a};}
+ if cmpb(&a.n,&b.d)==0&&cmpb(&a.d,&b.n)==0{if !l.charge(1){return z();}return if a.neg!=b.neg{m()}else{o()};}
+ let g=gcd(a.n.clone(),b.d.clone(),l);let h=gcd(b.n.clone(),a.d.clone(),l);
+ let an=exact_div(&a.n,&g,l);let bn=exact_div(&b.n,&h,l);let ad=exact_div(&a.d,&h,l);let bd=exact_div(&b.d,&g,l);
+ let n=bmul(&an,&bn,l);let d=bmul(&ad,&bd,l);reduced(n,d,a.neg!=b.neg,l)
+}
+pub fn div(a:R,b:R,l:&mut Lim)->R{if l.fail!=0{return z();}if b.n.zero(){l.fail=2;return z();}mul(a,R{neg:b.neg,n:b.d,d:b.n},l)}
+pub fn cmp(a:&R,b:&R,l:&mut Lim)->i8{
+ if a.neg!=b.neg{return if a.neg{-1}else{1};}
+ if cmpb(&a.d,&b.d)==0{let k=cmpb(&a.n,&b.n);return if a.neg{-k}else{k};}
+ if cmpb(&a.n,&b.n)==0{let k=cmpb(&b.d,&a.d);return if a.neg{-k}else{k};}
+ let x=bmul(&a.n,&b.d,l);let y=bmul(&b.n,&a.d,l);let k=cmpb(&x,&y);if a.neg{-k}else{k}
+}
+// Exact signed fraction-free integer arithmetic. Reuses the same limb charging
+// and temporary-size guard; no conversion to f64 or separate uncharged budget.
+#[derive(Clone)]
+pub struct I{pub neg:bool,pub n:Big}
+pub fn iz()->I{I{neg:false,n:Big::from_u64(0)}}
+pub fn io()->I{I{neg:false,n:Big::from_u64(1)}}
+fn icanon(n:Big,neg:bool,l:&mut Lim)->I{if !l.check_temp(n.bits())||l.fail!=0{return iz();}I{neg:neg&&!n.zero(),n}}
+pub fn imul(a:&I,b:&I,l:&mut Lim)->I{let n=bmul(&a.n,&b.n,l);icanon(n,a.neg!=b.neg,l)}
+pub fn isub(a:&I,b:&I,l:&mut Lim)->I{
+ let (n,s)=if a.neg!=b.neg{(badd(&a.n,&b.n,l),a.neg)}else{if cmpb(&a.n,&b.n)>=0{(bsub(&a.n,&b.n,l),a.neg)}else{(bsub(&b.n,&a.n,l),!a.neg)}};
+ icanon(n,s,l)
+}
+pub fn idiv(a:&I,b:&I,l:&mut Lim)->I{
+ if b.n.zero(){l.fail=2;return iz();}if a.n.zero(){return iz();}
+ let n=exact_div(&a.n,&b.n,l);icanon(n,a.neg!=b.neg,l)
+}
+pub fn ilcm(a:&I,b:&R,l:&mut Lim)->I{
+ let g=gcd(a.n.clone(),b.d.clone(),l);let u=exact_div(&a.n,&g,l);let n=bmul(&u,&b.d,l);icanon(n,false,l)
+}
+pub fn iscale(a:&R,scale:&I,l:&mut Lim)->I{
+ let q=exact_div(&scale.n,&a.d,l);let n=bmul(&q,&a.n,l);icanon(n,a.neg,l)
+}
+pub fn iratio(a:&I,b:&I,l:&mut Lim)->R{norm(a.n.clone(),b.n.clone(),a.neg!=b.neg,l)}

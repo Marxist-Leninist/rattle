@@ -1,0 +1,42 @@
+#![dialect(Rust)]
+mod guard;
+mod limb_guard;
+mod limb_scalar;
+mod big_rat;
+mod warm;
+use guard::safe_cells;
+use big_rat::{R,Big,Lim,z as zero,o as one,m as minus_one,norm,neg,add,sub,mul,div,cmp};
+use std::io::{self,Read,Write};
+struct Model{n:usize,m:usize,c:Vec<R>,lo:Vec<R>,hi:Vec<R>,rhs:Vec<R>,index:Vec<usize>,col:Vec<usize>,value:Vec<R>,pivcap:u64,opcap:u64,cellcap:u64}
+fn read16(a:&[u8],i:usize)->usize{u16::from_le_bytes([a[i],a[i+1]]) as usize}
+fn read32(a:&[u8],i:usize)->u64{u32::from_le_bytes([a[i],a[i+1],a[i+2],a[i+3]]) as u64}
+fn rr(a:&[u8],p:&mut usize,l:&mut Lim)->R{
+ if *p>a.len()||a.len()-*p<5{l.fail=4;return zero();}
+ let sign=a[*p];let nn=read16(a,*p+1);let dn=read16(a,*p+3);*p+=5;
+ if sign>1||dn==0||nn>128||dn>128||a.len()-*p<4*(nn+dn){l.fail=4;return zero();}
+ let mut nw=Vec::new();let mut dw=Vec::new();
+ for _ in 0..nn{nw.push(read32(a,*p) as u32);*p+=4;}
+ for _ in 0..dn{dw.push(read32(a,*p) as u32);*p+=4;}
+ if (nn>0&&nw[nn-1]==0)||dw[dn-1]==0||(nn==0&&sign!=0){l.fail=4;return zero();}
+ let n=Big::words(nw);let d=Big::words(dw);if n.bits()>l.bitcap||d.bits()>l.bitcap{l.fail=1;}norm(n,d,sign==1,l)
+}
+fn write_r(r:&R,out:&mut Vec<u8>){out.push(if r.neg{1}else{0});out.extend_from_slice(&(r.n.len() as u16).to_le_bytes());out.extend_from_slice(&(r.d.len() as u16).to_le_bytes());for i in 0..r.n.len(){out.extend_from_slice(&r.n.get(i).to_le_bytes());}for i in 0..r.d.len(){out.extend_from_slice(&r.d.get(i).to_le_bytes());}}
+fn failure(reason:u8,piv:u64,ops:u64,cells:u64,peak:u64)->Vec<u8>{let mut o=vec![0u8,0,reason];o.extend_from_slice(&piv.to_le_bytes());o.extend_from_slice(&ops.to_le_bytes());o.extend_from_slice(&cells.to_le_bytes());o.extend_from_slice(&peak.to_le_bytes());o}
+fn respond(a:&[u8])->Vec<u8>{
+ if a.len()<19||a[0]!=3{return vec![1];}let n=read16(a,1);let m=read16(a,3);let pivcap=read32(a,5);let opcap=read32(a,9);let cellcap=read32(a,13);let bitcap=read16(a,17) as u64;
+ if n==0||n+m>4096||pivcap>100000||opcap>100000000||cellcap>1000000||bitcap<64||bitcap>4096||a.len()<19+15*n{return vec![1];}
+ let mut l=Lim{fail:0,ops:0,opcap,peak:0,bitcap};let mut p=19usize;let mut c=Vec::new();let mut lo=Vec::new();let mut hi=Vec::new();
+ for _ in 0..n{c.push(rr(a,&mut p,&mut l));let x=rr(a,&mut p,&mut l);let y=rr(a,&mut p,&mut l);if cmp(&x,&y,&mut l)>0{return vec![1];}lo.push(x);hi.push(y);}
+ let mut rhs=Vec::new();let mut index=vec![0usize];let mut col=Vec::new();let mut value=Vec::new();
+ for _ in 0..m{rhs.push(rr(a,&mut p,&mut l));if p>a.len()||a.len()-p<2{return vec![1];}let nn=read16(a,p);p+=2;
+  if nn>n||col.len()+nn>100000{return vec![1];}let mut prev=0usize;
+  for j in 0..nn{if p>a.len()||a.len()-p<2{return vec![1];}let k=read16(a,p);p+=2;if k>=n||(j>0&&k<=prev){return vec![1];}prev=k;let z=rr(a,&mut p,&mut l);if z.n.zero()&&l.fail==0{return vec![1];}col.push(k);value.push(z);}
+  index.push(col.len());
+ }
+ if p>a.len()||a.len()-p<2||l.fail==4{return vec![1];}let ne=read16(a,p);p+=2;
+ if ne>m+2*n||a.len()-p!=2*ne{return vec![1];}let mut eligible=Vec::new();let mut seen=vec![false;m+2*n];
+ for _ in 0..ne{let j=read16(a,p);p+=2;if j>=seen.len()||seen[j]{return vec![1];}seen[j]=true;eligible.push(j);}
+if l.fail!=0{return failure(l.fail,0,l.ops,0,l.peak);}
+ warm::solve(&Model{n,m,c,lo,hi,rhs,index,col,value,pivcap,opcap,cellcap},l,&eligible)
+}
+fn main(){let mut input=io::stdin();loop{let mut head=[0u8;4];if input.read_exact(&mut head).is_err(){return;}let n=u32::from_le_bytes(head) as usize;if n==0||n>2000000{return;}let mut req=vec![0u8;n];if input.read_exact(&mut req).is_err(){return;}let ans=respond(&req);let mut o=io::stdout();if o.write_all(&(ans.len() as u32).to_le_bytes()).is_err(){return;}if o.write_all(&ans).is_err()||o.flush().is_err(){return;}}}

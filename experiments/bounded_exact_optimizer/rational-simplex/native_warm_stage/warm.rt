@@ -1,0 +1,86 @@
+#![dialect(Rust)]
+use crate::{Model,failure,write_r};
+use crate::big_rat::{R,I,Lim,iz,io,imul,isub,idiv,ilcm,iscale,iratio,z as zero,o as one,m as minus_one,add,sub,mul,div,cmp,neg};
+#[derive(Clone)]
+struct E{col:usize,v:R}
+#[derive(Clone)]
+struct IE{col:usize,v:I}
+fn get(r:&[IE],j:usize)->I{for a in r{if a.col==j{return a.v.clone();}if a.col>j{break;}}iz()}
+fn rowset(m:&Model)->(Vec<Vec<E>>,Vec<R>){
+ let mut a=Vec::new();let mut b=m.rhs.clone();
+ for i in 0..m.m{let mut r=Vec::new();for k in m.index[i]..m.index[i+1]{r.push(E{col:m.col[k],v:m.value[k].clone()});}a.push(r);}
+ for i in 0..m.n{a.push(vec![E{col:i,v:one()}]);b.push(m.hi[i].clone());}
+ for i in 0..m.n{a.push(vec![E{col:i,v:minus_one()}]);b.push(neg(m.lo[i].clone()));}
+ (a,b)
+}
+fn rank(a:&[Vec<E>],ids:&[usize],n:usize,l:&mut Lim)->Vec<usize>{
+ let mut basis:Vec<Vec<E>>=Vec::new();for _ in 0..n{basis.push(Vec::new());}
+ let mut out=Vec::new();
+ for i in ids{
+  let mut r=vec![zero();n];for e in &a[*i]{r[e.col]=e.v.clone();}
+  for j in 0..n{if basis[j].len()>0&&!r[j].n.zero(){let f=r[j].clone();for z in &basis[j]{r[z.col]=sub(r[z.col].clone(),mul(f.clone(),z.v.clone(),l),l);}}if l.fail!=0{return Vec::new();}}
+  let mut k=n;for j in 0..n{if !r[j].n.zero(){k=j;break;}}
+  if k==n{continue;}let d=r[k].clone();let mut br=Vec::new();for j in k..n{if !r[j].n.zero(){let v=div(r[j].clone(),d.clone(),l);if l.fail!=0{return Vec::new();}br.push(E{col:j,v});}}
+  basis[k]=br;out.push(*i);if out.len()==n{return out;}
+ }
+ Vec::new()
+}
+fn square(a:&[Vec<E>],b:&[R],n:usize,l:&mut Lim)->Vec<R>{
+ let mut m:Vec<Vec<IE>>=Vec::new();
+ for i in 0..n{let mut s=io();for e in &a[i]{s=ilcm(&s,&e.v,l);}s=ilcm(&s,&b[i],l);
+  let mut r=Vec::new();for e in &a[i]{let v=iscale(&e.v,&s,l);if !v.n.zero(){r.push(IE{col:e.col,v});}}
+  let v=iscale(&b[i],&s,l);if !v.n.zero(){r.push(IE{col:n,v});}m.push(r);
+ }
+ if l.fail!=0{return Vec::new();}
+ let mut prev=io();
+ for k in 0..n-1{
+  let mut pivot=n;for i in k..n{if !get(&m[i],k).n.zero(){pivot=i;break;}}
+  if pivot==n{return Vec::new();}
+  if pivot!=k{let r=m[pivot].clone();m[pivot]=m[k].clone();m[k]=r;}
+  let d=get(&m[k],k);
+  for i in k+1..n{let f=get(&m[i],k);let mut r=Vec::new();let mut ip=0usize;let mut kp=0usize;
+   while ip<m[i].len()||(!f.n.zero()&&kp<m[k].len()){
+    let j=if ip>=m[i].len(){m[k][kp].col}else if f.n.zero()||kp>=m[k].len()||m[i][ip].col<m[k][kp].col{m[i][ip].col}else{m[k][kp].col};
+    let x=if ip<m[i].len()&&m[i][ip].col==j{let v=m[i][ip].v.clone();ip+=1;v}else{iz()};
+    let y=if !f.n.zero()&&kp<m[k].len()&&m[k][kp].col==j{let v=m[k][kp].v.clone();kp+=1;v}else{iz()};
+    if j<=k{continue;}let dx=imul(&d,&x,l);let fy=imul(&f,&y,l);let t=isub(&dx,&fy,l);let v=idiv(&t,&prev,l);
+    if l.fail!=0{return Vec::new();}if !v.n.zero(){r.push(IE{col:j,v});}
+   }
+   m[i]=r;
+  }
+  prev=d;
+ }
+ let mut x=vec![zero();n];let mut i=n;while i>0{i-=1;let d=get(&m[i],i);if d.n.zero(){return Vec::new();}
+  let mut q=iratio(&get(&m[i],n),&d,l);
+  for e in &m[i]{if e.col>i&&e.col<n{let f=iratio(&e.v,&d,l);q=sub(q,mul(f,x[e.col].clone(),l),l);}}if l.fail!=0{return Vec::new();}x[i]=q;
+ }
+ // Independent exact row-equation residual before returning.
+ for i in 0..n{let mut v=zero();for e in &a[i]{v=add(v,mul(e.v.clone(),x[e.col].clone(),l),l);}if l.fail!=0{return Vec::new();}if cmp(&v,&b[i],l)!=0{l.fail=2;return Vec::new();}}
+ x
+}
+pub fn solve(m:&Model,mut l:Lim,eligible:&[usize])->Vec<u8>{
+ let n=m.n;let rows=m.m+2*n;
+ // Conservative workspace: original sparse rows, rank basis and square
+ // basis/transpose simultaneously, temporary Bareiss sparse rows and vectors.
+ let cells=(5*n*n+12*n+2*rows+m.value.len()) as u64;
+ if cells>m.cellcap||cells*(96+2*((l.bitcap+7)/8))>536870912{return failure(5,0,l.ops,0,l.peak);}
+ let (a,b)=rowset(m);
+ let ids=rank(&a,eligible,n,&mut l);
+ if ids.len()!=n||l.fail!=0{return failure(if l.fail!=0{l.fail}else{7},0,l.ops,cells,l.peak);}
+ let mut mat=Vec::new();let mut rhs=Vec::new();let mut tr:Vec<Vec<E>>=Vec::new();for _ in 0..n{tr.push(Vec::new());}
+ for i in 0..n{mat.push(a[ids[i]].clone());rhs.push(b[ids[i]].clone());for e in &a[ids[i]]{tr[e.col].push(E{col:i,v:e.v.clone()});}}
+ let x=square(&mat,&rhs,n,&mut l);if x.len()!=n||l.fail!=0{return failure(if l.fail!=0{l.fail}else{7},0,l.ops,cells,l.peak);}
+ let yy=square(&tr,&m.c,n,&mut l);if yy.len()!=n||l.fail!=0{return failure(if l.fail!=0{l.fail}else{7},0,l.ops,cells,l.peak);}
+ let mut y=vec![zero();rows];for i in 0..n{if yy[i].neg{return failure(7,0,l.ops,cells,l.peak);}y[ids[i]]=yy[i].clone();}
+ // Verify all original rows, stationarity and exact primal-dual equality.
+ let mut dual=vec![zero();n];let mut dobj=zero();
+ for i in 0..rows{let mut v=zero();for e in &a[i]{v=add(v,mul(e.v.clone(),x[e.col].clone(),&mut l),&mut l);dual[e.col]=add(dual[e.col].clone(),mul(e.v.clone(),y[i].clone(),&mut l),&mut l);}
+  if l.fail!=0{return failure(l.fail,0,l.ops,cells,l.peak);}if cmp(&v,&b[i],&mut l)>0{return failure(if l.fail!=0{l.fail}else{7},0,l.ops,cells,l.peak);}
+  dobj=add(dobj,mul(b[i].clone(),y[i].clone(),&mut l),&mut l);
+ }
+ let mut pobj=zero();for j in 0..n{if cmp(&dual[j],&m.c[j],&mut l)!=0{return failure(if l.fail!=0{l.fail}else{7},0,l.ops,cells,l.peak);}pobj=add(pobj,mul(x[j].clone(),m.c[j].clone(),&mut l),&mut l);}
+ if cmp(&dobj,&pobj,&mut l)!=0{return failure(if l.fail!=0{l.fail}else{7},0,l.ops,cells,l.peak);}
+ if l.fail!=0{return failure(l.fail,0,l.ops,cells,l.peak);}
+ let mut o=vec![0u8,1,0];o.extend_from_slice(&0u64.to_le_bytes());o.extend_from_slice(&l.ops.to_le_bytes());o.extend_from_slice(&cells.to_le_bytes());o.extend_from_slice(&l.peak.to_le_bytes());
+ for z in &x{write_r(z,&mut o);}for z in &y{write_r(z,&mut o);}o
+}
