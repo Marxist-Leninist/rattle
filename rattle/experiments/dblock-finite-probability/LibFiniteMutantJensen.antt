@@ -1,0 +1,161 @@
+pub from native.List use lengths as default_tactic
+from reals.Analysis.Exp use exp, exp_lower
+from reals.Analysis.Log use log, exp-log
+from reals.Analysis.Power use log-mul
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_archimedean, ℝ_complete, ℝ_field
+from reals.Field.CompleteField use 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from reals.Field.FieldLaws use algebra, fold-rat, reify, ≤_of_<, ≤_refl, add-zero
+from reals.Field.Size use mul_mono
+from reals.Solver.Linear use lin, multiple, of_≡, over, to_≡, ◌&◌
+from reals.Solver.Poly use follows, var, alike
+from reals.Solver.Ring use ring
+from std.List use List, [], ◌∷◌
+from std.Path use refl, subst, sym, ◌≡◌
+
+pub log_tangent : (x : ℝ) (h : 𝟘 < x) → 𝟙 + log x h ≤ x
+log_tangent x h =
+    subst (λ w. 𝟙 + log x h ≤ w) (exp-log x h) (exp_lower (log x h))
+
+pub weighted_log_tangent :
+    (q p r : ℝ) (hq : 𝟘 < q) (hr : 𝟘 < r) → q * r ≡ p →
+    q + q * log r hr ≤ p
+weighted_log_tangent q p r hq hr eq =
+    go q r (log r hr) p (mul_mono q _ _ (≤_of_< _ _ hq) (log_tangent r hr)) eq
+  where
+    go : (q r l p : ℝ) → q * (𝟙 + l) ≤ q * r → q * r ≡ p → q + q * l ≤ p
+    go = over (algebra ℝ) 4 _ λ ρ.
+      simp (reify, fold-rat ρ) λ h e. lin (h & of_≡ e) unfold follows in tt
+
+-- Positive proposal support only; omitted zero-q components require p mass ≤1.
+pub data PositiveMass : Type 1 where
+  mass : (q p r : ℝ) (hq : 𝟘 < q) (hr : 𝟘 < r) → q * r ≡ p → PositiveMass
+
+unfoldable pub sum_q : List PositiveMass → ℝ
+sum_q [] = 𝟘
+sum_q (mass q p r hq hr e ∷ xs) = q + sum_q xs
+
+unfoldable pub sum_p : List PositiveMass → ℝ
+sum_p [] = 𝟘
+sum_p (mass q p r hq hr e ∷ xs) = p + sum_p xs
+
+unfoldable pub sum_log_ratio : List PositiveMass → ℝ
+sum_log_ratio [] = 𝟘
+sum_log_ratio (mass q p r hq hr e ∷ xs) = q * log r hr + sum_log_ratio xs
+
+-- Inductive proof: sum of weighted logarithmic tangents for any finite list.
+pub finite_tangent : (xs : List PositiveMass) →
+    sum_q xs + sum_log_ratio xs ≤ sum_p xs
+unfolding sum_q sum_log_ratio sum_p
+finite_tangent [] =
+    subst (λ w. w ≤ 𝟘) (sym (add-zero 𝟘)) (≤_refl 𝟘)
+finite_tangent (mass q p r hq hr e ∷ xs) =
+    go q p (q * log r hr) (sum_q xs) (sum_p xs) (sum_log_ratio xs)
+      (weighted_log_tangent q p r hq hr e) (finite_tangent xs)
+  where
+    go : (q p l sq sp sl : ℝ) → q + l ≤ p → sq + sl ≤ sp →
+      (q + sq) + (l + sl) ≤ p + sp
+    go = over (algebra ℝ) 6 _ λ ρ.
+      simp (reify, fold-rat ρ) λ h k. lin (h & k) unfold follows in tt
+
+-- Arbitrary finite positive proposal support KL≥0, without list-size bound.
+pub finite_kl_nonnegative : (xs : List PositiveMass) →
+    sum_q xs ≡ 𝟙 → sum_p xs ≤ 𝟙 → sum_log_ratio xs ≤ 𝟘
+finite_kl_nonnegative xs hq hp =
+    go (sum_q xs) (sum_log_ratio xs) (sum_p xs) hq hp (finite_tangent xs)
+  where
+    go : (q l p : ℝ) → q ≡ 𝟙 → p ≤ 𝟙 → q + l ≤ p → l ≤ 𝟘
+    go = over (algebra ℝ) 3 _ λ ρ.
+      simp (reify, fold-rat ρ) λ h k t. lin (of_≡ h & k & t) unfold follows in tt
+
+-- A finite path component at a fixed positive observable likelihood px.
+pub data PositivePath (px : ℝ) : Type 1 where
+  component : (q r : ℝ) (hq : 𝟘 < q) (hr : 𝟘 < r) (hj : 𝟘 < px * r) → PositivePath px
+
+unfoldable pub sum_weight : {px : ℝ} → List (PositivePath px) → ℝ
+sum_weight [] = 𝟘
+sum_weight (component q r hq hr hj ∷ xs) = q + sum_weight xs
+
+unfoldable pub sum_nelbo : {px : ℝ} → List (PositivePath px) → ℝ
+sum_nelbo [] = 𝟘
+sum_nelbo (component q r hq hr hj ∷ xs) =
+    q * (log q hq - log _ hj) + sum_nelbo xs
+
+unfoldable pub sum_kl : {px : ℝ} → List (PositivePath px) → ℝ
+sum_kl [] = 𝟘
+sum_kl (component q r hq hr hj ∷ xs) =
+    q * (log q hq - log r hr) + sum_kl xs
+
+-- Exact finite NELBO identity before normalization, by list induction.
+pub finite_nelbo_raw : (px : ℝ) (hp : 𝟘 < px) (xs : List (PositivePath px)) →
+    sum_nelbo xs ≡ 𝟘 - sum_weight xs * log px hp + sum_kl xs
+unfolding sum_nelbo sum_weight sum_kl
+finite_nelbo_raw px hp [] =
+    base (log px hp)
+  where
+    base : (l : ℝ) → 𝟘 ≡ 𝟘 - 𝟘 * l + 𝟘
+    base = over (algebra ℝ) 1 _ λ ρ.
+      simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+finite_nelbo_raw px hp (component q r hq hr hj ∷ xs) =
+    go q (log q hq) (log px hp) (log r hr) (log (px * r) hj)
+      (sum_weight xs) (sum_nelbo xs) (sum_kl xs)
+      (log-mul px r hp hr hj) (finite_nelbo_raw px hp xs)
+  where
+    go : (q lq lp lr lj w n k : ℝ) →
+      lj ≡ lp + lr → n ≡ 𝟘 - w * lp + k →
+      q * (lq - lj) + n ≡ 𝟘 - (q + w) * lp + (q * (lq - lr) + k)
+    go = over (algebra ℝ) 8 _ λ ρ.
+       simp (reify, fold-rat ρ) λ e h.
+          to_≡ (lin (multiple (var 0) (of_≡ e) & of_≡ h) unfold follows in tt)
+
+pub finite_nelbo_identity : (px : ℝ) (hp : 𝟘 < px) (xs : List (PositivePath px)) →
+    sum_weight xs ≡ 𝟙 → sum_nelbo xs ≡ 𝟘 - log px hp + sum_kl xs
+finite_nelbo_identity px hp xs h =
+    go (sum_nelbo xs) (sum_weight xs) (log px hp) (sum_kl xs)
+      h (finite_nelbo_raw px hp xs)
+  where
+    go : (n w l k : ℝ) → w ≡ 𝟙 → n ≡ 𝟘 - w * l + k →
+      n ≡ 𝟘 - l + k
+    go = over (algebra ℝ) 4 _ λ ρ.
+       simp (reify, fold-rat ρ) λ e h.
+          to_≡ (lin (multiple (var 2) (of_≡ e) & of_≡ h) unfold follows in tt)
+
+-- PositivePath m components can also encode normalized positive draws w=m*r.
+unfoldable pub mean_mass : {m : ℝ} → List (PositivePath m) → List PositiveMass
+mean_mass [] = []
+mean_mass (component q r hq hr hj ∷ xs) = mass q (q * r) r hq hr refl ∷ mean_mass xs
+
+unfoldable pub sum_draw_log : {m : ℝ} → List (PositivePath m) → ℝ
+sum_draw_log [] = 𝟘
+sum_draw_log (component q r hq hr hj ∷ xs) = q * log (_ * r) hj + sum_draw_log xs
+
+pub draw_log_identity : (m : ℝ) (hm : 𝟘 < m) (xs : List (PositivePath m)) →
+    sum_draw_log xs ≡ sum_q (mean_mass xs) * log m hm + sum_log_ratio (mean_mass xs)
+unfolding sum_draw_log mean_mass sum_q sum_log_ratio
+draw_log_identity m hm [] = base (log m hm)
+  where
+    base : (l : ℝ) → 𝟘 ≡ 𝟘 * l + 𝟘
+    base = over (algebra ℝ) 1 _ λ ρ.
+      simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+draw_log_identity m hm (component q r hq hr hj ∷ xs) =
+    go q (log m hm) (log r hr) (log (m * r) hj)
+      (sum_q (mean_mass xs)) (sum_log_ratio (mean_mass xs)) (sum_draw_log xs)
+      (log-mul m r hm hr hj) (draw_log_identity m hm xs)
+  where
+    go : (q lm lr lw w s d : ℝ) → lw ≡ lm + lr → d ≡ w * lm + s →
+      q * lw + d ≡ (q + w) * lm + (q * lr + s)
+    go = over (algebra ℝ) 7 _ λ ρ.
+      simp (reify, fold-rat ρ) λ e h.
+        to_≡ (lin (multiple (var 0) (of_≡ e) & of_≡ h) unfold follows in tt)
+
+pub finite_expected_log_le_log_mean : (m : ℝ) (hm : 𝟘 < m) (xs : List (PositivePath m)) →
+    sum_q (mean_mass xs) ≡ 𝟙 → sum_p (mean_mass xs) ≤ 𝟙 →
+    log m hm ≤ sum_draw_log xs
+finite_expected_log_le_log_mean m hm xs hq hp =
+    go (sum_q (mean_mass xs)) (log m hm) (sum_log_ratio (mean_mass xs)) (sum_draw_log xs)
+      hq (finite_kl_nonnegative (mean_mass xs) hq hp) (draw_log_identity m hm xs)
+  where
+    go : (w lm s d : ℝ) → w ≡ 𝟙 → s ≤ 𝟘 → d ≡ w * lm + s → d ≤ lm
+    go = over (algebra ℝ) 4 _ λ ρ.
+      simp (reify, fold-rat ρ) λ e k h.
+        lin (multiple (var 1) (of_≡ e) & k & of_≡ h) unfold follows in tt
