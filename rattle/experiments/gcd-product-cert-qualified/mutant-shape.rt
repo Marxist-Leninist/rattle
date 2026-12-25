@@ -1,0 +1,73 @@
+#![dialect(Rattle)]
+// Zero-extended coefficient of X^shift * poly. No shift-sized allocation.
+#[total]
+pub fn shifted_at(poly:&[u16],shift:usize,k:usize) -> u16
+ ensures exact { result ≡ specs.ShiftAt poly.now shift k }
+{
+ if k < shift { return 0; }
+ let j = k - shift;
+ if j >= poly.len() { return 0; }
+ poly[j]
+}
+
+// Exact Cauchy product coefficient for arbitrary representable u16 slices.
+// Two-word accumulation with radix 2^32; no truncation or scalar degree bound.
+#[total]
+pub fn convolution_at(a:&[u16],b:&[u16],k:usize) -> (u64,u64)
+ ensures exact { result.0 + 4294967296 * result.1 ≡ specs.ConvFrom 0 a.now b.now k }
+ ensures canonical { result.0 < 4294967296 }
+ ensures high_bound { result.1 ≤ length a.now }
+{
+ let mut i=0usize;
+ let mut lo=0u64;
+ let mut hi=0u64;
+ for &x in a {
+  let y=shifted_at(b,i,k);
+  let term=(x as u64) * (y as u64);
+  let z=lo + term;
+  hi += z / 4294967296;
+  lo = z % 4294967296;
+  i += 1;
+ }
+ (lo,hi)
+}
+
+// Exact base-65536 carry normalization of two radix-2^32 quantities.
+// n is the coefficient count; safe slice length gives n<2^63.
+#[total]
+pub fn normalize_step(cl:u64,ch:u64,vl:u64,vh:u64,n:u64) -> (u64,u64,u64)
+ requires { cl < 4294967296 × vl < 4294967296 × ch ≤ n × vh ≤ n × n < 9223372036854775808 }
+ ensures digit { result.0 ≡ (cl + vl + 4294967296 * (ch + vh)) % 65536 }
+ ensures carry { result.1 + 4294967296 * result.2 ≡ (cl + vl + 4294967296 * (ch + vh)) / 65536 }
+ ensures canonical { result.1 < 4294967296 × result.2 ≤ n }
+{
+ let z = cl + vl;
+ let h = ch + vh + z / 4294967296;
+ let digit = z % 65536;
+ let nextlo = (z % 4294967296) / 65536 + 65536 * (h % 65536);
+ let nexthi = h / 65536;
+ (digit,nextlo,nexthi)
+}
+
+// Whole product certificate: every output limb and terminal carry checked.
+// Input/output arrays are arbitrary-length little-endian magnitude limbs.
+#[total]
+pub fn verify_product(a:&[u16],b:&[u16],out:&[u16]) -> bool
+ requires { length a.now < 9223372036854775808 }
+ ensures sound { result ≡ true → (length out.now ≡ length a.now + length b.now) × specs.DigitsOK 0 0 a.now b.now out.now }
+ ensures complete { ((length out.now ≡ length a.now + length b.now) × specs.DigitsOK 0 0 a.now b.now out.now) → result ≡ true }
+{
+ if out.len() < a.len() { return false; }
+ let mut i=0usize;
+ let mut cl=0u64;
+ let mut ch=0u64;
+ for &digit in out {
+  let (vl,vh)=convolution_at(a,b,i);
+  let (expected,nextlo,nexthi)=normalize_step(cl,ch,vl,vh,a.len() as u64);
+  if expected != digit as u64 { return false; }
+  cl=nextlo;
+  ch=nexthi;
+  i+=1;
+ }
+ cl==0 && ch==0
+}
