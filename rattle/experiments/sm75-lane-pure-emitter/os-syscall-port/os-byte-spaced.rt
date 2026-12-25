@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0
+// Isolated designated os-library ABI extension, NOT the application crate.
+// Exact raw declarations match pinned upstream std/src/os/linux.rt.
+// One-byte owning reference specialization of Linux read/write.
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+
+mod raw {
+ #[system_call = "read"]
+ pub unsafe fn read(number_1:u32, buffer_2:*mut u8, buffer_2_size:usize)->isize;
+ #[system_call = "write"]
+ pub unsafe fn write(number_1:u32, bytes_2:*const u8, bytes_2_size:usize)->isize;
+}
+
+#[partial]
+#[unconfined]
+pub fn read_one(number_1:u32, buffer_2:&mut u8)->isize
+ ensures { specs.linux.Made (specs.linux.request "read" [ number_1, 1 ] []) [ ([ buffer_2.old ], [ buffer_2.new ]) ] result }
+ panics_only_if { ⊥ }
+ spec { λ run. limited_to (λ _ _ _. call_named "read") this-clauses run }
+ always io { specs.io.Own (specs.linux.AppendsWithin (specs.linux.request "read" [ number_1, 1 ] []) 1 io.old) io.log }
+ ensures io {
+  (it : specs.linux.Appends (specs.linux.request "read" [ number_1, 1 ] []) io.old io.new)
+  × specs.linux.Gave it.call [ ([ buffer_2.old ], [ buffer_2.new ]) ] result
+ }
+{
+ let p=&raw mut *buffer_2;
+ unsafe {raw::read(number_1,p,1)}
+}
+
+#[partial]
+#[unconfined]
+pub fn write_one(number_1:u32, bytes_2:&u8)->isize
+ ensures { specs.linux.Made (specs.linux.request "write" [ number_1, 1 ] [ [ bytes_2.now ] ]) [] result }
+ panics_only_if { ⊥ }
+ spec { λ run. limited_to (λ _ number_1 _. call_on "write" number_1) this-clauses run }
+ always io { specs.io.Own (specs.linux.Appends (specs.linux.request "write" [ number_1, 1 ] [ [ bytes_2.now ] ]) io.old) io.log }
+ ensures io {
+  (it : specs.linux.Appends (specs.linux.request "write" [ number_1, 1 ] [ [ bytes_2.now ] ]) io.old io.new)
+  × specs.linux.Gave it.call [] result
+ }
+{
+ let p=&raw const *bytes_2;
+ unsafe {raw::write(number_1,p,1)}
+}
