@@ -1,0 +1,37 @@
+// Dense contiguous rank <=4 broadcast binary add/multiply and deterministic backward.
+// Layout arrays are four dimensions padded on the left with one.
+// Raw-pointer ownership, buffer extent, finite dtype, and nonalias are host obligations.
+#![targets("x86_64-linux")]
+fn valid(a:&[u64;4],b:&[u64;4],o:&[u64;4])->bool {
+ for k in 0..4 {if a[k]==0||b[k]==0||o[k]==0||a[k]>32||b[k]>32||o[k]>32{return false;}if a[k]!=o[k]&&a[k]!=1{return false;}if b[k]!=o[k]&&b[k]!=1{return false;}if a[k]==1&&b[k]==1&&o[k]!=1{return false;}}
+ true
+}
+fn product(a:&[u64;4])->u64 {a[0]*a[1]*a[2]*a[3]}
+fn index(mut i:u64,o:&[u64;4],a:&[u64;4])->usize {
+ let mut j=0u64;let mut stride=1u64;let mut k=4usize;
+ while k>0 {k-=1;let c=i%o[k];i/=o[k];if a[k]!=1{j+=c*stride;}stride*=a[k];}
+ j as usize
+}
+unsafe fn read_shape(p:*const u64)->[u64;4] {unsafe{[*p,*p.add(1),*p.add(2),*p.add(3)]}}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_broadcast_forward(a:*const f32,b:*const f32,y:*mut f32,pa:*const u64,pb:*const u64,po:*const u64,na:u64,nb:u64,no:u64,op:u64)->u64 {
+ if op>1{return 0;}
+ unsafe {
+ let aa=read_shape(pa);let bb=read_shape(pb);let oo=read_shape(po);
+ if !valid(&aa,&bb,&oo)||na!=product(&aa)||nb!=product(&bb)||no!=product(&oo){return 0;}
+ for i in 0..no {let u=*a.add(index(i,&oo,&aa));let v=*b.add(index(i,&oo,&bb));*y.add(i as usize)=if op==0{u+v}else{u*v};}
+ } 1
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_broadcast_backward(a:*const f32,b:*const f32,dy:*const f32,da:*mut f32,db:*mut f32,pa:*const u64,pb:*const u64,po:*const u64,na:u64,nb:u64,no:u64,op:u64)->u64 {
+ if op>1{return 0;}
+ unsafe {
+ let aa=read_shape(pa);let bb=read_shape(pb);let oo=read_shape(po);
+ if !valid(&aa,&bb,&oo)||na!=product(&aa)||nb!=product(&bb)||no!=product(&oo){return 0;}
+ for i in 0..na {*da.add(i as usize)=0.0;}
+ for i in 0..nb {*db.add(i as usize)=0.0;}
+ for i in 0..no {let u=index(i,&oo,&aa);let v=index(i,&oo,&bb);let g=*dy.add(i as usize);
+ let ga=if op==0{g}else{g* *b.add(v)};let gb=if op==0{g}else{g* *a.add(u)};
+ *da.add(u)+=ga;*db.add(v)+=gb;}
+ } 1
+}
