@@ -1,0 +1,82 @@
+#![dialect(Rattle)]
+// First formal arithmetic/target fragment for native x86 integer and WASM lowered state.
+// Contracts cover result value and bounded address, not flags, memory contents, SIMD or syscall semantics.
+#[total]
+pub fn add32(a:u64,b:u64)->u64
+ requires { a < 4294967296 × b < 4294967296 }
+ ensures exact { result ≡ (a + b) % 4294967296 }
+ ensures bound { result < 4294967296 }
+{ let s=a+b;if s>=4294967296{s-4294967296}else{s} }
+#[total]
+pub fn sub32(a:u64,b:u64)->u64
+ requires { a < 4294967296 × b < 4294967296 }
+ ensures exact { result ≡ (4294967296 + a - b) % 4294967296 }
+ ensures bound { result < 4294967296 }
+{ if a>=b {a-b} else {4294967296+a-b} }
+#[total]
+pub fn mul16_to32(a:u64,b:u64)->u64
+ requires { a < 65536 × b < 65536 }
+ ensures exact { result ≡ a * b }
+ ensures bound { result < 4294967296 }
+{ a*b }
+#[total]
+pub fn zero_extend8(a:u64)->u64
+ requires { a < 256 }
+ ensures exact { result ≡ a }
+ ensures bound { result < 4294967296 }
+{ a }
+#[total]
+pub fn sign_extend8(a:u64)->u64
+ requires { a < 256 }
+ ensures low { result % 256 ≡ a }
+ ensures nonnegative { a < 128 → result ≡ a }
+ ensures negative { 128 ≤ a → result ≡ 18446744073709551360 + a }
+{ if a<128 {a} else {18446744073709551359+a} }
+#[total]
+pub fn forward_target(next:u64,disp:u64,image:u64)->u64
+ requires { next < image × image ≤ 4294967296 × disp ≤ 2147483647 × next + disp < image }
+ ensures exact { result ≡ next + disp }
+ ensures bound { result < image }
+{ next+disp }
+#[total]
+pub fn backward_target(next:u64,mag:u64,image:u64)->u64
+ requires { next < image × image ≤ 4294967296 × mag ≤ 2147483648 × mag ≤ next }
+ ensures exact { result + mag ≡ next }
+ ensures bound { result < image }
+{ next-mag }
+#[total]
+pub fn access4(base:u64,idx:u64,bytes:u64)->u64
+ requires { base < 4294967296 × idx < 1073741824 × bytes ≤ 4294967296 × base + idx * 4 + 4 ≤ bytes }
+ ensures exact { result ≡ base + idx * 4 }
+ ensures end { result + 4 ≤ bytes }
+{ base+idx*4 }
+pub fn main() { let _a=add32(4294967295,1);let _b=sub32(0,1);let _c=mul16_to32(65535,65535);let _d=sign_extend8(255);let _e=forward_target(4,8,100);let _f=backward_target(40,8,100);let _g=access4(4,2,16); }
+#[total]
+pub fn zero_extend16(a:u64)->u64
+ requires { a < 65536 }
+ ensures exact { result ≡ a }
+ ensures bound { result < 4294967296 }
+{ a }
+#[total]
+pub fn sign_extend32(a:u64)->u64
+ requires { a < 4294967296 }
+ ensures low { result % 4294967296 ≡ a }
+ ensures nonnegative { a < 2147483648 → result ≡ a }
+ ensures negative { 2147483648 ≤ a → result ≡ 18446744069414584320 + a }
+{ if a<2147483648 {a} else {18446744069414584320+a} }
+#[total]
+pub fn add8(a:u64,b:u64)->u64
+ requires { a < 256 × b < 256 }
+ ensures exact { result ≡ (a + b) % 256 }
+ ensures bound { result < 256 }
+{ let s=a+b;if s>=256{s-256}else{s} }
+#[total]
+pub fn add64(a:u64,b:u64)->u64
+ ensures no_wrap { a + b ≤ 18446744073709551615 → result ≡ a + b }
+ ensures wrap { 18446744073709551615 < a + b → result + 18446744073709551616 ≡ a + b }
+{ let room=18446744073709551615-a;if b<=room{a+b}else{b-room-1} }
+#[total]
+pub fn sub64(a:u64,b:u64)->u64
+ ensures no_wrap { b ≤ a → result + b ≡ a }
+ ensures wrap { a < b → result + b ≡ 18446744073709551616 + a }
+{ if a>=b{a-b}else{18446744073709551615-(b-a)+1} }
