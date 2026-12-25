@@ -1,0 +1,282 @@
+#![dialect(Rattle)]
+
+// Contract 1: Exact u32 Limb Addition with Carry (used in arbitrary-precision BigInt)
+#[total]
+pub fn rattle_limb_add_carry(a: u64, b: u64, carry: u64) -> u64
+    requires { a ≤ 4294967295 × b ≤ 4294967295 × carry ≤ 1 }
+    ensures {
+        result ≡ a + b + carry
+        × result ≤ 8589934591
+        × result / 4294967296 ≤ 1
+    }
+{
+    a + b + carry
+}
+
+// Contract 2: Exact u32 Limb Multiply-Accumulate (guaranteed u64 overflow-free!)
+#[total]
+pub fn rattle_limb_mac_u64(a: u64, b: u64, acc: u64, carry: u64) -> u64
+    requires {
+        a ≤ 4294967295
+        × b ≤ 4294967295
+        × acc ≤ 4294967295
+        × carry ≤ 4294967295
+    }
+    ensures {
+        result ≡ a * b + acc + carry
+        × result ≤ 18446744073709551615
+    }
+{
+    a * b + acc + carry
+}
+
+// Contract 3: Exact Negative Rational Floor Magnitude (used for B&B branching floor(-n/d))
+#[total]
+pub fn rattle_neg_floor_mag(n: u64, d: u64) -> u64
+    requires { 1 ≤ d × d ≤ 4294967295 × n ≤ 1000000000000000000 }
+    ensures {
+        n ≤ result * d
+        × result * d < n + d
+        × (n % d ≡ 0 → result ≡ n / d)
+    }
+{
+    if n % d == 0 {
+        n / d
+    } else {
+        n / d + 1
+    }
+}
+
+// Contract 4: Bi-Directional Farkas Infeasibility Admission Gate
+// Strictly rejects non-positive multipliers, nonzero stationarity residual, or non-negative y^T b (>= 0)!
+#[total]
+pub fn rattle_farkas_admit_gate(
+    all_y_nonneg: u64,
+    stat_zero: u64,
+    yb_pos: u64,
+    yb_neg: u64,
+) -> u64
+    requires {
+        all_y_nonneg ≤ 1
+        × stat_zero ≤ 1
+        × yb_pos ≤ 1000000000000
+        × yb_neg ≤ 1000000000000
+    }
+    ensures {
+        result ≤ 1
+        × (all_y_nonneg ≡ 0 → result ≡ 0)
+        × (stat_zero ≡ 0 → result ≡ 0)
+        × (yb_neg ≤ yb_pos → result ≡ 0)
+        × (all_y_nonneg ≡ 1 × stat_zero ≡ 1 × yb_pos < yb_neg → result ≡ 1)
+    }
+{
+    if all_y_nonneg == 1 && stat_zero == 1 && yb_pos < yb_neg {
+        1
+    } else {
+        0
+    }
+}
+
+// Contract 5: Bi-Directional Dual Optimality / Pruning & Subtree-Collapse Admission Gate
+// Admits iff incumbent exists, y >= 0, A^T y == c, and dual_ub_num * inc_den <= inc_num * dual_ub_den!
+#[total]
+pub fn rattle_dual_prune_gate(
+    has_inc: u64,
+    all_y_nonneg: u64,
+    stat_match: u64,
+    dual_num: u64,
+    dual_den: u64,
+    inc_num: u64,
+    inc_den: u64,
+) -> u64
+    requires {
+        has_inc ≤ 1
+        × all_y_nonneg ≤ 1
+        × stat_match ≤ 1
+        × 1 ≤ dual_den × dual_den ≤ 1000000000
+        × 1 ≤ inc_den × inc_den ≤ 1000000000
+        × dual_num ≤ 1000000000
+        × inc_num ≤ 1000000000
+    }
+    ensures {
+        result ≤ 1
+        × (has_inc ≡ 0 → result ≡ 0)
+        × (all_y_nonneg ≡ 0 → result ≡ 0)
+        × (stat_match ≡ 0 → result ≡ 0)
+        × (inc_num * dual_den < dual_num * inc_den → result ≡ 0)
+        × (has_inc ≡ 1 × all_y_nonneg ≡ 1 × stat_match ≡ 1
+           × dual_num * inc_den ≤ inc_num * dual_den → result ≡ 1)
+    }
+{
+    if has_inc == 1 && all_y_nonneg == 1
+        && dual_num * inc_den <= inc_num * dual_den
+    {
+        1
+    } else {
+        0
+    }
+}
+
+// Contract 6: Bi-Directional Exact Integer-Objective Floor Pruning Gate
+// Strictly admits floor(dual_num / dual_den) <= inc_int ONLY when all_obj_int == 1 and inc_is_int == 1!
+#[total]
+pub fn rattle_int_obj_floor_prune_gate(
+    all_obj_int: u64,
+    inc_is_int: u64,
+    dual_num: u64,
+    dual_den: u64,
+    inc_int: u64,
+) -> u64
+    requires {
+        all_obj_int ≤ 1
+        × inc_is_int ≤ 1
+        × 1 ≤ dual_den × dual_den ≤ 1000000000
+        × dual_num ≤ 1000000000
+        × inc_int ≤ 1000000000
+    }
+    ensures {
+        result ≤ 1
+        × (all_obj_int ≡ 0 → result ≡ 0)
+        × (inc_is_int ≡ 0 → result ≡ 0)
+        × ((inc_int + 1) * dual_den ≤ dual_num → result ≡ 0)
+        × (all_obj_int ≡ 1 × inc_is_int ≡ 1 × dual_num < (inc_int + 1) * dual_den → result ≡ 1)
+    }
+{
+    if all_obj_int == 1 && inc_is_int == 1 && dual_num < (inc_int + 1) * dual_den {
+        1
+    } else {
+        0
+    }
+}
+
+// Contract 7: Bi-Directional Integer Branch Split Partition Guard
+// Guarantees var < n, var is integer, lo <= k < hi, strict box shrinkage, and disjointness!
+#[total]
+pub fn rattle_bnb_split_guard(
+    var_idx: u64,
+    n_vars: u64,
+    is_int: u64,
+    lo_off: u64,
+    k_off: u64,
+    hi_off: u64,
+) -> u64
+    requires {
+        n_vars ≤ 65535
+        × var_idx ≤ 65535
+        × is_int ≤ 1
+        × lo_off ≤ 1000000000
+        × k_off ≤ 1000000000
+        × hi_off ≤ 1000000000
+    }
+    ensures {
+        result ≤ 1
+        × (n_vars ≤ var_idx → result ≡ 0)
+        × (is_int ≡ 0 → result ≡ 0)
+        × (k_off < lo_off → result ≡ 0)
+        × (hi_off ≤ k_off → result ≡ 0)
+        × (var_idx < n_vars × is_int ≡ 1 × lo_off ≤ k_off × k_off < hi_off → result ≡ 1)
+    }
+{
+    if var_idx < n_vars && is_int == 1 && lo_off <= k_off && k_off < hi_off {
+        1
+    } else {
+        0
+    }
+}
+
+// Contract 8: Bi-Directional Global Certified MILP Status Verdict Gate
+// Status codes: 0=unknown, 1=feasible_unproven, 2=optimal_certified, 3=infeasible_certified
+#[total]
+pub fn rattle_milp_status_verdict(
+    has_inc: u64,
+    has_open: u64,
+    open_gt_inc: u64,
+) -> u64
+    requires {
+        has_inc ≤ 1
+        × has_open ≤ 1
+        × open_gt_inc ≤ 1
+    }
+    ensures {
+        result ≤ 3
+        × (has_open ≡ 1 × has_inc ≡ 0 → result ≡ 0)
+        × (has_open ≡ 1 × has_inc ≡ 1 × open_gt_inc ≡ 1 → result ≡ 1)
+        × (has_open ≡ 0 × has_inc ≡ 1 → result ≡ 2)
+        × (has_open ≡ 1 × has_inc ≡ 1 × open_gt_inc ≡ 0 → result ≡ 2)
+        × (has_open ≡ 0 × has_inc ≡ 0 → result ≡ 3)
+    }
+{
+    if has_open == 1 {
+        if has_inc == 0 {
+            0
+        } else if open_gt_inc == 1 {
+            1
+        } else {
+            2
+        }
+    } else if has_inc == 1 {
+        2
+    } else {
+        3
+    }
+}
+
+// Contract 9: Tree Coverage & Budget Envelope Gate
+#[total]
+pub fn rattle_tree_budget_gate(expanded: u64, budget: u64, nodes: u64) -> u64
+    requires {
+        expanded ≤ 200000
+        × budget ≤ 200000
+        × nodes ≤ 500000
+    }
+    ensures {
+        result ≤ 1
+        × (budget < expanded → result ≡ 0)
+        × (nodes ≡ 0 → result ≡ 0)
+        × (2 * budget + 1 < nodes → result ≡ 0)
+        × (expanded ≤ budget × 1 ≤ nodes × nodes ≤ 2 * budget + 1 → result ≡ 1)
+    }
+{
+    if expanded <= budget && nodes >= 1 && nodes <= 2 * budget + 1 {
+        1
+    } else {
+        0
+    }
+}
+
+#[total]
+pub fn main() -> u8
+    ensures { result ≡ 0 }
+{
+    let la = rattle_limb_add_carry(4294967295, 4294967295, 1);
+    let lm = rattle_limb_mac_u64(4294967295, 4294967295, 4294967295, 4294967295);
+    let nf1 = rattle_neg_floor_mag(7, 3);
+    let nf2 = rattle_neg_floor_mag(9, 3);
+    let fk_ok = rattle_farkas_admit_gate(1, 1, 5, 12);
+    let fk_bad = rattle_farkas_admit_gate(1, 1, 12, 12);
+    let dp_ok = rattle_dual_prune_gate(1, 1, 1, 73, 3, 25, 1);
+    let dp_bad = rattle_dual_prune_gate(1, 1, 1, 76, 3, 25, 1);
+    let if_ok = rattle_int_obj_floor_prune_gate(1, 1, 1029, 10, 102);
+    let if_bad = rattle_int_obj_floor_prune_gate(0, 1, 1029, 10, 102);
+    let sp_ok = rattle_bnb_split_guard(49, 200, 1, 10, 15, 20);
+    let sp_bad = rattle_bnb_split_guard(49, 200, 1, 10, 20, 20);
+    let st_opt = rattle_milp_status_verdict(1, 0, 0);
+    let st_inf = rattle_milp_status_verdict(0, 0, 0);
+    let st_open = rattle_milp_status_verdict(1, 1, 1);
+    let st_unk = rattle_milp_status_verdict(0, 1, 0);
+    let tb_ok = rattle_tree_budget_gate(42, 10000, 85);
+
+    if la == 8589934591 && lm == 18446744073709551615
+        && nf1 == 3 && nf2 == 3
+        && fk_ok == 1 && fk_bad == 0
+        && dp_ok == 1 && dp_bad == 0
+        && if_ok == 1 && if_bad == 0
+        && sp_ok == 1 && sp_bad == 0
+        && st_opt == 2 && st_inf == 3 && st_open == 1 && st_unk == 0
+        && tb_ok == 1
+    {
+        0
+    } else {
+        1
+    }
+}

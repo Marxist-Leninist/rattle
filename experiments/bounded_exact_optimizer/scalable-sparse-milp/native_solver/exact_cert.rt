@@ -1,0 +1,927 @@
+#![dialect(Rust)]
+// Exact Sparse Rational Basis Certification + Exact Rational Dual Simplex Polish Fallback.
+// Zero float trust: every emitted primal solution, dual bound, or Farkas witness is
+// computed and verified in exact arbitrary-precision rational arithmetic (BigRat).
+
+use crate::big_int::BigRat;
+use crate::model::{Model, NodeBox, check_primal_exact, dual_dominates_inc};
+use crate::simplex_fp64::{BasisState, Fp64Outcome, ST_BASIC, ST_FIXED, ST_LOWER, ST_UPPER};
+
+pub type SparseDual = Vec<(u32, BigRat)>; // strictly increasing row_id in 0..(m+2n), strictly positive value
+
+pub enum CertOutcome {
+    Optimal(Vec<BigRat>, BigRat, SparseDual, BasisState, u64), // x, obj, sparse_y, state, exact_pivots
+    PrunedByDual(BigRat, SparseDual, BasisState, u64),          // dual_ub, sparse_y, state, exact_pivots
+    Infeasible(SparseDual, u64),                                // sparse_farkas, exact_pivots
+    Unknown(u64),                                               // exact_pivots
+}
+
+// Sparse Markowitz-ordered exact rational LU factorization of r x r active submatrix M
+struct SparseExactLU {
+    r: usize,
+    act_rows: Vec<usize>,       // len r: original row i
+    act_slots: Vec<usize>,      // len r: basis slot p holding basic structural var
+    row_to_act: Vec<usize>,     // len m: usize::MAX if inactive else p_act
+    inact_row_slot: Vec<usize>, // len m: basis slot p if slack i is basic
+    piv_rows: Vec<usize>,       // len r
+    piv_cols: Vec<usize>,       // len r
+    piv_vals: Vec<BigRat>,      // len r
+    u_rows: Vec<Vec<(usize, BigRat)>>, // off-diagonal U entries (col, val) at step k
+    l_cols: Vec<Vec<(usize, BigRat)>>, // elementary elimination multipliers (row, mult) at step k
+}
+
+impl SparseExactLU {
+    fn factorize(model: &Model, basis: &[usize], status: &[u8]) -> Option<Self> {
+        let m = model.m;
+        let n = model.n;
+        let mut row_to_act = vec![usize::MAX; m];
+        let mut inact_row_slot = vec![usize::MAX; m];
+        let mut act_rows = Vec::new();
+        let mut act_slots = Vec::new();
+
+        for i in 0..m {
+            if status[n + i] != ST_BASIC {
+                row_to_act[i] = act_rows.len();
+                act_rows.push(i);
+            }
+        }
+        for p in 0..m {
+            let col = basis[p];
+            if col < n {
+                act_slots.push(p);
+            } else {
+                let row_i = col - n;
+                if row_i >= m || row_to_act[row_i] != usize::MAX {
+                    return None;
+                }
+                inact_row_slot[row_i] = p;
+            }
+        }
+        let r = act_rows.len();
+        if act_slots.len() != r {
+            return None;
+        }
+
+        // Build sparse rows of active submatrix M[p_act][q] = A[act_rows[p_act], basis[act_slots[q]]]
+        let mut rows: Vec<Vec<(usize, BigRat)>> = Vec::with_capacity(r);
+        for _ in 0..r {
+            rows.push(Vec::new());
+        }
+        let mut col_deg = vec![0usize; r];
+        for q in 0..r {
+            let col = basis[act_slots[q]];
+            for e in &model.cols[col] {
+                let pa = row_to_act[e.idx];
+                if pa != usize::MAX {
+                    rows[pa].push((q, BigRat::from_i64(e.val)));
+                    col_deg[q] += 1;
+                }
+            }
+        }
+
+        let mut row_used = vec![false; r];
+        let mut col_used = vec![false; r];
+        let mut piv_rows = Vec::with_capacity(r);
+        let mut piv_cols = Vec::with_capacity(r);
+        let mut piv_vals = Vec::with_capacity(r);
+        let mut u_rows: Vec<Vec<(usize, BigRat)>> = Vec::with_capacity(r);
+        let mut l_cols: Vec<Vec<(usize, BigRat)>> = Vec::with_capacity(r);
+
+        // Scratch dense row buffer for O(1) sparse row scatter/gather during elimination
+        let mut work = vec![BigRat::zero(); r];
+        let mut touched: Vec<usize> = Vec::new();
+
+        for _step in 0..r {
+            // Markowitz pivot selection: minimize (row_deg - 1) * (col_deg - 1), tie-break by smallest bit_len
+            let mut best_r = usize::MAX;
+            let mut best_c = usize::MAX;
+            let mut best_score = usize::MAX;
+            let mut best_bits = usize::MAX;
+
+            for pr in 0..r {
+                if row_used[pr] {
+                    continue;
+                }
+                let rdeg = rows[pr].len();
+                if rdeg == 0 {
+                    return None; // singular matrix
+                }
+                let rm1 = rdeg - 1;
+                // Early scan: if rm1 * 0 == 0 could beat current best_score, inspect entries
+                if rm1 > 0 && best_score == 0 {
+                    // Still check for column singletons (col_deg == 1) inside this row!
+                    for &(pc, ref val) in &rows[pr] {
+                        if !col_used[pc] && col_deg[pc] == 1 {
+                            let bits = val.num.bit_len() + val.den.bit_len();
+                            if bits < best_bits {
+                                best_bits = bits;
+                                best_r = pr;
+                                best_c = pc;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for &(pc, ref val) in &rows[pr] {
+                    if col_used[pc] {
+                        continue;
+                    }
+                    let cm1 = if col_deg[pc] > 0 { col_deg[pc] - 1 } else { 0 };
+                    let sc = rm1.saturating_mul(cm1);
+                    if sc < best_score {
+                        best_score = sc;
+                        best_bits = val.num.bit_len() + val.den.bit_len();
+                        best_r = pr;
+                        best_c = pc;
+                    } else if sc == best_score {
+                        let bits = val.num.bit_len() + val.den.bit_len();
+                        if bits < best_bits {
+                            best_bits = bits;
+                            best_r = pr;
+                            best_c = pc;
+                        }
+                    }
+                }
+            }
+
+            if best_r == usize::MAX {
+                return None;
+            }
+
+            row_used[best_r] = true;
+            col_used[best_c] = true;
+
+            // Extract pivot value and off-diagonal U row
+            let mut pval = BigRat::zero();
+            let mut urow = Vec::new();
+            for &(pc, ref val) in &rows[best_r] {
+                if !col_used[pc] || pc == best_c {
+                    if col_deg[pc] > 0 {
+                        col_deg[pc] -= 1;
+                    }
+                }
+                if pc == best_c {
+                    pval = val.clone();
+                } else if !col_used[pc] {
+                    urow.push((pc, val.clone()));
+                }
+            }
+            if pval.is_zero() {
+                return None;
+            }
+            rows[best_r].clear();
+
+            // Eliminate column best_c from all remaining unused rows
+            let mut lcol = Vec::new();
+            if col_deg[best_c] > 0 {
+                for pr in 0..r {
+                    if row_used[pr] {
+                        continue;
+                    }
+                    // Check if rows[pr] contains best_c
+                    let mut found_idx = usize::MAX;
+                    for idx in 0..rows[pr].len() {
+                        if rows[pr][idx].0 == best_c {
+                            found_idx = idx;
+                            break;
+                        }
+                    }
+                    if found_idx == usize::MAX {
+                        continue;
+                    }
+                    let a_pc = rows[pr][found_idx].1.clone();
+                    let mult = a_pc.div(&pval);
+                    lcol.push((pr, mult.clone()));
+
+                    // Scatter rows[pr] (minus best_c) into work
+                    touched.clear();
+                    for &(pc, ref val) in &rows[pr] {
+                        if pc == best_c {
+                            if col_deg[pc] > 0 {
+                                col_deg[pc] -= 1;
+                            }
+                            continue;
+                        }
+                        if !col_used[pc] {
+                            if col_deg[pc] > 0 {
+                                col_deg[pc] -= 1;
+                            }
+                            work[pc] = val.clone();
+                            touched.push(pc);
+                        }
+                    }
+                    // Subtract mult * urow
+                    for &(pc, ref uval) in &urow {
+                        let sub_term = mult.mul(uval);
+                        if work[pc].is_zero() {
+                            touched.push(pc);
+                            work[pc] = sub_term.neg();
+                        } else {
+                            work[pc] = work[pc].sub(&sub_term);
+                        }
+                    }
+                    // Gather nonzeros back into rows[pr]
+                    rows[pr].clear();
+                    for &pc in &touched {
+                        if !work[pc].is_zero() {
+                            rows[pr].push((pc, work[pc].clone()));
+                            col_deg[pc] += 1;
+                            work[pc] = BigRat::zero();
+                        }
+                    }
+                }
+            }
+
+            piv_rows.push(best_r);
+            piv_cols.push(best_c);
+            piv_vals.push(pval);
+            u_rows.push(urow);
+            l_cols.push(lcol);
+        }
+
+        Some(SparseExactLU {
+            r,
+            act_rows,
+            act_slots,
+            row_to_act,
+            inact_row_slot,
+            piv_rows,
+            piv_cols,
+            piv_vals,
+            u_rows,
+            l_cols,
+        })
+    }
+
+    // Solve M * x1 = rhs1 (exact)
+    fn solve_active(&self, rhs1: &[BigRat]) -> Vec<BigRat> {
+        let r = self.r;
+        let mut w = rhs1.to_vec();
+        for k in 0..r {
+            let pivot_rhs = w[self.piv_rows[k]].clone();
+            if !pivot_rhs.is_zero() {
+                for &(p, ref mult) in &self.l_cols[k] {
+                    let t = mult.mul(&pivot_rhs);
+                    w[p] = w[p].sub(&t);
+                }
+            }
+        }
+        let mut x1 = vec![BigRat::zero(); r];
+        let mut k = r;
+        while k > 0 {
+            k -= 1;
+            let mut s = w[self.piv_rows[k]].clone();
+            for &(c, ref uval) in &self.u_rows[k] {
+                if !x1[c].is_zero() {
+                    let t = uval.mul(&x1[c]);
+                    s = s.sub(&t);
+                }
+            }
+            x1[self.piv_cols[k]] = s.div(&self.piv_vals[k]);
+        }
+        x1
+    }
+
+    // Solve M^T * y1 = c1 (exact)
+    fn solve_active_transpose(&self, c1: &[BigRat]) -> Vec<BigRat> {
+        let r = self.r;
+        let mut rhs = c1.to_vec();
+        let mut z = vec![BigRat::zero(); r];
+        for k in 0..r {
+            let zk = rhs[self.piv_cols[k]].div(&self.piv_vals[k]);
+            if !zk.is_zero() {
+                for &(c, ref uval) in &self.u_rows[k] {
+                    let t = uval.mul(&zk);
+                    rhs[c] = rhs[c].sub(&t);
+                }
+            }
+            z[k] = zk;
+        }
+        let mut y1 = vec![BigRat::zero(); r];
+        for k in 0..r {
+            y1[self.piv_rows[k]] = z[k].clone();
+        }
+        let mut k = r;
+        while k > 0 {
+            k -= 1;
+            let mut s = y1[self.piv_rows[k]].clone();
+            for &(p, ref mult) in &self.l_cols[k] {
+                if !y1[p].is_zero() {
+                    let t = mult.mul(&y1[p]);
+                    s = s.sub(&t);
+                }
+            }
+            y1[self.piv_rows[k]] = s;
+        }
+        y1
+    }
+
+    // Full exact FTRAN: solve B * d = rhs_row (rhs indexed 0..m; output indexed by basis slot 0..m)
+    fn ftran_exact(&self, model: &Model, basis: &[usize], rhs_row: &[BigRat]) -> Vec<BigRat> {
+        let m = model.m;
+        let r = self.r;
+        let mut rhs1 = Vec::with_capacity(r);
+        for k in 0..r {
+            rhs1.push(rhs_row[self.act_rows[k]].clone());
+        }
+        let d1 = self.solve_active(&rhs1);
+        let mut out = vec![BigRat::zero(); m];
+        for i in 0..m {
+            let p = self.inact_row_slot[i];
+            if p != usize::MAX {
+                out[p] = rhs_row[i].clone();
+            }
+        }
+        for q in 0..r {
+            let p = self.act_slots[q];
+            let v = d1[q].clone();
+            if !v.is_zero() {
+                let col = basis[p];
+                for e in &model.cols[col] {
+                    let ip = self.inact_row_slot[e.idx];
+                    if ip != usize::MAX {
+                        let t = v.mul_i64(e.val);
+                        out[ip] = out[ip].sub(&t);
+                    }
+                }
+            }
+            out[p] = v;
+        }
+        out
+    }
+
+    // Full exact BTRAN: solve B^T * rho = v_slot (v_slot indexed by basis slot 0..m; output indexed by row 0..m)
+    fn btran_exact(&self, model: &Model, basis: &[usize], v_slot: &[BigRat]) -> Vec<BigRat> {
+        let m = model.m;
+        let r = self.r;
+        let mut rho = vec![BigRat::zero(); m];
+        for i in 0..m {
+            let p = self.inact_row_slot[i];
+            if p != usize::MAX {
+                rho[i] = v_slot[p].clone();
+            }
+        }
+        if r > 0 {
+            let mut c1 = Vec::with_capacity(r);
+            for q in 0..r {
+                let p = self.act_slots[q];
+                let mut s = v_slot[p].clone();
+                let col = basis[p];
+                for e in &model.cols[col] {
+                    if self.inact_row_slot[e.idx] != usize::MAX && !rho[e.idx].is_zero() {
+                        let t = rho[e.idx].mul_i64(e.val);
+                        s = s.sub(&t);
+                    }
+                }
+                c1.push(s);
+            }
+            let rho1 = self.solve_active_transpose(&c1);
+            for k in 0..r {
+                rho[self.act_rows[k]] = rho1[k].clone();
+            }
+        }
+        rho
+    }
+}
+
+// Assemble canonical sparse dual vector y (row ids 0..m-1, upper m..m+n-1, lower m+n..m+2n-1)
+// and exact dual objective y^T b_ext, verifying exact stationarity A_ext^T y == target!
+fn build_and_verify_dual(
+    model: &Model,
+    b: &NodeBox,
+    pi: &[BigRat],
+    farkas: bool,
+) -> Option<(SparseDual, BigRat)> {
+    let n = model.n;
+    let m = model.m;
+    for i in 0..m {
+        if pi[i].is_neg() {
+            return None;
+        }
+    }
+    // Compute residual z_j = target_j - (A^T pi)_j
+    let mut y_ub = vec![BigRat::zero(); n];
+    let mut y_lb = vec![BigRat::zero(); n];
+    for j in 0..n {
+        let mut at_pi = BigRat::zero();
+        for e in &model.cols[j] {
+            if !pi[e.idx].is_zero() {
+                let t = pi[e.idx].mul_i64(e.val);
+                at_pi = at_pi.add(&t);
+            }
+        }
+        let rem = if farkas {
+            at_pi.neg()
+        } else {
+            BigRat::from_i64(model.c[j]).sub(&at_pi)
+        };
+        if rem.is_pos() {
+            y_ub[j] = rem;
+        } else if rem.is_neg() {
+            y_lb[j] = rem.neg();
+        }
+    }
+
+    // Build sparse vector and exact objective y^T b_ext
+    let mut sparse: SparseDual = Vec::new();
+    let mut dual_obj = BigRat::zero();
+    for i in 0..m {
+        if pi[i].is_pos() {
+            sparse.push((i as u32, pi[i].clone()));
+            if model.b[i] != 0 {
+                dual_obj = dual_obj.add(&pi[i].mul_i64(model.b[i]));
+            }
+        }
+    }
+    for j in 0..n {
+        if y_ub[j].is_pos() {
+            sparse.push(((m + j) as u32, y_ub[j].clone()));
+            if !b.hi[j].is_zero() {
+                dual_obj = dual_obj.add(&y_ub[j].mul(&b.hi[j]));
+            }
+        }
+    }
+    for j in 0..n {
+        if y_lb[j].is_pos() {
+            sparse.push(((m + n + j) as u32, y_lb[j].clone()));
+            if !b.lo[j].is_zero() {
+                dual_obj = dual_obj.sub(&y_lb[j].mul(&b.lo[j]));
+            }
+        }
+    }
+
+    if farkas && !dual_obj.is_neg() {
+        return None;
+    }
+    Some((sparse, dual_obj))
+}
+
+// Try to certify optimality or dual-bound pruning directly from candidate basis in exact rationals!
+fn try_certify_basis_opt(
+    model: &Model,
+    b: &NodeBox,
+    st_in: &BasisState,
+    incumbent_l: Option<&BigRat>,
+) -> Option<CertOutcome> {
+    let n = model.n;
+    let m = model.m;
+    let mut st = st_in.clone();
+    let lu = SparseExactLU::factorize(model, &st.basis, &st.status)?;
+
+    // Exact dual pi: B^T pi = c_B
+    let mut cb = Vec::with_capacity(m);
+    for p in 0..m {
+        let col = st.basis[p];
+        cb.push(if col < n { BigRat::from_i64(model.c[col]) } else { BigRat::zero() });
+    }
+    let pi = lu.btran_exact(model, &st.basis, &cb);
+    for i in 0..m {
+        if pi[i].is_neg() {
+            return None; // dual infeasible on slack -> need exact polish
+        }
+    }
+
+    // Build exact valid dual certificate (automatically fixes nonbasic bound signs for stationarity!)
+    let (sparse_y, dual_obj) = build_and_verify_dual(model, b, &pi, false)?;
+
+    // Check early dual-bound pruning BEFORE even solving primal!
+    if let Some(inc) = incumbent_l {
+        if dual_dominates_inc(model, &dual_obj, inc) {
+            return Some(CertOutcome::PrunedByDual(dual_obj, sparse_y, st, 0));
+        }
+    }
+
+    // Align nonbasic structural variable statuses with exact reduced costs (needed for complementary slackness)
+    for j in 0..n {
+        if st.status[j] != ST_BASIC {
+            if b.lo[j].cmp(&b.hi[j]) == 0 {
+                st.status[j] = ST_FIXED;
+            } else {
+                let mut at_pi = BigRat::zero();
+                for e in &model.cols[j] {
+                    if !pi[e.idx].is_zero() {
+                        at_pi = at_pi.add(&pi[e.idx].mul_i64(e.val));
+                    }
+                }
+                let rcj = BigRat::from_i64(model.c[j]).sub(&at_pi);
+                if rcj.is_pos() {
+                    st.status[j] = ST_UPPER;
+                } else if rcj.is_neg() {
+                    st.status[j] = ST_LOWER;
+                }
+            }
+        }
+    }
+
+    // Solve exact primal x: B x_B = b - sum_{j nonbasic} A_j x_j
+    let mut rhs = Vec::with_capacity(m);
+    for i in 0..m {
+        rhs.push(BigRat::from_i64(model.b[i]));
+    }
+    let mut x = vec![BigRat::zero(); n];
+    for j in 0..n {
+        if st.status[j] != ST_BASIC {
+            let xj = if st.status[j] == ST_UPPER { b.hi[j].clone() } else { b.lo[j].clone() };
+            if !xj.is_zero() {
+                for e in &model.cols[j] {
+                    rhs[e.idx] = rhs[e.idx].sub(&xj.mul_i64(e.val));
+                }
+            }
+            x[j] = xj;
+        }
+    }
+    let x_b = lu.ftran_exact(model, &st.basis, &rhs);
+    for p in 0..m {
+        let col = st.basis[p];
+        if col < n {
+            x[col] = x_b[p].clone();
+        }
+    }
+
+    // Full exact primal feasibility & strong duality verification!
+    let primal_obj = check_primal_exact(model, b, &x, false)?;
+    if primal_obj.cmp(&dual_obj) != 0 {
+        return None;
+    }
+    Some(CertOutcome::Optimal(x, primal_obj, sparse_y, st, 0))
+}
+
+fn try_certify_basis_farkas(
+    model: &Model,
+    b: &NodeBox,
+    st: &BasisState,
+    leave_row: usize,
+    leave_sign: i8,
+) -> Option<CertOutcome> {
+    let m = model.m;
+    if leave_row >= m {
+        return None;
+    }
+    let lu = SparseExactLU::factorize(model, &st.basis, &st.status)?;
+    let mut v_unit = vec![BigRat::zero(); m];
+    v_unit[leave_row] = if leave_sign > 0 { BigRat::one() } else { BigRat::from_i64(-1) };
+    let rho = lu.btran_exact(model, &st.basis, &v_unit);
+    let (sparse_farkas, _val) = build_and_verify_dual(model, b, &rho, true)?;
+    Some(CertOutcome::Infeasible(sparse_farkas, 0))
+}
+
+// Exact Rational Bounded-Variable Dual Simplex Polish (warm-started from FP64 basis if dual-feasible,
+// else from always-dual-feasible all-slack basis). Uses Bland's rule on ties/stall to guarantee zero cycling.
+fn exact_dual_simplex_polish(
+    model: &Model,
+    b: &NodeBox,
+    seed: Option<&BasisState>,
+    incumbent_l: Option<&BigRat>,
+    max_pivots: u64,
+) -> CertOutcome {
+    let n = model.n;
+    let m = model.m;
+    let ntot = n + m;
+
+    // Helper: build always-dual-feasible all-slack basis
+    let make_all_slack = || -> BasisState {
+        let mut basis = Vec::with_capacity(m);
+        let mut status = vec![ST_LOWER; ntot];
+        for j in 0..n {
+            if b.lo[j].cmp(&b.hi[j]) == 0 {
+                status[j] = ST_FIXED;
+            } else if model.c[j] > 0 {
+                status[j] = ST_UPPER;
+            } else {
+                status[j] = ST_LOWER;
+            }
+        }
+        for i in 0..m {
+            basis.push(n + i);
+            status[n + i] = ST_BASIC;
+        }
+        BasisState { basis, status }
+    };
+
+    let mut st = match seed {
+        Some(s) if s.basis.len() == m && s.status.len() == ntot => s.clone(),
+        _ => make_all_slack(),
+    };
+
+    // Check if seed basis is factorizable and dual-feasible on slacks; if not, reset to all-slack!
+    let mut use_seed_ok = false;
+    if let Some(lu0) = SparseExactLU::factorize(model, &st.basis, &st.status) {
+        let mut cb = Vec::with_capacity(m);
+        for p in 0..m {
+            let col = st.basis[p];
+            cb.push(if col < n { BigRat::from_i64(model.c[col]) } else { BigRat::zero() });
+        }
+        let pi0 = lu0.btran_exact(model, &st.basis, &cb);
+        let mut ok = true;
+        for i in 0..m {
+            if pi0[i].is_neg() {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            // Repair nonbasic structural variable statuses to match exact rc sign
+            for j in 0..n {
+                if st.status[j] != ST_BASIC {
+                    if b.lo[j].cmp(&b.hi[j]) == 0 {
+                        st.status[j] = ST_FIXED;
+                    } else {
+                        let mut at_pi = BigRat::zero();
+                        for e in &model.cols[j] {
+                            if !pi0[e.idx].is_zero() {
+                                at_pi = at_pi.add(&pi0[e.idx].mul_i64(e.val));
+                            }
+                        }
+                        let rcj = BigRat::from_i64(model.c[j]).sub(&at_pi);
+                        if rcj.is_pos() {
+                            st.status[j] = ST_UPPER;
+                        } else if rcj.is_neg() {
+                            st.status[j] = ST_LOWER;
+                        }
+                    }
+                }
+            }
+            use_seed_ok = true;
+        }
+    }
+    if !use_seed_ok {
+        st = make_all_slack();
+    }
+
+    let mut pivots: u64 = 0;
+    let mut degen_streak: u32 = 0;
+
+    loop {
+        if pivots >= max_pivots {
+            return CertOutcome::Unknown(pivots);
+        }
+        let lu = match SparseExactLU::factorize(model, &st.basis, &st.status) {
+            Some(f) => f,
+            None => return CertOutcome::Unknown(pivots),
+        };
+
+        // Exact dual pi & reduced costs
+        let mut cb = Vec::with_capacity(m);
+        for p in 0..m {
+            let col = st.basis[p];
+            cb.push(if col < n { BigRat::from_i64(model.c[col]) } else { BigRat::zero() });
+        }
+        let pi = lu.btran_exact(model, &st.basis, &cb);
+        let mut rc = vec![BigRat::zero(); ntot];
+        for j in 0..n {
+            if st.status[j] != ST_BASIC {
+                let mut at_pi = BigRat::zero();
+                for e in &model.cols[j] {
+                    if !pi[e.idx].is_zero() {
+                        at_pi = at_pi.add(&pi[e.idx].mul_i64(e.val));
+                    }
+                }
+                rc[j] = BigRat::from_i64(model.c[j]).sub(&at_pi);
+            }
+        }
+        for i in 0..m {
+            if st.status[n + i] != ST_BASIC {
+                rc[n + i] = pi[i].neg();
+            }
+        }
+
+        // Check early exact dual cutoff!
+        if let Some(inc) = incumbent_l {
+            if let Some((sparse_y, dual_obj)) = build_and_verify_dual(model, b, &pi, false) {
+                if dual_dominates_inc(model, &dual_obj, inc) {
+                    return CertOutcome::PrunedByDual(dual_obj, sparse_y, st, pivots);
+                }
+            }
+        }
+
+        // Exact primal x_B
+        let mut rhs = Vec::with_capacity(m);
+        for i in 0..m {
+            rhs.push(BigRat::from_i64(model.b[i]));
+        }
+        for j in 0..n {
+            if st.status[j] != ST_BASIC {
+                let xj = if st.status[j] == ST_UPPER { &b.hi[j] } else { &b.lo[j] };
+                if !xj.is_zero() {
+                    for e in &model.cols[j] {
+                        rhs[e.idx] = rhs[e.idx].sub(&xj.mul_i64(e.val));
+                    }
+                }
+            }
+        }
+        let x_b = lu.ftran_exact(model, &st.basis, &rhs);
+
+        // Select leaving row (largest violation normally, Bland smallest col index after 10 degenerate pivots)
+        let use_bland = degen_streak >= 10;
+        let mut leave_row = usize::MAX;
+        let mut leave_sign: i8 = 0;
+        let mut best_viol = BigRat::zero();
+        let mut best_col = usize::MAX;
+
+        for p in 0..m {
+            let col = st.basis[p];
+            if col < n {
+                if x_b[p].cmp(&b.lo[col]) < 0 {
+                    let v = b.lo[col].sub(&x_b[p]);
+                    if use_bland {
+                        if col < best_col {
+                            best_col = col;
+                            leave_row = p;
+                            leave_sign = 1;
+                        }
+                    } else if v.cmp(&best_viol) > 0 {
+                        best_viol = v;
+                        leave_row = p;
+                        leave_sign = 1;
+                    }
+                } else if x_b[p].cmp(&b.hi[col]) > 0 {
+                    let v = x_b[p].sub(&b.hi[col]);
+                    if use_bland {
+                        if col < best_col {
+                            best_col = col;
+                            leave_row = p;
+                            leave_sign = -1;
+                        }
+                    } else if v.cmp(&best_viol) > 0 {
+                        best_viol = v;
+                        leave_row = p;
+                        leave_sign = -1;
+                    }
+                }
+            } else {
+                if x_b[p].is_neg() {
+                    let v = x_b[p].neg();
+                    if use_bland {
+                        if col < best_col {
+                            best_col = col;
+                            leave_row = p;
+                            leave_sign = 1;
+                        }
+                    } else if v.cmp(&best_viol) > 0 {
+                        best_viol = v;
+                        leave_row = p;
+                        leave_sign = 1;
+                    }
+                }
+            }
+        }
+
+        if leave_row == usize::MAX {
+            // Exact optimal! Assemble x and exact dual cert
+            let mut x = vec![BigRat::zero(); n];
+            for j in 0..n {
+                if st.status[j] != ST_BASIC {
+                    x[j] = if st.status[j] == ST_UPPER { b.hi[j].clone() } else { b.lo[j].clone() };
+                }
+            }
+            for p in 0..m {
+                let col = st.basis[p];
+                if col < n {
+                    x[col] = x_b[p].clone();
+                }
+            }
+            if let Some((sparse_y, dual_obj)) = build_and_verify_dual(model, b, &pi, false) {
+                if let Some(primal_obj) = check_primal_exact(model, b, &x, false) {
+                    if primal_obj.cmp(&dual_obj) == 0 {
+                        return CertOutcome::Optimal(x, primal_obj, sparse_y, st, pivots);
+                    }
+                }
+            }
+            return CertOutcome::Unknown(pivots);
+        }
+
+        // Exact BTRAN for leaving row
+        let mut v_unit = vec![BigRat::zero(); m];
+        v_unit[leave_row] = if leave_sign > 0 { BigRat::one() } else { BigRat::from_i64(-1) };
+        let rho = lu.btran_exact(model, &st.basis, &v_unit);
+
+        // Exact dual ratio test (strictly Bland tie-breaking: smallest col index!)
+        let mut enter_col = usize::MAX;
+        let mut best_theta = BigRat::zero();
+        for k in 0..ntot {
+            let s = st.status[k];
+            if s != ST_LOWER && s != ST_UPPER {
+                continue;
+            }
+            let ak = if k < n {
+                let mut acc = BigRat::zero();
+                for e in &model.cols[k] {
+                    if !rho[e.idx].is_zero() {
+                        acc = acc.add(&rho[e.idx].mul_i64(e.val));
+                    }
+                }
+                acc
+            } else {
+                rho[k - n].clone()
+            };
+            let elig = (s == ST_LOWER && ak.is_neg()) || (s == ST_UPPER && ak.is_pos());
+            if !elig {
+                continue;
+            }
+            let theta = rc[k].div(&ak); // >= 0 since same sign (or 0)
+            if enter_col == usize::MAX || theta.cmp(&best_theta) < 0 {
+                best_theta = theta;
+                enter_col = k;
+            }
+        }
+
+        if enter_col == usize::MAX {
+            // Exact Farkas certificate from rho!
+            if let Some((sparse_farkas, _)) = build_and_verify_dual(model, b, &rho, true) {
+                return CertOutcome::Infeasible(sparse_farkas, pivots);
+            }
+            return CertOutcome::Unknown(pivots);
+        }
+
+        if best_theta.is_zero() {
+            degen_streak += 1;
+        } else {
+            degen_streak = 0;
+        }
+
+        // Perform exact basis pivot!
+        let leave_col = st.basis[leave_row];
+        st.basis[leave_row] = enter_col;
+        st.status[enter_col] = ST_BASIC;
+        st.status[leave_col] = if leave_sign > 0 {
+            if leave_col < n && b.lo[leave_col].cmp(&b.hi[leave_col]) == 0 { ST_FIXED } else { ST_LOWER }
+        } else {
+            if leave_col < n && b.lo[leave_col].cmp(&b.hi[leave_col]) == 0 { ST_FIXED } else { ST_UPPER }
+        };
+        pivots += 1;
+    }
+}
+
+// Unified entry point: certify FP64 outcome in exact rationals; if needed, run exact polish!
+pub fn certify_lp_exact(
+    model: &Model,
+    b: &NodeBox,
+    fp_outcome: Fp64Outcome,
+    incumbent_l: Option<&BigRat>,
+    exact_pivot_budget: u64,
+) -> CertOutcome {
+    let n = model.n;
+    let m = model.m;
+
+    // Check trivial empty box (lo[j] > hi[j]) -> instant 2-entry exact Farkas certificate!
+    for j in 0..n {
+        if b.lo[j].cmp(&b.hi[j]) > 0 {
+            let mut sparse = Vec::with_capacity(2);
+            sparse.push(((m + j) as u32, BigRat::one()));
+            sparse.push(((m + n + j) as u32, BigRat::one()));
+            return CertOutcome::Infeasible(sparse, 0);
+        }
+    }
+
+    // Check trivial m == 0 box LP -> exact optimal in 0 flops!
+    if m == 0 {
+        let mut x = Vec::with_capacity(n);
+        let mut obj = BigRat::zero();
+        let mut sparse = Vec::new();
+        for j in 0..n {
+            let cj = model.c[j];
+            if cj > 0 {
+                x.push(b.hi[j].clone());
+                obj = obj.add(&b.hi[j].mul_i64(cj));
+                sparse.push((j as u32, BigRat::from_i64(cj)));
+            } else if cj < 0 {
+                x.push(b.lo[j].clone());
+                obj = obj.add(&b.lo[j].mul_i64(cj));
+                sparse.push(((n + j) as u32, BigRat::from_i64(-cj)));
+            } else {
+                // Choose an integer inside [lo, hi] if integer var
+                if model.is_int[j] {
+                    let c_lo = b.lo[j].ceil_int();
+                    let v = BigRat { num: c_lo, den: crate::big_int::BigInt::one() };
+                    if v.cmp(&b.hi[j]) <= 0 {
+                        x.push(v);
+                    } else {
+                        x.push(b.lo[j].clone());
+                    }
+                } else {
+                    x.push(b.lo[j].clone());
+                }
+            }
+        }
+        let st = BasisState { basis: Vec::new(), status: vec![ST_LOWER; n] };
+        return CertOutcome::Optimal(x, obj, sparse, st, 0);
+    }
+
+    match fp_outcome {
+        Fp64Outcome::Optimal(st, _, _) | Fp64Outcome::DualCutoff(st, _, _) => {
+            if let Some(cert) = try_certify_basis_opt(model, b, &st, incumbent_l) {
+                return cert;
+            }
+            exact_dual_simplex_polish(model, b, Some(&st), incumbent_l, exact_pivot_budget)
+        }
+        Fp64Outcome::Infeasible(st, leave_row, leave_sign, _) => {
+            if let Some(cert) = try_certify_basis_farkas(model, b, &st, leave_row, leave_sign) {
+                return cert;
+            }
+            exact_dual_simplex_polish(model, b, Some(&st), incumbent_l, exact_pivot_budget)
+        }
+        Fp64Outcome::LimitOrFail(st, _) => {
+            exact_dual_simplex_polish(model, b, Some(&st), incumbent_l, exact_pivot_budget)
+        }
+    }
+}

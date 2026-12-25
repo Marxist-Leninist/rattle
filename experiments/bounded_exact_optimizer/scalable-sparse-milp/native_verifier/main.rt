@@ -1,0 +1,317 @@
+#![dialect(Rust)]
+// Independent Zero-Search Native Rattle Exact Rational Certificate Verifier.
+// Imports ZERO solver, simplex, or B&B code. Given (request_model_bytes, response_cert_bytes),
+// verifies every primal constraint, integrality, exact sparse dual stationarity A_ext^T y == c,
+// nonnegativity y > 0, Farkas contradiction A_ext^T y == 0 && y^T b_ext < 0, exact integer split
+// partition coverage (lo <= k < hi, [lo, k] U [k+1, hi]), frontier box upper bounds, expanded
+// count, tree node count, global upper bound, and certified status in arbitrary-precision BigRat.
+
+mod big_int;
+mod model;
+
+use std::io::{self, Read, Write};
+use big_int::BigRat;
+use model::{Model, NodeBox, parse_model, read_u8, read_u32, read_i64, read_u64, box_upper_exact, check_primal_exact, dual_dominates_inc};
+
+struct VerifyState {
+    count: u64,
+    expanded: u64,
+    has_open: bool,
+    open_max: BigRat,
+    max_nodes: u64,
+}
+
+fn verify_sparse_dual(
+    m: &Model,
+    b: &NodeBox,
+    proof: &[u8],
+    pos: &mut usize,
+    farkas: bool,
+    incumbent_l: Option<&BigRat>,
+) -> bool {
+    let nnz = match read_u32(proof, pos) {
+        Some(v) => v as usize,
+        None => return false,
+    };
+    let max_rows = m.m + 2 * m.n;
+    if nnz > max_rows {
+        return false;
+    }
+    let mut z = vec![BigRat::zero(); m.n];
+    let mut dual_obj = BigRat::zero();
+    let mut prev_id = 0usize;
+
+    for k in 0..nnz {
+        let rid = match read_u32(proof, pos) {
+            Some(v) => v as usize,
+            None => return false,
+        };
+        if rid >= max_rows || (k > 0 && rid <= prev_id) {
+            return false; // out of range or duplicate/unsorted row_id
+        }
+        prev_id = rid;
+        let yval = match BigRat::read_wire(proof, pos) {
+            Some(v) => v,
+            None => return false,
+        };
+        if !yval.is_pos() {
+            return false; // dual multipliers in sparse support must be strictly positive!
+        }
+
+        if rid < m.m {
+            // Original row rid: A[rid] * x <= b[rid]
+            for e in &m.rows[rid] {
+                let term = yval.mul_i64(e.val);
+                z[e.idx] = z[e.idx].add(&term);
+            }
+            if m.b[rid] != 0 {
+                dual_obj = dual_obj.add(&yval.mul_i64(m.b[rid]));
+            }
+        } else if rid < m.m + m.n {
+            // Upper bound row: x_j <= hi[j]
+            let j = rid - m.m;
+            z[j] = z[j].add(&yval);
+            if !b.hi[j].is_zero() {
+                dual_obj = dual_obj.add(&yval.mul(&b.hi[j]));
+            }
+        } else {
+            // Lower bound row: -x_j <= -lo[j]
+            let j = rid - (m.m + m.n);
+            z[j] = z[j].sub(&yval);
+            if !b.lo[j].is_zero() {
+                dual_obj = dual_obj.sub(&yval.mul(&b.lo[j]));
+            }
+        }
+    }
+
+    // Check exact stationarity A_ext^T y == target
+    if farkas {
+        for j in 0..m.n {
+            if !z[j].is_zero() {
+                return false;
+            }
+        }
+        dual_obj.is_neg()
+    } else {
+        for j in 0..m.n {
+            if z[j].cmp(&BigRat::from_i64(m.c[j])) != 0 {
+                return false;
+            }
+        }
+        match incumbent_l {
+            Some(l) => dual_dominates_inc(m, &dual_obj, l),
+            None => false,
+        }
+    }
+}
+
+fn walk_tree(
+    m: &Model,
+    b: &NodeBox,
+    proof: &[u8],
+    pos: &mut usize,
+    incumbent_l: Option<&BigRat>,
+    st: &mut VerifyState,
+) -> bool {
+    st.count += 1;
+    if st.count > st.max_nodes {
+        return false;
+    }
+    let tag = match read_u8(proof, pos) {
+        Some(t) => t,
+        None => return false,
+    };
+    match tag {
+        0 => {
+            // Farkas infeasibility leaf
+            st.expanded += 1;
+            verify_sparse_dual(m, b, proof, pos, true, incumbent_l)
+        }
+        1 => {
+            // Dual bound / optimality leaf
+            st.expanded += 1;
+            verify_sparse_dual(m, b, proof, pos, false, incumbent_l)
+        }
+        2 => {
+            // Exact integer branch split
+            st.expanded += 1;
+            let var = match read_u32(proof, pos) {
+                Some(v) => v as usize,
+                None => return false,
+            };
+            let k = match read_i64(proof, pos) {
+                Some(v) => v,
+                None => return false,
+            };
+            if var >= m.n || !m.is_int[var] {
+                return false;
+            }
+            let k_rat = BigRat::from_i64(k);
+            if k_rat.cmp(&b.lo[var]) < 0 || k_rat.cmp(&b.hi[var]) >= 0 {
+                return false;
+            }
+            let mut left = b.clone();
+            left.set_hi_int(var, k);
+            let mut right = b.clone();
+            right.set_lo_int(var, k + 1);
+            walk_tree(m, &left, proof, pos, incumbent_l, st)
+                && walk_tree(m, &right, proof, pos, incumbent_l, st)
+        }
+        3 | 4 => {
+            // Open / AttemptedOpen frontier leaf
+            if tag == 4 {
+                st.expanded += 1;
+            }
+            let ub = box_upper_exact(m, b);
+            if !st.has_open || ub.cmp(&st.open_max) > 0 {
+                st.open_max = ub;
+                st.has_open = true;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn verify_pair(req: &[u8], resp: &[u8]) -> u8 {
+    let model = match parse_model(req) {
+        Some(m) => m,
+        None => return 10, // invalid model request
+    };
+    let mut pos = 0usize;
+    let ok = match read_u8(resp, &mut pos) { Some(v) => v, None => return 1 };
+    if ok != 0 { return 2; }
+    let status = match read_u8(resp, &mut pos) { Some(v) => v, None => return 1 };
+    let n = match read_u32(resp, &mut pos) { Some(v) => v as usize, None => return 1 };
+    let has_inc = match read_u8(resp, &mut pos) { Some(v) => v, None => return 1 };
+    if status > 3 || n != model.n || has_inc > 1 { return 3; }
+
+    let expanded = match read_u64(resp, &mut pos) { Some(v) => v, None => return 1 };
+    let _lp_calls = match read_u64(resp, &mut pos) { Some(v) => v, None => return 1 };
+    let _polish = match read_u64(resp, &mut pos) { Some(v) => v, None => return 1 };
+    let nodes = match read_u64(resp, &mut pos) { Some(v) => v, None => return 1 };
+
+    if expanded > model.node_budget || nodes == 0 || nodes > 2 * model.node_budget + 1 {
+        return 4;
+    }
+
+    let claimed_l = match BigRat::read_wire(resp, &mut pos) { Some(v) => v, None => return 5 };
+    let has_u = match read_u8(resp, &mut pos) { Some(v) => v, None => return 5 };
+    if has_u > 1 { return 5; }
+    let claimed_u = if has_u == 1 {
+        match BigRat::read_wire(resp, &mut pos) { Some(v) => Some(v), None => return 5 }
+    } else {
+        None
+    };
+
+    let root_box = NodeBox::from_model(&model);
+    let incumbent_l = if has_inc == 1 {
+        let mut x = Vec::with_capacity(n);
+        for _ in 0..n {
+            match BigRat::read_wire(resp, &mut pos) {
+                Some(v) => x.push(v),
+                None => return 6,
+            }
+        }
+        let exact_obj = match check_primal_exact(&model, &root_box, &x, true) {
+            Some(v) => v,
+            None => return 7, // primal infeasible or non-integer!
+        };
+        if exact_obj.cmp(&claimed_l) != 0 {
+            return 8; // claimed objective != exact c^T x
+        }
+        Some(exact_obj)
+    } else {
+        if !claimed_l.is_zero() {
+            return 8;
+        }
+        None
+    };
+
+    let proof_len = match read_u32(resp, &mut pos) { Some(v) => v as usize, None => return 9 };
+    if pos + proof_len != resp.len() {
+        return 9; // truncated or trailing bytes
+    }
+    let proof = &resp[pos..pos + proof_len];
+    let mut ppos = 0usize;
+    let mut vst = VerifyState {
+        count: 0,
+        expanded: 0,
+        has_open: false,
+        open_max: BigRat::zero(),
+        max_nodes: nodes,
+    };
+
+    if !walk_tree(&model, &root_box, proof, &mut ppos, incumbent_l.as_ref(), &mut vst) {
+        return 11; // tree or dual/Farkas leaf verification failed!
+    }
+    if ppos != proof.len() || vst.count != nodes || vst.expanded != expanded {
+        return 12; // coverage/count mismatch
+    }
+
+    let (expected_u, open_gap) = match (&incumbent_l, vst.has_open) {
+        (Some(l), true) => {
+            if vst.open_max.cmp(l) > 0 {
+                (Some(vst.open_max.clone()), true)
+            } else {
+                (Some(l.clone()), false)
+            }
+        }
+        (Some(l), false) => (Some(l.clone()), false),
+        (None, true) => (Some(vst.open_max.clone()), true),
+        (None, false) => (None, false),
+    };
+    let expected_status: u8 = if open_gap {
+        if incumbent_l.is_some() { 1 } else { 0 }
+    } else {
+        if incumbent_l.is_some() { 2 } else { 3 }
+    };
+    if status != expected_status {
+        return 13; // forged status
+    }
+    match (claimed_u, expected_u) {
+        (None, None) => {}
+        (Some(cu), Some(eu)) => {
+            if cu.cmp(&eu) != 0 {
+                return 14; // forged upper bound
+            }
+        }
+        _ => return 14,
+    }
+    0 // VERIFIED_OK
+}
+
+fn main() {
+    let mut input = io::stdin();
+    let mut output = io::stdout();
+    loop {
+        let mut h1 = [0u8; 4];
+        if input.read_exact(&mut h1).is_err() {
+            return;
+        }
+        let len1 = u32::from_le_bytes(h1) as usize;
+        if len1 == 0 || len1 > 64 * 1024 * 1024 {
+            return;
+        }
+        let mut req = vec![0u8; len1];
+        if input.read_exact(&mut req).is_err() {
+            return;
+        }
+        let mut h2 = [0u8; 4];
+        if input.read_exact(&mut h2).is_err() {
+            return;
+        }
+        let len2 = u32::from_le_bytes(h2) as usize;
+        if len2 == 0 || len2 > 64 * 1024 * 1024 {
+            return;
+        }
+        let mut resp = vec![0u8; len2];
+        if input.read_exact(&mut resp).is_err() {
+            return;
+        }
+        let code = verify_pair(&req, &resp);
+        if output.write_all(&[code]).is_err() || output.flush().is_err() {
+            return;
+        }
+    }
+}

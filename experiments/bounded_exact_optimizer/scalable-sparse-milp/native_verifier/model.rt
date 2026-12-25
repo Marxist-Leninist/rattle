@@ -1,0 +1,268 @@
+#![dialect(Rust)]
+use crate::big_int::{BigInt, BigRat};
+
+#[derive(Clone, Copy)]
+pub struct SparseEntry {
+    pub idx: usize, // col in CSR, row in CSC
+    pub val: i64,
+    pub fval: f64,
+}
+
+#[derive(Clone)]
+pub struct Model {
+    pub n: usize,
+    pub m: usize,
+    pub node_budget: u64,
+    pub pivot_budget: u64,
+    pub all_obj_int: bool,
+    pub c: Vec<i64>,
+    pub c_f: Vec<f64>,
+    pub lo: Vec<BigRat>,
+    pub hi: Vec<BigRat>,
+    pub lo_f: Vec<f64>,
+    pub hi_f: Vec<f64>,
+    pub is_int: Vec<bool>,
+    pub b: Vec<i64>,
+    pub b_f: Vec<f64>,
+    pub rows: Vec<Vec<SparseEntry>>, // CSR: rows[i] has (col, val)
+    pub cols: Vec<Vec<SparseEntry>>, // CSC: cols[j] has (row, val)
+}
+
+#[derive(Clone)]
+pub struct NodeBox {
+    pub lo: Vec<BigRat>,
+    pub hi: Vec<BigRat>,
+    pub lo_f: Vec<f64>,
+    pub hi_f: Vec<f64>,
+}
+
+impl NodeBox {
+    pub fn from_model(m: &Model) -> Self {
+        NodeBox {
+            lo: m.lo.clone(),
+            hi: m.hi.clone(),
+            lo_f: m.lo_f.clone(),
+            hi_f: m.hi_f.clone(),
+        }
+    }
+
+    pub fn set_hi_int(&mut self, j: usize, k: i64) {
+        self.hi[j] = BigRat::from_i64(k);
+        self.hi_f[j] = k as f64;
+    }
+
+    pub fn set_lo_int(&mut self, j: usize, k: i64) {
+        self.lo[j] = BigRat::from_i64(k);
+        self.lo_f[j] = k as f64;
+    }
+}
+
+pub fn read_u8(buf: &[u8], pos: &mut usize) -> Option<u8> {
+    if *pos + 1 > buf.len() {
+        return None;
+    }
+    let v = buf[*pos];
+    *pos += 1;
+    Some(v)
+}
+
+pub fn read_u32(buf: &[u8], pos: &mut usize) -> Option<u32> {
+    if *pos + 4 > buf.len() {
+        return None;
+    }
+    let v = u32::from_le_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]);
+    *pos += 4;
+    Some(v)
+}
+
+pub fn read_i64(buf: &[u8], pos: &mut usize) -> Option<i64> {
+    if *pos + 8 > buf.len() {
+        return None;
+    }
+    let v = i64::from_le_bytes([
+        buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3],
+        buf[*pos + 4], buf[*pos + 5], buf[*pos + 6], buf[*pos + 7],
+    ]);
+    *pos += 8;
+    Some(v)
+}
+
+pub fn read_u64(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    if *pos + 8 > buf.len() {
+        return None;
+    }
+    let v = u64::from_le_bytes([
+        buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3],
+        buf[*pos + 4], buf[*pos + 5], buf[*pos + 6], buf[*pos + 7],
+    ]);
+    *pos += 8;
+    Some(v)
+}
+
+pub fn parse_model(buf: &[u8]) -> Option<Model> {
+    let mut pos = 0usize;
+    let ver = read_u8(buf, &mut pos)?;
+    if ver != 1 {
+        return None;
+    }
+    let n = read_u32(buf, &mut pos)? as usize;
+    let m = read_u32(buf, &mut pos)? as usize;
+    let node_budget = read_u32(buf, &mut pos)? as u64;
+    let pivot_budget = read_u32(buf, &mut pos)? as u64;
+    if n == 0 || n > 65535 || m > 65535 || node_budget > 200_000 {
+        return None;
+    }
+    let mut c = Vec::with_capacity(n);
+    let mut c_f = Vec::with_capacity(n);
+    let mut lo = Vec::with_capacity(n);
+    let mut hi = Vec::with_capacity(n);
+    let mut lo_f = Vec::with_capacity(n);
+    let mut hi_f = Vec::with_capacity(n);
+    let mut is_int = Vec::with_capacity(n);
+    for _ in 0..n {
+        let cj = read_i64(buf, &mut pos)?;
+        let ln = read_i64(buf, &mut pos)?;
+        let ld = read_i64(buf, &mut pos)?;
+        let hn = read_i64(buf, &mut pos)?;
+        let hd = read_i64(buf, &mut pos)?;
+        let iv = read_u8(buf, &mut pos)?;
+        if ld <= 0 || hd <= 0 || iv > 1 {
+            return None;
+        }
+        let lq = BigRat::from_pair_i64(ln, ld);
+        let hq = BigRat::from_pair_i64(hn, hd);
+        if lq.cmp(&hq) > 0 {
+            return None;
+        }
+        c.push(cj);
+        c_f.push(cj as f64);
+        lo_f.push(lq.to_f64());
+        hi_f.push(hq.to_f64());
+        lo.push(lq);
+        hi.push(hq);
+        is_int.push(iv == 1);
+    }
+    let mut b = Vec::with_capacity(m);
+    let mut b_f = Vec::with_capacity(m);
+    let mut rows = Vec::with_capacity(m);
+    let mut cols: Vec<Vec<SparseEntry>> = Vec::with_capacity(n);
+    for _ in 0..n {
+        cols.push(Vec::new());
+    }
+    let mut total_nnz: usize = 0;
+    for i in 0..m {
+        let bi = read_i64(buf, &mut pos)?;
+        let nnz = read_u32(buf, &mut pos)? as usize;
+        if nnz > n {
+            return None;
+        }
+        total_nnz += nnz;
+        if total_nnz > 1_000_000 {
+            return None;
+        }
+        b.push(bi);
+        b_f.push(bi as f64);
+        let mut r = Vec::with_capacity(nnz);
+        let mut prev_col = 0usize;
+        for k in 0..nnz {
+            let col = read_u32(buf, &mut pos)? as usize;
+            let val = read_i64(buf, &mut pos)?;
+            if col >= n || (k > 0 && col <= prev_col) || val == 0 {
+                return None;
+            }
+            prev_col = col;
+            let fval = val as f64;
+            r.push(SparseEntry { idx: col, val, fval });
+            cols[col].push(SparseEntry { idx: i, val, fval });
+        }
+        rows.push(r);
+    }
+    if pos != buf.len() {
+        return None;
+    }
+    let mut all_obj_int = true;
+    for j in 0..n {
+        if c[j] != 0 && !is_int[j] {
+            all_obj_int = false;
+            break;
+        }
+    }
+    Some(Model {
+        n,
+        m,
+        node_budget,
+        pivot_budget,
+        all_obj_int,
+        c,
+        c_f,
+        lo,
+        hi,
+        lo_f,
+        hi_f,
+        is_int,
+        b,
+        b_f,
+        rows,
+        cols,
+    })
+}
+
+// Exact dual dominance check: for any model, dual_ub <= inc proves no point exceeds inc.
+// When all_obj_int holds (c in Z^n and every var with c_j != 0 is integer), every feasible
+// integer objective is an integer, so floor(dual_ub) <= inc (equivalently dual_ub < inc + 1
+// since inc is integer) is mathematically exact!
+pub fn dual_dominates_inc(m: &Model, dual_ub: &BigRat, inc: &BigRat) -> bool {
+    if dual_ub.cmp(inc) <= 0 {
+        return true;
+    }
+    if m.all_obj_int && inc.is_integer() {
+        let fl = BigRat { num: dual_ub.floor_int(), den: BigInt::one() };
+        return fl.cmp(inc) <= 0;
+    }
+    false
+}
+
+pub fn box_upper_exact(m: &Model, b: &NodeBox) -> BigRat {
+    let mut acc = BigRat::zero();
+    for j in 0..m.n {
+        let cj = m.c[j];
+        if cj > 0 {
+            acc = acc.add(&b.hi[j].mul_i64(cj));
+        } else if cj < 0 {
+            acc = acc.add(&b.lo[j].mul_i64(cj));
+        }
+    }
+    acc
+}
+
+pub fn check_primal_exact(m: &Model, b: &NodeBox, x: &[BigRat], check_int: bool) -> Option<BigRat> {
+    if x.len() != m.n {
+        return None;
+    }
+    for j in 0..m.n {
+        if x[j].cmp(&b.lo[j]) < 0 || x[j].cmp(&b.hi[j]) > 0 {
+            return None;
+        }
+        if check_int && m.is_int[j] && !x[j].is_integer() {
+            return None;
+        }
+    }
+    for i in 0..m.m {
+        let mut lhs = BigRat::zero();
+        for e in &m.rows[i] {
+            if !x[e.idx].is_zero() {
+                lhs = lhs.add(&x[e.idx].mul_i64(e.val));
+            }
+        }
+        if lhs.cmp(&BigRat::from_i64(m.b[i])) > 0 {
+            return None;
+        }
+    }
+    let mut obj = BigRat::zero();
+    for j in 0..m.n {
+        if m.c[j] != 0 && !x[j].is_zero() {
+            obj = obj.add(&x[j].mul_i64(m.c[j]));
+        }
+    }
+    Some(obj)
+}

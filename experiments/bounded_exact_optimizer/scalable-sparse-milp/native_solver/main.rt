@@ -1,0 +1,618 @@
+#![dialect(Rust)]
+// Scalable Proof-Carrying Hybrid Sparse Rational LP/MILP Engine in Native Rattle.
+// Zero small-instance limits (dynamic CSR/CSC up to 65535 vars/rows, arbitrary-precision BigRat).
+// Uses native FP64 Schur-complement dual simplex purely as an untrusted basis oracle,
+// followed by exact sparse rational LU basis certification and exact rational dual-simplex polish,
+// wrapped in native proof-carrying Branch-and-Bound with dual-subtree collapsing.
+
+mod big_int;
+mod model;
+mod simplex_fp64;
+mod exact_cert;
+
+use std::io::{self, Read, Write};
+use big_int::{BigInt, BigRat};
+use model::{Model, NodeBox, parse_model, box_upper_exact, check_primal_exact, dual_dominates_inc};
+use simplex_fp64::{BasisState, solve_lp_fp64};
+use exact_cert::{CertOutcome, SparseDual, certify_lp_exact};
+
+enum TreeKind {
+    Pending,
+    Farkas(SparseDual),
+    Dual(SparseDual),
+    Split {
+        var: usize,
+        split_k: i64,
+        left: usize,
+        right: usize,
+        opt_obj: BigRat,
+        opt_dual: SparseDual,
+    },
+    AttemptedOpen,
+}
+
+struct BnbNode {
+    parent: usize, // usize::MAX for root
+    branch_var: usize, // usize::MAX for root
+    branch_up: bool,
+    branch_delta: f64,
+    depth: u32,
+    est_upper: f64,
+    box_state: NodeBox,
+    warm: Option<BasisState>,
+    kind: TreeKind,
+}
+
+struct PseudoCosts {
+    down_sum: Vec<f64>,
+    down_cnt: Vec<u32>,
+    up_sum: Vec<f64>,
+    up_cnt: Vec<u32>,
+    global_sum: f64,
+    global_cnt: u32,
+}
+
+impl PseudoCosts {
+    fn new(n: usize) -> Self {
+        PseudoCosts {
+            down_sum: vec![0.0; n],
+            down_cnt: vec![0; n],
+            up_sum: vec![0.0; n],
+            up_cnt: vec![0; n],
+            global_sum: 0.0,
+            global_cnt: 0,
+        }
+    }
+
+    fn update(&mut self, var: usize, up: bool, delta: f64, drop: f64) {
+        if delta < 1e-6 || !drop.is_finite() {
+            return;
+        }
+        let d = if drop > 0.0 { drop / delta } else { 0.0 };
+        if up {
+            self.up_sum[var] += d;
+            self.up_cnt[var] += 1;
+        } else {
+            self.down_sum[var] += d;
+            self.down_cnt[var] += 1;
+        }
+        self.global_sum += d;
+        self.global_cnt += 1;
+    }
+
+    fn avg_global(&self) -> f64 {
+        if self.global_cnt > 0 { self.global_sum / (self.global_cnt as f64) } else { 1.0 }
+    }
+
+    fn est_down(&self, j: usize) -> f64 {
+        if self.down_cnt[j] > 0 { self.down_sum[j] / (self.down_cnt[j] as f64) } else { self.avg_global() }
+    }
+
+    fn est_up(&self, j: usize) -> f64 {
+        if self.up_cnt[j] > 0 { self.up_sum[j] / (self.up_cnt[j] as f64) } else { self.avg_global() }
+    }
+}
+
+fn has_pruned_ancestor(model: &Model, tree: &[BnbNode], mut id: usize, inc: &BigRat) -> bool {
+    while id != usize::MAX {
+        let p = tree[id].parent;
+        if p == usize::MAX {
+            break;
+        }
+        if let TreeKind::Split { ref opt_obj, .. } = tree[p].kind {
+            if dual_dominates_inc(model, opt_obj, inc) {
+                return true;
+            }
+        }
+        id = p;
+    }
+    false
+}
+
+fn try_update_incumbent(
+    model: &Model,
+    root_box: &NodeBox,
+    cand: &[BigRat],
+    best_x: &mut Option<Vec<BigRat>>,
+    best_val: &mut Option<BigRat>,
+) -> bool {
+    if let Some(obj) = check_primal_exact(model, root_box, cand, true) {
+        let better = match best_val {
+            None => true,
+            Some(cur) => obj.cmp(cur) > 0,
+        };
+        if better {
+            *best_x = Some(cand.to_vec());
+            *best_val = Some(obj);
+            return true;
+        }
+    }
+    false
+}
+
+// Fast exact rounding + fixed-integer continuous sub-LP heuristic for finding strong incumbents early!
+fn run_primal_heuristic(
+    model: &Model,
+    root_box: &NodeBox,
+    x_lp: &[BigRat],
+    best_x: &mut Option<Vec<BigRat>>,
+    best_val: &mut Option<BigRat>,
+    has_cont: bool,
+) {
+    let n = model.n;
+    // Try 3 rounding modes: 0=nearest, 1=floor, 2=ceil
+    for mode in 0..3u8 {
+        let mut cand = x_lp.to_vec();
+        for j in 0..n {
+            if model.is_int[j] && !cand[j].is_integer() {
+                let fl = cand[j].floor_int();
+                let cl = cand[j].ceil_int();
+                let chosen = if mode == 1 {
+                    fl
+                } else if mode == 2 {
+                    cl
+                } else {
+                    let f = cand[j].to_f64();
+                    let fl_f = fl.to_f64();
+                    if f - fl_f >= 0.5 { cl } else { fl }
+                };
+                let mut r = BigRat { num: chosen, den: BigInt::one() };
+                if r.cmp(&root_box.lo[j]) < 0 {
+                    r = root_box.lo[j].clone();
+                } else if r.cmp(&root_box.hi[j]) > 0 {
+                    r = root_box.hi[j].clone();
+                }
+                cand[j] = r;
+            }
+        }
+        if try_update_incumbent(model, root_box, &cand, best_x, best_val) {
+            continue;
+        }
+        if has_cont {
+            let mut sub_box = root_box.clone();
+            let mut valid_box = true;
+            for j in 0..n {
+                if model.is_int[j] {
+                    if !cand[j].is_integer() || cand[j].cmp(&root_box.lo[j]) < 0 || cand[j].cmp(&root_box.hi[j]) > 0 {
+                        valid_box = false;
+                        break;
+                    }
+                    let vf = cand[j].to_f64();
+                    sub_box.lo[j] = cand[j].clone();
+                    sub_box.hi[j] = cand[j].clone();
+                    sub_box.lo_f[j] = vf;
+                    sub_box.hi_f[j] = vf;
+                }
+            }
+            if !valid_box {
+                continue;
+            }
+            let cut = best_val.as_ref().map(|v| v.to_f64());
+            let fp = solve_lp_fp64(model, &sub_box, None, cut, 1000);
+            let cert = certify_lp_exact(model, &sub_box, fp, best_val.as_ref(), 64);
+            if let CertOutcome::Optimal(x_sub, _, _, _, _) = cert {
+                try_update_incumbent(model, root_box, &x_sub, best_x, best_val);
+            }
+        }
+    }
+}
+
+fn pick_branch_var(model: &Model, b: &NodeBox, x: &[BigRat], pc: &PseudoCosts) -> Option<(usize, i64, f64)> {
+    let mut best_var = usize::MAX;
+    let mut best_k = 0i64;
+    let mut best_frac = 0.5f64;
+    let mut best_score = -1.0f64;
+
+    for j in 0..model.n {
+        if !model.is_int[j] || x[j].is_integer() {
+            continue;
+        }
+        let fl = x[j].floor_int();
+        let k = match fl.to_i64_checked() {
+            Some(v) => v,
+            None => continue,
+        };
+        let k_rat = BigRat::from_i64(k);
+        if k_rat.cmp(&b.lo[j]) < 0 || k_rat.cmp(&b.hi[j]) >= 0 {
+            continue;
+        }
+        let frac = x[j].to_f64() - (k as f64);
+        let f_down = if frac > 1e-6 { frac } else { 1e-6 };
+        let f_up = if 1.0 - frac > 1e-6 { 1.0 - frac } else { 1e-6 };
+        let d_down = pc.est_down(j) * f_down;
+        let d_up = pc.est_up(j) * f_up;
+        let eps = 1e-5;
+        let score = (if d_down > eps { d_down } else { eps })
+            * (if d_up > eps { d_up } else { eps })
+            * (1.0 + 0.02 * model.c_f[j].abs());
+        if score > best_score {
+            best_score = score;
+            best_var = j;
+            best_k = k;
+            best_frac = frac;
+        }
+    }
+    if best_var == usize::MAX {
+        None
+    } else {
+        Some((best_var, best_k, best_frac))
+    }
+}
+
+fn write_sparse_dual(sparse: &SparseDual, out: &mut Vec<u8>) {
+    out.extend_from_slice(&(sparse.len() as u32).to_le_bytes());
+    for &(row_id, ref val) in sparse {
+        out.extend_from_slice(&row_id.to_le_bytes());
+        val.write_wire(out);
+    }
+}
+
+struct EmitStats {
+    expanded: u64,
+    nodes: u64,
+    has_open: bool,
+    open_max: BigRat,
+}
+
+fn emit_tree(
+    model: &Model,
+    tree: &[BnbNode],
+    id: usize,
+    incumbent: Option<&BigRat>,
+    out: &mut Vec<u8>,
+    st: &mut EmitStats,
+) {
+    st.nodes += 1;
+    match &tree[id].kind {
+        TreeKind::Farkas(y) => {
+            st.expanded += 1;
+            out.push(0u8);
+            write_sparse_dual(y, out);
+        }
+        TreeKind::Dual(y) => {
+            st.expanded += 1;
+            out.push(1u8);
+            write_sparse_dual(y, out);
+        }
+        TreeKind::Split { var, split_k, left, right, opt_obj, opt_dual } => {
+            // Dual-subtree collapsing: if current incumbent dominates this box's exact LP bound,
+            // emit a single exact Dual leaf directly — 100% sound and compacts proof!
+            if let Some(inc) = incumbent {
+                if dual_dominates_inc(model, opt_obj, inc) {
+                    st.expanded += 1;
+                    out.push(1u8);
+                    write_sparse_dual(opt_dual, out);
+                    return;
+                }
+            }
+            st.expanded += 1;
+            out.push(2u8);
+            out.extend_from_slice(&(*var as u32).to_le_bytes());
+            out.extend_from_slice(&split_k.to_le_bytes());
+            emit_tree(model, tree, *left, incumbent, out, st);
+            emit_tree(model, tree, *right, incumbent, out, st);
+        }
+        TreeKind::Pending => {
+            out.push(3u8);
+            let ub = box_upper_exact(model, &tree[id].box_state);
+            if !st.has_open || ub.cmp(&st.open_max) > 0 {
+                st.open_max = ub;
+                st.has_open = true;
+            }
+        }
+        TreeKind::AttemptedOpen => {
+            st.expanded += 1;
+            out.push(4u8);
+            let ub = box_upper_exact(model, &tree[id].box_state);
+            if !st.has_open || ub.cmp(&st.open_max) > 0 {
+                st.open_max = ub;
+                st.has_open = true;
+            }
+        }
+    }
+}
+
+fn solve_request(req: &[u8]) -> Vec<u8> {
+    let model = match parse_model(req) {
+        Some(m) => m,
+        None => return vec![1u8],
+    };
+
+    let n = model.n;
+    let root_box = NodeBox::from_model(&model);
+    let mut has_int = false;
+    let mut has_cont = false;
+    for j in 0..n {
+        if model.is_int[j] { has_int = true; } else { has_cont = true; }
+    }
+
+    let mut best_x: Option<Vec<BigRat>> = None;
+    let mut best_val: Option<BigRat> = None;
+
+    if has_int {
+        let mut lo_c = Vec::with_capacity(n);
+        let mut hi_c = Vec::with_capacity(n);
+        for j in 0..n {
+            lo_c.push(root_box.lo[j].clone());
+            hi_c.push(root_box.hi[j].clone());
+        }
+        try_update_incumbent(&model, &root_box, &lo_c, &mut best_x, &mut best_val);
+        try_update_incumbent(&model, &root_box, &hi_c, &mut best_x, &mut best_val);
+        let zeros = vec![BigRat::zero(); n];
+        try_update_incumbent(&model, &root_box, &zeros, &mut best_x, &mut best_val);
+    }
+
+    let mut pc = PseudoCosts::new(n);
+    let mut tree: Vec<BnbNode> = Vec::new();
+    tree.push(BnbNode {
+        parent: usize::MAX,
+        branch_var: usize::MAX,
+        branch_up: false,
+        branch_delta: 0.0,
+        depth: 0,
+        est_upper: f64::INFINITY,
+        box_state: root_box.clone(),
+        warm: None,
+        kind: TreeKind::Pending,
+    });
+
+    let mut frontier: Vec<usize> = vec![0usize];
+    let mut expanded_total: u64 = 0;
+    let mut lp_calls: u64 = 0;
+    let mut exact_polish_pivots: u64 = 0;
+
+    let fp_piv_cap = if model.pivot_budget > 0 { model.pivot_budget } else { 4000 };
+    let exact_piv_cap = if model.pivot_budget > 0 {
+        if model.pivot_budget < 2000 { model.pivot_budget } else { 2000 }
+    } else {
+        1000
+    };
+
+    while frontier.len() > 0 && expanded_total < model.node_budget {
+        let pop_pos = if best_val.is_none() && has_int {
+            frontier.len() - 1
+        } else {
+            let mut best_idx = 0usize;
+            let mut best_ub = tree[frontier[0]].est_upper;
+            for i in 1..frontier.len() {
+                let ub = tree[frontier[i]].est_upper;
+                if ub > best_ub {
+                    best_ub = ub;
+                    best_idx = i;
+                }
+            }
+            best_idx
+        };
+        let nid = frontier.swap_remove(pop_pos);
+
+        if let Some(ref inc) = best_val {
+            if has_pruned_ancestor(&model, &tree, nid, inc) {
+                continue;
+            }
+        }
+
+        expanded_total += 1;
+        lp_calls += 1;
+
+        let cur_box = tree[nid].box_state.clone();
+        let warm_opt = tree[nid].warm.take();
+        let parent_ub = tree[nid].est_upper;
+        let bvar_par = tree[nid].branch_var;
+        let bup_par = tree[nid].branch_up;
+        let bdel_par = tree[nid].branch_delta;
+
+        let dual_cut = best_val.as_ref().map(|v| {
+            let vf = v.to_f64();
+            if model.all_obj_int { vf + 1.0 - 1e-6 } else { vf }
+        });
+
+        let fp_res = solve_lp_fp64(&model, &cur_box, warm_opt.as_ref(), dual_cut, fp_piv_cap);
+        let cert = certify_lp_exact(&model, &cur_box, fp_res, best_val.as_ref(), exact_piv_cap);
+
+        match cert {
+            CertOutcome::Infeasible(sparse_farkas, ep) => {
+                exact_polish_pivots += ep;
+                tree[nid].kind = TreeKind::Farkas(sparse_farkas);
+            }
+            CertOutcome::PrunedByDual(dub, sparse_y, _, ep) => {
+                exact_polish_pivots += ep;
+                if bvar_par != usize::MAX && parent_ub.is_finite() {
+                    pc.update(bvar_par, bup_par, bdel_par, parent_ub - dub.to_f64());
+                }
+                tree[nid].kind = TreeKind::Dual(sparse_y);
+            }
+            CertOutcome::Unknown(ep) => {
+                exact_polish_pivots += ep;
+                tree[nid].kind = TreeKind::AttemptedOpen;
+            }
+            CertOutcome::Optimal(x_lp, obj_lp, sparse_y, st_basis, ep) => {
+                exact_polish_pivots += ep;
+                let obj_f = obj_lp.to_f64();
+                if bvar_par != usize::MAX && parent_ub.is_finite() {
+                    pc.update(bvar_par, bup_par, bdel_par, parent_ub - obj_f);
+                }
+
+                // Check if pruned by current incumbent (including exact integer-objective floor!)
+                if let Some(ref inc) = best_val {
+                    if dual_dominates_inc(&model, &obj_lp, inc) {
+                        tree[nid].kind = TreeKind::Dual(sparse_y);
+                        continue;
+                    }
+                }
+
+                // Check integer feasibility of LP optimum explicitly!
+                let mut all_int_ok = true;
+                for j in 0..n {
+                    if model.is_int[j] && !x_lp[j].is_integer() {
+                        all_int_ok = false;
+                        break;
+                    }
+                }
+                if all_int_ok {
+                    let better = match best_val {
+                        None => true,
+                        Some(ref cur) => obj_lp.cmp(cur) > 0,
+                    };
+                    if better {
+                        best_x = Some(x_lp);
+                        best_val = Some(obj_lp);
+                    }
+                    tree[nid].kind = TreeKind::Dual(sparse_y);
+                    continue;
+                }
+
+                match pick_branch_var(&model, &cur_box, &x_lp, &pc) {
+                    None => {
+                        tree[nid].kind = TreeKind::AttemptedOpen;
+                    }
+                    Some((bvar, bk, frac)) => {
+                        if expanded_total == 1 || (expanded_total <= 64 && expanded_total % 8 == 0) {
+                            run_primal_heuristic(&model, &root_box, &x_lp, &mut best_x, &mut best_val, has_cont);
+                            if let Some(ref inc) = best_val {
+                                if dual_dominates_inc(&model, &obj_lp, inc) {
+                                    tree[nid].kind = TreeKind::Dual(sparse_y);
+                                    continue;
+                                }
+                            }
+                        }
+
+                        let mut left_box = cur_box.clone();
+                        left_box.set_hi_int(bvar, bk);
+                        let mut right_box = cur_box.clone();
+                        right_box.set_lo_int(bvar, bk + 1);
+
+                        let next_depth = tree[nid].depth + 1;
+                        let left_id = tree.len();
+                        tree.push(BnbNode {
+                            parent: nid,
+                            branch_var: bvar,
+                            branch_up: false,
+                            branch_delta: frac,
+                            depth: next_depth,
+                            est_upper: obj_f,
+                            box_state: left_box,
+                            warm: Some(st_basis.clone()),
+                            kind: TreeKind::Pending,
+                        });
+                        let right_id = tree.len();
+                        tree.push(BnbNode {
+                            parent: nid,
+                            branch_var: bvar,
+                            branch_up: true,
+                            branch_delta: 1.0 - frac,
+                            depth: next_depth,
+                            est_upper: obj_f,
+                            box_state: right_box,
+                            warm: Some(st_basis),
+                            kind: TreeKind::Pending,
+                        });
+
+                        tree[nid].kind = TreeKind::Split {
+                            var: bvar,
+                            split_k: bk,
+                            left: left_id,
+                            right: right_id,
+                            opt_obj: obj_lp,
+                            opt_dual: sparse_y,
+                        };
+
+                        if frac >= 0.5 {
+                            frontier.push(left_id);
+                            frontier.push(right_id);
+                        } else {
+                            frontier.push(right_id);
+                            frontier.push(left_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Serialize proof tree cleanly from root (with automatic dual-subtree collapsing)
+    let mut proof_bytes: Vec<u8> = Vec::new();
+    let mut estats = EmitStats {
+        expanded: 0,
+        nodes: 0,
+        has_open: false,
+        open_max: BigRat::zero(),
+    };
+    emit_tree(&model, &tree, 0, best_val.as_ref(), &mut proof_bytes, &mut estats);
+
+    // Compute exact global upper bound & certified status
+    let has_inc = best_val.is_some();
+    let (upper_opt, open_gap) = match (&best_val, estats.has_open) {
+        (Some(l), true) => {
+            if estats.open_max.cmp(l) > 0 {
+                (Some(estats.open_max.clone()), true)
+            } else {
+                (Some(l.clone()), false)
+            }
+        }
+        (Some(l), false) => (Some(l.clone()), false),
+        (None, true) => (Some(estats.open_max.clone()), true),
+        (None, false) => (None, false),
+    };
+    let status: u8 = if open_gap {
+        if has_inc { 1u8 } else { 0u8 }
+    } else {
+        if has_inc { 2u8 } else { 3u8 }
+    };
+
+    // Response frame
+    let mut resp: Vec<u8> = Vec::new();
+    resp.push(0u8); // ok = 0
+    resp.push(status);
+    resp.extend_from_slice(&(n as u32).to_le_bytes());
+    resp.push(if has_inc { 1u8 } else { 0u8 });
+    resp.extend_from_slice(&estats.expanded.to_le_bytes());
+    resp.extend_from_slice(&lp_calls.to_le_bytes());
+    resp.extend_from_slice(&exact_polish_pivots.to_le_bytes());
+    resp.extend_from_slice(&estats.nodes.to_le_bytes());
+
+    if let Some(ref l) = best_val {
+        l.write_wire(&mut resp);
+    } else {
+        BigRat::zero().write_wire(&mut resp);
+    }
+    if let Some(ref u) = upper_opt {
+        resp.push(1u8);
+        u.write_wire(&mut resp);
+    } else {
+        resp.push(0u8);
+    }
+    if let Some(ref xv) = best_x {
+        for j in 0..n {
+            xv[j].write_wire(&mut resp);
+        }
+    }
+    resp.extend_from_slice(&(proof_bytes.len() as u32).to_le_bytes());
+    resp.extend_from_slice(&proof_bytes);
+    resp
+}
+
+fn main() {
+    let mut input = io::stdin();
+    let mut output = io::stdout();
+    loop {
+        let mut head = [0u8; 4];
+        if input.read_exact(&mut head).is_err() {
+            return;
+        }
+        let len = u32::from_le_bytes(head) as usize;
+        if len == 0 || len > 64 * 1024 * 1024 {
+            return;
+        }
+        let mut req = vec![0u8; len];
+        if input.read_exact(&mut req).is_err() {
+            return;
+        }
+        let ans = solve_request(&req);
+        if output.write_all(&(ans.len() as u32).to_le_bytes()).is_err()
+            || output.write_all(&ans).is_err()
+            || output.flush().is_err()
+        {
+            return;
+        }
+    }
+}

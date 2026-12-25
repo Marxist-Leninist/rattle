@@ -1,0 +1,1013 @@
+#![dialect(Rust)]
+// Exact arbitrary-precision signed integers (BigInt) and reduced rationals (BigRat)
+// with a zero-allocation i128 fast path and seamless promotion to little-endian u32 limbs.
+// Zero fixed 60-bit or 512-bit ceiling.
+
+#[derive(Clone)]
+pub enum BigInt {
+    Small(i128),
+    Big(bool, Vec<u32>), // (neg, little-endian non-empty limbs with limbs.last() != 0)
+}
+
+impl BigInt {
+    #[inline]
+    pub fn zero() -> Self {
+        BigInt::Small(0)
+    }
+
+    #[inline]
+    pub fn one() -> Self {
+        BigInt::Small(1)
+    }
+
+    #[inline]
+    pub fn from_i64(x: i64) -> Self {
+        BigInt::Small(x as i128)
+    }
+
+    #[inline]
+    pub fn from_i128(x: i128) -> Self {
+        BigInt::Small(x)
+    }
+
+    #[inline]
+    pub fn from_u128(x: u128) -> Self {
+        if x <= (i128::MAX as u128) {
+            BigInt::Small(x as i128)
+        } else {
+            let mut w = Vec::new();
+            let mut t = x;
+            while t != 0 {
+                w.push((t & 0xFFFF_FFFF) as u32);
+                t >>= 32;
+            }
+            BigInt::Big(false, w)
+        }
+    }
+
+    pub fn from_limbs(neg: bool, mut w: Vec<u32>) -> Self {
+        while w.len() > 0 && w[w.len() - 1] == 0 {
+            w.pop();
+        }
+        if w.len() == 0 {
+            return BigInt::Small(0);
+        }
+        if w.len() <= 3 {
+            let mut mag: u128 = 0;
+            let mut i = w.len();
+            while i > 0 {
+                i -= 1;
+                mag = (mag << 32) | (w[i] as u128);
+            }
+            if !neg {
+                return BigInt::Small(mag as i128);
+            } else {
+                return BigInt::Small(-(mag as i128));
+            }
+        }
+        if w.len() == 4 {
+            let mag: u128 = (w[0] as u128)
+                | ((w[1] as u128) << 32)
+                | ((w[2] as u128) << 64)
+                | ((w[3] as u128) << 96);
+            if !neg && mag <= (i128::MAX as u128) {
+                return BigInt::Small(mag as i128);
+            }
+            if neg && mag <= (i128::MAX as u128) {
+                return BigInt::Small(-(mag as i128));
+            }
+            if neg && mag == (1u128 << 127) {
+                return BigInt::Small(i128::MIN);
+            }
+        }
+        BigInt::Big(neg, w)
+    }
+
+    #[inline]
+    pub fn is_zero(&self) -> bool {
+        match self {
+            BigInt::Small(v) => *v == 0,
+            BigInt::Big(_, w) => w.len() == 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_one(&self) -> bool {
+        match self {
+            BigInt::Small(v) => *v == 1,
+            BigInt::Big(_, _) => false,
+        }
+    }
+
+    #[inline]
+    pub fn is_neg(&self) -> bool {
+        match self {
+            BigInt::Small(v) => *v < 0,
+            BigInt::Big(neg, w) => *neg && w.len() > 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_pos(&self) -> bool {
+        match self {
+            BigInt::Small(v) => *v > 0,
+            BigInt::Big(neg, w) => !*neg && w.len() > 0,
+        }
+    }
+
+    #[inline]
+    pub fn neg(&self) -> Self {
+        match self {
+            BigInt::Small(v) => {
+                if *v == i128::MIN {
+                    BigInt::from_limbs(false, vec![0, 0, 0, 0x8000_0000])
+                } else {
+                    BigInt::Small(-*v)
+                }
+            }
+            BigInt::Big(neg, w) => BigInt::from_limbs(!*neg, w.clone()),
+        }
+    }
+
+    #[inline]
+    pub fn abs(&self) -> Self {
+        if self.is_neg() {
+            self.neg()
+        } else {
+            self.clone()
+        }
+    }
+
+    pub fn to_sign_limbs(&self) -> (bool, Vec<u32>) {
+        match self {
+            BigInt::Small(v) => {
+                if *v == 0 {
+                    return (false, Vec::new());
+                }
+                let neg = *v < 0;
+                let mut mag: u128 = if *v == i128::MIN {
+                    1u128 << 127
+                } else if neg {
+                    (-*v) as u128
+                } else {
+                    *v as u128
+                };
+                let mut w = Vec::new();
+                while mag != 0 {
+                    w.push((mag & 0xFFFF_FFFF) as u32);
+                    mag >>= 32;
+                }
+                (neg, w)
+            }
+            BigInt::Big(neg, w) => (*neg, w.clone()),
+        }
+    }
+
+    pub fn to_i64_checked(&self) -> Option<i64> {
+        match self {
+            BigInt::Small(v) => {
+                if *v >= (i64::MIN as i128) && *v <= (i64::MAX as i128) {
+                    Some(*v as i64)
+                } else {
+                    None
+                }
+            }
+            BigInt::Big(_, _) => None,
+        }
+    }
+
+    pub fn to_f64(&self) -> f64 {
+        match self {
+            BigInt::Small(v) => *v as f64,
+            BigInt::Big(neg, w) => {
+                let mut acc = 0.0f64;
+                let mut i = w.len();
+                while i > 0 {
+                    i -= 1;
+                    acc = acc * 4294967296.0 + (w[i] as f64);
+                }
+                if *neg { -acc } else { acc }
+            }
+        }
+    }
+
+    pub fn bit_len(&self) -> usize {
+        match self {
+            BigInt::Small(v) => {
+                if *v == 0 {
+                    return 0;
+                }
+                let mag: u128 = if *v == i128::MIN {
+                    1u128 << 127
+                } else if *v < 0 {
+                    (-*v) as u128
+                } else {
+                    *v as u128
+                };
+                (128 - mag.leading_zeros()) as usize
+            }
+            BigInt::Big(_, w) => {
+                if w.len() == 0 {
+                    return 0;
+                }
+                let top = w[w.len() - 1];
+                (w.len() - 1) * 32 + ((32 - top.leading_zeros()) as usize)
+            }
+        }
+    }
+
+    pub fn write_wire(&self, out: &mut Vec<u8>) {
+        let (neg, w) = self.to_sign_limbs();
+        if w.len() == 0 {
+            out.extend_from_slice(&0i32.to_le_bytes());
+            return;
+        }
+        let header: i32 = if neg { -(w.len() as i32) } else { w.len() as i32 };
+        out.extend_from_slice(&header.to_le_bytes());
+        for i in 0..w.len() {
+            out.extend_from_slice(&w[i].to_le_bytes());
+        }
+    }
+
+    pub fn read_wire(buf: &[u8], pos: &mut usize) -> Option<Self> {
+        if *pos + 4 > buf.len() {
+            return None;
+        }
+        let header = i32::from_le_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]);
+        *pos += 4;
+        if header == 0 {
+            return Some(BigInt::zero());
+        }
+        let neg = header < 0;
+        let len: usize = if neg { (-header) as usize } else { header as usize };
+        if len > 4096 || *pos + 4 * len > buf.len() {
+            return None;
+        }
+        let mut w = Vec::with_capacity(len);
+        for _ in 0..len {
+            let limb = u32::from_le_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]);
+            *pos += 4;
+            w.push(limb);
+        }
+        if w[len - 1] == 0 {
+            return None; // non-canonical limb encoding rejected
+        }
+        Some(BigInt::from_limbs(neg, w))
+    }
+}
+
+// Unsigned limb helpers (little-endian u32)
+fn trim(w: &mut Vec<u32>) {
+    while w.len() > 0 && w[w.len() - 1] == 0 {
+        w.pop();
+    }
+}
+
+fn cmp_limbs(a: &[u32], b: &[u32]) -> i32 {
+    if a.len() != b.len() {
+        return if a.len() < b.len() { -1 } else { 1 };
+    }
+    let mut i = a.len();
+    while i > 0 {
+        i -= 1;
+        if a[i] != b[i] {
+            return if a[i] < b[i] { -1 } else { 1 };
+        }
+    }
+    0
+}
+
+fn add_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let n = if a.len() > b.len() { a.len() } else { b.len() };
+    let mut r = Vec::with_capacity(n + 1);
+    let mut carry: u64 = 0;
+    for i in 0..n {
+        let av = if i < a.len() { a[i] as u64 } else { 0 };
+        let bv = if i < b.len() { b[i] as u64 } else { 0 };
+        let s = av + bv + carry;
+        r.push((s & 0xFFFF_FFFF) as u32);
+        carry = s >> 32;
+    }
+    if carry != 0 {
+        r.push(carry as u32);
+    }
+    trim(&mut r);
+    r
+}
+
+// Precondition: a >= b
+fn sub_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut r = Vec::with_capacity(a.len());
+    let mut borrow: u64 = 0;
+    for i in 0..a.len() {
+        let av = a[i] as u64;
+        let bv = (if i < b.len() { b[i] as u64 } else { 0 }) + borrow;
+        if av >= bv {
+            r.push((av - bv) as u32);
+            borrow = 0;
+        } else {
+            r.push((((1u64 << 32) + av) - bv) as u32);
+            borrow = 1;
+        }
+    }
+    trim(&mut r);
+    r
+}
+
+fn mul_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
+    if a.len() == 0 || b.len() == 0 {
+        return Vec::new();
+    }
+    let mut r = vec![0u32; a.len() + b.len()];
+    for i in 0..a.len() {
+        let av = a[i] as u64;
+        if av == 0 {
+            continue;
+        }
+        let mut carry: u64 = 0;
+        for j in 0..b.len() {
+            let prod = av * (b[j] as u64) + (r[i + j] as u64) + carry;
+            r[i + j] = (prod & 0xFFFF_FFFF) as u32;
+            carry = prod >> 32;
+        }
+        r[i + b.len()] = ((r[i + b.len()] as u64) + carry) as u32;
+    }
+    trim(&mut r);
+    r
+}
+
+fn limbs_bit_len(a: &[u32]) -> usize {
+    if a.len() == 0 {
+        return 0;
+    }
+    (a.len() - 1) * 32 + ((32 - a[a.len() - 1].leading_zeros()) as usize)
+}
+
+fn shl_limbs(a: &[u32], shift: usize) -> Vec<u32> {
+    if a.len() == 0 {
+        return Vec::new();
+    }
+    let word_shift = shift / 32;
+    let bit_shift = shift % 32;
+    let mut r = vec![0u32; a.len() + word_shift + 1];
+    if bit_shift == 0 {
+        for i in 0..a.len() {
+            r[i + word_shift] = a[i];
+        }
+    } else {
+        let mut carry: u32 = 0;
+        for i in 0..a.len() {
+            let v = a[i];
+            r[i + word_shift] = (v << bit_shift) | carry;
+            carry = v >> (32 - bit_shift);
+        }
+        r[a.len() + word_shift] = carry;
+    }
+    trim(&mut r);
+    r
+}
+
+fn shr_limbs(a: &[u32], shift: usize) -> Vec<u32> {
+    let word_shift = shift / 32;
+    if word_shift >= a.len() {
+        return Vec::new();
+    }
+    let bit_shift = shift % 32;
+    let new_len = a.len() - word_shift;
+    let mut r = vec![0u32; new_len];
+    if bit_shift == 0 {
+        for i in 0..new_len {
+            r[i] = a[i + word_shift];
+        }
+    } else {
+        for i in 0..new_len {
+            let lo = a[i + word_shift] >> bit_shift;
+            let hi = if i + word_shift + 1 < a.len() {
+                a[i + word_shift + 1] << (32 - bit_shift)
+            } else {
+                0
+            };
+            r[i] = lo | hi;
+        }
+    }
+    trim(&mut r);
+    r
+}
+
+fn set_bit_limbs(a: &mut Vec<u32>, bit: usize) {
+    let w = bit / 32;
+    let b = bit % 32;
+    if w >= a.len() {
+        a.resize(w + 1, 0);
+    }
+    a[w] |= 1u32 << b;
+}
+
+// Single-word division: returns (q, rem)
+fn div_rem_limb_u32(a: &[u32], d: u32) -> (Vec<u32>, u32) {
+    let d64 = d as u64;
+    let mut q = vec![0u32; a.len()];
+    let mut rem: u64 = 0;
+    let mut i = a.len();
+    while i > 0 {
+        i -= 1;
+        let cur = (rem << 32) | (a[i] as u64);
+        q[i] = (cur / d64) as u32;
+        rem = cur % d64;
+    }
+    trim(&mut q);
+    (q, rem as u32)
+}
+
+// Exact Euclidean unsigned division a = q*b + r with 0 <= r < b.
+// Fast single-limb path, fast u128 path, and exact shift-subtract path for multiword.
+fn div_rem_limbs(a: &[u32], b: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let cmp = cmp_limbs(a, b);
+    if cmp < 0 {
+        return (Vec::new(), a.to_vec());
+    }
+    if cmp == 0 {
+        return (vec![1u32], Vec::new());
+    }
+    if b.len() == 1 {
+        let (q, rem) = div_rem_limb_u32(a, b[0]);
+        let r = if rem == 0 { Vec::new() } else { vec![rem] };
+        return (q, r);
+    }
+    if a.len() <= 4 && b.len() <= 4 {
+        let mut au: u128 = 0;
+        let mut i = a.len();
+        while i > 0 {
+            i -= 1;
+            au = (au << 32) | (a[i] as u128);
+        }
+        let mut bu: u128 = 0;
+        let mut j = b.len();
+        while j > 0 {
+            j -= 1;
+            bu = (bu << 32) | (b[j] as u128);
+        }
+        let qu = au / bu;
+        let ru = au % bu;
+        let mut q = Vec::new();
+        let mut t = qu;
+        while t != 0 {
+            q.push((t & 0xFFFF_FFFF) as u32);
+            t >>= 32;
+        }
+        let mut r = Vec::new();
+        let mut t2 = ru;
+        while t2 != 0 {
+            r.push((t2 & 0xFFFF_FFFF) as u32);
+            t2 >>= 32;
+        }
+        return (q, r);
+    }
+    let mut r = a.to_vec();
+    let mut q: Vec<u32> = Vec::new();
+    let b_bits = limbs_bit_len(b);
+    while cmp_limbs(&r, b) >= 0 {
+        let r_bits = limbs_bit_len(&r);
+        let mut k = r_bits - b_bits;
+        let mut shifted = shl_limbs(b, k);
+        if cmp_limbs(&shifted, &r) > 0 {
+            k -= 1;
+            shifted = shl_limbs(b, k);
+        }
+        r = sub_limbs(&r, &shifted);
+        set_bit_limbs(&mut q, k);
+    }
+    trim(&mut q);
+    trim(&mut r);
+    (q, r)
+}
+
+fn ctz_limbs(a: &[u32]) -> usize {
+    let mut i = 0;
+    while i < a.len() && a[i] == 0 {
+        i += 1;
+    }
+    if i == a.len() {
+        return 0;
+    }
+    i * 32 + (a[i].trailing_zeros() as usize)
+}
+
+#[inline]
+pub fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    if a == 0 {
+        return b;
+    }
+    if b == 0 {
+        return a;
+    }
+    let shift = (a | b).trailing_zeros();
+    a >>= a.trailing_zeros();
+    loop {
+        b >>= b.trailing_zeros();
+        if a > b {
+            let t = a;
+            a = b;
+            b = t;
+        }
+        b -= a;
+        if b == 0 {
+            return a << shift;
+        }
+    }
+}
+
+fn gcd_limbs(mut a: Vec<u32>, mut b: Vec<u32>) -> Vec<u32> {
+    trim(&mut a);
+    trim(&mut b);
+    if a.len() == 0 {
+        return b;
+    }
+    if b.len() == 0 {
+        return a;
+    }
+    // Binary Stein GCD for arbitrary multiword integers
+    let za = ctz_limbs(&a);
+    let zb = ctz_limbs(&b);
+    let common = if za < zb { za } else { zb };
+    if za > 0 {
+        a = shr_limbs(&a, za);
+    }
+    if zb > 0 {
+        b = shr_limbs(&b, zb);
+    }
+    loop {
+        if a.len() <= 4 && b.len() <= 4 {
+            let mut au: u128 = 0;
+            let mut i = a.len();
+            while i > 0 {
+                i -= 1;
+                au = (au << 32) | (a[i] as u128);
+            }
+            let mut bu: u128 = 0;
+            let mut j = b.len();
+            while j > 0 {
+                j -= 1;
+                bu = (bu << 32) | (b[j] as u128);
+            }
+            let g = gcd_u128(au, bu);
+            let mut w = Vec::new();
+            let mut t = g;
+            while t != 0 {
+                w.push((t & 0xFFFF_FFFF) as u32);
+                t >>= 32;
+            }
+            return if common > 0 { shl_limbs(&w, common) } else { w };
+        }
+        let c = cmp_limbs(&a, &b);
+        if c == 0 {
+            return if common > 0 { shl_limbs(&a, common) } else { a };
+        }
+        if c > 0 {
+            let t = a;
+            a = b;
+            b = t;
+        }
+        // If sizes differ greatly, do Euclidean remainder step to accelerate!
+        let abits = limbs_bit_len(&a);
+        let bbits = limbs_bit_len(&b);
+        if bbits > abits + 32 {
+            let (_, rem) = div_rem_limbs(&b, &a);
+            b = rem;
+            if b.len() == 0 {
+                return if common > 0 { shl_limbs(&a, common) } else { a };
+            }
+            let z = ctz_limbs(&b);
+            if z > 0 {
+                b = shr_limbs(&b, z);
+            }
+        } else {
+            b = sub_limbs(&b, &a);
+            let z = ctz_limbs(&b);
+            if z > 0 {
+                b = shr_limbs(&b, z);
+            }
+        }
+    }
+}
+
+pub fn bi_cmp(a: &BigInt, b: &BigInt) -> i32 {
+    match (a, b) {
+        (BigInt::Small(x), BigInt::Small(y)) => {
+            if *x < *y { -1 } else if *x > *y { 1 } else { 0 }
+        }
+        _ => {
+            let (na, wa) = a.to_sign_limbs();
+            let (nb, wb) = b.to_sign_limbs();
+            if wa.len() == 0 && wb.len() == 0 {
+                return 0;
+            }
+            if na != nb {
+                return if na { -1 } else { 1 };
+            }
+            let c = cmp_limbs(&wa, &wb);
+            if na { -c } else { c }
+        }
+    }
+}
+
+pub fn bi_add(a: &BigInt, b: &BigInt) -> BigInt {
+    match (a, b) {
+        (BigInt::Small(x), BigInt::Small(y)) => {
+            if let Some(s) = x.checked_add(*y) {
+                return BigInt::Small(s);
+            }
+        }
+        _ => {}
+    }
+    let (na, wa) = a.to_sign_limbs();
+    let (nb, wb) = b.to_sign_limbs();
+    if wa.len() == 0 {
+        return b.clone();
+    }
+    if wb.len() == 0 {
+        return a.clone();
+    }
+    if na == nb {
+        BigInt::from_limbs(na, add_limbs(&wa, &wb))
+    } else {
+        let c = cmp_limbs(&wa, &wb);
+        if c == 0 {
+            BigInt::zero()
+        } else if c > 0 {
+            BigInt::from_limbs(na, sub_limbs(&wa, &wb))
+        } else {
+            BigInt::from_limbs(nb, sub_limbs(&wb, &wa))
+        }
+    }
+}
+
+pub fn bi_sub(a: &BigInt, b: &BigInt) -> BigInt {
+    match (a, b) {
+        (BigInt::Small(x), BigInt::Small(y)) => {
+            if let Some(s) = x.checked_sub(*y) {
+                return BigInt::Small(s);
+            }
+        }
+        _ => {}
+    }
+    bi_add(a, &b.neg())
+}
+
+pub fn bi_mul(a: &BigInt, b: &BigInt) -> BigInt {
+    match (a, b) {
+        (BigInt::Small(x), BigInt::Small(y)) => {
+            if let Some(p) = x.checked_mul(*y) {
+                return BigInt::Small(p);
+            }
+        }
+        _ => {}
+    }
+    let (na, wa) = a.to_sign_limbs();
+    let (nb, wb) = b.to_sign_limbs();
+    if wa.len() == 0 || wb.len() == 0 {
+        return BigInt::zero();
+    }
+    BigInt::from_limbs(na != nb, mul_limbs(&wa, &wb))
+}
+
+// Euclidean floor division: for b > 0, returns (q, r) with a = q*b + r, 0 <= r < b.
+pub fn bi_div_rem_floor(a: &BigInt, b: &BigInt) -> (BigInt, BigInt) {
+    match (a, b) {
+        (BigInt::Small(x), BigInt::Small(y)) if *y > 0 => {
+            if *x >= 0 {
+                return (BigInt::Small(*x / *y), BigInt::Small(*x % *y));
+            } else {
+                // Avoid i128::MIN / -1 (here y > 0 so safe!)
+                let q = *x / *y;
+                let r = *x % *y;
+                if r == 0 {
+                    return (BigInt::Small(q), BigInt::Small(0));
+                } else {
+                    return (BigInt::Small(q - 1), BigInt::Small(r + *y));
+                }
+            }
+        }
+        _ => {}
+    }
+    let (na, wa) = a.to_sign_limbs();
+    let (_, wb) = b.to_sign_limbs();
+    if wa.len() == 0 {
+        return (BigInt::zero(), BigInt::zero());
+    }
+    let (q, r) = div_rem_limbs(&wa, &wb);
+    if !na {
+        (BigInt::from_limbs(false, q), BigInt::from_limbs(false, r))
+    } else if r.len() == 0 {
+        (BigInt::from_limbs(true, q), BigInt::zero())
+    } else {
+        let q_plus_1 = add_limbs(&q, &[1u32]);
+        let r_adj = sub_limbs(&wb, &r);
+        (BigInt::from_limbs(true, q_plus_1), BigInt::from_limbs(false, r_adj))
+    }
+}
+
+// Exact division when a is known divisible by b > 0
+fn bi_div_exact_pos(a: &BigInt, b: &BigInt) -> BigInt {
+    if b.is_one() {
+        return a.clone();
+    }
+    match (a, b) {
+        (BigInt::Small(x), BigInt::Small(y)) if *y > 0 => {
+            return BigInt::Small(*x / *y);
+        }
+        _ => {}
+    }
+    let (na, wa) = a.to_sign_limbs();
+    let (_, wb) = b.to_sign_limbs();
+    let (q, _) = div_rem_limbs(&wa, &wb);
+    BigInt::from_limbs(na, q)
+}
+
+#[derive(Clone)]
+pub struct BigRat {
+    pub num: BigInt,
+    pub den: BigInt, // always strictly positive, gcd(|num|, den) == 1
+}
+
+impl BigRat {
+    #[inline]
+    pub fn zero() -> Self {
+        BigRat { num: BigInt::Small(0), den: BigInt::Small(1) }
+    }
+
+    #[inline]
+    pub fn one() -> Self {
+        BigRat { num: BigInt::Small(1), den: BigInt::Small(1) }
+    }
+
+    #[inline]
+    pub fn from_i64(x: i64) -> Self {
+        BigRat { num: BigInt::Small(x as i128), den: BigInt::Small(1) }
+    }
+
+    #[inline]
+    pub fn from_i128(x: i128) -> Self {
+        BigRat { num: BigInt::Small(x), den: BigInt::Small(1) }
+    }
+
+    pub fn from_pair_i64(n: i64, d: i64) -> Self {
+        BigRat::new(BigInt::Small(n as i128), BigInt::Small(d as i128))
+    }
+
+    pub fn new(mut num: BigInt, mut den: BigInt) -> Self {
+        if num.is_zero() {
+            return BigRat::zero();
+        }
+        if den.is_neg() {
+            num = num.neg();
+            den = den.neg();
+        }
+        if den.is_one() {
+            return BigRat { num, den };
+        }
+        match (&num, &den) {
+            (BigInt::Small(nv), BigInt::Small(dv)) if *dv > 0 => {
+                let nu: u128 = if *nv == i128::MIN {
+                    1u128 << 127
+                } else if *nv < 0 {
+                    (-*nv) as u128
+                } else {
+                    *nv as u128
+                };
+                let du = *dv as u128;
+                let g = gcd_u128(nu, du);
+                if g == 1 {
+                    return BigRat { num, den };
+                }
+                let qn = nu / g;
+                let qd = du / g;
+                let rn = if *nv < 0 {
+                    if qn == (1u128 << 127) {
+                        BigInt::Small(i128::MIN)
+                    } else {
+                        BigInt::Small(-(qn as i128))
+                    }
+                } else {
+                    BigInt::from_u128(qn)
+                };
+                return BigRat { num: rn, den: BigInt::from_u128(qd) };
+            }
+            _ => {}
+        }
+        let (na, wa) = num.to_sign_limbs();
+        let (_, wb) = den.to_sign_limbs();
+        let g = gcd_limbs(wa.clone(), wb.clone());
+        if g.len() == 1 && g[0] == 1 {
+            return BigRat { num, den };
+        }
+        let (qn, _) = div_rem_limbs(&wa, &g);
+        let (qd, _) = div_rem_limbs(&wb, &g);
+        BigRat {
+            num: BigInt::from_limbs(na, qn),
+            den: BigInt::from_limbs(false, qd),
+        }
+    }
+
+    #[inline]
+    pub fn is_zero(&self) -> bool {
+        self.num.is_zero()
+    }
+
+    #[inline]
+    pub fn is_neg(&self) -> bool {
+        self.num.is_neg()
+    }
+
+    #[inline]
+    pub fn is_pos(&self) -> bool {
+        self.num.is_pos()
+    }
+
+    #[inline]
+    pub fn is_integer(&self) -> bool {
+        self.den.is_one()
+    }
+
+    #[inline]
+    pub fn neg(&self) -> Self {
+        BigRat { num: self.num.neg(), den: self.den.clone() }
+    }
+
+    pub fn add(&self, o: &BigRat) -> BigRat {
+        if self.is_zero() {
+            return o.clone();
+        }
+        if o.is_zero() {
+            return self.clone();
+        }
+        // Fast path: equal denominators
+        if bi_cmp(&self.den, &o.den) == 0 {
+            return BigRat::new(bi_add(&self.num, &o.num), self.den.clone());
+        }
+        // Fast path: both Small(i128)
+        match (&self.num, &self.den, &o.num, &o.den) {
+            (BigInt::Small(an), BigInt::Small(ad), BigInt::Small(bn), BigInt::Small(bd)) => {
+                if *ad == 1 && *bd == 1 {
+                    return BigRat { num: bi_add(&self.num, &o.num), den: BigInt::Small(1) };
+                }
+                let g = gcd_u128(*ad as u128, *bd as u128) as i128;
+                let ad_g = *ad / g;
+                let bd_g = *bd / g;
+                if let (Some(t1), Some(t2), Some(dd)) = (
+                    an.checked_mul(bd_g),
+                    bn.checked_mul(ad_g),
+                    ad_g.checked_mul(*bd),
+                ) {
+                    if let Some(nn) = t1.checked_add(t2) {
+                        return BigRat::new(BigInt::Small(nn), BigInt::Small(dd));
+                    }
+                }
+            }
+            _ => {}
+        }
+        let n1 = bi_mul(&self.num, &o.den);
+        let n2 = bi_mul(&o.num, &self.den);
+        let dd = bi_mul(&self.den, &o.den);
+        BigRat::new(bi_add(&n1, &n2), dd)
+    }
+
+    pub fn sub(&self, o: &BigRat) -> BigRat {
+        if o.is_zero() {
+            return self.clone();
+        }
+        if self.is_zero() {
+            return o.neg();
+        }
+        self.add(&o.neg())
+    }
+
+    pub fn mul(&self, o: &BigRat) -> BigRat {
+        if self.is_zero() || o.is_zero() {
+            return BigRat::zero();
+        }
+        match (&self.num, &self.den, &o.num, &o.den) {
+            (BigInt::Small(an), BigInt::Small(ad), BigInt::Small(bn), BigInt::Small(bd)) => {
+                // Cross-cancel first to avoid i128 overflow!
+                let an_abs = if *an == i128::MIN { 1u128 << 127 } else if *an < 0 { (-*an) as u128 } else { *an as u128 };
+                let bn_abs = if *bn == i128::MIN { 1u128 << 127 } else if *bn < 0 { (-*bn) as u128 } else { *bn as u128 };
+                let g1 = gcd_u128(an_abs, *bd as u128);
+                let g2 = gcd_u128(bn_abs, *ad as u128);
+                let a1 = an_abs / g1;
+                let b2 = (*bd as u128) / g1;
+                let b1 = bn_abs / g2;
+                let a2 = (*ad as u128) / g2;
+                let neg = (*an < 0) != (*bn < 0);
+                if let (Some(nu), Some(du)) = (a1.checked_mul(b1), a2.checked_mul(b2)) {
+                    if du <= (i128::MAX as u128) && nu <= (i128::MAX as u128) {
+                        let sn = if neg { -(nu as i128) } else { nu as i128 };
+                        return BigRat { num: BigInt::Small(sn), den: BigInt::Small(du as i128) };
+                    }
+                }
+            }
+            _ => {}
+        }
+        // Cross-cancel arbitrary precision
+        let (na, wa) = self.num.to_sign_limbs();
+        let (_, wda) = self.den.to_sign_limbs();
+        let (nb, wb) = o.num.to_sign_limbs();
+        let (_, wdb) = o.den.to_sign_limbs();
+        let g1 = gcd_limbs(wa.clone(), wdb.clone());
+        let g2 = gcd_limbs(wb.clone(), wda.clone());
+        let a1 = if g1.len() == 1 && g1[0] == 1 { wa } else { div_rem_limbs(&wa, &g1).0 };
+        let d2 = if g1.len() == 1 && g1[0] == 1 { wdb } else { div_rem_limbs(&wdb, &g1).0 };
+        let b1 = if g2.len() == 1 && g2[0] == 1 { wb } else { div_rem_limbs(&wb, &g2).0 };
+        let d1 = if g2.len() == 1 && g2[0] == 1 { wda } else { div_rem_limbs(&wda, &g2).0 };
+        let nn = mul_limbs(&a1, &b1);
+        let dd = mul_limbs(&d1, &d2);
+        BigRat {
+            num: BigInt::from_limbs(na != nb, nn),
+            den: BigInt::from_limbs(false, dd),
+        }
+    }
+
+    pub fn mul_i64(&self, k: i64) -> BigRat {
+        if k == 0 || self.is_zero() {
+            return BigRat::zero();
+        }
+        if k == 1 {
+            return self.clone();
+        }
+        if k == -1 {
+            return self.neg();
+        }
+        self.mul(&BigRat::from_i64(k))
+    }
+
+    pub fn div(&self, o: &BigRat) -> BigRat {
+        let inv = if o.num.is_neg() {
+            BigRat { num: o.den.neg(), den: o.num.neg() }
+        } else {
+            BigRat { num: o.den.clone(), den: o.num.clone() }
+        };
+        self.mul(&inv)
+    }
+
+    pub fn cmp(&self, o: &BigRat) -> i32 {
+        let sa = self.num.is_neg();
+        let sb = o.num.is_neg();
+        if self.is_zero() && o.is_zero() {
+            return 0;
+        }
+        if self.is_zero() {
+            return if sb { 1 } else { -1 };
+        }
+        if o.is_zero() {
+            return if sa { -1 } else { 1 };
+        }
+        if sa != sb {
+            return if sa { -1 } else { 1 };
+        }
+        if bi_cmp(&self.den, &o.den) == 0 {
+            return bi_cmp(&self.num, &o.num);
+        }
+        let lhs = bi_mul(&self.num, &o.den);
+        let rhs = bi_mul(&o.num, &self.den);
+        bi_cmp(&lhs, &rhs)
+    }
+
+    pub fn floor_int(&self) -> BigInt {
+        let (q, _) = bi_div_rem_floor(&self.num, &self.den);
+        q
+    }
+
+    pub fn ceil_int(&self) -> BigInt {
+        let (q, r) = bi_div_rem_floor(&self.num, &self.den);
+        if r.is_zero() {
+            q
+        } else {
+            bi_add(&q, &BigInt::one())
+        }
+    }
+
+    pub fn to_f64(&self) -> f64 {
+        let dn = self.den.to_f64();
+        if dn == 0.0 {
+            return 0.0;
+        }
+        self.num.to_f64() / dn
+    }
+
+    pub fn write_wire(&self, out: &mut Vec<u8>) {
+        self.num.write_wire(out);
+        self.den.write_wire(out);
+    }
+
+    pub fn read_wire(buf: &[u8], pos: &mut usize) -> Option<Self> {
+        let num = BigInt::read_wire(buf, pos)?;
+        let den = BigInt::read_wire(buf, pos)?;
+        if !den.is_pos() {
+            return None;
+        }
+        // Check reduced canonical form: if num == 0 then den must be 1
+        if num.is_zero() && !den.is_one() {
+            return None;
+        }
+        Some(BigRat { num, den })
+    }
+}

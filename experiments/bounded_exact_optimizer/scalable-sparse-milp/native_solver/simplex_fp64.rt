@@ -1,0 +1,929 @@
+#![dialect(Rust)]
+// Ultra-fast native FP64 Bounded-Variable Dual Simplex (untrusted basis oracle).
+// Exploits Schur-complement active-row r x r LU factorization + sparse Eta updates,
+// Harris 2-pass ratio test, Bound-Flipping Ratio Test (BFRT), dual perturbation
+// anti-cycling, warm-starting across B&B nodes, and early dual-bound cutoff.
+// Every output basis/ray is ALWAYS verified in exact arbitrary-precision rationals.
+
+use crate::model::{Model, NodeBox};
+
+pub const ST_BASIC: u8 = 0;
+pub const ST_LOWER: u8 = 1;
+pub const ST_UPPER: u8 = 2;
+pub const ST_FIXED: u8 = 3;
+
+#[derive(Clone)]
+pub struct BasisState {
+    pub basis: Vec<usize>, // len m: col index in 0..(n+m)
+    pub status: Vec<u8>,   // len n+m
+}
+
+pub enum Fp64Outcome {
+    Optimal(BasisState, f64, u64),
+    DualCutoff(BasisState, f64, u64),
+    Infeasible(BasisState, usize, i8, u64), // (basis, leave_row, sign=+1 for <lo, -1 for >hi, pivots)
+    LimitOrFail(BasisState, u64),
+}
+
+struct EtaVec {
+    row: usize,
+    piv: f64,
+    entries: Vec<(usize, f64)>, // (i != row, d[i])
+}
+
+// Schur-complement LU factorization of m x m basis B:
+// Inactive rows (where slack is basic at basis_pos = inv_row_slack[i]) form identity block.
+// Active rows (len r) and basic structural cols (len r) form dense r x r block M = B_{11}.
+struct BasisLU {
+    m: usize,
+    r: usize,
+    // Mapping from basis slot p in 0..m to either active index (0..r) or inactive row
+    is_active_slot: Vec<bool>,
+    slot_to_act: Vec<usize>,    // if is_active_slot[p], index q in 0..r of basic structural col
+    act_slots: Vec<usize>,      // len r: basis slot p for each q in 0..r
+    act_rows: Vec<usize>,       // len r: original constraint row i for each p_act in 0..r
+    row_to_act: Vec<usize>,     // len m: usize::MAX if inactive, else p_act in 0..r
+    inact_row_slot: Vec<usize>, // len m: for inactive row i, the basis slot p holding slack n+i
+    // LU factors of M (r x r) with row permutation perm[0..r]
+    lu: Vec<f64>,               // row-major r x r
+    perm: Vec<usize>,           // row permutation of M
+    // Off-diagonal block B_{21} stored implicitly via Model CSC cols[base_basis[act_slots[q]]]
+    base_basis: Vec<usize>,
+    etas: Vec<EtaVec>,
+}
+
+impl BasisLU {
+    fn factorize(model: &Model, basis: &[usize], status: &[u8]) -> Option<Self> {
+        let m = model.m;
+        let n = model.n;
+        let mut row_to_act = vec![usize::MAX; m];
+        let mut inact_row_slot = vec![usize::MAX; m];
+        let mut is_active_slot = vec![false; m];
+        let mut slot_to_act = vec![usize::MAX; m];
+        let mut act_slots = Vec::new();
+        let mut act_rows = Vec::new();
+
+        for i in 0..m {
+            if status[n + i] != ST_BASIC {
+                row_to_act[i] = act_rows.len();
+                act_rows.push(i);
+            }
+        }
+        for p in 0..m {
+            let col = basis[p];
+            if col < n {
+                is_active_slot[p] = true;
+                slot_to_act[p] = act_slots.len();
+                act_slots.push(p);
+            } else {
+                let row_i = col - n;
+                if row_i >= m || row_to_act[row_i] != usize::MAX {
+                    return None;
+                }
+                inact_row_slot[row_i] = p;
+            }
+        }
+        let r = act_rows.len();
+        if act_slots.len() != r {
+            return None;
+        }
+
+        // Build dense r x r active submatrix M[p_act * r + q] = A[act_rows[p_act], basis[act_slots[q]]]
+        let mut lu = vec![0.0f64; r * r];
+        for q in 0..r {
+            let col = basis[act_slots[q]];
+            for e in &model.cols[col] {
+                let pa = row_to_act[e.idx];
+                if pa != usize::MAX {
+                    lu[pa * r + q] = e.fval;
+                }
+            }
+        }
+        let mut perm: Vec<usize> = (0..r).collect();
+
+        // Gaussian elimination with partial pivoting
+        for k in 0..r {
+            let mut piv_row = k;
+            let mut max_abs = lu[k * r + k].abs();
+            for i in (k + 1)..r {
+                let v = lu[i * r + k].abs();
+                if v > max_abs {
+                    max_abs = v;
+                    piv_row = i;
+                }
+            }
+            if max_abs < 1e-12 || !max_abs.is_finite() {
+                return None;
+            }
+            if piv_row != k {
+                let tp = perm[k];
+                perm[k] = perm[piv_row];
+                perm[piv_row] = tp;
+                for j in 0..r {
+                    let tmp = lu[k * r + j];
+                    lu[k * r + j] = lu[piv_row * r + j];
+                    lu[piv_row * r + j] = tmp;
+                }
+            }
+            let piv = lu[k * r + k];
+            let inv_piv = 1.0 / piv;
+            for i in (k + 1)..r {
+                let mult = lu[i * r + k] * inv_piv;
+                lu[i * r + k] = mult;
+                if mult != 0.0 {
+                    let row_i = i * r;
+                    let row_k = k * r;
+                    for j in (k + 1)..r {
+                        lu[row_i + j] -= mult * lu[row_k + j];
+                    }
+                }
+            }
+        }
+
+        Some(BasisLU {
+            m,
+            r,
+            is_active_slot,
+            slot_to_act,
+            act_slots,
+            act_rows,
+            row_to_act,
+            inact_row_slot,
+            lu,
+            perm,
+            base_basis: basis.to_vec(),
+            etas: Vec::new(),
+        })
+    }
+
+    // Solve B * d = rhs (rhs indexed by original row 0..m; output d indexed by basis slot 0..m)
+    fn ftran(&self, model: &Model, _basis: &[usize], rhs: &[f64], out: &mut [f64]) {
+        let r = self.r;
+        let m = self.m;
+        // Step 1: Solve M * d1 = rhs[act_rows]
+        let mut d1 = vec![0.0f64; r];
+        if r > 0 {
+            // Apply row permutation: y[k] = rhs[act_rows[perm[k]]]
+            for k in 0..r {
+                d1[k] = rhs[self.act_rows[self.perm[k]]];
+            }
+            // Forward substitution L y = P rhs
+            for i in 1..r {
+                let mut s = d1[i];
+                let row_i = i * r;
+                for j in 0..i {
+                    s -= self.lu[row_i + j] * d1[j];
+                }
+                d1[i] = s;
+            }
+            // Backward substitution U d1 = y
+            let mut i = r;
+            while i > 0 {
+                i -= 1;
+                let mut s = d1[i];
+                let row_i = i * r;
+                for j in (i + 1)..r {
+                    s -= self.lu[row_i + j] * d1[j];
+                }
+                d1[i] = s / self.lu[row_i + i];
+            }
+        }
+        // Step 2: Place d1 into active slots, initialize inactive slots with rhs[i]
+        for i in 0..m {
+            let p = self.inact_row_slot[i];
+            if p != usize::MAX {
+                out[p] = rhs[i];
+            }
+        }
+        for q in 0..r {
+            let p = self.act_slots[q];
+            let v = d1[q];
+            out[p] = v;
+            if v != 0.0 {
+                let col = self.base_basis[p];
+                for e in &model.cols[col] {
+                    let ip = self.inact_row_slot[e.idx];
+                    if ip != usize::MAX {
+                        out[ip] -= e.fval * v;
+                    }
+                }
+            }
+        }
+        // Step 3: Apply Eta vectors forward
+        for eta in &self.etas {
+            let v = out[eta.row];
+            if v != 0.0 {
+                let s = v / eta.piv;
+                out[eta.row] = s;
+                for &(idx, ev) in &eta.entries {
+                    out[idx] -= ev * s;
+                }
+            }
+        }
+    }
+
+    // Solve B^T * rho = v_slot (v_slot indexed by basis slot 0..m; output rho indexed by original row 0..m)
+    fn btran(&self, model: &Model, _basis: &[usize], v_slot: &[f64], rho: &mut [f64]) {
+        let m = self.m;
+        let r = self.r;
+        let mut w = v_slot.to_vec();
+        // Step 1: Apply Eta vectors backward
+        let mut ei = self.etas.len();
+        while ei > 0 {
+            ei -= 1;
+            let eta = &self.etas[ei];
+            let mut s = w[eta.row];
+            for &(idx, ev) in &eta.entries {
+                s -= ev * w[idx];
+            }
+            w[eta.row] = s / eta.piv;
+        }
+        // Step 2: For inactive rows i (with slack at slot inact_row_slot[i]), rho[i] = w[slot]
+        for i in 0..m {
+            let p = self.inact_row_slot[i];
+            if p != usize::MAX {
+                rho[i] = w[p];
+            } else {
+                rho[i] = 0.0;
+            }
+        }
+        // Step 3: Solve M^T * rho1 = w[act_slots] - B_{21}^T * rho2
+        if r > 0 {
+            let mut z = vec![0.0f64; r];
+            for q in 0..r {
+                let p = self.act_slots[q];
+                let mut s = w[p];
+                let col = self.base_basis[p];
+                for e in &model.cols[col] {
+                    if self.inact_row_slot[e.idx] != usize::MAX {
+                        s -= e.fval * rho[e.idx];
+                    }
+                }
+                z[q] = s;
+            }
+            // Solve U^T y = z (forward substitution)
+            for i in 0..r {
+                let mut s = z[i];
+                for j in 0..i {
+                    s -= self.lu[j * r + i] * z[j];
+                }
+                z[i] = s / self.lu[i * r + i];
+            }
+            // Solve L^T u = y (backward substitution)
+            let mut i = r;
+            while i > 0 {
+                i -= 1;
+                let mut s = z[i];
+                for j in (i + 1)..r {
+                    s -= self.lu[j * r + i] * z[j];
+                }
+                z[i] = s;
+            }
+            // Unpermute: rho[act_rows[perm[k]]] = z[k]
+            for k in 0..r {
+                rho[self.act_rows[self.perm[k]]] = z[k];
+            }
+        }
+    }
+
+    fn push_eta(&mut self, row: usize, d: &[f64]) {
+        let piv = d[row];
+        let mut entries = Vec::new();
+        for i in 0..self.m {
+            if i != row && d[i].abs() > 1e-15 {
+                entries.push((i, d[i]));
+            }
+        }
+        self.etas.push(EtaVec { row, piv, entries });
+    }
+}
+
+fn col_lo(model: &Model, b: &NodeBox, col: usize) -> f64 {
+    if col < model.n { b.lo_f[col] } else { 0.0 }
+}
+
+fn col_hi(model: &Model, b: &NodeBox, col: usize) -> f64 {
+    if col < model.n { b.hi_f[col] } else { f64::INFINITY }
+}
+
+fn col_cost(model: &Model, c_eff: &[f64], col: usize) -> f64 {
+    if col < model.n { c_eff[col] } else { 0.0 }
+}
+
+fn init_all_slack_basis(model: &Model, b: &NodeBox, c_eff: &[f64]) -> BasisState {
+    let n = model.n;
+    let m = model.m;
+    let mut basis = Vec::with_capacity(m);
+    let mut status = vec![ST_LOWER; n + m];
+    for j in 0..n {
+        if b.lo_f[j] >= b.hi_f[j] {
+            status[j] = ST_FIXED;
+        } else if c_eff[j] > 0.0 {
+            status[j] = ST_UPPER;
+        } else {
+            status[j] = ST_LOWER;
+        }
+    }
+    for i in 0..m {
+        basis.push(n + i);
+        status[n + i] = ST_BASIC;
+    }
+    BasisState { basis, status }
+}
+
+fn recompute_primal_and_dual(
+    model: &Model,
+    b: &NodeBox,
+    c_eff: &[f64],
+    state: &BasisState,
+    lu: &BasisLU,
+    x_b: &mut [f64],
+    pi: &mut [f64],
+    rc: &mut [f64],
+) {
+    let n = model.n;
+    let m = model.m;
+    // Compute rhs_eff = b - sum_{j nonbasic} A_j * x_j
+    let mut rhs = model.b_f.clone();
+    for j in 0..n {
+        let st = state.status[j];
+        if st != ST_BASIC {
+            let xj = if st == ST_UPPER { b.hi_f[j] } else { b.lo_f[j] };
+            if xj != 0.0 {
+                for e in &model.cols[j] {
+                    rhs[e.idx] -= e.fval * xj;
+                }
+            }
+        }
+    }
+    lu.ftran(model, &state.basis, &rhs, x_b);
+
+    // Compute dual pi via B^T pi = c_B
+    let mut cb = vec![0.0f64; m];
+    for p in 0..m {
+        cb[p] = col_cost(model, c_eff, state.basis[p]);
+    }
+    lu.btran(model, &state.basis, &cb, pi);
+
+    // Reduced costs
+    for j in 0..n {
+        if state.status[j] == ST_BASIC {
+            rc[j] = 0.0;
+        } else {
+            let mut dot = 0.0;
+            for e in &model.cols[j] {
+                dot += pi[e.idx] * e.fval;
+            }
+            rc[j] = c_eff[j] - dot;
+        }
+    }
+    for i in 0..m {
+        if state.status[n + i] == ST_BASIC {
+            rc[n + i] = 0.0;
+        } else {
+            rc[n + i] = -pi[i];
+        }
+    }
+}
+
+fn current_obj(model: &Model, b: &NodeBox, state: &BasisState, x_b: &[f64]) -> f64 {
+    let mut obj = 0.0;
+    for p in 0..model.m {
+        let col = state.basis[p];
+        if col < model.n {
+            obj += model.c_f[col] * x_b[p];
+        }
+    }
+    for j in 0..model.n {
+        let st = state.status[j];
+        if st == ST_UPPER {
+            obj += model.c_f[j] * b.hi_f[j];
+        } else if st == ST_LOWER || st == ST_FIXED {
+            obj += model.c_f[j] * b.lo_f[j];
+        }
+    }
+    obj
+}
+
+pub fn solve_lp_fp64(
+    model: &Model,
+    b: &NodeBox,
+    warm: Option<&BasisState>,
+    dual_cutoff: Option<f64>,
+    max_pivots: u64,
+) -> Fp64Outcome {
+    let n = model.n;
+    let m = model.m;
+    let ntot = n + m;
+    if m == 0 {
+        let st = init_all_slack_basis(model, b, &model.c_f);
+        let obj = current_obj(model, b, &st, &[]);
+        return Fp64Outcome::Optimal(st, obj, 0);
+    }
+
+    let mut c_eff = model.c_f.clone();
+    let mut perturbed = false;
+
+    let mut state = match warm {
+        Some(w) if w.basis.len() == m && w.status.len() == ntot => {
+            let mut s = w.clone();
+            // Fix fixed-variable statuses for new box bounds
+            for j in 0..n {
+                if s.status[j] != ST_BASIC {
+                    if b.lo_f[j] >= b.hi_f[j] {
+                        s.status[j] = ST_FIXED;
+                    } else if s.status[j] == ST_FIXED {
+                        s.status[j] = ST_LOWER;
+                    }
+                }
+            }
+            s
+        }
+        _ => init_all_slack_basis(model, b, &c_eff),
+    };
+
+    let mut lu = match BasisLU::factorize(model, &state.basis, &state.status) {
+        Some(f) => f,
+        None => {
+            state = init_all_slack_basis(model, b, &c_eff);
+            match BasisLU::factorize(model, &state.basis, &state.status) {
+                Some(f) => f,
+                None => return Fp64Outcome::LimitOrFail(state, 0),
+            }
+        }
+    };
+
+    let mut x_b = vec![0.0f64; m];
+    let mut pi = vec![0.0f64; m];
+    let mut rc = vec![0.0f64; ntot];
+    recompute_primal_and_dual(model, b, &c_eff, &state, &lu, &mut x_b, &mut pi, &mut rc);
+
+    // Ensure initial dual feasibility on warm start!
+    let mut dual_bad_slack = false;
+    for i in 0..m {
+        if state.status[n + i] != ST_BASIC && rc[n + i] > 1e-8 {
+            dual_bad_slack = true;
+            break;
+        }
+    }
+    if dual_bad_slack {
+        state = init_all_slack_basis(model, b, &c_eff);
+        lu = BasisLU::factorize(model, &state.basis, &state.status).unwrap();
+        recompute_primal_and_dual(model, b, &c_eff, &state, &lu, &mut x_b, &mut pi, &mut rc);
+    } else {
+        let mut flipped_any = false;
+        for j in 0..n {
+            if state.status[j] == ST_LOWER && rc[j] > 1e-8 {
+                state.status[j] = ST_UPPER;
+                flipped_any = true;
+            } else if state.status[j] == ST_UPPER && rc[j] < -1e-8 {
+                state.status[j] = ST_LOWER;
+                flipped_any = true;
+            }
+        }
+        if flipped_any {
+            recompute_primal_and_dual(model, b, &c_eff, &state, &lu, &mut x_b, &mut pi, &mut rc);
+        }
+    }
+
+    let primal_tol = 1e-7;
+    let dual_tol = 1e-8;
+    let pivot_tol = 1e-8;
+    let eta_limit = 32usize;
+
+    let mut pivots: u64 = 0;
+    let mut degen_streak: u32 = 0;
+    let mut bland_mode = false;
+    let mut v_unit = vec![0.0f64; m];
+    let mut rho = vec![0.0f64; m];
+    let mut alpha = vec![0.0f64; ntot];
+    let mut col_rhs = vec![0.0f64; m];
+    let mut d_col = vec![0.0f64; m];
+
+    loop {
+        if pivots >= max_pivots {
+            return Fp64Outcome::LimitOrFail(state, pivots);
+        }
+
+        // Check early dual cutoff (only safe when unperturbed and after clean compute)
+        if !perturbed {
+            if let Some(cut) = dual_cutoff {
+                let obj = current_obj(model, b, &state, &x_b);
+                if obj < cut - 1e-6 {
+                    // Refactorize to make sure objective and dual feasibility are crisp
+                    if lu.etas.len() > 0 {
+                        if let Some(f) = BasisLU::factorize(model, &state.basis, &state.status) {
+                            lu = f;
+                            recompute_primal_and_dual(model, b, &c_eff, &state, &lu, &mut x_b, &mut pi, &mut rc);
+                            let obj2 = current_obj(model, b, &state, &x_b);
+                            let mut df = true;
+                            for i in 0..m {
+                                if state.status[n + i] != ST_BASIC && rc[n + i] > 1e-7 { df = false; break; }
+                            }
+                            if df && obj2 < cut - 1e-6 {
+                                return Fp64Outcome::DualCutoff(state, obj2, pivots);
+                            }
+                        }
+                    } else {
+                        return Fp64Outcome::DualCutoff(state, obj, pivots);
+                    }
+                }
+            }
+        }
+
+        // Step 1: Select leaving row (largest primal bound violation, or smallest col index in Bland mode)
+        let mut leave_row = usize::MAX;
+        let mut leave_sign: i8 = 0; // +1 => x < lo (must increase); -1 => x > hi (must decrease)
+        let mut best_viol = primal_tol;
+        let mut best_col_idx = usize::MAX;
+
+        for p in 0..m {
+            let col = state.basis[p];
+            let lo = col_lo(model, b, col);
+            let hi = col_hi(model, b, col);
+            let val = x_b[p];
+            let v_lo = lo - val;
+            let v_hi = val - hi;
+            if v_lo > primal_tol {
+                if bland_mode {
+                    if col < best_col_idx {
+                        best_col_idx = col;
+                        leave_row = p;
+                        leave_sign = 1;
+                        best_viol = v_lo;
+                    }
+                } else if v_lo > best_viol {
+                    best_viol = v_lo;
+                    leave_row = p;
+                    leave_sign = 1;
+                }
+            } else if v_hi > primal_tol {
+                if bland_mode {
+                    if col < best_col_idx {
+                        best_col_idx = col;
+                        leave_row = p;
+                        leave_sign = -1;
+                        best_viol = v_hi;
+                    }
+                } else if v_hi > best_viol {
+                    best_viol = v_hi;
+                    leave_row = p;
+                    leave_sign = -1;
+                }
+            }
+        }
+
+        if leave_row == usize::MAX {
+            // Re-verify freshly after refactorization!
+            if lu.etas.len() > 0 || perturbed {
+                if perturbed {
+                    perturbed = false;
+                    c_eff = model.c_f.clone();
+                }
+                if let Some(f) = BasisLU::factorize(model, &state.basis, &state.status) {
+                    lu = f;
+                    recompute_primal_and_dual(model, b, &c_eff, &state, &lu, &mut x_b, &mut pi, &mut rc);
+                    // Re-check primal and dual feasibility!
+                    let mut still_viol = false;
+                    for p in 0..m {
+                        let col = state.basis[p];
+                        if x_b[p] < col_lo(model, b, col) - primal_tol
+                            || x_b[p] > col_hi(model, b, col) + primal_tol
+                        {
+                            still_viol = true;
+                            break;
+                        }
+                    }
+                    let mut dual_ok = true;
+                    for j in 0..n {
+                        if state.status[j] == ST_LOWER && rc[j] > 1e-7 {
+                            state.status[j] = ST_UPPER;
+                            dual_ok = false;
+                        } else if state.status[j] == ST_UPPER && rc[j] < -1e-7 {
+                            state.status[j] = ST_LOWER;
+                            dual_ok = false;
+                        }
+                    }
+                    if !dual_ok {
+                        recompute_primal_and_dual(model, b, &c_eff, &state, &lu, &mut x_b, &mut pi, &mut rc);
+                        continue;
+                    }
+                    if still_viol {
+                        continue;
+                    }
+                }
+            }
+            let obj = current_obj(model, b, &state, &x_b);
+            return Fp64Outcome::Optimal(state, obj, pivots);
+        }
+
+        // Step 2: BTRAN to compute pivot row alpha = (leave_sign * e_leave)^T B^{-1} A_all
+        for i in 0..m {
+            v_unit[i] = 0.0;
+        }
+        v_unit[leave_row] = if leave_sign > 0 { 1.0 } else { -1.0 };
+        lu.btran(model, &state.basis, &v_unit, &mut rho);
+
+        for j in 0..n {
+            if state.status[j] == ST_BASIC || state.status[j] == ST_FIXED {
+                alpha[j] = 0.0;
+            } else {
+                let mut s = 0.0;
+                for e in &model.cols[j] {
+                    s += rho[e.idx] * e.fval;
+                }
+                alpha[j] = s;
+            }
+        }
+        for i in 0..m {
+            if state.status[n + i] == ST_BASIC {
+                alpha[n + i] = 0.0;
+            } else {
+                alpha[n + i] = rho[i];
+            }
+        }
+
+        // Step 3: Harris 2-pass ratio test (with Bound-Flipping for bounded structural variables!)
+        let mut viol_rem = best_viol;
+        let mut flipped_cols: Vec<(usize, f64)> = Vec::new();
+        let mut enter_col = usize::MAX;
+        let mut enter_theta = 0.0f64;
+        let mut total_theta = 0.0f64;
+
+        let max_flips = if bland_mode { 0 } else { 8 };
+        let mut flip_count = 0usize;
+
+        loop {
+            // Pass 1: tightest perturbed ratio theta_max
+            let mut theta_max = f64::INFINITY;
+            let mut has_cand = false;
+            for k in 0..ntot {
+                let st = state.status[k];
+                let a = alpha[k];
+                if st == ST_LOWER && a < -pivot_tol {
+                    let num = if rc[k] < 0.0 { -rc[k] } else { 0.0 };
+                    let t = (num + dual_tol) / (-a);
+                    if t < theta_max {
+                        theta_max = t;
+                    }
+                    has_cand = true;
+                } else if st == ST_UPPER && a > pivot_tol {
+                    let num = if rc[k] > 0.0 { rc[k] } else { 0.0 };
+                    let t = (num + dual_tol) / a;
+                    if t < theta_max {
+                        theta_max = t;
+                    }
+                    has_cand = true;
+                }
+            }
+            if !has_cand {
+                // Before declaring infeasible, verify with fresh refactorization!
+                if lu.etas.len() > 0 {
+                    if let Some(f) = BasisLU::factorize(model, &state.basis, &state.status) {
+                        lu = f;
+                        recompute_primal_and_dual(model, b, &c_eff, &state, &lu, &mut x_b, &mut pi, &mut rc);
+                        // Re-verify leaving row & BTRAN
+                        let col = state.basis[leave_row];
+                        let lo = col_lo(model, b, col);
+                        let hi = col_hi(model, b, col);
+                        let cur_v = if leave_sign > 0 { lo - x_b[leave_row] } else { x_b[leave_row] - hi };
+                        if cur_v <= primal_tol {
+                            enter_col = usize::MAX - 1; // signal restart loop
+                            break;
+                        }
+                        lu.btran(model, &state.basis, &v_unit, &mut rho);
+                        let mut really_infeas = true;
+                        for j in 0..n {
+                            let st = state.status[j];
+                            if st == ST_LOWER || st == ST_UPPER {
+                                let mut s = 0.0;
+                                for e in &model.cols[j] { s += rho[e.idx] * e.fval; }
+                                alpha[j] = s;
+                                if (st == ST_LOWER && s < -pivot_tol) || (st == ST_UPPER && s > pivot_tol) {
+                                    really_infeas = false;
+                                }
+                            }
+                        }
+                        for i in 0..m {
+                            if state.status[n + i] == ST_LOWER {
+                                alpha[n + i] = rho[i];
+                                if rho[i] < -pivot_tol { really_infeas = false; }
+                            }
+                        }
+                        if !really_infeas {
+                            continue;
+                        }
+                    }
+                }
+                return Fp64Outcome::Infeasible(state, leave_row, leave_sign, pivots);
+            }
+
+            // Pass 2: select entering col (Bland => smallest index with raw ratio <= min; Harris => largest |alpha| within theta_max)
+            let mut chosen = usize::MAX;
+            let mut chosen_metric = -1.0f64;
+            let mut chosen_raw_theta = f64::INFINITY;
+
+            for k in 0..ntot {
+                let st = state.status[k];
+                let a = alpha[k];
+                let elig = (st == ST_LOWER && a < -pivot_tol) || (st == ST_UPPER && a > pivot_tol);
+                if !elig {
+                    continue;
+                }
+                let raw_num = if st == ST_LOWER {
+                    if rc[k] < 0.0 { -rc[k] } else { 0.0 }
+                } else {
+                    if rc[k] > 0.0 { rc[k] } else { 0.0 }
+                };
+                let raw_t = raw_num / a.abs();
+                if bland_mode {
+                    if raw_t < chosen_raw_theta - 1e-12 || (chosen == usize::MAX) {
+                        chosen_raw_theta = raw_t;
+                        chosen = k;
+                    }
+                } else if raw_t <= theta_max {
+                    let mag = a.abs();
+                    if mag > chosen_metric {
+                        chosen_metric = mag;
+                        chosen = k;
+                        chosen_raw_theta = raw_t;
+                    }
+                }
+            }
+            if chosen == usize::MAX {
+                return Fp64Outcome::LimitOrFail(state, pivots);
+            }
+
+            // Check Bound-Flipping Ratio Test (BFRT) for bounded structural variable!
+            if chosen < n && flip_count < max_flips {
+                let span = b.hi_f[chosen] - b.lo_f[chosen];
+                let delta_viol = alpha[chosen].abs() * span;
+                if span > 0.0 && delta_viol < viol_rem - 1e-7 {
+                    // Flip chosen to its opposite bound!
+                    let st = state.status[chosen];
+                    let dx = if st == ST_LOWER {
+                        state.status[chosen] = ST_UPPER;
+                        span
+                    } else {
+                        state.status[chosen] = ST_LOWER;
+                        -span
+                    };
+                    flipped_cols.push((chosen, dx));
+                    viol_rem -= delta_viol;
+                    flip_count += 1;
+                    // Advance dual rc by chosen_raw_theta so remaining flipped var stays dual feasible!
+                    if chosen_raw_theta > 0.0 {
+                        total_theta += chosen_raw_theta;
+                        for k in 0..ntot {
+                            if state.status[k] != ST_BASIC {
+                                rc[k] -= chosen_raw_theta * alpha[k];
+                            }
+                        }
+                        for i in 0..m {
+                            pi[i] += chosen_raw_theta * rho[i];
+                        }
+                        rc[chosen] = 0.0;
+                    }
+                    continue;
+                }
+            }
+
+            enter_col = chosen;
+            enter_theta = chosen_raw_theta;
+            total_theta += enter_theta;
+            break;
+        }
+
+        if enter_col == usize::MAX - 1 {
+            continue;
+        }
+
+        // Apply any BFRT flipped variables to x_b
+        if flipped_cols.len() > 0 {
+            for i in 0..m {
+                col_rhs[i] = 0.0;
+            }
+            for &(fc, dx) in &flipped_cols {
+                for e in &model.cols[fc] {
+                    col_rhs[e.idx] += e.fval * dx;
+                }
+            }
+            lu.ftran(model, &state.basis, &col_rhs, &mut d_col);
+            for p in 0..m {
+                x_b[p] -= d_col[p];
+            }
+        }
+
+        // Step 4: FTRAN entering column a_enter
+        for i in 0..m {
+            col_rhs[i] = 0.0;
+        }
+        if enter_col < n {
+            for e in &model.cols[enter_col] {
+                col_rhs[e.idx] = e.fval;
+            }
+        } else {
+            col_rhs[enter_col - n] = 1.0;
+        }
+        lu.ftran(model, &state.basis, &col_rhs, &mut d_col);
+
+        let piv_val = d_col[leave_row];
+        let signed_piv = if leave_sign > 0 { piv_val } else { -piv_val };
+        // Numerical stability check between FTRAN and BTRAN
+        if piv_val.abs() < 1e-10 || (signed_piv - alpha[enter_col]).abs() > 1e-4 * (1.0 + alpha[enter_col].abs()) {
+            // Refactorize and retry cleanly
+            if lu.etas.len() > 0 {
+                if let Some(f) = BasisLU::factorize(model, &state.basis, &state.status) {
+                    lu = f;
+                    recompute_primal_and_dual(model, b, &c_eff, &state, &lu, &mut x_b, &mut pi, &mut rc);
+                    continue;
+                }
+            }
+            return Fp64Outcome::LimitOrFail(state, pivots);
+        }
+
+        // Step 5: Primal & dual pivot update
+        let leave_col = state.basis[leave_row];
+        let target_leave = if leave_sign > 0 {
+            col_lo(model, b, leave_col)
+        } else {
+            col_hi(model, b, leave_col)
+        };
+        let enter_old_val = if state.status[enter_col] == ST_UPPER {
+            col_hi(model, b, enter_col)
+        } else {
+            col_lo(model, b, enter_col)
+        };
+        // x_b[leave] - d_col[leave] * dx_enter = target_leave => dx_enter = (x_b[leave] - target_leave) / piv_val
+        let dx_enter = (x_b[leave_row] - target_leave) / piv_val;
+        for p in 0..m {
+            x_b[p] -= d_col[p] * dx_enter;
+        }
+        x_b[leave_row] = enter_old_val + dx_enter;
+
+        // Dual update: pi' = pi + enter_theta * rho, rc' = rc - enter_theta * alpha
+        for i in 0..m {
+            pi[i] += enter_theta * rho[i];
+        }
+        for k in 0..ntot {
+            if state.status[k] != ST_BASIC {
+                rc[k] -= enter_theta * alpha[k];
+            }
+        }
+        rc[leave_col] = if leave_sign > 0 { -total_theta } else { total_theta };
+        rc[enter_col] = 0.0;
+
+        // Update basis & status
+        state.basis[leave_row] = enter_col;
+        state.status[enter_col] = ST_BASIC;
+        state.status[leave_col] = if leave_sign > 0 {
+            if leave_col < n && b.lo_f[leave_col] >= b.hi_f[leave_col] { ST_FIXED } else { ST_LOWER }
+        } else {
+            if leave_col < n && b.lo_f[leave_col] >= b.hi_f[leave_col] { ST_FIXED } else { ST_UPPER }
+        };
+
+        pivots += 1;
+
+        // Track degenerate stalling -> trigger tiny perturbation or Bland mode
+        if enter_theta < 1e-12 {
+            degen_streak += 1;
+            if degen_streak == 25 && !perturbed {
+                perturbed = true;
+                for j in 0..n {
+                    // Deterministic tiny perturbation to break dual degeneracy cleanly
+                    let h = (((j as u64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)) >> 33) as f64 / 2147483648.0;
+                    c_eff[j] = model.c_f[j] + 1e-10 * (0.5 + h);
+                }
+                if let Some(f) = BasisLU::factorize(model, &state.basis, &state.status) {
+                    lu = f;
+                    recompute_primal_and_dual(model, b, &c_eff, &state, &lu, &mut x_b, &mut pi, &mut rc);
+                    for j in 0..n {
+                        if state.status[j] == ST_LOWER && rc[j] > 1e-8 {
+                            state.status[j] = ST_UPPER;
+                        } else if state.status[j] == ST_UPPER && rc[j] < -1e-8 {
+                            state.status[j] = ST_LOWER;
+                        }
+                    }
+                    recompute_primal_and_dual(model, b, &c_eff, &state, &lu, &mut x_b, &mut pi, &mut rc);
+                }
+            } else if degen_streak >= 80 {
+                bland_mode = true;
+            }
+        } else {
+            degen_streak = 0;
+            bland_mode = false;
+        }
+
+        // Update Eta or periodic refactorization
+        if lu.etas.len() + 1 >= eta_limit {
+            if let Some(f) = BasisLU::factorize(model, &state.basis, &state.status) {
+                lu = f;
+                recompute_primal_and_dual(model, b, &c_eff, &state, &lu, &mut x_b, &mut pi, &mut rc);
+            } else {
+                return Fp64Outcome::LimitOrFail(state, pivots);
+            }
+        } else {
+            lu.push_eta(leave_row, &d_col);
+        }
+    }
+}
