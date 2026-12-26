@@ -1,0 +1,107 @@
+#![dialect(Rattle)]
+// States for 2-D weights only: exact logical counts (not physical RAM).
+#[total]
+pub fn dense_state(rows:u64,cols:u64,first:bool)->u64
+ requires { 1 ≤ rows × rows ≤ 65535 × 1 ≤ cols × cols ≤ 65535 }
+ ensures { first ≡ true → result ≡ 2 * rows * cols }
+ ensures { first ≡ false → result ≡ rows * cols }
+{ if first {2 * rows * cols} else {rows * cols} }
+#[total]
+pub fn factored_state(rows:u64,cols:u64,first:bool)->u64
+ requires { 1 ≤ rows × rows ≤ 65535 × 1 ≤ cols × cols ≤ 65535 }
+ ensures { first ≡ true → result ≡ rows * cols + rows + cols }
+ ensures { first ≡ false → result ≡ rows + cols }
+{ if first {rows * cols + rows + cols} else {rows} }
+// Dense second moment vs factor pair: only choose factor if actual state count smaller.
+// This is a memory decision, not numerical equivalence or convergence guarantee.
+#[total]
+pub fn saves_state(rows:u64,cols:u64)->bool
+ requires { 1 ≤ rows × rows ≤ 65535 × 1 ≤ cols × cols ≤ 65535 }
+ ensures { result ≡ true → rows + cols < rows * cols }
+ ensures { rows + cols < rows * cols → result ≡ true }
+{ rows + cols < rows * cols }
+// Exact rational per-cell residual of dense V versus factor reconstruction
+// Vhat = row_sum*col_sum / total. Only nonzero total admitted.
+// Return abs(total*V - row_sum*col_sum), not its square or full reduction.
+#[total]
+pub fn residual(v:u64,r:u64,c:u64,s:u64)->u64
+ requires { v ≤ 1000 × r ≤ 1000000 × c ≤ 1000000 × 1 ≤ s × s ≤ 1000000 }
+ ensures { result ≤ 1000000000000 }
+ ensures { r * c ≤ s * v → result ≡ s * v - r * c }
+ ensures { s * v < r * c → result ≡ r * c - s * v }
+ ensures { result ≡ 0 → s * v ≡ r * c }
+ ensures { s * v ≡ r * c → result ≡ 0 }
+{ let a=s*v; let b=r*c; if a>=b{a-b}else{b-a} }
+// Absolute comparison uses a bounded rational threshold num/den.
+#[total]
+pub fn acceptable(gap:u64,total:u64,num:u64,den:u64)->bool
+ requires { gap ≤ 1000000000000 × 1 ≤ total × total ≤ 1000000 × num ≤ 1000000 × 1 ≤ den × den ≤ 1000000 }
+ ensures { result ≡ true → gap * den ≤ num * total }
+ ensures { gap * den ≤ num * total → result ≡ true }
+{ gap*den<=num*total }
+
+// Full external-input guards; sentinel is outside every valid result range.
+#[total]
+pub fn storage_guard(op:u64,a:u64,b:u64,f:u64)->u64
+ ensures { result ≤ 8589672450 ⊎ result ≡ 18446744073709551615 }
+ ensures { a ≡ 0 → result ≡ 18446744073709551615 }
+ ensures { 65535 < a → result ≡ 18446744073709551615 }
+ ensures { b ≡ 0 → result ≡ 18446744073709551615 }
+ ensures { 65535 < b → result ≡ 18446744073709551615 }
+ ensures { 1 < f → result ≡ 18446744073709551615 }
+ ensures { 2 < op → result ≡ 18446744073709551615 }
+{ if a==0 || a>65535 || b==0 || b>65535 || f>1 {return 18446744073709551615;}
+  if op==0 {dense_state(a,b,f==1)} else if op==1 {factored_state(a,b,f==1)} else if op==2 {if saves_state(a,b){1}else{0}} else {18446744073709551615}
+}
+#[total]
+pub fn residual_guard(v:u64,r:u64,c:u64,s:u64)->u64
+ ensures { result ≤ 1000000000000 ⊎ result ≡ 18446744073709551615 }
+ ensures { 1000 < v → result ≡ 18446744073709551615 }
+ ensures { 1000000 < r → result ≡ 18446744073709551615 }
+ ensures { 1000000 < c → result ≡ 18446744073709551615 }
+ ensures { s ≡ 0 → result ≡ 18446744073709551615 }
+ ensures { 1000000 < s → result ≡ 18446744073709551615 }
+{if v>1000 || r>1000000 || c>1000000 || s==0 || s>1000000 {18446744073709551615} else {residual(v,r,c,s)}}
+#[total]
+pub fn acceptable_guard(gap:u64,total:u64,num:u64,den:u64)->u64
+ ensures { result ≤ 1 ⊎ result ≡ 18446744073709551615 }
+ ensures { 1000000000000 < gap → result ≡ 18446744073709551615 }
+ ensures { total ≡ 0 → result ≡ 18446744073709551615 }
+ ensures { 1000000 < total → result ≡ 18446744073709551615 }
+ ensures { 1000000 < num → result ≡ 18446744073709551615 }
+ ensures { den ≡ 0 → result ≡ 18446744073709551615 }
+ ensures { 1000000 < den → result ≡ 18446744073709551615 }
+{if gap>1000000000000 || total==0 || total>1000000 || num>1000000 || den==0 || den>1000000 {18446744073709551615} else {if acceptable(gap,total,num,den){1}else{0}}}
+unsafe extern "C" { #[total] safe fn getchar()->u32; #[total] safe fn putchar(c:u32)->u32; }
+#[total]
+fn read_word()->u64
+ ensures { result ≤ 4294967296 }
+{let a=getchar() as u64;let b=getchar() as u64;let c=getchar() as u64;let d=getchar() as u64;
+ if a<256 && b<256 && c<256 && d<256 { a*16777216+b*65536+c*256+d } else {4294967296}}
+#[total]
+fn combine(h:u64,l:u64)->u64
+ requires { h < 4294967296 × l < 4294967296 }
+ ensures { result ≡ h * 4294967296 + l }
+{h * 4294967296 + l}
+fn emit(n:u64)->u8 {let _x0=putchar(((n/1)%256) as u32);
+let _x1=putchar(((n/256)%256) as u32);
+let _x2=putchar(((n/65536)%256) as u32);
+let _x3=putchar(((n/16777216)%256) as u32);
+let _x4=putchar(((n/4294967296)%256) as u32);
+let _x5=putchar(((n/1099511627776)%256) as u32);
+let _x6=putchar(((n/281474976710656)%256) as u32);
+let _x7=putchar(((n/72057594037927936)%256) as u32); 0}
+fn main()->u8 {
+ let op=getchar() as u64;
+ let h0=read_word();let l0=read_word();
+let h1=read_word();let l1=read_word();
+let h2=read_word();let l2=read_word();
+let h3=read_word();let l3=read_word();
+ if h0>=4294967296 || l0>=4294967296 || h1>=4294967296 || l1>=4294967296 || h2>=4294967296 || l2>=4294967296 || h3>=4294967296 || l3>=4294967296 {return emit(18446744073709551615);}
+ let a0=combine(h0,l0);
+let a1=combine(h1,l1);
+let a2=combine(h2,l2);
+let a3=combine(h3,l3);
+ let ans=if op<=2 {storage_guard(op,a0,a1,a2)} else if op==3 {residual_guard(a0,a1,a2,a3)} else if op==4 {acceptable_guard(a0,a1,a2,a3)} else {18446744073709551615};
+ emit(ans)
+}
