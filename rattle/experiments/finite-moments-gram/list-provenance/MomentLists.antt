@@ -1,0 +1,74 @@
+-- SPDX-License-Identifier: Apache-2.0
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length
+from std.Path use ◌≡◌, refl, sym, subst
+from Prim.Native.Nat use ◌-◌, ◌≤◌
+from native.Bridge use le_prop
+from native.Nat use le_total, sub-add_cancel, mul-add, add-mul, mul_assoc, mul_comm
+use std.Logic.Or
+abbrev pub sum : List ℕ → ℕ
+sum [] = 0
+sum (x ∷ xs) = x + sum xs
+abbrev pub squares : List ℕ → ℕ
+squares [] = 0
+squares (x ∷ xs) = x * x + squares xs
+abbrev pub products : List (ℕ × ℕ) → ℕ
+products [] = 0
+products ((x,y) ∷ ps) = x * y + products ps
+abbrev pub with_energy : ℕ → List ℕ → ℕ
+with_energy x [] = 0
+with_energy x (y ∷ ys) = x * x + y * y + with_energy x ys
+abbrev pub with_double_cross : ℕ → List ℕ → ℕ
+with_double_cross x [] = 0
+with_double_cross x (y ∷ ys) = 2 * x * y + with_double_cross x ys
+abbrev pub pair_energy : List ℕ → ℕ
+pair_energy [] = 0
+pair_energy (x ∷ xs) = with_energy x xs + pair_energy xs
+abbrev pub pair_double_cross : List ℕ → ℕ
+pair_double_cross [] = 0
+pair_double_cross (x ∷ xs) = with_double_cross x xs + pair_double_cross xs
+pub sum_append : (xs ys : List ℕ) → sum (xs ++ ys) ≡ sum xs + sum ys
+sum_append [] ys = grind_qf
+sum_append (x ∷ xs) ys = grind_qf (sum_append xs ys)
+pub squares_append : (xs ys : List ℕ) → squares (xs ++ ys) ≡ squares xs + squares ys
+squares_append [] ys = grind_qf
+squares_append (x ∷ xs) ys = grind_qf (squares_append xs ys)
+pub products_append : (ps qs : List (ℕ × ℕ)) → products (ps ++ qs) ≡ products ps + products qs
+products_append [] qs = grind_qf
+products_append ((x,y) ∷ ps) qs = grind_qf (products_append ps qs)
+pub with_energy_formula : (x : ℕ) (xs : List ℕ) → with_energy x xs ≡ length xs * (x * x) + squares xs
+with_energy_formula x [] = grind_qf
+with_energy_formula x (y ∷ ys) = grind_qf (with_energy_formula x ys)
+pub with_cross_formula : (x : ℕ) (xs : List ℕ) → with_double_cross x xs ≡ 2 * x * sum xs
+with_cross_formula x [] = grind_qf
+with_cross_formula x (y ∷ ys) = grind_qf (with_cross_formula x ys)
+pub pair_energy_formula : (xs : List ℕ) → squares xs + pair_energy xs ≡ length xs * squares xs
+pair_energy_formula [] = grind_qf
+pair_energy_formula (x ∷ xs) = grind_qf (pair_energy_formula xs, with_energy_formula x xs)
+pub pair_cross_formula : (xs : List ℕ) → squares xs + pair_double_cross xs ≡ sum xs * sum xs
+pair_cross_formula [] = grind_qf
+pair_cross_formula (x ∷ xs) = grind_qf (pair_cross_formula xs, with_cross_formula x xs)
+pub finite_scatter_balance : (xs : List ℕ) → length xs * squares xs + pair_double_cross xs ≡ sum xs * sum xs + pair_energy xs
+finite_scatter_balance xs = grind_qf (pair_energy_formula xs, pair_cross_formula xs)
+
+
+pub square_gap_add : (a d : ℕ) → 2 * a * (d + a) ≤ a * a + (d + a) * (d + a)
+square_gap_add a d =
+    grind_qf (mul-add (d + a) d a, add-mul d a d, add-mul d a a,
+      mul-add (2 * a) d a, mul_assoc 2 a d, mul_assoc 2 a a, mul_comm a d)
+pub square_gap_le : (a b : ℕ) → 2 * a * b ≤ a * a + b * b
+square_gap_le a b =
+    Or.elim le_prop (le_total a b)
+      (λ h. subst (λ y. 2 * a * y ≤ a * a + y * y) (sub-add_cancel h) (square_gap_add a (b - a)))
+      (λ h. let g = subst (λ y. 2 * b * y ≤ b * b + y * y) (sub-add_cancel h) (square_gap_add b (a - b)) in
+        grind_qf (g, mul_assoc 2 b a, mul_assoc 2 a b, mul_comm b a))
+pub cross_le_energy : (x : ℕ) (xs : List ℕ) → with_double_cross x xs ≤ with_energy x xs
+cross_le_energy x [] = grind_qf
+cross_le_energy x (y ∷ ys) = grind_qf (cross_le_energy x ys, square_gap_le x y)
+pub pair_cross_le_energy : (xs : List ℕ) → pair_double_cross xs ≤ pair_energy xs
+pair_cross_le_energy [] = grind_qf
+pair_cross_le_energy (x ∷ xs) = grind_qf (cross_le_energy x xs, pair_cross_le_energy xs)
+pub finite_variance_nonnegative : (xs : List ℕ) → sum xs * sum xs ≤ length xs * squares xs
+finite_variance_nonnegative xs = grind_qf (pair_energy_formula xs, pair_cross_formula xs, pair_cross_le_energy xs)
+
