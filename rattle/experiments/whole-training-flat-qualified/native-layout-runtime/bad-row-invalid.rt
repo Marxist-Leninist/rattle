@@ -1,0 +1,55 @@
+#![dialect(Rattle)]
+ghost { from std.Logic use ◌⊎◌ };
+// Layout equality for flattening batches of a shared-weight dense projection.
+// Floating-point kernel ordering, memory ownership and actual BLAS are outside scope.
+#[total]
+pub fn flat_row(b:u16,t:u16,threads:u16)->u64
+ requires { 0 < threads × t < threads }
+ ensures { result ≡ b * threads + t }
+{ (b as u64) * (threads as u64) + t as u64 }
+#[total]
+pub fn flat_offset(b:u16,t:u16,d:u16,threads:u16,width:u16)->u64
+ requires { 0 < threads × t < threads × 0 < width × d < width }
+ ensures { result ≡ (b * threads + t) * width + d }
+{ ((b as u64) * (threads as u64) + t as u64) * (width as u64) + d as u64 }
+
+// Total external-input wrappers: every u64 argument is admitted or rejected.
+#[total]
+pub fn row_guard(b:u64,t:u64,threads:u64)->u64
+ ensures valid { b < 65536 × threads < 65536 × t < threads → result ≡ b * threads + t }
+ ensures invalid { (65536 ≤ b ⊎ (65536 ≤ threads ⊎ threads ≤ t)) → result ≡ 18446744073709551615 }
+{ if b < 65536 && threads < 65536 && t < threads { flat_row(b as u16,t as u16,threads as u16) } else { 0 } }
+#[total]
+pub fn offset_guard(b:u64,t:u64,d:u64,threads:u64,width:u64)->u64
+ ensures valid { b < 65536 × threads < 65536 × t < threads × width < 65536 × d < width → result ≡ (b * threads + t) * width + d }
+ ensures invalid { (65536 ≤ b ⊎ (65536 ≤ threads ⊎ (threads ≤ t ⊎ (65536 ≤ width ⊎ width ≤ d)))) → result ≡ 18446744073709551615 }
+{ if b < 65536 && threads < 65536 && t < threads && width < 65536 && d < width { flat_offset(b as u16,t as u16,d as u16,threads as u16,width as u16) } else { 18446744073709551615 } }
+// Foreign input/output facts are explicit assumptions, not a proof of libc.
+unsafe extern "C" {
+ #[total] safe fn getchar()->u32;
+ #[total] safe fn putchar(c:u32)->u32;
+}
+#[total]
+fn read_word()->u64
+ ensures bounded { result ≤ 4294967296 }
+{
+ let a=getchar();let b=getchar();let c=getchar();let d=getchar();
+ if a<256 && b<256 && c<256 && d<256 { (a as u64)*16777216 + (b as u64)*65536 + (c as u64)*256 + d as u64 } else { 4294967296 }
+}
+#[total]
+fn write_word(n:u64) {
+ let _=putchar((n%256) as u32);
+ let _=putchar(((n/256)%256) as u32);
+ let _=putchar(((n/65536)%256) as u32);
+ let _=putchar(((n/16777216)%256) as u32);
+ let _=putchar(((n/4294967296)%256) as u32);
+ let _=putchar(((n/1099511627776)%256) as u32);
+ let _=putchar(((n/281474976710656)%256) as u32);
+ let _=putchar(((n/72057594037927936)%256) as u32);
+}
+#[total]
+fn main()->u8 {
+ let mode=getchar();let b=read_word();let t=read_word();let d=read_word();let threads=read_word();let width=read_word();
+ let result=if b >= 4294967296 || t >= 4294967296 || d >= 4294967296 || threads >= 4294967296 || width >= 4294967296 {18446744073709551615} else if mode==0 { row_guard(b,t,threads) } else if mode==1 { offset_guard(b,t,d,threads,width) } else { 18446744073709551615 };
+ write_word(result);0
+}
