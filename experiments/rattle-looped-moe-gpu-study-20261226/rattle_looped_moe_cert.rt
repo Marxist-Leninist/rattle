@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure-Rattle `-O3 --no-fallback` Looped MoE Kernel & Certificate Library
+//! (ZERO `--unproved`, ZERO global axioms).
+//!
+//! Exports 6 non-constant-folded `extern "C"` functions directly backing our
+//! LoopedMoETheory.antt theorems and GTX 1650 GPU study:
+//!   1. `rattle_lmoe_beta25_mix`          - Exact guarded BETA25 numerator `3*y + x0` (Z3 x86-64 TV)
+//!   2. `rattle_lmoe_beta25_contract_gap` - Exact BETA25 squared contraction gap `16*d_out - 9*d_in` (Z3 x86-64 TV)
+//!   3. `rattle_lmoe_hybrid_kv_pairs2`    - Exact 2x visible causal KV pairs per 4-layer 3/4-W + 1/4-Global block (Z3 x86-64 TV)
+//!   4. `rattle_lmoe_state_delta_mac`     - Guarded State+Delta fused MAC `acc + w*x + d*dx` (Z3 x86-64 TV)
+//!   5. `rattle_lmoe_dispatch_top2_sd`    - Arbitrary E<=64, d<=32 exact State+Delta Top-2 sparse MoE router dispatch
+//!   6. `rattle_lmoe_verify_lb_and_win`   - Arbitrary E<=64 Cauchy-Schwarz load-balance (`S^2 <= E*sum c_e^2`)
+//!                                          & 3/4-window + 1/4-global layer-schedule verifier
+
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+
+ghost { from RattleIntegers.Integer use negative };
+
+// =============================================================================
+// 1-4. Guarded 64-bit Scalar Leaves (Rattle-proved AND Z3 x86-64 TV validated)
+//      Error sentinel: -9223372036854775807 (-(2^63 - 1)) when out of domain.
+// =============================================================================
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_lmoe_beta25_mix(y: i64, x0: i64) -> i64
+    ensures exact_beta25 {
+        (negative 1152921504606846976 ≤ℤ y × y ≤ℤ pos 1152921504606846976
+         × negative 1152921504606846976 ≤ℤ x0 × x0 ≤ℤ pos 1152921504606846976)
+        → (result ≡ pos 3 *ℤ y +ℤ x0)
+    }
+{
+    if y < -1152921504606846976  { return -9223372036854775807; }
+    if y > 1152921504606846976   { return -9223372036854775807; }
+    if x0 < -1152921504606846976 { return -9223372036854775807; }
+    if x0 > 1152921504606846976  { return -9223372036854775807; }
+    3 * y + x0
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_lmoe_beta25_contract_gap(d_in_sq: i64, d_out_sq: i64) -> i64
+    ensures exact_gap {
+        (pos 0 ≤ℤ d_in_sq × d_in_sq ≤ℤ pos 72057594037927936
+         × pos 0 ≤ℤ d_out_sq × d_out_sq ≤ℤ pos 72057594037927936)
+        → (result ≡ pos 16 *ℤ d_out_sq -ℤ pos 9 *ℤ d_in_sq)
+    }
+{
+    if d_in_sq < 0                    { return -9223372036854775807; }
+    if d_in_sq > 72057594037927936    { return -9223372036854775807; }
+    if d_out_sq < 0                   { return -9223372036854775807; }
+    if d_out_sq > 72057594037927936   { return -9223372036854775807; }
+    16 * d_out_sq - 9 * d_in_sq
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_lmoe_hybrid_kv_pairs2(t_len: i64, w_len: i64) -> i64
+    ensures exact_kv2 {
+        (pos 1 ≤ℤ w_len × w_len ≤ℤ t_len × t_len ≤ℤ pos 65536)
+        → (result ≡ pos 6 *ℤ (t_len *ℤ w_len) -ℤ pos 3 *ℤ (w_len *ℤ (w_len -ℤ pos 1)) +ℤ t_len *ℤ (t_len +ℤ pos 1))
+    }
+{
+    if w_len < 1     { return -9223372036854775807; }
+    if t_len > 65536 { return -9223372036854775807; }
+    if w_len > t_len { return -9223372036854775807; }
+    let tw = t_len * w_len;
+    let wm1 = w_len - 1;
+    let wtri = w_len * wm1;
+    let tp1 = t_len + 1;
+    let gtri = t_len * tp1;
+    6 * tw - 3 * wtri + gtri
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_lmoe_state_delta_mac(acc: i64, w: i64, x: i64, d: i64, dx: i64) -> i64
+    ensures exact_sd_mac {
+        (negative 288230376151711744 ≤ℤ acc × acc ≤ℤ pos 288230376151711744
+         × negative 268435456 ≤ℤ w × w ≤ℤ pos 268435456
+         × negative 268435456 ≤ℤ x × x ≤ℤ pos 268435456
+         × negative 268435456 ≤ℤ d × d ≤ℤ pos 268435456
+         × negative 268435456 ≤ℤ dx × dx ≤ℤ pos 268435456)
+        → (result ≡ acc +ℤ w *ℤ x +ℤ d *ℤ dx)
+    }
+{
+    if acc < -288230376151711744 { return -9223372036854775807; }
+    if acc > 288230376151711744  { return -9223372036854775807; }
+    if w < -268435456  { return -9223372036854775807; }
+    if w > 268435456   { return -9223372036854775807; }
+    if x < -268435456  { return -9223372036854775807; }
+    if x > 268435456   { return -9223372036854775807; }
+    if d < -268435456  { return -9223372036854775807; }
+    if d > 268435456   { return -9223372036854775807; }
+    if dx < -268435456 { return -9223372036854775807; }
+    if dx > 268435456  { return -9223372036854775807; }
+    acc + w * x + d * dx
+}
+
+// =============================================================================
+// 5. Exact State+Delta Top-2 Sparse MoE Router Dispatch (E <= 64, dim <= 32)
+//    Computes z[e] = sum_{i<dim} (W[e,i]*x[i] + D[e,i]*dx[i]) and returns
+//    exact Top-2 experts (tie-break: smaller expert index wins).
+//    Returns: 0 = OK, 1 = bad E/dim, 2 = OOB input (|entry| > 4096).
+// =============================================================================
+
+#[total]
+fn clamp_4096(v: i64, ok: &mut u64) -> i64
+    ensures lo { negative 4096 ≤ℤ result }
+    ensures hi { result ≤ℤ pos 4096 }
+{
+    if v < -4096 { *ok = 0; return 0; }
+    if v > 4096  { *ok = 0; return 0; }
+    v
+}
+
+#[total]
+fn clamp_nonneg_1m(v: i64, ok: &mut u64) -> i64
+    ensures lo { pos 0 ≤ℤ result }
+    ensures hi { result ≤ℤ pos 1048576 }
+{
+    if v < 0       { *ok = 0; return 0; }
+    if v > 1048576 { *ok = 0; return 0; }
+    v
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_lmoe_dispatch_top2_sd(
+    n_experts: usize,
+    dim: usize,
+    w_mat: &[i64; 2048],
+    d_mat: &[i64; 2048],
+    x_vec: &[i64; 32],
+    dx_vec: &[i64; 32],
+    out_e1: &mut usize,
+    out_e2: &mut usize,
+    out_z1: &mut i64,
+    out_z2: &mut i64,
+) -> u64 {
+    *out_e1 = 0;
+    *out_e2 = 0;
+    *out_z1 = 0;
+    *out_z2 = 0;
+    if n_experts < 2  { return 1; }
+    if n_experts > 64 { return 1; }
+    if dim == 0       { return 1; }
+    if dim > 32       { return 1; }
+
+    let mut best1_e: usize = 0;
+    let mut best2_e: usize = 1;
+    let mut best1_z: i64 = -9223372036854775807;
+    let mut best2_z: i64 = -9223372036854775807;
+
+    let mut e: usize = 0;
+    while e < n_experts {
+        let mut z: i64 = 0;
+        let mut i: usize = 0;
+        while i < dim {
+            let mut ok: u64 = 1;
+            let we = clamp_4096(w_mat[e * 32 + i], &mut ok);
+            let de = clamp_4096(d_mat[e * 32 + i], &mut ok);
+            let xi = clamp_4096(x_vec[i], &mut ok);
+            let dxi = clamp_4096(dx_vec[i], &mut ok);
+            if ok == 0 { return 2; }
+            let p1 = we * xi;
+            if p1 < -16777216 { return 2; }
+            if p1 > 16777216  { return 2; }
+            let p2 = de * dxi;
+            if p2 < -16777216 { return 2; }
+            if p2 > 16777216  { return 2; }
+            z = z + p1 + p2;
+            i += 1;
+        }
+        if e == 0 {
+            best1_e = 0;
+            best1_z = z;
+        } else if e == 1 {
+            if z > best1_z {
+                best2_e = best1_e;
+                best2_z = best1_z;
+                best1_e = 1;
+                best1_z = z;
+            } else {
+                best2_e = 1;
+                best2_z = z;
+            }
+        } else {
+            if z > best1_z {
+                best2_e = best1_e;
+                best2_z = best1_z;
+                best1_e = e;
+                best1_z = z;
+            } else if z > best2_z {
+                best2_e = e;
+                best2_z = z;
+            }
+        }
+        e += 1;
+    }
+
+    *out_e1 = best1_e;
+    *out_e2 = best2_e;
+    *out_z1 = best1_z;
+    *out_z2 = best2_z;
+    0
+}
+
+// =============================================================================
+// 6. Arbitrary E<=64 Load-Balance Cauchy-Schwarz & 3/4-Window Layer Verifier
+//    Verifies S^2 <= E * sum_{e<E} c_e^2 (exact integer form of E*sum p_e^2 >= 1)
+//    AND checks that `is_global[l]` matches exact 3/4-local + 1/4-global (l%4==3).
+//    Returns: 0 = VERIFIED, 1 = bad E/L, 2 = OOB count, 3 = zero total tokens,
+//             4 = schedule mismatch, 5 = CS lower-bound violated (impossible!).
+// =============================================================================
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_lmoe_verify_lb_and_win(
+    n_experts: usize,
+    n_layers: usize,
+    counts: &[i64; 64],
+    is_global: &[u64; 64],
+    out_lb_num: &mut i64,
+    out_lb_den: &mut i64,
+) -> u64 {
+    *out_lb_num = 0;
+    *out_lb_den = 0;
+    if n_experts == 0 { return 1; }
+    if n_experts > 64 { return 1; }
+    if n_layers == 0  { return 1; }
+    if n_layers > 64  { return 1; }
+
+    let mut l: usize = 0;
+    while l < n_layers {
+        let want: u64 = if (l & 3) == 3 { 1 } else { 0 };
+        if is_global[l] != want { return 4; }
+        l += 1;
+    }
+
+    let mut sum_c: i64 = 0;
+    let mut sum_sq: i64 = 0;
+    let mut e: usize = 0;
+    while e < n_experts {
+        let mut ok: u64 = 1;
+        let ce = clamp_nonneg_1m(counts[e], &mut ok);
+        if ok == 0 { return 2; }
+        sum_c = sum_c + ce;
+        sum_sq = sum_sq + ce * ce;
+        e += 1;
+    }
+    if sum_c == 0        { return 3; }
+    if sum_c < 0         { return 2; }
+    if sum_c > 67108864  { return 2; }
+
+    let e_i64: i64 = n_experts as i64;
+    let lb_num = e_i64 * sum_sq;
+    let lb_den = sum_c * sum_c;
+    *out_lb_num = lb_num;
+    *out_lb_den = lb_den;
+    if lb_den <= lb_num { 0 } else { 5 }
+}
+
+#[total]
+pub fn main() {
+    let _m = rattle_lmoe_beta25_mix(100, 40);
+    let _g = rattle_lmoe_beta25_contract_gap(16, 9);
+    let _k = rattle_lmoe_hybrid_kv_pairs2(2048, 128);
+    let _s = rattle_lmoe_state_delta_mac(10, 3, 4, -2, 5);
+}

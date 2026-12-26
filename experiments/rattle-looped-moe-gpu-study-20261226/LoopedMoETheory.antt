@@ -1,0 +1,431 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Formal Theory of Looped MoE Architectures over any OrderedField R (Q or Dedekind R):
+--   1. BETA-Input-Mixing Contraction & Fixed-Point Convergence (arbitrary dim n, depth K, 0 <= beta <= 1)
+--   2. State+Delta Router (z = W*x + D*dx) Schedule-Agnosticism, Cauchy-Schwarz Sensitivity &
+--      Unified BETA+State+Delta Routing Convergence at Unseen Extrapolated Loop Depths
+--   3. 3/4 Sliding-Window + 1/4 Global Hybrid Attention Causal Reachability & Multi-Layer Receptive Field
+--   4. Arbitrary E-Expert MoE Load-Balance Lower Bound (1 <= E * sum p_e^2) & Collapse Penalty via Cauchy-Schwarz
+-- ZERO global axioms; independently verified by both AnTT kernels (new + proved).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from reals.Field.CompleteField use OrderedField
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- =============================================================================
+-- Part A: Exact Natural-Number Sliding-Window + 1/4 Global Hybrid Attention
+--         (arbitrary context T, window W >= 1, depth m)
+-- =============================================================================
+
+mod _ where
+  from Prim.Native.Nat use ◌+◌, ◌-◌, ◌*◌, ◌≤◌
+
+  abbrev pub mod4 : ℕ → ℕ
+  mod4 zero = 0
+  mod4 (suc zero) = 1
+  mod4 (suc (suc zero)) = 2
+  mod4 (suc (suc (suc zero))) = 3
+  mod4 (suc (suc (suc (suc k)))) = mod4 k
+
+  pub thm-mod4-global-slot : (b : ℕ) → mod4 (4 * b + 3) ≡ 3
+  thm-mod4-global-slot zero = refl
+  thm-mod4-global-slot (suc b) =
+      ap mod4 (step b) ∙ thm-mod4-global-slot b
+    where
+      step : (k : ℕ) → 4 * suc k + 3 ≡ suc (suc (suc (suc (4 * k + 3))))
+      step k = omega
+
+  abbrev pub win-first-key : ℕ → ℕ → ℕ
+  win-first-key q W = q - (W - 1)
+
+  -- Every token q sees a valid causal window [win-first-key q W .. q] of length <= W
+  pub thm-win-causal-lo : (q W : ℕ) → win-first-key q W ≤ q
+  thm-win-causal-lo q W = omega
+
+  pub thm-win-causal-span : (q W : ℕ) → 1 ≤ W → q < win-first-key q W + W
+  thm-win-causal-span q W hW = omega
+
+  -- Every local pair (q, k) with k <= q < k + W is directly visible inside one W-window layer
+  pub thm-win-direct-local : (q k W : ℕ) → 1 ≤ W → k ≤ q → q < k + W → win-first-key q W ≤ k
+  thm-win-direct-local q k W hW hkq hspan = omega
+
+  -- Single-layer window reachability relation: token k reaches q in 1 layer of window W
+  abbrev pub WinReach1 : ℕ → ℕ → ℕ → Type 0
+  WinReach1 W k q = (k ≤ q) × (q ≤ k + (W - 1))
+
+  -- Multi-layer receptive field: m consecutive W-window layers extend reach by m * (W - 1)
+  pub thm-win-multilayer-step : (W m k mid q : ℕ)
+      → k ≤ mid → mid ≤ k + m * (W - 1)
+      → WinReach1 W mid q
+      → (k ≤ q) × (q ≤ k + suc m * (W - 1))
+  thm-win-multilayer-step W m k mid q h1 h2 (h3, h4) = (omega, step-bound W m k mid q h2 h4)
+    where
+      step-bound : (W m k mid q : ℕ) → mid ≤ k + m * (W - 1) → q ≤ mid + (W - 1) → q ≤ k + suc m * (W - 1)
+      step-bound W m k mid q a b = omega
+
+  -- Exact KV-pair upper bound for 1 sliding-window layer vs 1 full layer on context T:
+  -- Each query q < T attends to at most min(q + 1, W) <= W keys, so total pairs <= T * W.
+  pub thm-win-query-kv-bound : (q W : ℕ) → 1 ≤ W → (q - win-first-key q W) + 1 ≤ W
+  thm-win-query-kv-bound q W hW = omega
+
+-- =============================================================================
+-- Part B: Polymorphic OrderedField Theory of BETA-Mixing, State+Delta Routing,
+--         and Arbitrary E-Expert MoE Load Balance (ZERO global axioms)
+-- =============================================================================
+
+mod _ {ℓ} {R : Type ℓ} ⦃𝓕 : OrderedField R⦄ where
+  from reals.Field.CompleteField use neg, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+  from reals.Field.FieldLaws use
+      add-neg, add-zero, add_assoc, algebra, fold-rat,
+      mul-one, mul-zero, mul_assoc, mul_comm, mul_nonneg, one-mul,
+      reify, zero-add, zero-mul, ≤_refl, ≤_trans
+  from reals.Field.Size use add_nonneg, square_nonneg
+  from reals.Field.Sum use sum, sum-add, sum-scale, sum_nonneg
+  from reals.Solver.Linear use lin, over
+  from reals.Solver.Poly use alike, follows
+  from reals.Solver.Ring use ring
+
+  le-mul-left : (c a b : R) → 𝟘 ≤ c → a ≤ b → c * a ≤ c * b
+  le-mul-left c a b hc hab =
+      rw (sym (step c a b)) (add-le-right (c * a) (c * (b - a)) (mul_nonneg c (b - a) hc (sub-nonneg a b hab)))
+    where
+      sub-nonneg : (x y : R) → x ≤ y → 𝟘 ≤ y - x
+      sub-nonneg = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+      add-le-right : (x d : R) → 𝟘 ≤ d → x ≤ x + d
+      add-le-right = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+      step : (c a b : R) → c * a + c * (b - a) ≡ c * b
+      step = over (algebra R) 3 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  le-mul-right : (a b c : R) → 𝟘 ≤ c → a ≤ b → a * c ≤ b * c
+  le-mul-right a b c hc hab =
+      rw (mul_comm a c, mul_comm b c) (le-mul-left c a b hc hab)
+
+  abbrev pub natR : ℕ → R
+  natR zero = 𝟘
+  natR (suc n) = natR n + 𝟙
+
+  pub natR-nonneg : (n : ℕ) → 𝟘 ≤ natR n
+  natR-nonneg zero = ≤_refl 𝟘
+  natR-nonneg (suc n) = add_nonneg (natR n) 𝟙 (natR-nonneg n) zero-le-one
+    where
+      zero-le-one : 𝟘 {R = R} ≤ 𝟙
+      zero-le-one = rw (sym (mul-one (𝟙 {R = R}))) (square_nonneg (𝟙 {R = R}))
+
+  abbrev pub powR : R → ℕ → R
+  powR _ zero = 𝟙
+  powR r (suc k) = r * powR r k
+
+  pub powR-nonneg : (r : R) → 𝟘 ≤ r → (k : ℕ) → 𝟘 ≤ powR r k
+  powR-nonneg r hr zero = rw (sym (mul-one (𝟙 {R = R}))) (square_nonneg (𝟙 {R = R}))
+  powR-nonneg r hr (suc k) = mul_nonneg r (powR r k) hr (powR-nonneg r hr k)
+
+  pub powR-le-one : (r : R) → 𝟘 ≤ r → r ≤ 𝟙 → (k : ℕ) → powR r k ≤ 𝟙
+  powR-le-one r hr h1 zero = ≤_refl 𝟙
+  powR-le-one r hr h1 (suc k) =
+      ≤_trans (r * powR r k) (r * 𝟙) 𝟙
+        (le-mul-left r (powR r k) 𝟙 hr (powR-le-one r hr h1 k))
+        (rw (mul-one r) h1)
+
+  pub powR-monotone-dec : (r : R) → 𝟘 ≤ r → r ≤ 𝟙 → (k : ℕ) → powR r (suc k) ≤ powR r k
+  powR-monotone-dec r hr h1 k =
+      subst (λ t. r * powR r k ≤ t) (one-mul (powR r k)) (le-mul-right r 𝟙 (powR r k) (powR-nonneg r hr k) h1)
+
+  -- Vector inner product & squared Euclidean norm in R^n (arbitrary n)
+  abbrev pub dot : (ℕ → R) → (ℕ → R) → ℕ → R
+  dot u v n = sum (λ i. u i * v i) n
+
+  abbrev pub norm2 : (ℕ → R) → ℕ → R
+  norm2 u n = dot u u n
+
+  pub sum-cong : (f g : ℕ → R) (n : ℕ) → ((i : ℕ) → i < n → f i ≡ g i) → sum f n ≡ sum g n
+  unfolding sum
+  sum-cong f g zero _ = refl
+  sum-cong f g (suc n) h =
+      ap (λ x. x + f n) (sum-cong f g n λ i hi. h i omega)
+      ∙ ap (λ y. sum g n + y) (h n omega)
+
+  pub sum-vanishes : (f : ℕ → R) (n : ℕ) → ((i : ℕ) → i < n → f i ≡ 𝟘) → sum f n ≡ 𝟘
+  unfolding sum
+  sum-vanishes f zero _ = refl
+  sum-vanishes f (suc n) h = rw (h n omega, add-zero) (sum-vanishes f n λ i hi. h i omega)
+
+  pub sum-const : (c : R) (n : ℕ) → sum (λ _. c) n ≡ natR n * c
+  unfolding sum
+  sum-const c zero = sym (zero-mul c)
+  sum-const c (suc n) =
+      ap (λ s. s + c) (sum-const c n) ∙ step (natR n) c
+    where
+      step : (a c : R) → a * c + c ≡ (a + 𝟙) * c
+      step = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+
+  pub sum-neg : (f : ℕ → R) (n : ℕ) → sum (λ i. neg (f i)) n ≡ neg (sum f n)
+  unfolding sum
+  sum-neg f zero = sym (sym (zero-add (neg 𝟘)) ∙ add-neg 𝟘)
+  sum-neg f (suc n) = rw (sum-neg f n) (neg-add (sum f n) (f n))
+    where
+      neg-add : (a b : R) → neg a + neg b ≡ neg (a + b)
+      neg-add = over (algebra R) 2 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  pub sum-sub : (f g : ℕ → R) (n : ℕ) → sum (λ i. f i - g i) n ≡ sum f n - sum g n
+  sum-sub f g n = sum-add f (λ i. neg (g i)) n ∙ ap (λ t. sum f n + t) (sum-neg g n)
+
+  pub norm2-nonneg : (u : ℕ → R) (n : ℕ) → 𝟘 ≤ norm2 u n
+  norm2-nonneg u n = sum_nonneg _ n λ i _. square_nonneg (u i)
+
+  pub norm2-scale : (c : R) (u : ℕ → R) (n : ℕ) → norm2 (λ i. c * u i) n ≡ (c * c) * norm2 u n
+  norm2-scale c u n =
+      ap (λ g. sum g n) (fun_ext λ i. regroup c (u i)) ∙ sum-scale (c * c) (λ i. u i * u i) n
+    where
+      regroup : (c x : R) → (c * x) * (c * x) ≡ (c * c) * (x * x)
+      regroup = over (algebra R) 2 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  -- General finite Cauchy-Schwarz over any OrderedField R (arbitrary dim n):
+  --   <u, v>^2 <= ||u||^2 * ||v||^2
+  pub thm-cauchy-schwarz : (u v : ℕ → R) (n : ℕ) → dot u v n * dot u v n ≤ norm2 u n * norm2 v n
+  thm-cauchy-schwarz u v n =
+      let a : R = norm2 u n in
+      let b : R = dot u v n in
+      let c : R = norm2 v n in
+      let inner : (i : ℕ) → sum (λ j. (u i * v j - u j * v i) * (u i * v j - u j * v i)) n
+                            ≡ ((u i * u i) * c + (v i * v i) * a) - ((𝟙 + 𝟙) * (u i * v i)) * b = λ i.
+            let p1 : sum (λ j. (u i * u i) * (v j * v j) + (v i * v i) * (u j * u j)) n
+                     ≡ (u i * u i) * c + (v i * v i) * a =
+                  sum-add (λ j. (u i * u i) * (v j * v j)) (λ j. (v i * v i) * (u j * u j)) n
+                  ∙ ap (λ t. t + sum (λ j. (v i * v i) * (u j * u j)) n) (sum-scale (u i * u i) (λ j. v j * v j) n)
+                  ∙ ap (λ t. (u i * u i) * c + t) (sum-scale (v i * v i) (λ j. u j * u j) n) in
+            let p2 : sum (λ j. ((𝟙 + 𝟙) * (u i * v i)) * (u j * v j)) n
+                     ≡ ((𝟙 + 𝟙) * (u i * v i)) * b =
+                  sum-scale ((𝟙 + 𝟙) * (u i * v i)) (λ j. u j * v j) n in
+            ap (λ g. sum g n) (fun_ext λ j. expand-sq (u i) (v i) (u j) (v j))
+            ∙ sum-sub (λ j. (u i * u i) * (v j * v j) + (v i * v i) * (u j * u j))
+                      (λ j. ((𝟙 + 𝟙) * (u i * v i)) * (u j * v j)) n
+            ∙ ap (λ t. t - sum (λ j. ((𝟙 + 𝟙) * (u i * v i)) * (u j * v j)) n) p1
+            ∙ ap (λ t. ((u i * u i) * c + (v i * v i) * a) - t) p2 in
+      let outer1 : sum (λ i. (u i * u i) * c + (v i * v i) * a) n ≡ c * a + a * c =
+            sum-add (λ i. (u i * u i) * c) (λ i. (v i * v i) * a) n
+            ∙ ap (λ t. t + sum (λ i. (v i * v i) * a) n) (
+                ap (λ g. sum g n) (fun_ext λ i. mul_comm (u i * u i) c)
+                ∙ sum-scale c (λ i. u i * u i) n)
+            ∙ ap (λ t. c * a + t) (
+                ap (λ g. sum g n) (fun_ext λ i. mul_comm (v i * v i) a)
+                ∙ sum-scale a (λ i. v i * v i) n) in
+      let outer2 : sum (λ i. ((𝟙 + 𝟙) * (u i * v i)) * b) n ≡ ((𝟙 + 𝟙) * b) * b =
+            ap (λ g. sum g n) (fun_ext λ i. pull-b (u i) (v i) b)
+            ∙ sum-scale ((𝟙 + 𝟙) * b) (λ i. u i * v i) n in
+      let double-lagrange : sum (λ i. sum (λ j. (u i * v j - u j * v i) * (u i * v j - u j * v i)) n) n
+                            ≡ (𝟙 + 𝟙) * (a * c - b * b) =
+            ap (λ f. sum f n) (fun_ext inner)
+            ∙ sum-sub (λ i. (u i * u i) * c + (v i * v i) * a)
+                      (λ i. ((𝟙 + 𝟙) * (u i * v i)) * b) n
+            ∙ ap (λ t. t - sum (λ i. ((𝟙 + 𝟙) * (u i * v i)) * b) n) outer1
+            ∙ ap (λ t. (c * a + a * c) - t) outer2
+            ∙ finish-lagrange a b c in
+      let nonneg-double : 𝟘 ≤ (𝟙 + 𝟙) * (a * c - b * b) =
+            rw (sym double-lagrange)
+              (sum_nonneg _ n λ i _. sum_nonneg _ n λ j _. square_nonneg (u i * v j - u j * v i)) in
+      from-double-nonneg a b c nonneg-double
+    where
+      expand-sq : (ui vi uj vj : R)
+          → (ui * vj - uj * vi) * (ui * vj - uj * vi)
+            ≡ ((ui * ui) * (vj * vj) + (vi * vi) * (uj * uj)) - ((𝟙 + 𝟙) * (ui * vi)) * (uj * vj)
+      expand-sq = over (algebra R) 4 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+      pull-b : (ui vi b : R) → ((𝟙 + 𝟙) * (ui * vi)) * b ≡ ((𝟙 + 𝟙) * b) * (ui * vi)
+      pull-b = over (algebra R) 3 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+      finish-lagrange : (a b c : R) → (c * a + a * c) - ((𝟙 + 𝟙) * b) * b ≡ (𝟙 + 𝟙) * (a * c - b * b)
+      finish-lagrange = over (algebra R) 3 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+      from-double-nonneg : (a b c : R) → 𝟘 ≤ (𝟙 + 𝟙) * (a * c - b * b) → b * b ≤ a * c
+      from-double-nonneg = over (algebra R) 3 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+
+  -- ===========================================================================
+  -- Section 1: BETA-Input-Mixing Contraction & Fixed-Point Stability
+  --   x_{k+1} = (1 - beta) * F(x_k) + beta * x_0  (e.g. BETA25: beta = 1/4)
+  -- ===========================================================================
+
+  abbrev pub beta-mix : R → (ℕ → R) → (ℕ → R) → ℕ → R
+  beta-mix β x0 y i = (𝟙 - β) * y i + β * x0 i
+
+  abbrev pub loop-step : R → ((ℕ → R) → ℕ → R) → (ℕ → R) → (ℕ → R) → ℕ → R
+  loop-step β F x0 x = beta-mix β x0 (F x)
+
+  abbrev pub loop-iter : ((ℕ → R) → ℕ → R) → (ℕ → R) → ℕ → ℕ → R
+  loop-iter G x0 zero = x0
+  loop-iter G x0 (suc k) = G (loop-iter G x0 k)
+
+  pub thm-beta-mix-diff : (β : R) (x0 u v : ℕ → R) (i : ℕ)
+      → beta-mix β x0 u i - beta-mix β x0 v i ≡ (𝟙 - β) * (u i - v i)
+  thm-beta-mix-diff β x0 u v i = alg β (x0 i) (u i) (v i)
+    where
+      alg : (b x u v : R) → ((𝟙 - b) * u + b * x) - ((𝟙 - b) * v + b * x) ≡ (𝟙 - b) * (u - v)
+      alg = over (algebra R) 4 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+
+  pub thm-beta-mix-norm2-scale : (β : R) (x0 u v : ℕ → R) (n : ℕ)
+      → norm2 (λ i. beta-mix β x0 u i - beta-mix β x0 v i) n
+        ≡ ((𝟙 - β) * (𝟙 - β)) * norm2 (λ i. u i - v i) n
+  thm-beta-mix-norm2-scale β x0 u v n =
+      ap (λ f. sum f n) (fun_ext λ i.
+        ap (λ t. t * t) (thm-beta-mix-diff β x0 u v i))
+      ∙ norm2-scale (𝟙 - β) (λ i. u i - v i) n
+
+  -- Squared-Lipschitz property of a loop core block F in R^n
+  abbrev pub SqLipschitz : ((ℕ → R) → ℕ → R) → R → ℕ → Type ℓ
+  SqLipschitz F L2 n = (u v : ℕ → R) → norm2 (λ i. F u i - F v i) n ≤ L2 * norm2 (λ i. u i - v i) n
+
+  -- KEY THEOREM 1A: BETA-mixing multiplies the squared-Lipschitz constant by (1 - beta)^2
+  pub thm-beta-mix-lipschitz : (β L2 : R) (F : (ℕ → R) → ℕ → R) (x0 : ℕ → R) (n : ℕ)
+      → SqLipschitz F L2 n
+      → SqLipschitz (loop-step β F x0) (((𝟙 - β) * (𝟙 - β)) * L2) n
+  thm-beta-mix-lipschitz β L2 F x0 n hLip u v =
+      rw (thm-beta-mix-norm2-scale β x0 (F u) (F v) n,
+          mul_assoc ((𝟙 - β) * (𝟙 - β)) L2 (norm2 (λ i. u i - v i) n))
+        (le-mul-left ((𝟙 - β) * (𝟙 - β)) (norm2 (λ i. F u i - F v i) n) (L2 * norm2 (λ i. u i - v i) n)
+          (square_nonneg (𝟙 - β)) (hLip u v))
+
+  -- KEY THEOREM 1B: Arbitrary-depth K contraction of any squared-Lipschitz loop operator G
+  pub thm-loop-iter-contract : (G : (ℕ → R) → ℕ → R) (ρ : R) (n : ℕ)
+      → 𝟘 ≤ ρ → SqLipschitz G ρ n
+      → (u v : ℕ → R) (K : ℕ)
+      → norm2 (λ i. loop-iter G u K i - loop-iter G v K i) n
+        ≤ powR ρ K * norm2 (λ i. u i - v i) n
+  thm-loop-iter-contract G ρ n hρ hG u v zero =
+      rw (one-mul (norm2 (λ i. u i - v i) n)) (≤_refl (norm2 (λ i. u i - v i) n))
+  thm-loop-iter-contract G ρ n hρ hG u v (suc K) =
+      ≤_trans _ (ρ * norm2 (λ i. loop-iter G u K i - loop-iter G v K i) n) _
+        (hG (loop-iter G u K) (loop-iter G v K))
+        (rw (mul_assoc ρ (powR ρ K) (norm2 (λ i. u i - v i) n))
+          (le-mul-left ρ _ _ hρ (thm-loop-iter-contract G ρ n hρ hG u v K)))
+
+  -- KEY THEOREM 1C: Geometric decay of hidden-state residual Delta_K = x_{K+1} - x_K
+  pub thm-loop-delta-decay : (G : (ℕ → R) → ℕ → R) (ρ : R) (x0 : ℕ → R) (n K : ℕ)
+      → 𝟘 ≤ ρ → SqLipschitz G ρ n
+      → norm2 (λ i. loop-iter G x0 (suc K) i - loop-iter G x0 K i) n
+        ≤ powR ρ K * norm2 (λ i. G x0 i - x0 i) n
+  thm-loop-delta-decay G ρ x0 n K hρ hG =
+      rw (sym (ap (λ z. norm2 (λ i. z i - loop-iter G x0 K i) n) (iter-shift G x0 K)))
+        (thm-loop-iter-contract G ρ n hρ hG (G x0) x0 K)
+    where
+      iter-shift : (G : (ℕ → R) → ℕ → R) (x0 : ℕ → R) (k : ℕ) → loop-iter G (G x0) k ≡ loop-iter G x0 (suc k)
+      iter-shift G x0 zero = refl
+      iter-shift G x0 (suc k) = ap G (iter-shift G x0 k)
+
+  -- KEY THEOREM 1D: Convergence to any fixed point G(x*) = x* at arbitrary loop depth K
+  pub thm-loop-fixed-point-bound : (G : (ℕ → R) → ℕ → R) (ρ : R) (x0 xstar : ℕ → R) (n K : ℕ)
+      → 𝟘 ≤ ρ → SqLipschitz G ρ n
+      → G xstar ≡ xstar
+      → norm2 (λ i. loop-iter G x0 K i - xstar i) n
+        ≤ powR ρ K * norm2 (λ i. x0 i - xstar i) n
+  thm-loop-fixed-point-bound G ρ x0 xstar n K hρ hG hfp =
+      rw (sym (ap (λ z. norm2 (λ i. loop-iter G x0 K i - z i) n) (iter-fp G xstar hfp K)))
+        (thm-loop-iter-contract G ρ n hρ hG x0 xstar K)
+    where
+      iter-fp : (G : (ℕ → R) → ℕ → R) (xs : ℕ → R) → G xs ≡ xs → (k : ℕ) → loop-iter G xs k ≡ xs
+      iter-fp G xs h zero = refl
+      iter-fp G xs h (suc k) = ap G (iter-fp G xs h k) ∙ h
+
+  -- ===========================================================================
+  -- Section 2: State + Delta Router (z_e = <W_e, x> + <D_e, dx>)
+  --   Schedule-agnosticism, stationary fixed-point convergence, and unified
+  --   BETA + State+Delta routing stability bound at arbitrary extrapolated K
+  -- ===========================================================================
+
+  abbrev pub route-state-delta : (ℕ → ℕ → R) → (ℕ → ℕ → R) → (ℕ → R) → (ℕ → R) → ℕ → ℕ → R
+  route-state-delta W D x dx d e = dot (W e) x d + dot (D e) dx d
+
+  -- At any fixed point (dx_i = 0), State+Delta cleanly collapses to stationary State routing W*x
+  pub thm-state-delta-stationary : (W D : ℕ → ℕ → R) (x dx : ℕ → R) (d e : ℕ)
+      → ((i : ℕ) → i < d → dx i ≡ 𝟘)
+      → route-state-delta W D x dx d e ≡ dot (W e) x d
+  thm-state-delta-stationary W D x dx d e hdx =
+      ap (λ t. dot (W e) x d + t)
+        (sum-vanishes (λ i. D e i * dx i) d λ i hi. ap (λ z. D e i * z) (hdx i hi) ∙ mul-zero (D e i))
+      ∙ add-zero (dot (W e) x d)
+
+  -- Exact Cauchy-Schwarz sensitivity of the delta routing term:
+  --   (z_e(x, dx) - <W_e, x>)^2 <= ||D_e||^2 * ||dx||^2
+  pub thm-state-delta-sensitivity : (W D : ℕ → ℕ → R) (x dx : ℕ → R) (d e : ℕ)
+      → (route-state-delta W D x dx d e - dot (W e) x d)
+        * (route-state-delta W D x dx d e - dot (W e) x d)
+        ≤ norm2 (D e) d * norm2 dx d
+  thm-state-delta-sensitivity W D x dx d e =
+      rw (cancel-w (dot (W e) x d) (dot (D e) dx d))
+        (thm-cauchy-schwarz (D e) dx d)
+    where
+      cancel-w : (a b : R) → (a + b) - a ≡ b
+      cancel-w = over (algebra R) 2 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  -- UNIFIED THEOREM: BETA-mixing + State+Delta routing convergence at arbitrary extrapolated depth K!
+  -- For any BETA-mixed loop core with rho = (1 - beta)^2 * L2, the squared delta-routing
+  -- perturbation at pass K decays geometrically: <= ||D_e||^2 * rho^K * ||Delta_0||^2.
+  pub thm-beta-state-delta-routing-convergence :
+      (β L2 : R) (F : (ℕ → R) → ℕ → R) (W D : ℕ → ℕ → R) (x0 : ℕ → R) (d K e : ℕ)
+      → 𝟘 ≤ L2 → SqLipschitz F L2 d
+      → let G : (ℕ → R) → ℕ → R = loop-step β F x0 in
+        let xK : ℕ → R = loop-iter G x0 K in
+        let dxK : ℕ → R = λ i. loop-iter G x0 (suc K) i - xK i in
+        let ρ : R = ((𝟙 - β) * (𝟙 - β)) * L2 in
+        (route-state-delta W D xK dxK d e - dot (W e) xK d)
+        * (route-state-delta W D xK dxK d e - dot (W e) xK d)
+        ≤ norm2 (D e) d * (powR ρ K * norm2 (λ i. G x0 i - x0 i) d)
+  thm-beta-state-delta-routing-convergence β L2 F W D x0 d K e hL2 hLip =
+      let G : (ℕ → R) → ℕ → R = loop-step β F x0 in
+      let xK : ℕ → R = loop-iter G x0 K in
+      let dxK : ℕ → R = λ i. loop-iter G x0 (suc K) i - xK i in
+      let ρ : R = ((𝟙 - β) * (𝟙 - β)) * L2 in
+      let hρ : 𝟘 ≤ ρ = mul_nonneg _ _ (square_nonneg (𝟙 - β)) hL2 in
+      let hGLip : SqLipschitz G ρ d = thm-beta-mix-lipschitz β L2 F x0 d hLip in
+      ≤_trans _ (norm2 (D e) d * norm2 dxK d) _
+        (thm-state-delta-sensitivity W D xK dxK d e)
+        (le-mul-left (norm2 (D e) d) _ _ (norm2-nonneg (D e) d)
+          (thm-loop-delta-decay G ρ x0 d K hρ hGLip))
+
+  -- ===========================================================================
+  -- Section 3: Arbitrary E-Expert Sparse MoE Load-Balance Lower Bound
+  --   For any E experts and any routing simplex sum_{e<E} p_e = 1:
+  --     1 <= E * sum_{e<E} p_e^2  (global minimum 1 at uniform p_e = 1/E;
+  --     exact collapse penalty = E when collapsed onto 1 expert!)
+  -- ===========================================================================
+
+  pub thm-moe-load-balance-lower-bound : (p : ℕ → R) (E : ℕ)
+      → sum p E ≡ 𝟙
+      → 𝟙 ≤ natR E * sum (λ e. p e * p e) E
+  thm-moe-load-balance-lower-bound p E hsum =
+      let cs : dot (λ _. 𝟙) p E * dot (λ _. 𝟙) p E ≤ norm2 (λ _. 𝟙) E * norm2 p E =
+            thm-cauchy-schwarz (λ _. 𝟙) p E in
+      let lhs-eq : dot (λ _. 𝟙) p E ≡ 𝟙 =
+            sum-cong _ p E (λ e _. one-mul (p e)) ∙ hsum in
+      let ones-eq : norm2 (λ _. 𝟙) E ≡ natR E =
+            sum-cong _ (λ _. 𝟙) E (λ _ _. mul-one 𝟙) ∙ sum-const 𝟙 E ∙ mul-one (natR E) in
+      let p1 : 𝟙 * 𝟙 ≤ natR E * norm2 p E =
+            subst (λ x. x * x ≤ natR E * norm2 p E) lhs-eq
+              (subst (λ y. dot (λ _. 𝟙) p E * dot (λ _. 𝟙) p E ≤ y * norm2 p E) ones-eq cs) in
+      subst (λ z. z ≤ natR E * norm2 p E) (mul-one 𝟙) p1
+
+  pub thm-moe-uniform-achieves-min : (einv : R) (E : ℕ)
+      → natR E * einv ≡ 𝟙
+      → natR E * sum (λ _. einv * einv) E ≡ 𝟙
+  thm-moe-uniform-achieves-min einv E hinv =
+      ap (λ s. natR E * s) (sum-const (einv * einv) E)
+      ∙ step (natR E) einv hinv
+    where
+      step : (e ei : R) → e * ei ≡ 𝟙 → e * (e * (ei * ei)) ≡ 𝟙
+      step e ei h =
+          regroup e ei ∙ ap (λ t. t * t) h ∙ mul-one 𝟙
+        where
+          regroup : (e ei : R) → e * (e * (ei * ei)) ≡ (e * ei) * (e * ei)
+          regroup = over (algebra R) 2 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  -- Collapsed routing onto expert 0 yields load-balance value exactly E
+  -- (4x harsher collapse penalty at E=64 than E=16!)
+  pub thm-moe-collapse-value : (p : ℕ → R) (E : ℕ)
+      → p 0 ≡ 𝟙 → ((e : ℕ) → e < E → p (suc e) ≡ 𝟘)
+      → natR (suc E) * sum (λ e. p e * p e) (suc E) ≡ natR (suc E)
+  unfolding sum
+  thm-moe-collapse-value p E h0 hrest =
+      let s1 : sum (λ e. p e * p e) (suc E) ≡ 𝟙 =
+            peel (λ e. p e * p e) E
+            ∙ ap (λ x. x + sum (λ k. p (suc k) * p (suc k)) E) (ap (λ t. t * t) h0 ∙ mul-one 𝟙)
+            ∙ ap (λ y. 𝟙 + y) (sum-vanishes _ E λ k hk. ap (λ t. t * t) (hrest k hk) ∙ mul-zero 𝟘)
+            ∙ add-zero 𝟙 in
+      ap (λ s. natR (suc E) * s) s1 ∙ mul-one (natR (suc E))
+    where
+      peel : (f : ℕ → R) (n : ℕ) → sum f (suc n) ≡ f 0 + sum (λ k. f (suc k)) n
+      peel f zero = zero-add (f 0) ∙ sym (add-zero (f 0))
+      peel f (suc n) = ap (λ s. s + f (suc n)) (peel f n) ∙ add_assoc (f 0) (sum (λ k. f (suc k)) n) (f (suc n))
