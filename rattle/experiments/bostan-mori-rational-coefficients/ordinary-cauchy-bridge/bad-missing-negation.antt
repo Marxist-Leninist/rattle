@@ -1,0 +1,244 @@
+-- SPDX-License-Identifier: Apache-2.0
+from Prim.Native.Nat use ℕ, zero, suc, ◌*◌
+from native.Rat use ℚ, 𝟘, neg, add-neg, mul_comm
+from native.Rat use ◌+◌ as ◌+q◌, ◌*◌ as ◌*q◌
+from std.Bool use Bool, true, false, not
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌, ◌∙◌, refl, ap
+
+from Prim.Native.Nat use ◌+◌
+from native.Nat use mul-suc
+from native.Rat use add_assoc, add_comm, add-zero, zero-mul, mul-zero, ind₂, ℚ_set, sound, computes
+from std.Path use sym
+
+
+-- Zero-extended coefficient lookup over arbitrary finite rational lists.
+abbrev pub at : List ℚ → ℕ → ℚ
+at [] n = 𝟘
+at (x ∷ xs) zero = x
+at (x ∷ xs) (suc n) = at xs n
+
+-- Odd coefficient 2n+1 in A(x)B(-x), with true = even exponent of B.
+-- Pair decomposition: remove the two endpoints i=0 and j=0; each inner
+-- term belongs to tail(A), tail(B) at degree 2n-1, with polarity flipped.
+abbrev pub bucket : List ℚ → List ℚ → ℕ → Bool → ℚ
+bucket [] ys n b = 𝟘
+bucket (a ∷ xs) [] n b = 𝟘
+bucket (a ∷ xs) (b ∷ ys) zero true = at xs zero *q b
+bucket (a ∷ xs) (b ∷ ys) zero false = a *q at ys zero
+bucket (a ∷ xs) (b ∷ ys) (suc n) true =
+    at xs (2 * suc n) *q b +q bucket xs ys n false
+bucket (a ∷ xs) (b ∷ ys) (suc n) false =
+    a *q at ys (2 * suc n) +q bucket xs ys n true
+
+-- Pair each (i,j) with (j,i): odd total degree flips the parity
+-- of j, and rational multiplication commutes. This holds for
+-- arbitrary distinct A,B as well as the equal-list Q case.
+pub swap_bucket : (xs ys : List ℚ) (n : ℕ) (side : Bool) →
+    bucket xs ys n side ≡ bucket ys xs n (not side)
+swap_bucket [] [] n side = refl
+swap_bucket [] (b ∷ ys) n side = refl
+swap_bucket (a ∷ xs) [] n side = refl
+swap_bucket (a ∷ xs) (b ∷ ys) zero true = mul_comm (at xs zero) b
+swap_bucket (a ∷ xs) (b ∷ ys) zero false = mul_comm a (at ys zero)
+swap_bucket (a ∷ xs) (b ∷ ys) (suc n) true =
+    ap (λ t. t +q bucket xs ys n false) (mul_comm (at xs (2 * suc n)) b)
+    ∙ ap (λ t. b *q at xs (2 * suc n) +q t) (swap_bucket xs ys n false)
+swap_bucket (a ∷ xs) (b ∷ ys) (suc n) false =
+    ap (λ t. t +q bucket xs ys n true) (mul_comm a (at ys (2 * suc n)))
+    ∙ ap (λ t. at ys (2 * suc n) *q a +q t) (swap_bucket xs ys n true)
+
+abbrev pub odd_coefficient : List ℚ → List ℚ → ℕ → ℚ
+odd_coefficient xs ys n = bucket xs ys n true +q neg (bucket xs ys n false)
+
+pub odd_cancellation : (q : List ℚ) (n : ℕ) → odd_coefficient q q n ≡ 𝟘
+odd_cancellation q n =
+    ap (λ t. t +q neg (bucket q q n false)) (swap_bucket q q n true)
+    ∙ add-neg (bucket q q n false)
+
+-- Direct finite Cauchy enumeration bridge; prior source above is unchanged.
+
+-- idx(n,a) is a+2n, written structurally.
+abbrev pub idx : ℕ → ℕ → ℕ
+idx zero a = a
+idx (suc n) a = suc (suc (idx n a))
+
+pub idx_closed : (n a : ℕ) → idx n a ≡ 2 * n + a
+idx_closed zero a = grind_qf
+idx_closed (suc n) a = grind_qf (idx_closed n a, mul-suc 2 n)
+
+pub idx_zero : (n : ℕ) → idx n zero ≡ 2 * n
+idx_zero n = grind_qf (idx_closed n zero)
+
+pub idx_shift : (n a : ℕ) → idx n (suc a) ≡ suc (idx n a)
+idx_shift zero a = refl
+idx_shift (suc n) a = ap (λ t. suc (suc t)) (idx_shift n a)
+
+pub idx_shift2 : (n a : ℕ) → idx n (suc (suc a)) ≡ idx (suc n) a
+idx_shift2 n a = idx_shift n (suc a) ∙ ap suc (idx_shift n a)
+
+-- Enumerates n+1 terms, j=b,b+2,...,b+2n; i=a+2n,a+2(n-1),...,a.
+-- Consequently each term i+j=a+b+2n, with no repeated index.
+abbrev pub indexed_sum : List ℚ → List ℚ → ℕ → ℕ → ℕ → ℚ
+indexed_sum xs ys zero a b = at xs a *q at ys b
+indexed_sum xs ys (suc n) a b =
+    at xs (idx (suc n) a) *q at ys b +q indexed_sum xs ys n a (suc (suc b))
+
+pub indexed_nil_left : (ys : List ℚ) (n a b : ℕ) → indexed_sum [] ys n a b ≡ 𝟘
+indexed_nil_left ys zero a b = zero-mul (at ys b)
+indexed_nil_left ys (suc n) a b =
+    ap (λ t. t +q indexed_sum [] ys n a (suc (suc b))) (zero-mul (at ys b))
+    ∙ ap (λ t. 𝟘 +q t) (indexed_nil_left ys n a (suc (suc b)))
+    ∙ add-zero 𝟘
+
+pub indexed_nil_right : (xs : List ℚ) (n a b : ℕ) → indexed_sum xs [] n a b ≡ 𝟘
+indexed_nil_right xs zero a b = mul-zero (at xs a)
+indexed_nil_right xs (suc n) a b =
+    ap (λ t. t +q indexed_sum xs [] n a (suc (suc b))) (mul-zero (at xs (idx (suc n) a)))
+    ∙ ap (λ t. 𝟘 +q t) (indexed_nil_right xs n a (suc (suc b)))
+    ∙ add-zero 𝟘
+
+-- Dropping the head of each input corresponds to subtracting one from both
+-- exponents, for an arbitrary number of conventional indexed terms.
+pub indexed_shift : (x y : ℚ) (xs ys : List ℚ) (n a b : ℕ) →
+    indexed_sum (x ∷ xs) (y ∷ ys) n (suc a) (suc b) ≡ indexed_sum xs ys n a b
+indexed_shift x y xs ys zero a b = refl
+indexed_shift x y xs ys (suc n) a b =
+    ap (λ t. t *q at ys b +q indexed_sum (x ∷ xs) (y ∷ ys) n (suc a) (suc (suc (suc b))))
+       (ap (at (x ∷ xs)) (idx_shift (suc n) a))
+    ∙ ap (λ t. at xs (idx (suc n) a) *q at ys b +q t)
+         (indexed_shift x y xs ys n a (suc (suc b)))
+
+-- Isolate the last term while preserving the original first-to-last
+-- enumeration. This is the needed regrouping when the odd-j bucket
+-- removes its high-j endpoint.
+pub indexed_snoc : (xs ys : List ℚ) (n a b : ℕ) →
+    indexed_sum xs ys (suc n) a b ≡
+    indexed_sum xs ys n (suc (suc a)) b +q at xs a *q at ys (idx (suc n) b)
+indexed_snoc xs ys zero a b = refl
+indexed_snoc xs ys (suc n) a b =
+    ap (λ t. at xs (idx (suc (suc n)) a) *q at ys b +q t)
+       (indexed_snoc xs ys n a (suc (suc b)))
+    ∙ ap (λ t. t *q at ys b +q (indexed_sum xs ys n (suc (suc a)) (suc (suc b)) +q at xs a *q at ys (idx (suc n) (suc (suc b)))))
+         (ap (at xs) (sym (idx_shift2 (suc n) a)))
+    ∙ sym (add_assoc (at xs (idx (suc n) (suc (suc a))) *q at ys b)
+          (indexed_sum xs ys n (suc (suc a)) (suc (suc b)))
+          (at xs a *q at ys (idx (suc n) (suc (suc b)))))
+    ∙ ap (λ t. indexed_sum xs ys (suc n) (suc (suc a)) b +q at xs a *q t)
+         (ap (at ys) (idx_shift2 (suc n) b))
+
+pub odd_at : (x : ℚ) (xs : List ℚ) (n : ℕ) →
+    at (x ∷ xs) (idx n 1) ≡ at xs (2 * n)
+odd_at x xs n =
+    ap (at (x ∷ xs)) (idx_shift n zero) ∙ ap (at xs) (idx_zero n)
+
+-- For k=2n+1, true: j=0,2,...,2n; false: j=1,3,...,2n+1.
+-- The corresponding i=k-j in both cases is explicitly generated.
+abbrev pub direct_bucket : List ℚ → List ℚ → ℕ → Bool → ℚ
+direct_bucket xs ys n true = indexed_sum xs ys n 1 0
+direct_bucket xs ys n false = indexed_sum xs ys n 0 1
+
+pub direct_bridge : (xs ys : List ℚ) (n : ℕ) (side : Bool) →
+    direct_bucket xs ys n side ≡ bucket xs ys n side
+direct_bridge [] ys n true = indexed_nil_left ys n 1 0
+direct_bridge [] ys n false = indexed_nil_left ys n 0 1
+direct_bridge (a ∷ xs) [] n true = indexed_nil_right (a ∷ xs) n 1 0
+direct_bridge (a ∷ xs) [] n false = indexed_nil_right (a ∷ xs) n 0 1
+direct_bridge (a ∷ xs) (b ∷ ys) zero true = refl
+direct_bridge (a ∷ xs) (b ∷ ys) zero false = refl
+direct_bridge (a ∷ xs) (b ∷ ys) (suc n) true =
+    ap (λ t. t *q b +q indexed_sum (a ∷ xs) (b ∷ ys) n 1 2) (odd_at a xs (suc n))
+    ∙ ap (λ t. at xs (2 * suc n) *q b +q t)
+         (indexed_shift a b xs ys n zero 1 ∙ direct_bridge xs ys n false)
+direct_bridge (a ∷ xs) (b ∷ ys) (suc n) false =
+    indexed_snoc (a ∷ xs) (b ∷ ys) n 0 1
+    ∙ ap (λ t. t +q a *q at (b ∷ ys) (idx (suc n) 1))
+         (indexed_shift a b xs ys n 1 zero ∙ direct_bridge xs ys n true)
+    ∙ ap (λ t. bucket xs ys n true +q a *q t) (odd_at b ys (suc n))
+    ∙ add_comm (bucket xs ys n true) (a *q at ys (2 * suc n))
+
+abbrev pub direct_odd_coefficient : List ℚ → List ℚ → ℕ → ℚ
+direct_odd_coefficient xs ys n = direct_bucket xs ys n true +q neg (direct_bucket xs ys n false)
+
+pub complete_bridge : (xs ys : List ℚ) (n : ℕ) →
+    direct_odd_coefficient xs ys n ≡ odd_coefficient xs ys n
+complete_bridge xs ys n =
+    ap (λ t. t +q neg (direct_bucket xs ys n false)) (direct_bridge xs ys n true)
+    ∙ ap (λ t. bucket xs ys n true +q neg t) (direct_bridge xs ys n false)
+
+pub direct_odd_cancellation : (q : List ℚ) (n : ℕ) →
+    direct_odd_coefficient q q n ≡ 𝟘
+direct_odd_cancellation q n = complete_bridge q q n ∙ odd_cancellation q n
+
+-- Single ordinary alternating Cauchy sum, term-by-term j increasing by 1.
+abbrev pub signed_term : ℚ → Bool → ℚ
+signed_term x true = x
+signed_term x false = neg x
+
+abbrev pub alternating_sum : List ℚ → List ℚ → ℕ → ℕ → Bool → ℚ
+alternating_sum xs ys zero j side = signed_term (at xs zero *q at ys j) side
+alternating_sum xs ys (suc k) j side =
+    signed_term (at xs (suc k) *q at ys j) side +q alternating_sum xs ys k (suc j) (not side)
+
+-- Pair adjacent terms of the ordinary sum at odd total degree; preserve
+-- order and toggle sign twice before the induction tail.
+abbrev pub paired_sum : List ℚ → List ℚ → ℕ → ℕ → ℚ
+paired_sum xs ys zero j = at xs 1 *q at ys j +q at xs 0 *q at ys (suc j)
+paired_sum xs ys (suc n) j =
+    (at xs (idx (suc n) 1) *q at ys j +q neg (at xs (idx (suc n) 0) *q at ys (suc j)))
+    +q paired_sum xs ys n (suc (suc j))
+
+pub alternating_to_pairs : (xs ys : List ℚ) (n j : ℕ) →
+    alternating_sum xs ys (suc (idx n zero)) j true ≡ paired_sum xs ys n j
+alternating_to_pairs xs ys zero j = refl
+alternating_to_pairs xs ys (suc n) j =
+    ap (λ t. at xs (suc (idx (suc n) zero)) *q at ys j +q
+       (neg (at xs (idx (suc n) zero) *q at ys (suc j)) +q t))
+       (alternating_to_pairs xs ys n (suc (suc j)))
+    ∙ sym (add_assoc (at xs (suc (idx (suc n) zero)) *q at ys j)
+        (neg (at xs (idx (suc n) zero) *q at ys (suc j)))
+        (paired_sum xs ys n (suc (suc j))))
+    ∙ ap (λ t. (t *q at ys j +q neg (at xs (idx (suc n) zero) *q at ys (suc j))) +q
+        paired_sum xs ys n (suc (suc j)))
+        (ap (at xs) (sym (idx_shift (suc n) zero)))
+
+-- Exact rational law, checked by the same quotient induction style as
+-- the library's native.Rat field laws, not a new assumption.
+pub neg_sum : (a b : ℚ) → neg (a +q b) ≡ neg a +q neg b
+unfolding computes
+neg_sum = ind₂ (λ x y. ℚ_set _ _) λ a b. sound omega
+
+pub reorder_four : (a b c d : ℚ) →
+    (a +q b) +q (c +q d) ≡ (a +q c) +q (b +q d)
+reorder_four a b c d =
+    add_assoc a b (c +q d)
+    ∙ ap (λ t. a +q t) (sym (add_assoc b c d)
+      ∙ ap (λ t. t +q d) (add_comm b c) ∙ add_assoc c b d)
+    ∙ sym (add_assoc a c (b +q d))
+
+pub paired_to_buckets : (xs ys : List ℚ) (n j : ℕ) →
+    paired_sum xs ys n j ≡ indexed_sum xs ys n 1 j +q neg (indexed_sum xs ys n 0 (suc j))
+paired_to_buckets xs ys zero j = refl
+paired_to_buckets xs ys (suc n) j =
+    ap (λ t. (at xs (idx (suc n) 1) *q at ys j +q
+      neg (at xs (idx (suc n) 0) *q at ys (suc j))) +q t)
+      (paired_to_buckets xs ys n (suc (suc j)))
+    ∙ reorder_four (at xs (idx (suc n) 1) *q at ys j)
+      (neg (at xs (idx (suc n) 0) *q at ys (suc j)))
+      (indexed_sum xs ys n 1 (suc (suc j)))
+      (neg (indexed_sum xs ys n 0 (suc (suc (suc j)))))
+    ∙ ap (λ t. indexed_sum xs ys (suc n) 1 j +q t)
+      (sym (neg_sum (at xs (idx (suc n) 0) *q at ys (suc j))
+        (indexed_sum xs ys n 0 (suc (suc (suc j))))))
+
+pub ordinary_odd_bridge : (xs ys : List ℚ) (n : ℕ) →
+    alternating_sum xs ys (suc (2 * n)) zero true ≡ odd_coefficient xs ys n
+ordinary_odd_bridge xs ys n =
+    ap (λ k. alternating_sum xs ys (suc k) zero true) (sym (idx_zero n))
+    ∙ alternating_to_pairs xs ys n zero
+    ∙ paired_to_buckets xs ys n zero
+    ∙ complete_bridge xs ys n
+
+pub ordinary_odd_cancellation : (q : List ℚ) (n : ℕ) →
+    alternating_sum q q (suc (2 * n)) zero true ≡ 𝟘
+ordinary_odd_cancellation q n = ordinary_odd_bridge q q n ∙ odd_cancellation q n
