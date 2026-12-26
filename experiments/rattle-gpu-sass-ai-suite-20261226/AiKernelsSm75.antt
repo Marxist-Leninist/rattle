@@ -1,0 +1,439 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Five New Modern-AI Direct Turing sm_75 SASS Kernels (Formal Operational Semantics
+-- & Out-of-Bounds Memory-Safety Proofs over SassFullIsaV2, Zero Global Axioms):
+--   1. Fused GELU-tanh        (0.5*x*(1 + tanh(sqrt(2/pi)*(x + 0.044715*x^3))))
+--   2. Fused SiLU / SwiGLU Bwd (z * silu'(x) = z * fma(x*s, 1 - s, s))
+--   3. Fused Softcap-Tanh     (b * tanh(x / b) = b * (2/(1 + 2^(a*x)) - 1), Gemma-2/Grok)
+--   4. Fused Stable Softplus  (max(x, 0) + b * log2(1 + 2^(a * |x|)), Mamba-2/VAE)
+--   5. Fused KL-Divergence    (a * p * (log2(p + b) - log2(q + b)), GRPO/Distillation)
+--
+-- Exact instruction-level composition under the parametric SfuSpec record.
+-- Does not claim real-valued error bounds beyond SfuSpec or silicon hardware fidelity
+-- (both are validated empirically via nvdisasm + physical GTX 1650 tests).
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ, zero, suc
+use native.Bool as NB
+use RattleFloats.Ieee as F
+from RattleFloats.Ieee use Float, binary32
+from RattleFloats.Value use IsFinite, val
+from reals.Rational.Rat use 𝟙, ◌≤◌
+from std.Bool use true, false
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌≡◌
+from Rattle.rattle_gpu_full_isa_elf.specs.GpuFp32RoundingContracts use
+    fmax32, fmax32-contract, zero32, zero32_fin, zero32_val
+from Rattle.rattle_gpu_full_isa_elf.specs.GpuSfuAndDotContracts use SfuSpec
+from Rattle.rattle_gpu_full_isa_elf.specs.SassFullIsaV2 use
+    sm75_imm_word, sm75_const_word, sm75_fadd_neg_word, sm75_top_word,
+    append_insns, prog_epilogue_ctrl, full_prog_ctrl, init_machine_1d,
+    run_sm75_full, thm-prologue-inbounds, ltb-true-of-lt, run-cond-true, trans,
+    Sm75Machine, step_sm75_full, cond-true, run-sm75-add, thm-prologue-oob-safe
+
+-- =============================================================================
+-- 0. Shared Halted-Persistence & OOB Memory-Safety Lemma (Any Epilogue Ctrl / Fuel)
+-- =============================================================================
+
+pub run-halted-ai : (sfu : SfuSpec) → (prog : List (ℕ × ℕ))
+    → (k : ℕ) → (st : Sm75Machine) → st.halted ≡ true
+    → run_sm75_full sfu prog k st ≡ st
+run-halted-ai sfu prog zero st h = refl
+run-halted-ai sfu prog (suc k) st h =
+    let hs : step_sm75_full sfu prog st ≡ st = cond-true st.halted st _ h in
+    trans (ap (run_sm75_full sfu prog k) hs) (run-halted-ai sfu prog k st h)
+
+pub thm-ai-oob : (sfu : SfuSpec) → (stg_ctrl : ℕ) → (rem : ℕ) → (bd : List (ℕ × ℕ))
+    → (ctaid ntid tidx n : ℕ) → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌≤◌ n (N.◌+◌ (N.◌*◌ ctaid ntid) tidx)
+    → let stf = run_sm75_full sfu (full_prog_ctrl stg_ctrl bd) (N.◌+◌ 6 rem)
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ false) × (stf.oob_fault ≡ false)
+thm-ai-oob sfu stg_ctrl rem bd ctaid ntid tidx n mx mz a b hge =
+    let prog = full_prog_ctrl stg_ctrl bd in
+    let st0 = init_machine_1d ctaid ntid tidx n mx mz a b in
+    let st6 = run_sm75_full sfu prog 6 st0 in
+    let (hh, hw, ho) = thm-prologue-oob-safe sfu (append_insns bd (prog_epilogue_ctrl stg_ctrl))
+      ctaid ntid tidx n 0 n n mx mz a b hge in
+    let pf = trans (run-sm75-add sfu prog 6 rem st0) (run-halted-ai sfu prog rem st6 hh) in
+    (trans (ap (λ s. s.halted) pf) hh,
+     trans (ap (λ s. s.mem_written) pf) hw,
+     trans (ap (λ s. s.oob_fault) pf) ho)
+
+-- Hardware-synthesized 1.0f via FMNMX.MAX(RZ, 1.0f) is finite and >= both 0 and 1.
+pub thm-fmnmx-one-contract : (sfu : SfuSpec)
+    → IsFinite (fmax32 zero32 sfu.one32)
+      × (𝟙 ≤ val (fmax32 zero32 sfu.one32))
+thm-fmnmx-one-contract sfu =
+    let (hfin, _, hge1) = fmax32-contract zero32 sfu.one32 zero32_fin sfu.one32_fin in
+    (hfin, subst (λ q. q ≤ val (fmax32 zero32 sfu.one32)) sfu.one32_val hge1)
+
+-- =============================================================================
+-- 1. Kernel 1: Fused GELU-tanh(x) (13 body insns, exit_slot=20, fuel=21)
+--    a = -2*log2(e)*sqrt(2/pi), b = 0.044715*a
+--    out = x * rcp(ex2(x * fma(x*x, b, a)) + fmax32(0, 1))
+-- =============================================================================
+
+abbrev pub body_gelu_tanh : List (ℕ × ℕ)
+body_gelu_tanh =
+    (sm75_imm_word 30722 7 0 4,            sm75_top_word 4042 3840)
+  ∷ (sm75_const_word 30245 2 6 360,        sm75_top_word 4048 126746631)
+  ∷ (sm75_imm_word 29569 2 2 0,            sm75_top_word 3752 2025728)
+  ∷ (sm75_const_word 30245 6 6 352,        sm75_top_word 4040 126746631)
+  ∷ (sm75_const_word 31234 4 0 376,        sm75_top_word 4042 3840)
+  ∷ (sm75_imm_word 30729 8 255 1065353216, sm75_top_word 4040 125829120)
+  ∷ (sm75_imm_word 29216 0 2 2,            sm75_top_word 20424 4194304)
+  ∷ (sm75_const_word 31267 0 0 380,        sm75_top_word 4040 4)
+  ∷ (sm75_imm_word 29216 0 2 0,            sm75_top_word 4044 4194304)
+  ∷ (sm75_imm_word 29448 0 0 0,            sm75_top_word 3620 2048)
+  ∷ (sm75_imm_word 29217 0 0 8,            sm75_top_word 8140 0)
+  ∷ (sm75_imm_word 29448 9 0 0,            sm75_top_word 3620 4096)
+  ∷ (sm75_imm_word 29216 9 2 9,            sm75_top_word 8144 4194304)
+  ∷ []
+
+abbrev pub gelu_tanh_fp32 : SfuSpec → Float → Float → Float → Float
+gelu_tanh_fp32 sfu x a b =
+    let one = fmax32 zero32 sfu.one32 in
+    let x2  = F.mul binary32 x x in
+    let pol = F.mul_add binary32 x2 b a in
+    let u   = F.mul binary32 x pol in
+    let e   = sfu.ex2 u in
+    let den = F.add binary32 e one in
+    let sig = sfu.rcp den in
+    F.mul binary32 x sig
+
+pub thm-gelu-tanh-full : (sfu : SfuSpec) → (ctaid ntid tidx n : ℕ)
+    → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌<◌ (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n
+    → let tid = N.◌+◌ (N.◌*◌ ctaid ntid) tidx in
+      let stf = run_sm75_full sfu (full_prog_ctrl 4066 body_gelu_tanh) 21
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ true) × (stf.oob_fault ≡ false)
+      × (stf.out_idx ≡ tid) × (stf.out_mem ≡ gelu_tanh_fp32 sfu (mx tid) a b)
+thm-gelu-tanh-full sfu ctaid ntid tidx n mx mz a b hlt =
+    let prog = full_prog_ctrl 4066 body_gelu_tanh in
+    let ht = ltb-true-of-lt _ _ hlt in
+    let p1 = ap (run_sm75_full sfu prog 15)
+      (thm-prologue-inbounds sfu (append_insns body_gelu_tanh (prog_epilogue_ctrl 4066))
+        ctaid ntid tidx n 0 n n mx mz a b hlt) in
+    let p2 = run-cond-true sfu prog 12 (NB.ltb (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n) _ _ ht in
+    let p3 = run-cond-true sfu prog 1 (NB.ltb (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n) _ _ ht in
+    let pf = trans p1 (trans p2 p3) in
+    (ap (λ s. s.halted) pf, ap (λ s. s.mem_written) pf, ap (λ s. s.oob_fault) pf,
+     ap (λ s. s.out_idx) pf, ap (λ s. s.out_mem) pf)
+
+pub record GeluTanhFullSpec (bd : List (ℕ × ℕ)) : Type 0 where
+  pub proof : (sfu : SfuSpec) → (ctaid ntid tidx n : ℕ)
+    → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌<◌ (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n
+    → let tid = N.◌+◌ (N.◌*◌ ctaid ntid) tidx in
+      let stf = run_sm75_full sfu (full_prog_ctrl 4066 bd) 21
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ true) × (stf.oob_fault ≡ false)
+      × (stf.out_idx ≡ tid) × (stf.out_mem ≡ gelu_tanh_fp32 sfu (mx tid) a b)
+  pub oob : (sfu : SfuSpec) → (ctaid ntid tidx n : ℕ)
+    → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌≤◌ n (N.◌+◌ (N.◌*◌ ctaid ntid) tidx)
+    → let stf = run_sm75_full sfu (full_prog_ctrl 4066 bd) 21
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ false) × (stf.oob_fault ≡ false)
+
+pub gelu-tanh-full-witness : GeluTanhFullSpec body_gelu_tanh
+gelu-tanh-full-witness = record {
+  proof = thm-gelu-tanh-full;
+  oob = λ sfu. thm-ai-oob sfu 4066 15 body_gelu_tanh
+}
+
+-- =============================================================================
+-- 2. Kernel 2: Fused SiLU / SwiGLU Backward (14 body insns, exit_slot=21, fuel=22)
+--    a = -log2(e), b = 1.0
+--    s = rcp(ex2(x*a) + b), out = z * fma(x*s, (-s) + b, s)
+-- =============================================================================
+
+abbrev pub body_silu_bwd : List (ℕ × ℕ)
+body_silu_bwd =
+    (sm75_imm_word 30722 7 0 4,      sm75_top_word 4042 3840)
+  ∷ (sm75_const_word 30245 2 6 360,  sm75_top_word 4040 126746631)
+  ∷ (sm75_const_word 30245 4 6 368,  sm75_top_word 4040 126746631)
+  ∷ (sm75_imm_word 29569 2 2 0,      sm75_top_word 3752 2025728)
+  ∷ (sm75_imm_word 29569 4 4 0,      sm75_top_word 3810 2025728)
+  ∷ (sm75_const_word 30245 6 6 352,  sm75_top_word 4040 126746631)
+  ∷ (sm75_const_word 31264 0 2 376,  sm75_top_word 20428 4194304)
+  ∷ (sm75_imm_word 29448 0 0 0,      sm75_top_word 3620 2048)
+  ∷ (sm75_const_word 30241 0 0 380,  sm75_top_word 8140 0)
+  ∷ (sm75_imm_word 29448 8 0 0,      sm75_top_word 3620 4096)
+  ∷ (sm75_const_word 30241 0 8 380,  sm75_top_word 8136 256)
+  ∷ (sm75_imm_word 29216 2 2 8,      sm75_top_word 4040 4194304)
+  ∷ (sm75_imm_word 29219 0 2 0,      sm75_top_word 4040 8)
+  ∷ (sm75_imm_word 29216 9 4 0,      sm75_top_word 36816 4194304)
+  ∷ []
+
+abbrev pub silu_bwd_fp32 : SfuSpec → Float → Float → Float → Float → Float
+silu_bwd_fp32 sfu x z a b =
+    let s    = sfu.rcp (F.add binary32 (sfu.ex2 (F.mul binary32 x a)) b) in
+    let oms  = F.add binary32 (F.neg s) b in
+    let xs   = F.mul binary32 x s in
+    let dsil = F.mul_add binary32 xs oms s in
+    F.mul binary32 z dsil
+
+pub thm-silu-bwd-full : (sfu : SfuSpec) → (ctaid ntid tidx n : ℕ)
+    → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌<◌ (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n
+    → let tid = N.◌+◌ (N.◌*◌ ctaid ntid) tidx in
+      let stf = run_sm75_full sfu (full_prog_ctrl 4066 body_silu_bwd) 22
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ true) × (stf.oob_fault ≡ false)
+      × (stf.out_idx ≡ tid) × (stf.out_mem ≡ silu_bwd_fp32 sfu (mx tid) (mz tid) a b)
+thm-silu-bwd-full sfu ctaid ntid tidx n mx mz a b hlt =
+    let prog = full_prog_ctrl 4066 body_silu_bwd in
+    let ht = ltb-true-of-lt _ _ hlt in
+    let p1 = ap (run_sm75_full sfu prog 16)
+      (thm-prologue-inbounds sfu (append_insns body_silu_bwd (prog_epilogue_ctrl 4066))
+        ctaid ntid tidx n 0 n n mx mz a b hlt) in
+    let p2 = run-cond-true sfu prog 12 (NB.ltb (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n) _ _ ht in
+    let p3 = run-cond-true sfu prog 11 (NB.ltb (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n) _ _ ht in
+    let p4 = run-cond-true sfu prog 1 (NB.ltb (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n) _ _ ht in
+    let pf = trans p1 (trans p2 (trans p3 p4)) in
+    (ap (λ s. s.halted) pf, ap (λ s. s.mem_written) pf, ap (λ s. s.oob_fault) pf,
+     ap (λ s. s.out_idx) pf, ap (λ s. s.out_mem) pf)
+
+pub record SiluBwdFullSpec (bd : List (ℕ × ℕ)) : Type 0 where
+  pub proof : (sfu : SfuSpec) → (ctaid ntid tidx n : ℕ)
+    → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌<◌ (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n
+    → let tid = N.◌+◌ (N.◌*◌ ctaid ntid) tidx in
+      let stf = run_sm75_full sfu (full_prog_ctrl 4066 bd) 22
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ true) × (stf.oob_fault ≡ false)
+      × (stf.out_idx ≡ tid) × (stf.out_mem ≡ silu_bwd_fp32 sfu (mx tid) (mz tid) a b)
+  pub oob : (sfu : SfuSpec) → (ctaid ntid tidx n : ℕ)
+    → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌≤◌ n (N.◌+◌ (N.◌*◌ ctaid ntid) tidx)
+    → let stf = run_sm75_full sfu (full_prog_ctrl 4066 bd) 22
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ false) × (stf.oob_fault ≡ false)
+
+pub silu-bwd-full-witness : SiluBwdFullSpec body_silu_bwd
+silu-bwd-full-witness = record {
+  proof = thm-silu-bwd-full;
+  oob = λ sfu. thm-ai-oob sfu 4066 16 body_silu_bwd
+}
+
+-- =============================================================================
+-- 3. Kernel 3: Fused Softcap-Tanh (12 body insns, exit_slot=19, fuel=20)
+--    Gemma-2 / Grok attention & logit soft-capping: a = -2*log2(e)/cap, b = cap
+--    out = (2*rcp(ex2(x*a) + 1) - 1) * b
+-- =============================================================================
+
+abbrev pub body_softcap_tanh : List (ℕ × ℕ)
+body_softcap_tanh =
+    (sm75_imm_word 30722 7 0 4,            sm75_top_word 4042 3840)
+  ∷ (sm75_const_word 30245 2 6 360,        sm75_top_word 4048 126746631)
+  ∷ (sm75_imm_word 29569 2 2 0,            sm75_top_word 3752 2025728)
+  ∷ (sm75_const_word 30245 6 6 352,        sm75_top_word 4040 126746631)
+  ∷ (sm75_imm_word 30729 8 255 1065353216, sm75_top_word 4040 125829120)
+  ∷ (sm75_const_word 31264 0 2 376,        sm75_top_word 20428 4194304)
+  ∷ (sm75_imm_word 29448 0 0 0,            sm75_top_word 3620 2048)
+  ∷ (sm75_imm_word 29217 0 0 8,            sm75_top_word 8140 0)
+  ∷ (sm75_imm_word 29448 0 0 0,            sm75_top_word 3620 4096)
+  ∷ (sm75_imm_word 29217 0 0 0,            sm75_top_word 8136 0)
+  ∷ (sm75_fadd_neg_word 29217 0 0 8 1,     sm75_top_word 4040 0)
+  ∷ (sm75_const_word 31264 9 0 380,        sm75_top_word 4048 4194304)
+  ∷ []
+
+abbrev pub softcap_tanh_fp32 : SfuSpec → Float → Float → Float → Float
+softcap_tanh_fp32 sfu x a b =
+    let one = fmax32 zero32 sfu.one32 in
+    let s   = sfu.rcp (F.add binary32 (sfu.ex2 (F.mul binary32 x a)) one) in
+    let t   = F.add binary32 (F.add binary32 s s) (F.neg one) in
+    F.mul binary32 t b
+
+pub thm-softcap-tanh-full : (sfu : SfuSpec) → (ctaid ntid tidx n : ℕ)
+    → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌<◌ (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n
+    → let tid = N.◌+◌ (N.◌*◌ ctaid ntid) tidx in
+      let stf = run_sm75_full sfu (full_prog_ctrl 4066 body_softcap_tanh) 20
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ true) × (stf.oob_fault ≡ false)
+      × (stf.out_idx ≡ tid) × (stf.out_mem ≡ softcap_tanh_fp32 sfu (mx tid) a b)
+thm-softcap-tanh-full sfu ctaid ntid tidx n mx mz a b hlt =
+    let prog = full_prog_ctrl 4066 body_softcap_tanh in
+    let ht = ltb-true-of-lt _ _ hlt in
+    let p1 = ap (run_sm75_full sfu prog 14)
+      (thm-prologue-inbounds sfu (append_insns body_softcap_tanh (prog_epilogue_ctrl 4066))
+        ctaid ntid tidx n 0 n n mx mz a b hlt) in
+    let p2 = run-cond-true sfu prog 11 (NB.ltb (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n) _ _ ht in
+    let p3 = run-cond-true sfu prog 1 (NB.ltb (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n) _ _ ht in
+    let pf = trans p1 (trans p2 p3) in
+    (ap (λ s. s.halted) pf, ap (λ s. s.mem_written) pf, ap (λ s. s.oob_fault) pf,
+     ap (λ s. s.out_idx) pf, ap (λ s. s.out_mem) pf)
+
+pub record SoftcapTanhFullSpec (bd : List (ℕ × ℕ)) : Type 0 where
+  pub proof : (sfu : SfuSpec) → (ctaid ntid tidx n : ℕ)
+    → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌<◌ (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n
+    → let tid = N.◌+◌ (N.◌*◌ ctaid ntid) tidx in
+      let stf = run_sm75_full sfu (full_prog_ctrl 4066 bd) 20
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ true) × (stf.oob_fault ≡ false)
+      × (stf.out_idx ≡ tid) × (stf.out_mem ≡ softcap_tanh_fp32 sfu (mx tid) a b)
+  pub oob : (sfu : SfuSpec) → (ctaid ntid tidx n : ℕ)
+    → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌≤◌ n (N.◌+◌ (N.◌*◌ ctaid ntid) tidx)
+    → let stf = run_sm75_full sfu (full_prog_ctrl 4066 bd) 20
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ false) × (stf.oob_fault ≡ false)
+
+pub softcap-tanh-full-witness : SoftcapTanhFullSpec body_softcap_tanh
+softcap-tanh-full-witness = record {
+  proof = thm-softcap-tanh-full;
+  oob = λ sfu. thm-ai-oob sfu 4066 14 body_softcap_tanh
+}
+
+-- =============================================================================
+-- 4. Kernel 4: Fused Numerically-Stable Softplus (13 body insns, exit_slot=20, fuel=21)
+--    Mamba-2 dt_proj / VAE / Diffusion: a = -beta*log2(e), b = ln(2)/beta
+--    out = fma(lg2(ex2(max(x, 0 - x) * a) + 1), b, max(0, x))
+-- =============================================================================
+
+abbrev pub body_softplus : List (ℕ × ℕ)
+body_softplus =
+    (sm75_imm_word 30722 7 0 4,            sm75_top_word 4042 3840)
+  ∷ (sm75_const_word 30245 2 6 360,        sm75_top_word 4048 126746631)
+  ∷ (sm75_imm_word 29569 2 2 0,            sm75_top_word 3752 2025728)
+  ∷ (sm75_const_word 30245 6 6 352,        sm75_top_word 4040 126746631)
+  ∷ (sm75_imm_word 30729 8 255 1065353216, sm75_top_word 4040 125829120)
+  ∷ (sm75_fadd_neg_word 29217 0 255 2 1,   sm75_top_word 20428 0)
+  ∷ (sm75_imm_word 29193 4 2 0,            sm75_top_word 4040 125829120)
+  ∷ (sm75_imm_word 29193 5 255 2,          sm75_top_word 4040 125829120)
+  ∷ (sm75_const_word 31264 0 4 376,        sm75_top_word 4044 4194304)
+  ∷ (sm75_imm_word 29448 0 0 0,            sm75_top_word 3620 2048)
+  ∷ (sm75_imm_word 29217 0 0 8,            sm75_top_word 8140 0)
+  ∷ (sm75_imm_word 29448 0 0 0,            sm75_top_word 3620 3072)
+  ∷ (sm75_const_word 31267 9 0 380,        sm75_top_word 8144 5)
+  ∷ []
+
+abbrev pub softplus_fp32 : SfuSpec → Float → Float → Float → Float
+softplus_fp32 sfu x a b =
+    let one   = fmax32 zero32 sfu.one32 in
+    let negx  = F.add binary32 zero32 (F.neg x) in
+    let absx  = fmax32 x negx in
+    let posx  = fmax32 zero32 x in
+    let e     = sfu.ex2 (F.mul binary32 absx a) in
+    let lg    = sfu.lg2 (F.add binary32 e one) in
+    F.mul_add binary32 lg b posx
+
+pub thm-softplus-full : (sfu : SfuSpec) → (ctaid ntid tidx n : ℕ)
+    → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌<◌ (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n
+    → let tid = N.◌+◌ (N.◌*◌ ctaid ntid) tidx in
+      let stf = run_sm75_full sfu (full_prog_ctrl 4066 body_softplus) 21
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ true) × (stf.oob_fault ≡ false)
+      × (stf.out_idx ≡ tid) × (stf.out_mem ≡ softplus_fp32 sfu (mx tid) a b)
+thm-softplus-full sfu ctaid ntid tidx n mx mz a b hlt =
+    let prog = full_prog_ctrl 4066 body_softplus in
+    let ht = ltb-true-of-lt _ _ hlt in
+    let p1 = ap (run_sm75_full sfu prog 15)
+      (thm-prologue-inbounds sfu (append_insns body_softplus (prog_epilogue_ctrl 4066))
+        ctaid ntid tidx n 0 n n mx mz a b hlt) in
+    let p2 = run-cond-true sfu prog 12 (NB.ltb (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n) _ _ ht in
+    let p3 = run-cond-true sfu prog 1 (NB.ltb (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n) _ _ ht in
+    let pf = trans p1 (trans p2 p3) in
+    (ap (λ s. s.halted) pf, ap (λ s. s.mem_written) pf, ap (λ s. s.oob_fault) pf,
+     ap (λ s. s.out_idx) pf, ap (λ s. s.out_mem) pf)
+
+pub record SoftplusFullSpec (bd : List (ℕ × ℕ)) : Type 0 where
+  pub proof : (sfu : SfuSpec) → (ctaid ntid tidx n : ℕ)
+    → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌<◌ (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n
+    → let tid = N.◌+◌ (N.◌*◌ ctaid ntid) tidx in
+      let stf = run_sm75_full sfu (full_prog_ctrl 4066 bd) 21
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ true) × (stf.oob_fault ≡ false)
+      × (stf.out_idx ≡ tid) × (stf.out_mem ≡ softplus_fp32 sfu (mx tid) a b)
+  pub oob : (sfu : SfuSpec) → (ctaid ntid tidx n : ℕ)
+    → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌≤◌ n (N.◌+◌ (N.◌*◌ ctaid ntid) tidx)
+    → let stf = run_sm75_full sfu (full_prog_ctrl 4066 bd) 21
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ false) × (stf.oob_fault ≡ false)
+
+pub softplus-full-witness : SoftplusFullSpec body_softplus
+softplus-full-witness = record {
+  proof = thm-softplus-full;
+  oob = λ sfu. thm-ai-oob sfu 4066 15 body_softplus
+}
+
+-- =============================================================================
+-- 5. Kernel 5: Fused KL-Divergence(p || q) (13 body insns, exit_slot=20, fuel=21)
+--    GRPO / PPO / LLM Distillation: a = ln(2) (nats) or 1.0 (bits), b = eps
+--    out = (p * (lg2(p + b) - lg2(q + b))) * a
+--    Overlaps dual in-flight MUFU.LG2 instructions on barriers 0 & 1!
+-- =============================================================================
+
+abbrev pub body_kl_div : List (ℕ × ℕ)
+body_kl_div =
+    (sm75_imm_word 30722 7 0 4,        sm75_top_word 4042 3840)
+  ∷ (sm75_const_word 30245 2 6 360,    sm75_top_word 4040 126746631)
+  ∷ (sm75_const_word 30245 4 6 368,    sm75_top_word 4040 126746631)
+  ∷ (sm75_imm_word 29569 2 2 0,        sm75_top_word 3752 2025728)
+  ∷ (sm75_imm_word 29569 4 4 0,        sm75_top_word 3810 2025728)
+  ∷ (sm75_const_word 30245 6 6 352,    sm75_top_word 4040 126746631)
+  ∷ (sm75_const_word 30241 0 2 380,    sm75_top_word 20428 0)
+  ∷ (sm75_imm_word 29448 0 0 0,        sm75_top_word 3620 3072)
+  ∷ (sm75_const_word 30241 8 4 380,    sm75_top_word 36812 0)
+  ∷ (sm75_imm_word 29448 8 0 8,        sm75_top_word 3684 3072)
+  ∷ (sm75_fadd_neg_word 29217 0 0 8 1, sm75_top_word 16328 0)
+  ∷ (sm75_imm_word 29216 0 2 0,        sm75_top_word 4040 4194304)
+  ∷ (sm75_const_word 31264 9 0 376,    sm75_top_word 4048 4194304)
+  ∷ []
+
+abbrev pub kl_div_fp32 : SfuSpec → Float → Float → Float → Float → Float
+kl_div_fp32 sfu p q a b =
+    let lp = sfu.lg2 (F.add binary32 p b) in
+    let lq = sfu.lg2 (F.add binary32 q b) in
+    let d  = F.add binary32 lp (F.neg lq) in
+    F.mul binary32 (F.mul binary32 p d) a
+
+pub thm-kl-div-full : (sfu : SfuSpec) → (ctaid ntid tidx n : ℕ)
+    → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌<◌ (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n
+    → let tid = N.◌+◌ (N.◌*◌ ctaid ntid) tidx in
+      let stf = run_sm75_full sfu (full_prog_ctrl 4066 body_kl_div) 21
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ true) × (stf.oob_fault ≡ false)
+      × (stf.out_idx ≡ tid) × (stf.out_mem ≡ kl_div_fp32 sfu (mx tid) (mz tid) a b)
+thm-kl-div-full sfu ctaid ntid tidx n mx mz a b hlt =
+    let prog = full_prog_ctrl 4066 body_kl_div in
+    let ht = ltb-true-of-lt _ _ hlt in
+    let p1 = ap (run_sm75_full sfu prog 15)
+      (thm-prologue-inbounds sfu (append_insns body_kl_div (prog_epilogue_ctrl 4066))
+        ctaid ntid tidx n 0 n n mx mz a b hlt) in
+    let p2 = run-cond-true sfu prog 11 (NB.ltb (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n) _ _ ht in
+    let p3 = run-cond-true sfu prog 10 (NB.ltb (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n) _ _ ht in
+    let p4 = run-cond-true sfu prog 1 (NB.ltb (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n) _ _ ht in
+    let pf = trans p1 (trans p2 (trans p3 p4)) in
+    (ap (λ s. s.halted) pf, ap (λ s. s.mem_written) pf, ap (λ s. s.oob_fault) pf,
+     ap (λ s. s.out_idx) pf, ap (λ s. s.out_mem) pf)
+
+pub record KlDivFullSpec (bd : List (ℕ × ℕ)) : Type 0 where
+  pub proof : (sfu : SfuSpec) → (ctaid ntid tidx n : ℕ)
+    → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌<◌ (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n
+    → let tid = N.◌+◌ (N.◌*◌ ctaid ntid) tidx in
+      let stf = run_sm75_full sfu (full_prog_ctrl 4066 bd) 21
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ true) × (stf.oob_fault ≡ false)
+      × (stf.out_idx ≡ tid) × (stf.out_mem ≡ kl_div_fp32 sfu (mx tid) (mz tid) a b)
+  pub oob : (sfu : SfuSpec) → (ctaid ntid tidx n : ℕ)
+    → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌≤◌ n (N.◌+◌ (N.◌*◌ ctaid ntid) tidx)
+    → let stf = run_sm75_full sfu (full_prog_ctrl 4066 bd) 21
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ false) × (stf.oob_fault ≡ false)
+
+pub kl-div-full-witness : KlDivFullSpec body_kl_div
+kl-div-full-witness = record {
+  proof = thm-kl-div-full;
+  oob = λ sfu. thm-ai-oob sfu 4066 15 body_kl_div
+}
