@@ -1,0 +1,628 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure-Rattle `-O3 --no-fallback` Native Linear-Algebra & Certificate Library
+//! (ZERO `--unproved`, ZERO global axioms).
+//!
+//! Exports 10 non-constant-folded `extern "C"` functions:
+//!   1-6. Guarded 64-bit signed scalar linear-algebra leaf primitives
+//!        (`det2`, `schur_num`, `schur_off`, `dot2`, `row_elim`, `qform2`)
+//!        formally proved overflow-free in Rattle AND universally translation-validated
+//!        at the actual compiled x86-64 ELF machine-code level via libz3 over ALL 2^64 inputs.
+//!   7. `rattle_la_verify_cramer3`: exact 3x3 determinant, adjugate, Cramer solution & A*num_x == det*b check.
+//!   8. `rattle_la_verify_ldlt_psd`: arbitrary n x n (n,k <= 8) exact rational LDL^T PSD certificate verifier.
+//!   9. `rattle_la_verify_indefinite_witness`: arbitrary n x n (n <= 8) exact negative quadratic-form witness verifier.
+//!  10. `rattle_la_verify_orthog_proj`: arbitrary-rank (n,k <= 8) scaled orthogonal basis, projection,
+//!      residual-orthogonality, and exact Pythagoras identity verifier.
+
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+
+ghost { from RattleIntegers.Integer use negative };
+
+// =============================================================================
+// 1-6. Scalar Linear-Algebra Leaf Kernels (Z3 x86-64 Machine-Code Validated)
+//      Error sentinel: -9223372036854775807 (-(2^63 - 1)) when input exceeds domain.
+// =============================================================================
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_la_checked_det2(a00: i64, a01: i64, a10: i64, a11: i64) -> i64
+    ensures exact_det2 {
+        (negative 1073741824 ≤ℤ a00 × a00 ≤ℤ pos 1073741824
+         × negative 1073741824 ≤ℤ a01 × a01 ≤ℤ pos 1073741824
+         × negative 1073741824 ≤ℤ a10 × a10 ≤ℤ pos 1073741824
+         × negative 1073741824 ≤ℤ a11 × a11 ≤ℤ pos 1073741824)
+        → (result ≡ a00 *ℤ a11 -ℤ a01 *ℤ a10)
+    }
+{
+    if a00 < -1073741824 { return -9223372036854775807; }
+    if a00 > 1073741824  { return -9223372036854775807; }
+    if a01 < -1073741824 { return -9223372036854775807; }
+    if a01 > 1073741824  { return -9223372036854775807; }
+    if a10 < -1073741824 { return -9223372036854775807; }
+    if a10 > 1073741824  { return -9223372036854775807; }
+    if a11 < -1073741824 { return -9223372036854775807; }
+    if a11 > 1073741824  { return -9223372036854775807; }
+    a00 * a11 - a01 * a10
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_la_checked_schur_num(gii: i64, g00: i64, gi0: i64) -> i64
+    ensures exact_schur_num {
+        (negative 1073741824 ≤ℤ gii × gii ≤ℤ pos 1073741824
+         × negative 1073741824 ≤ℤ g00 × g00 ≤ℤ pos 1073741824
+         × negative 1073741824 ≤ℤ gi0 × gi0 ≤ℤ pos 1073741824)
+        → (result ≡ g00 *ℤ gii -ℤ gi0 *ℤ gi0)
+    }
+{
+    if gii < -1073741824 { return -9223372036854775807; }
+    if gii > 1073741824  { return -9223372036854775807; }
+    if g00 < -1073741824 { return -9223372036854775807; }
+    if g00 > 1073741824  { return -9223372036854775807; }
+    if gi0 < -1073741824 { return -9223372036854775807; }
+    if gi0 > 1073741824  { return -9223372036854775807; }
+    g00 * gii - gi0 * gi0
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_la_checked_schur_off(gij: i64, g00: i64, gi0: i64, g0j: i64) -> i64
+    ensures exact_schur_off {
+        (negative 1073741824 ≤ℤ gij × gij ≤ℤ pos 1073741824
+         × negative 1073741824 ≤ℤ g00 × g00 ≤ℤ pos 1073741824
+         × negative 1073741824 ≤ℤ gi0 × gi0 ≤ℤ pos 1073741824
+         × negative 1073741824 ≤ℤ g0j × g0j ≤ℤ pos 1073741824)
+        → (result ≡ g00 *ℤ gij -ℤ gi0 *ℤ g0j)
+    }
+{
+    if gij < -1073741824 { return -9223372036854775807; }
+    if gij > 1073741824  { return -9223372036854775807; }
+    if g00 < -1073741824 { return -9223372036854775807; }
+    if g00 > 1073741824  { return -9223372036854775807; }
+    if gi0 < -1073741824 { return -9223372036854775807; }
+    if gi0 > 1073741824  { return -9223372036854775807; }
+    if g0j < -1073741824 { return -9223372036854775807; }
+    if g0j > 1073741824  { return -9223372036854775807; }
+    g00 * gij - gi0 * g0j
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_la_checked_dot2(u0: i64, u1: i64, v0: i64, v1: i64) -> i64
+    ensures exact_dot2 {
+        (negative 1073741824 ≤ℤ u0 × u0 ≤ℤ pos 1073741824
+         × negative 1073741824 ≤ℤ u1 × u1 ≤ℤ pos 1073741824
+         × negative 1073741824 ≤ℤ v0 × v0 ≤ℤ pos 1073741824
+         × negative 1073741824 ≤ℤ v1 × v1 ≤ℤ pos 1073741824)
+        → (result ≡ u0 *ℤ v0 +ℤ u1 *ℤ v1)
+    }
+{
+    if u0 < -1073741824 { return -9223372036854775807; }
+    if u0 > 1073741824  { return -9223372036854775807; }
+    if u1 < -1073741824 { return -9223372036854775807; }
+    if u1 > 1073741824  { return -9223372036854775807; }
+    if v0 < -1073741824 { return -9223372036854775807; }
+    if v0 > 1073741824  { return -9223372036854775807; }
+    if v1 < -1073741824 { return -9223372036854775807; }
+    if v1 > 1073741824  { return -9223372036854775807; }
+    u0 * v0 + u1 * v1
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_la_checked_row_elim(apj: i64, aqj: i64, c: i64) -> i64
+    ensures exact_row_elim {
+        (negative 1152921504606846976 ≤ℤ apj × apj ≤ℤ pos 1152921504606846976
+         × negative 1073741824 ≤ℤ aqj × aqj ≤ℤ pos 1073741824
+         × negative 1073741824 ≤ℤ c × c ≤ℤ pos 1073741824)
+        → (result ≡ apj +ℤ c *ℤ aqj)
+    }
+{
+    if apj < -1152921504606846976 { return -9223372036854775807; }
+    if apj > 1152921504606846976  { return -9223372036854775807; }
+    if aqj < -1073741824 { return -9223372036854775807; }
+    if aqj > 1073741824  { return -9223372036854775807; }
+    if c < -1073741824   { return -9223372036854775807; }
+    if c > 1073741824    { return -9223372036854775807; }
+    apj + c * aqj
+}
+
+#[inline(always)]
+#[total]
+fn mul_262k(a: i64, b: i64) -> i64
+    requires a_lo { negative 262144 ≤ℤ a }
+    requires a_hi { a ≤ℤ pos 262144 }
+    requires b_lo { negative 262144 ≤ℤ b }
+    requires b_hi { b ≤ℤ pos 262144 }
+    ensures exact { result ≡ a *ℤ b }
+    ensures lo { negative 68719476736 ≤ℤ result }
+    ensures hi { result ≤ℤ pos 68719476736 }
+{
+    a * b
+}
+
+#[inline(always)]
+#[total]
+fn mul_262k_68g(a: i64, b: i64) -> i64
+    requires a_lo { negative 262144 ≤ℤ a }
+    requires a_hi { a ≤ℤ pos 262144 }
+    requires b_lo { negative 68719476736 ≤ℤ b }
+    requires b_hi { b ≤ℤ pos 68719476736 }
+    ensures exact { result ≡ a *ℤ b }
+    ensures lo { negative 18014398509481984 ≤ℤ result }
+    ensures hi { result ≤ℤ pos 18014398509481984 }
+{
+    a * b
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_la_checked_qform2(g00: i64, g01: i64, g11: i64, u0: i64, u1: i64) -> i64
+    ensures exact_qform2 {
+        (negative 262144 ≤ℤ g00 × g00 ≤ℤ pos 262144
+         × negative 262144 ≤ℤ g01 × g01 ≤ℤ pos 262144
+         × negative 262144 ≤ℤ g11 × g11 ≤ℤ pos 262144
+         × negative 262144 ≤ℤ u0 × u0 ≤ℤ pos 262144
+         × negative 262144 ≤ℤ u1 × u1 ≤ℤ pos 262144)
+        → (result ≡ g00 *ℤ (u0 *ℤ u0) +ℤ pos 2 *ℤ (g01 *ℤ (u0 *ℤ u1)) +ℤ g11 *ℤ (u1 *ℤ u1))
+    }
+{
+    if g00 < -262144 { return -9223372036854775807; }
+    if g00 > 262144  { return -9223372036854775807; }
+    if g01 < -262144 { return -9223372036854775807; }
+    if g01 > 262144  { return -9223372036854775807; }
+    if g11 < -262144 { return -9223372036854775807; }
+    if g11 > 262144  { return -9223372036854775807; }
+    if u0 < -262144  { return -9223372036854775807; }
+    if u0 > 262144   { return -9223372036854775807; }
+    if u1 < -262144  { return -9223372036854775807; }
+    if u1 > 262144   { return -9223372036854775807; }
+    let t0 = mul_262k_68g(g00, mul_262k(u0, u0));
+    let t1 = 2 * mul_262k_68g(g01, mul_262k(u0, u1));
+    let t2 = mul_262k_68g(g11, mul_262k(u1, u1));
+    t0 + t1 + t2
+}
+
+// =============================================================================
+// 7. Exact 3x3 Determinant, Adjugate & Cramer System Solver + Self-Verification
+//    Helper keeps nonlinear bounds small & linear-path for instant formal proof.
+// =============================================================================
+
+#[total]
+fn clamp_1024(x: i64, ok: &mut u64) -> i64
+    ensures lo { negative 1024 ≤ℤ result }
+    ensures hi { result ≤ℤ pos 1024 }
+{
+    if x < -1024 { *ok = 0; return 0; }
+    if x > 1024  { *ok = 0; return 0; }
+    x
+}
+
+#[total]
+fn clamp_4096(x: i64, ok: &mut u64) -> i64
+    ensures lo { negative 4096 ≤ℤ result }
+    ensures hi { result ≤ℤ pos 4096 }
+{
+    if x < -4096 { *ok = 0; return 0; }
+    if x > 4096  { *ok = 0; return 0; }
+    x
+}
+
+#[total]
+fn clamp_nonneg_4096(x: i64, ok: &mut u64) -> i64
+    ensures lo { pos 0 ≤ℤ result }
+    ensures hi { result ≤ℤ pos 4096 }
+{
+    if x < 0    { *ok = 0; return 0; }
+    if x > 4096 { *ok = 0; return 0; }
+    x
+}
+
+#[total]
+fn clamp_64(x: i64, ok: &mut u64) -> i64
+    ensures lo { negative 64 ≤ℤ result }
+    ensures hi { result ≤ℤ pos 64 }
+{
+    if x < -64 { *ok = 0; return 0; }
+    if x > 64  { *ok = 0; return 0; }
+    x
+}
+
+#[total]
+fn cofactor2(a: i64, b: i64, c: i64, d: i64) -> i64
+    requires a_lo { negative 1024 ≤ℤ a }
+    requires a_hi { a ≤ℤ pos 1024 }
+    requires b_lo { negative 1024 ≤ℤ b }
+    requires b_hi { b ≤ℤ pos 1024 }
+    requires c_lo { negative 1024 ≤ℤ c }
+    requires c_hi { c ≤ℤ pos 1024 }
+    requires d_lo { negative 1024 ≤ℤ d }
+    requires d_hi { d ≤ℤ pos 1024 }
+    ensures exact { result ≡ a *ℤ b -ℤ c *ℤ d }
+    ensures lo { negative 2097152 ≤ℤ result }
+    ensures hi { result ≤ℤ pos 2097152 }
+{
+    a * b - c * d
+}
+
+#[total]
+fn mul_1024_2m(a: i64, c: i64) -> i64
+    requires a_lo { negative 1024 ≤ℤ a }
+    requires a_hi { a ≤ℤ pos 1024 }
+    requires c_lo { negative 2097152 ≤ℤ c }
+    requires c_hi { c ≤ℤ pos 2097152 }
+    ensures exact { result ≡ a *ℤ c }
+    ensures lo { negative 2147483648 ≤ℤ result }
+    ensures hi { result ≤ℤ pos 2147483648 }
+{
+    a * c
+}
+
+#[total]
+fn dot3_1024_2m(a0: i64, a1: i64, a2: i64, c0: i64, c1: i64, c2: i64) -> i64
+    requires a0_lo { negative 1024 ≤ℤ a0 }
+    requires a0_hi { a0 ≤ℤ pos 1024 }
+    requires a1_lo { negative 1024 ≤ℤ a1 }
+    requires a1_hi { a1 ≤ℤ pos 1024 }
+    requires a2_lo { negative 1024 ≤ℤ a2 }
+    requires a2_hi { a2 ≤ℤ pos 1024 }
+    requires c0_lo { negative 2097152 ≤ℤ c0 }
+    requires c0_hi { c0 ≤ℤ pos 2097152 }
+    requires c1_lo { negative 2097152 ≤ℤ c1 }
+    requires c1_hi { c1 ≤ℤ pos 2097152 }
+    requires c2_lo { negative 2097152 ≤ℤ c2 }
+    requires c2_hi { c2 ≤ℤ pos 2097152 }
+    ensures exact { result ≡ a0 *ℤ c0 +ℤ a1 *ℤ c1 +ℤ a2 *ℤ c2 }
+    ensures lo { negative 6442450944 ≤ℤ result }
+    ensures hi { result ≤ℤ pos 6442450944 }
+{
+    let p0 = mul_1024_2m(a0, c0);
+    let p1 = mul_1024_2m(a1, c1);
+    let p2 = mul_1024_2m(a2, c2);
+    p0 + p1 + p2
+}
+
+#[total]
+fn mul_1024_6g(a: i64, x: i64) -> i64
+    requires a_lo { negative 1024 ≤ℤ a }
+    requires a_hi { a ≤ℤ pos 1024 }
+    requires x_lo { negative 6442450944 ≤ℤ x }
+    requires x_hi { x ≤ℤ pos 6442450944 }
+    ensures exact { result ≡ a *ℤ x }
+    ensures lo { negative 6597069766656 ≤ℤ result }
+    ensures hi { result ≤ℤ pos 6597069766656 }
+{
+    a * x
+}
+
+#[total]
+fn sq_16m(x: i64) -> i64
+    requires x_lo { negative 16777216 ≤ℤ x }
+    requires x_hi { x ≤ℤ pos 16777216 }
+    ensures exact { result ≡ x *ℤ x }
+    ensures lo { pos 0 ≤ℤ result }
+    ensures hi { result ≤ℤ pos 281474976710656 }
+{
+    x * x
+}
+
+#[total]
+fn sq_32m(x: i64) -> i64
+    requires x_lo { negative 33554432 ≤ℤ x }
+    requires x_hi { x ≤ℤ pos 33554432 }
+    ensures exact { result ≡ x *ℤ x }
+    ensures lo { pos 0 ≤ℤ result }
+    ensures hi { result ≤ℤ pos 1125899906842624 }
+{
+    x * x
+}
+
+#[total]
+fn mul_scale2_vnorm(s: i64, vn: i64) -> i64
+    requires s_lo { pos 1 ≤ℤ s }
+    requires s_hi { s ≤ℤ pos 256 }
+    requires vn_lo { pos 0 ≤ℤ vn }
+    requires vn_hi { vn ≤ℤ pos 32768 }
+    ensures exact { result ≡ (s *ℤ s) *ℤ vn }
+{
+    let s2 = s * s;
+    s2 * vn
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_la_verify_cramer3(
+    a: &[i64; 9],
+    b: &[i64; 3],
+    num_x: &mut [i64; 3],
+    out_det: &mut i64,
+) -> u64 {
+    let mut ok: u64 = 1;
+    let a00 = clamp_1024(a[0], &mut ok); let a01 = clamp_1024(a[1], &mut ok); let a02 = clamp_1024(a[2], &mut ok);
+    let a10 = clamp_1024(a[3], &mut ok); let a11 = clamp_1024(a[4], &mut ok); let a12 = clamp_1024(a[5], &mut ok);
+    let a20 = clamp_1024(a[6], &mut ok); let a21 = clamp_1024(a[7], &mut ok); let a22 = clamp_1024(a[8], &mut ok);
+    let b0  = clamp_1024(b[0], &mut ok); let b1  = clamp_1024(b[1], &mut ok); let b2  = clamp_1024(b[2], &mut ok);
+    if ok == 0 {
+        *out_det = 0;
+        num_x[0] = 0; num_x[1] = 0; num_x[2] = 0;
+        return 2;
+    }
+
+    let c00 = cofactor2(a11, a22, a12, a21);
+    let c01 = cofactor2(a02, a21, a01, a22);
+    let c02 = cofactor2(a01, a12, a02, a11);
+    let c10 = cofactor2(a12, a20, a10, a22);
+    let c11 = cofactor2(a00, a22, a02, a20);
+    let c12 = cofactor2(a02, a10, a00, a12);
+    let c20 = cofactor2(a10, a21, a11, a20);
+    let c21 = cofactor2(a01, a20, a00, a21);
+    let c22 = cofactor2(a00, a11, a01, a10);
+
+    let det = dot3_1024_2m(a00, a01, a02, c00, c10, c20);
+    *out_det = det;
+    if det == 0 {
+        num_x[0] = 0; num_x[1] = 0; num_x[2] = 0;
+        return 1;
+    }
+
+    let x0 = dot3_1024_2m(b0, b1, b2, c00, c01, c02);
+    let x1 = dot3_1024_2m(b0, b1, b2, c10, c11, c12);
+    let x2 = dot3_1024_2m(b0, b1, b2, c20, c21, c22);
+    num_x[0] = x0;
+    num_x[1] = x1;
+    num_x[2] = x2;
+
+    let r0 = mul_1024_6g(a00, x0) + mul_1024_6g(a01, x1) + mul_1024_6g(a02, x2);
+    let r1 = mul_1024_6g(a10, x0) + mul_1024_6g(a11, x1) + mul_1024_6g(a12, x2);
+    let r2 = mul_1024_6g(a20, x0) + mul_1024_6g(a21, x1) + mul_1024_6g(a22, x2);
+    if r0 != mul_1024_6g(b0, det) { return 3; }
+    if r1 != mul_1024_6g(b1, det) { return 3; }
+    if r2 != mul_1024_6g(b2, det) { return 3; }
+    0
+}
+
+// =============================================================================
+// 8. Arbitrary n x n (n, k <= 8) Exact Rational LDL^T PSD Certificate Verifier
+//    Verifies scale_d * G[i,j] == sum_{r<k} d[r] * L[i,r] * L[j,r] with d[r] >= 0,
+//    G symmetric, scale_d > 0. Backed by GeneralLinearAlgebra.thm-ldlt-psd.
+//    Returns: 0 = VERIFIED PSD, 1 = bad dim/scale, 2 = negative/OOB pivot d[r],
+//             3 = OOB L entry, 4 = OOB/asymmetric G entry, 5 = reconstruction mismatch.
+// =============================================================================
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_la_verify_ldlt_psd(
+    n: usize,
+    k: usize,
+    g_mat: &[i64; 64],
+    l_mat: &[i64; 64],
+    d_vec: &[i64; 8],
+    scale_d: i64,
+) -> u64 {
+    if n == 0 { return 1; }
+    if n > 8  { return 1; }
+    if k == 0 { return 1; }
+    if k > 8  { return 1; }
+    if scale_d < 1    { return 1; }
+    if scale_d > 4096 { return 1; }
+
+    let mut i: usize = 0;
+    while i < n {
+        let mut j: usize = 0;
+        while j < n {
+            let mut g_ok: u64 = 1;
+            let gij = clamp_4096(g_mat[i * 8 + j], &mut g_ok);
+            let gji = clamp_4096(g_mat[j * 8 + i], &mut g_ok);
+            if g_ok == 0 { return 4; }
+            if gij != gji { return 4; }
+
+            let mut acc: i64 = 0;
+            let mut r: usize = 0;
+            while r < k {
+                let mut d_ok: u64 = 1;
+                let dr = clamp_nonneg_4096(d_vec[r], &mut d_ok);
+                if d_ok == 0 { return 2; }
+                let mut l_ok: u64 = 1;
+                let lir = clamp_4096(l_mat[i * 8 + r], &mut l_ok);
+                let ljr = clamp_4096(l_mat[j * 8 + r], &mut l_ok);
+                if l_ok == 0 { return 3; }
+                acc = acc + (dr * lir) * ljr;
+                r += 1;
+            }
+            if acc != scale_d * gij { return 5; }
+            j += 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+// =============================================================================
+// 9. Arbitrary n x n (n <= 8) Exact Negative Quadratic-Form Infeasibility Witness
+//    Computes exact q = u^T G u for symmetric G and writes *out_qform = q.
+//    Returns: 0 = CERTIFIED NOT PSD (q < 0), 1 = q >= 0 (witness failed),
+//             2 = bad dim, 3 = OOB u, 4 = OOB/asymmetric G.
+// =============================================================================
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_la_verify_indefinite_witness(
+    n: usize,
+    g_mat: &[i64; 64],
+    u_vec: &[i64; 8],
+    out_qform: &mut i64,
+) -> u64 {
+    *out_qform = 0;
+    if n == 0 { return 2; }
+    if n > 8  { return 2; }
+
+    let mut q: i64 = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let mut u_ok: u64 = 1;
+        let ui = clamp_4096(u_vec[i], &mut u_ok);
+        if u_ok == 0 { return 3; }
+        let mut row_dot: i64 = 0;
+        let mut j: usize = 0;
+        while j < n {
+            let mut g_ok: u64 = 1;
+            let gij = clamp_4096(g_mat[i * 8 + j], &mut g_ok);
+            let gji = clamp_4096(g_mat[j * 8 + i], &mut g_ok);
+            if g_ok == 0 { return 4; }
+            if gij != gji { return 4; }
+            let mut uj_ok: u64 = 1;
+            let uj = clamp_4096(u_vec[j], &mut uj_ok);
+            if uj_ok == 0 { return 3; }
+            row_dot = row_dot + gij * uj;
+            j += 1;
+        }
+        q = q + ui * row_dot;
+        i += 1;
+    }
+    *out_qform = q;
+    if q < 0 { 0 } else { 1 }
+}
+
+// =============================================================================
+// 10. Arbitrary-Rank (n, k <= 8) Scaled Orthogonal Basis, Projection & Pythagoras
+//     Verifies <Q_a, Q_b> == q_scale * delta_{ab}, computes P_num = sum_{a<k} <Q_a, v> Q_a,
+//     verifies residual orthogonality <Q_b, q_scale*v - P_num> == 0 AND exact Pythagoras
+//     q_scale^2 * ||v||^2 == ||P_num||^2 + ||q_scale*v - P_num||^2.
+//     Backed by GeneralLinearAlgebra.thm-proj-orthog-residual & thm-pythagoras-proj.
+//     Returns: 0 = VERIFIED, 1 = bad dim/scale, 2 = OOB Q/v, 3 = Q not scaled-orthogonal,
+//              4 = residual not orthogonal, 5 = Pythagoras identity mismatch.
+// =============================================================================
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_la_verify_orthog_proj(
+    n: usize,
+    k: usize,
+    q_mat: &[i64; 64],
+    q_scale: i64,
+    v_vec: &[i64; 8],
+    out_proj_num: &mut [i64; 8],
+    out_res_norm2: &mut i64,
+) -> u64 {
+    *out_res_norm2 = 0;
+    if n == 0 { return 1; }
+    if n > 8  { return 1; }
+    if k == 0 { return 1; }
+    if k > n  { return 1; }
+    if q_scale < 1   { return 1; }
+    if q_scale > 256 { return 1; }
+
+    // Verify scaled orthogonality: <Q_a, Q_b> == q_scale * delta_{ab}
+    let mut a: usize = 0;
+    while a < k {
+        let mut b: usize = 0;
+        while b < k {
+            let mut d: i64 = 0;
+            let mut i: usize = 0;
+            while i < n {
+                let mut ok: u64 = 1;
+                let qai = clamp_64(q_mat[a * 8 + i], &mut ok);
+                let qbi = clamp_64(q_mat[b * 8 + i], &mut ok);
+                if ok == 0 { return 2; }
+                d = d + qai * qbi;
+                i += 1;
+            }
+            let expected: i64 = if a == b { q_scale } else { 0 };
+            if d != expected { return 3; }
+            b += 1;
+        }
+        a += 1;
+    }
+
+    // Compute coefficients coeff[a] = <Q_a, v>
+    let mut coeff: [i64; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
+    let mut a1: usize = 0;
+    while a1 < k {
+        let mut ca: i64 = 0;
+        let mut i1: usize = 0;
+        while i1 < n {
+            let mut ok: u64 = 1;
+            let qai = clamp_64(q_mat[a1 * 8 + i1], &mut ok);
+            let vvi = clamp_64(v_vec[i1], &mut ok);
+            if ok == 0 { return 2; }
+            ca = ca + qai * vvi;
+            i1 += 1;
+        }
+        coeff[a1] = ca;
+        a1 += 1;
+    }
+
+    // Compute P_num[i] = sum_{a<k} coeff[a] * Q_a[i] and residual res[i] = q_scale * v[i] - P_num[i]
+    let mut res_vec: [i64; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
+    let mut p_norm2: i64 = 0;
+    let mut r_norm2: i64 = 0;
+    let mut v_norm2: i64 = 0;
+    let mut i2: usize = 0;
+    while i2 < n {
+        let mut pi: i64 = 0;
+        let mut a2: usize = 0;
+        while a2 < k {
+            let ca = coeff[a2];
+            if ca < -32768 { return 2; }
+            if ca > 32768  { return 2; }
+            let mut ok: u64 = 1;
+            let qai = clamp_64(q_mat[a2 * 8 + i2], &mut ok);
+            if ok == 0 { return 2; }
+            pi = pi + ca * qai;
+            a2 += 1;
+        }
+        out_proj_num[i2] = pi;
+        let mut okv: u64 = 1;
+        let vvi = clamp_64(v_vec[i2], &mut okv);
+        if okv == 0 { return 2; }
+        let ri = q_scale * vvi - pi;
+        res_vec[i2] = ri;
+        p_norm2 = p_norm2 + sq_16m(pi);
+        r_norm2 = r_norm2 + sq_32m(ri);
+        v_norm2 = v_norm2 + vvi * vvi;
+        i2 += 1;
+    }
+
+    // Verify residual orthogonality: <Q_b, res> == 0 for all b < k
+    let mut b2: usize = 0;
+    while b2 < k {
+        let mut od: i64 = 0;
+        let mut i3: usize = 0;
+        while i3 < n {
+            let mut ok: u64 = 1;
+            let qbi = clamp_64(q_mat[b2 * 8 + i3], &mut ok);
+            if ok == 0 { return 2; }
+            let ri = res_vec[i3];
+            if ri < -33554432 { return 2; }
+            if ri > 33554432  { return 2; }
+            od = od + qbi * ri;
+            i3 += 1;
+        }
+        if od != 0 { return 4; }
+        b2 += 1;
+    }
+
+    *out_res_norm2 = r_norm2;
+    let lhs = mul_scale2_vnorm(q_scale, v_norm2);
+    if lhs == p_norm2 + r_norm2 { 0 } else { 5 }
+}
+
+#[total]
+pub fn main() {
+    let _d = rattle_la_checked_det2(3, 1, 2, 4);
+    let _s = rattle_la_checked_schur_num(5, 2, 3);
+    let _o = rattle_la_checked_schur_off(1, 2, 3, 4);
+    let _p = rattle_la_checked_dot2(1, 2, 3, 4);
+    let _e = rattle_la_checked_row_elim(10, 3, -2);
+    let _q = rattle_la_checked_qform2(2, 1, 2, 3, -1);
+}

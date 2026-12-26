@@ -1,0 +1,905 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- General Polymorphic Linear Algebra Library over any OrderedField R (Q or Dedekind R).
+--
+-- Covers arbitrary finite dimensions m, n, k with ZERO global axioms:
+--   1. Finite sums, Kronecker delta, matrix/vector algebra, identity & uniqueness of inverses
+--   2. Elementary row operations (row-add), bidirectional Gaussian elimination invariance & LU solve
+--   3. Arbitrary k x k symmetric LDL^T PSD, real/rational sqrt realizability, negative-pivot witness,
+--      and exact Schur complement inductive PSD bi-implication (generalizing 2x2 Gram to arbitrary k x k)
+--   4. Arbitrary-rank orthonormal basis projection, idempotence, symmetry, Parseval/Pythagoras,
+--      Bessel's inequality, and best-approximation least-squares optimality
+--   5. Exact 2x2 and 3x3 determinant, A * adj(A) = det(A) * I, and Cramer's rule soundness
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from reals.Field.CompleteField use OrderedField, neg, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from reals.Field.FieldLaws use
+    add-neg, add-zero, add_assoc, add_comm, algebra, fold-rat,
+    mul-add, mul-one, mul-zero, mul_assoc, mul_comm, mul_nonneg, one-mul,
+    reify, zero-add, zero-mul
+from reals.Field.Size use add_nonneg, square_nonneg
+from reals.Field.Sum use sum, sum-add, sum-scale, sum_nonneg
+from reals.Solver.Linear use lin, over
+from reals.Solver.Poly use alike, follows
+from reals.Solver.Ring use ring
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {ℓ} {R : Type ℓ} ⦃𝓕 : OrderedField R⦄ where
+
+  -- ===========================================================================
+  -- 1. Decidable Nat Equality, Finite Sum Helpers & Kronecker Delta
+  -- ===========================================================================
+
+  pub nat-dec-eq : (m n : ℕ) → (m ≡ n) ⊎ (¬ (m ≡ n))
+  nat-dec-eq zero zero = inl refl
+  nat-dec-eq zero (suc n) = inr λ h. omega
+  nat-dec-eq (suc m) zero = inr λ h. omega
+  nat-dec-eq (suc m) (suc n) = elim (nat-dec-eq m n)
+      [ inl p ↦ inl (ap suc p)
+      | inr ne ↦ inr λ h. ne (unsuc-eq h) ]
+    where
+      unsuc-eq : {a b : ℕ} → suc a ≡ suc b → a ≡ b
+      unsuc-eq {a} {b} h = ap pred h
+        where
+          pred : ℕ → ℕ
+          pred zero = zero
+          pred (suc k) = k
+
+  abbrev pub if-eq : {X : Type ℓ} → ℕ → ℕ → X → X → X
+  if-eq i p t e = elim (nat-dec-eq i p) [ inl _ ↦ t | inr _ ↦ e ]
+
+  pub if-eq-yes : {X : Type ℓ} → (i p : ℕ) → i ≡ p → (t e : X) → if-eq i p t e ≡ t
+  if-eq-yes i p eq t e =
+      elim (nat-dec-eq i p) as (λ d. elim d [ inl _ ↦ t | inr _ ↦ e ] ≡ t)
+        [ inl _ ↦ refl | inr ne ↦ absurd (ne eq) ]
+
+  pub if-eq-no : {X : Type ℓ} → (i p : ℕ) → ¬ (i ≡ p) → (t e : X) → if-eq i p t e ≡ e
+  if-eq-no i p ne t e =
+      elim (nat-dec-eq i p) as (λ d. elim d [ inl _ ↦ t | inr _ ↦ e ] ≡ e)
+        [ inl eq ↦ absurd (ne eq) | inr _ ↦ refl ]
+
+  pub sum-cong : (f g : ℕ → R) (n : ℕ) → ((i : ℕ) → i < n → f i ≡ g i) → sum f n ≡ sum g n
+  unfolding sum
+  sum-cong f g zero _ = refl
+  sum-cong f g (suc n) h =
+      ap (λ x. x + f n) (sum-cong f g n λ i hi. h i omega)
+      ∙ ap (λ y. sum g n + y) (h n omega)
+
+  pub sum-vanishes : (f : ℕ → R) (n : ℕ) → ((i : ℕ) → i < n → f i ≡ 𝟘) → sum f n ≡ 𝟘
+  unfolding sum
+  sum-vanishes f zero _ = refl
+  sum-vanishes f (suc n) h = rw (h n omega, add-zero) (sum-vanishes f n λ i hi. h i omega)
+
+  pub sum-swap :
+      (f : ℕ → ℕ → R) (m n : ℕ) → sum (λ i. sum (f i) n) m ≡ sum (λ j. sum (λ i. f i j) m) n
+  unfolding sum
+  sum-swap f zero n = sym (sum-vanishes _ n λ i _. refl)
+  sum-swap f (suc m) n = rw (sum-swap f m n) (sym (sum-add (λ j. sum (λ i. f i j) m) (f m) n))
+
+  pub sum-neg : (f : ℕ → R) (n : ℕ) → sum (λ i. neg (f i)) n ≡ neg (sum f n)
+  unfolding sum
+  sum-neg f zero = sym neg-zero
+    where
+      neg-zero : neg (𝟘 {R = R}) ≡ 𝟘
+      neg-zero = sym (zero-add (neg 𝟘)) ∙ add-neg 𝟘
+  sum-neg f (suc n) = rw (sum-neg f n) (neg-add (sum f n) (f n))
+    where
+      neg-add : (a b : R) → neg a + neg b ≡ neg (a + b)
+      neg-add = over (algebra R) 2 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  pub sum-sub : (f g : ℕ → R) (n : ℕ) → sum (λ i. f i - g i) n ≡ sum f n - sum g n
+  sum-sub f g n =
+      sum-add f (λ i. neg (g i)) n ∙ ap (λ t. sum f n + t) (sum-neg g n)
+
+  pub sum-peel-zero : (f : ℕ → R) (n : ℕ) → sum f (suc n) ≡ f 0 + sum (λ k. f (suc k)) n
+  unfolding sum
+  sum-peel-zero f zero = zero-add (f 0) ∙ sym (add-zero (f 0))
+  sum-peel-zero f (suc n) =
+      ap (λ s. s + f (suc n)) (sum-peel-zero f n) ∙ add_assoc (f 0) (sum (λ k. f (suc k)) n) (f (suc n))
+
+  abbrev pub delta : ℕ → ℕ → R
+  delta zero zero = 𝟙
+  delta zero (suc _) = 𝟘
+  delta (suc _) zero = 𝟘
+  delta (suc i) (suc j) = delta i j
+
+  pub delta-refl : (i : ℕ) → delta i i ≡ 𝟙
+  delta-refl zero = refl
+  delta-refl (suc i) = delta-refl i
+
+  pub delta-sym : (i j : ℕ) → delta i j ≡ delta j i
+  delta-sym zero zero = refl
+  delta-sym zero (suc _) = refl
+  delta-sym (suc _) zero = refl
+  delta-sym (suc i) (suc j) = delta-sym i j
+
+  pub delta-off : (i j : ℕ) → ¬ (i ≡ j) → delta i j ≡ 𝟘
+  delta-off zero zero ne = absurd (ne refl)
+  delta-off zero (suc _) _ = refl
+  delta-off (suc _) zero _ = refl
+  delta-off (suc i) (suc j) ne = delta-off i j λ h. ne (ap suc h)
+
+  pub sum-delta-left : (f : ℕ → R) (n j : ℕ) → j < n → sum (λ i. delta i j * f i) n ≡ f j
+  unfolding sum
+  sum-delta-left f zero j hj = absurd (not-lt-zero hj)
+    where
+      not-lt-zero : {k : ℕ} → k < zero → ⊥
+      not-lt-zero h = omega
+  sum-delta-left f (suc n) j hj = elim (nat-dec-eq j n)
+      [ inl eq ↦
+        let zpart : sum (λ i. delta i j * f i) n ≡ 𝟘 =
+              sum-vanishes (λ i. delta i j * f i) n λ i hi.
+                rw (delta-off i j λ h. absurd (lt-irrefl-eq hi (h ∙ eq))) (zero-mul (f i)) in
+        let dterm : delta n j * f n ≡ f j =
+              subst (λ k. delta n k * f n ≡ f k) (sym eq)
+                (rw (delta-refl n) (one-mul (f n))) in
+        rw (zpart, dterm) (zero-add (f j))
+      | inr ne ↦
+        let jlt : j < n = lt-of-lt-suc-ne hj ne in
+        let ih : sum (λ i. delta i j * f i) n ≡ f j = sum-delta-left f n j jlt in
+        let zterm : delta n j * f n ≡ 𝟘 =
+              rw (delta-off n j λ h. ne (sym h)) (zero-mul (f n)) in
+        rw (ih, zterm) (add-zero (f j)) ]
+    where
+      lt-irrefl-eq : {a b : ℕ} → a < b → a ≡ b → ⊥
+      lt-irrefl-eq {a} {b} hlt heq = omega
+      lt-of-lt-suc-ne : {a b : ℕ} → a < suc b → ¬ (a ≡ b) → a < b
+      lt-of-lt-suc-ne hlt hne = omega
+
+  pub sum-delta-right : (f : ℕ → R) (n j : ℕ) → j < n → sum (λ i. f i * delta i j) n ≡ f j
+  sum-delta-right f n j hj =
+      ap (λ g. sum g n) (fun_ext λ i. mul_comm (f i) (delta i j)) ∙ sum-delta-left f n j hj
+
+  -- ===========================================================================
+  -- 2. General m x n Matrix Algebra, Identity & Inverses
+  -- ===========================================================================
+
+  abbrev pub dot : (ℕ → R) → (ℕ → R) → ℕ → R
+  dot u v n = sum (λ i. u i * v i) n
+
+  abbrev pub norm2 : (ℕ → R) → ℕ → R
+  norm2 u n = dot u u n
+
+  abbrev pub transpose : (ℕ → ℕ → R) → ℕ → ℕ → R
+  transpose X i j = X j i
+
+  abbrev pub matvec : (ℕ → ℕ → R) → (ℕ → R) → ℕ → ℕ → R
+  matvec X v n i = dot (X i) v n
+
+  abbrev pub matmul : (ℕ → ℕ → R) → (ℕ → ℕ → R) → ℕ → ℕ → ℕ → R
+  matmul X Y k i j = dot (X i) (transpose Y j) k
+
+  abbrev pub matId : ℕ → ℕ → R
+  matId = delta
+
+  abbrev pub form : (ℕ → ℕ → R) → (ℕ → R) → (ℕ → R) → ℕ → R
+  form G u v n = dot u (matvec G v n) n
+
+  abbrev pub VecEq : (ℕ → R) → (ℕ → R) → ℕ → Type ℓ
+  VecEq u v n = (i : ℕ) → i < n → u i ≡ v i
+
+  abbrev pub MatEq : (ℕ → ℕ → R) → (ℕ → ℕ → R) → ℕ → ℕ → Type ℓ
+  MatEq A B m n = (i j : ℕ) → i < m → j < n → A i j ≡ B i j
+
+  abbrev pub Symmetric : (ℕ → ℕ → R) → ℕ → Type ℓ
+  Symmetric G n = (i j : ℕ) → i < n → j < n → G i j ≡ G j i
+
+  pub record PSD (G : ℕ → ℕ → R) (n : ℕ) : Type ℓ where
+    pub sym : Symmetric G n
+    pub nonneg : (u : ℕ → R) → 𝟘 ≤ form G u u n
+
+  pub dot-sym : (u v : ℕ → R) (n : ℕ) → dot u v n ≡ dot v u n
+  dot-sym u v n = ap (λ g. sum g n) (fun_ext λ i. mul_comm (u i) (v i))
+
+  pub dot-cong : (u1 u2 v1 v2 : ℕ → R) (n : ℕ)
+      → VecEq u1 u2 n → VecEq v1 v2 n → dot u1 v1 n ≡ dot u2 v2 n
+  dot-cong u1 u2 v1 v2 n hu hv =
+      sum-cong _ _ n λ i hi. ap (λ x. x * v1 i) (hu i hi) ∙ ap (λ y. u2 i * y) (hv i hi)
+
+  pub dot-add-right : (u v w : ℕ → R) (n : ℕ) → dot u (λ i. v i + w i) n ≡ dot u v n + dot u w n
+  dot-add-right u v w n =
+      ap (λ g. sum g n) (fun_ext λ i. mul-add (u i) (v i) (w i)) ∙ sum-add _ _ n
+
+  pub dot-add-left : (u v w : ℕ → R) (n : ℕ) → dot (λ i. u i + v i) w n ≡ dot u w n + dot v w n
+  dot-add-left u v w n =
+      dot-sym _ w n ∙ dot-add-right w u v n ∙ ap (λ x. x + dot w v n) (dot-sym w u n) ∙ ap (λ y. dot u w n + y) (dot-sym w v n)
+
+  pub dot-sub-right : (u v w : ℕ → R) (n : ℕ) → dot u (λ i. v i - w i) n ≡ dot u v n - dot u w n
+  dot-sub-right u v w n =
+      ap (λ g. sum g n) (fun_ext λ i. mul-sub (u i) (v i) (w i)) ∙ sum-sub _ _ n
+    where
+      mul-sub : (a b c : R) → a * (b - c) ≡ a * b - a * c
+      mul-sub = over (algebra R) 3 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  pub dot-scale-left : (c : R) (u v : ℕ → R) (n : ℕ) → dot (λ i. c * u i) v n ≡ c * dot u v n
+  dot-scale-left c u v n =
+      ap (λ g. sum g n) (fun_ext λ i. mul_assoc c (u i) (v i)) ∙ sum-scale c _ n
+
+  pub dot-scale-right : (c : R) (u v : ℕ → R) (n : ℕ) → dot u (λ i. c * v i) n ≡ c * dot u v n
+  dot-scale-right c u v n =
+      dot-sym u _ n ∙ dot-scale-left c v u n ∙ ap (λ t. c * t) (dot-sym v u n)
+
+  pub norm2-nonneg : (u : ℕ → R) (n : ℕ) → 𝟘 ≤ norm2 u n
+  norm2-nonneg u n = sum_nonneg _ n λ i _. square_nonneg (u i)
+
+  pub adjoint : (X : ℕ → ℕ → R) (u v : ℕ → R) (m n : ℕ)
+      → dot (matvec X u n) v m ≡ dot u (matvec (transpose X) v m) n
+  adjoint X u v m n =
+      ap (λ g. sum g m) (fun_ext λ i. mul_comm _ (v i) ∙ sym (sum-scale (v i) _ n))
+      ∙ sum-swap _ m n
+      ∙ ap (λ g. sum g n) (fun_ext λ j.
+          ap (λ h. sum h m) (fun_ext λ i. swap3 (v i) (X i j) (u j))
+          ∙ sum-scale (u j) _ m)
+    where
+      swap3 : (a b c : R) → a * (b * c) ≡ c * (b * a)
+      swap3 = over (algebra R) 3 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  pub matvec-mul : (X Y : ℕ → ℕ → R) (v : ℕ → R) (k n : ℕ)
+      → matvec (matmul X Y k) v n ≡ matvec X (matvec Y v n) k
+  matvec-mul X Y v k n =
+      fun_ext λ i.
+        ap (λ g. dot g v n) (fun_ext λ j. dot-sym (X i) (transpose Y j) k)
+        ∙ adjoint (transpose Y) (X i) v n k
+
+  pub matvec-cong : (A B : ℕ → ℕ → R) (u v : ℕ → R) (m n : ℕ)
+      → MatEq A B m n → VecEq u v n → VecEq (matvec A u n) (matvec B v n) m
+  matvec-cong A B u v m n hAB huv i hi = dot-cong (A i) (B i) u v n (λ j hj. hAB i j hi hj) huv
+
+  pub matvec-id : (v : ℕ → R) (n : ℕ) → VecEq (matvec matId v n) v n
+  matvec-id v n i hi =
+      ap (λ g. sum g n) (fun_ext λ j. ap (λ d. d * v j) (delta-sym i j))
+      ∙ sum-delta-left v n i hi
+
+  pub matmul-id-left : (A : ℕ → ℕ → R) (m n : ℕ) → MatEq (matmul matId A m) A m n
+  matmul-id-left A m n i j hi hj =
+      ap (λ g. sum g m) (fun_ext λ k. ap (λ d. d * A k j) (delta-sym i k))
+      ∙ sum-delta-left (λ k. A k j) m i hi
+
+  pub matmul-id-right : (A : ℕ → ℕ → R) (m n : ℕ) → MatEq (matmul A matId n) A m n
+  matmul-id-right A m n i j hi hj = sum-delta-right (A i) n j hj
+
+  pub matmul-assoc : (A B C : ℕ → ℕ → R) (p q : ℕ)
+      → matmul (matmul A B p) C q ≡ matmul A (matmul B C q) p
+  matmul-assoc A B C p q = fun_ext λ i. fun_ext λ j.
+      ap (λ g. dot g (transpose C j) q) (fun_ext λ k. dot-sym (A i) (transpose B k) p)
+      ∙ adjoint (transpose B) (A i) (transpose C j) q p
+
+  -- Universal uniqueness of linear-system solutions when A has a left inverse (arbitrary n x n)
+  pub thm-left-inv-injective : (L A : ℕ → ℕ → R) (x y : ℕ → R) (n : ℕ)
+      → MatEq (matmul L A n) matId n n
+      → VecEq (matvec A x n) (matvec A y n) n
+      → VecEq x y n
+  thm-left-inv-injective L A x y n hLA hxy i hi =
+      sym (matvec-id x n i hi)
+      ∙ sym (matvec-cong (matmul L A n) matId x x n n hLA (λ _ _. refl) i hi)
+      ∙ ap (λ f. f i) (matvec-mul L A x n n)
+      ∙ dot-cong (L i) (L i) (matvec A x n) (matvec A y n) n (λ _ _. refl) hxy
+      ∙ sym (ap (λ f. f i) (matvec-mul L A y n n))
+      ∙ matvec-cong (matmul L A n) matId y y n n hLA (λ _ _. refl) i hi
+      ∙ matvec-id y n i hi
+
+  -- Universal uniqueness of two-sided matrix inverse (arbitrary n x n)
+  pub thm-inv-unique : (L A Rmat : ℕ → ℕ → R) (n : ℕ)
+      → MatEq (matmul L A n) matId n n
+      → MatEq (matmul A Rmat n) matId n n
+      → MatEq L Rmat n n
+  thm-inv-unique L A Rmat n hLA hAR i j hi hj =
+      sym (matmul-id-right L n n i j hi hj)
+      ∙ sym (dot-cong (L i) (L i) (transpose (matmul A Rmat n) j) (transpose matId j) n
+               (λ _ _. refl) (λ k hk. hAR k j hk hj))
+      ∙ sym (ap (λ M. M i j) (matmul-assoc L A Rmat n n))
+      ∙ dot-cong (matmul L A n i) (matId i) (transpose Rmat j) (transpose Rmat j) n
+               (λ k hk. hLA i k hi hk) (λ _ _. refl)
+      ∙ matmul-id-left Rmat n n i j hi hj
+
+  -- Right inverse solves Ax = b exactly for arbitrary n x n
+  pub thm-inv-solves : (A Rmat : ℕ → ℕ → R) (b : ℕ → R) (n : ℕ)
+      → MatEq (matmul A Rmat n) matId n n
+      → VecEq (matvec A (matvec Rmat b n) n) b n
+  thm-inv-solves A Rmat b n hAR i hi =
+      sym (ap (λ f. f i) (matvec-mul A Rmat b n n))
+      ∙ matvec-cong (matmul A Rmat n) matId b b n n hAR (λ _ _. refl) i hi
+      ∙ matvec-id b n i hi
+
+  -- Reverse-order inverse of a product: (B^-1 A^-1)(AB) = I (arbitrary n x n)
+  pub thm-inv-mul : (A B Ai Bi : ℕ → ℕ → R) (n : ℕ)
+      → MatEq (matmul Ai A n) matId n n
+      → MatEq (matmul Bi B n) matId n n
+      → MatEq (matmul (matmul Bi Ai n) (matmul A B n) n) matId n n
+  thm-inv-mul A B Ai Bi n hA hB i j hi hj =
+      ap (λ M. M i j) (matmul-assoc Bi Ai (matmul A B n) n n)
+      ∙ dot-cong (Bi i) (Bi i) (transpose (matmul Ai (matmul A B n) n) j) (transpose B j) n
+          (λ _ _. refl)
+          (λ k hk.
+            sym (ap (λ M. M k j) (matmul-assoc Ai A B n n))
+            ∙ dot-cong (matmul Ai A n k) (matId k) (transpose B j) (transpose B j) n
+                (λ r hr. hA k r hk hr) (λ _ _. refl)
+            ∙ matmul-id-left B n n k j hk hj)
+      ∙ hB i j hi hj
+
+  -- ===========================================================================
+  -- 3. Elementary Row Operations, Gaussian Elimination Invariance & LU Solve
+  -- ===========================================================================
+
+  abbrev pub row-add-mat : ℕ → ℕ → R → (ℕ → ℕ → R) → ℕ → ℕ → R
+  row-add-mat p q c A i j = if-eq i p (A p j + c * A q j) (A i j)
+
+  abbrev pub row-add-vec : ℕ → ℕ → R → (ℕ → R) → ℕ → R
+  row-add-vec p q c b i = if-eq i p (b p + c * b q) (b i)
+
+  pub row-add-matvec : (p q : ℕ) (c : R) (A : ℕ → ℕ → R) (x : ℕ → R) (n i : ℕ)
+      → matvec (row-add-mat p q c A) x n i ≡ row-add-vec p q c (matvec A x n) i
+  row-add-matvec p q c A x n i = elim (nat-dec-eq i p)
+      [ inl eq ↦
+        dot-cong (row-add-mat p q c A i) (λ j. A p j + c * A q j) x x n
+          (λ j _. if-eq-yes i p eq (A p j + c * A q j) (A i j)) (λ _ _. refl)
+        ∙ dot-add-left (A p) (λ j. c * A q j) x n
+        ∙ ap (λ t. dot (A p) x n + t) (dot-scale-left c (A q) x n)
+        ∙ sym (if-eq-yes i p eq (dot (A p) x n + c * dot (A q) x n) (dot (A i) x n))
+      | inr ne ↦
+        dot-cong (row-add-mat p q c A i) (A i) x x n
+          (λ j _. if-eq-no i p ne (A p j + c * A q j) (A i j)) (λ _ _. refl)
+        ∙ sym (if-eq-no i p ne (dot (A p) x n + c * dot (A q) x n) (dot (A i) x n)) ]
+
+  -- Forward Gaussian elimination soundness: Ax = b ==> E_{p,q}(c) A x = E_{p,q}(c) b
+  pub thm-row-add-preserves-sol : (p q : ℕ) (c : R) (A : ℕ → ℕ → R) (x b : ℕ → R) (m n : ℕ)
+      → p < m → q < m → VecEq (matvec A x n) b m
+      → VecEq (matvec (row-add-mat p q c A) x n) (row-add-vec p q c b) m
+  thm-row-add-preserves-sol p q c A x b m n hp hq hsol i hi =
+      row-add-matvec p q c A x n i
+      ∙ elim (nat-dec-eq i p)
+          [ inl eq ↦
+            if-eq-yes i p eq _ _
+            ∙ ap (λ t. t + c * matvec A x n q) (hsol p hp)
+            ∙ ap (λ t. b p + c * t) (hsol q hq)
+            ∙ sym (if-eq-yes i p eq _ _)
+          | inr ne ↦ if-eq-no i p ne _ _ ∙ hsol i hi ∙ sym (if-eq-no i p ne _ _) ]
+
+  -- Exact converse (p != q): E_{p,q}(c) A x = E_{p,q}(c) b ==> A x = b
+  pub thm-row-add-converse : (p q : ℕ) (c : R) (A : ℕ → ℕ → R) (x b : ℕ → R) (m n : ℕ)
+      → p < m → q < m → ¬ (p ≡ q)
+      → VecEq (matvec (row-add-mat p q c A) x n) (row-add-vec p q c b) m
+      → VecEq (matvec A x n) b m
+  thm-row-add-converse p q c A x b m n hp hq hpq hsol i hi =
+      let hq_eq : matvec A x n q ≡ b q =
+            sym (if-eq-no q p (λ h. hpq (sym h)) _ _)
+            ∙ sym (row-add-matvec p q c A x n q)
+            ∙ hsol q hq
+            ∙ if-eq-no q p (λ h. hpq (sym h)) _ _ in
+      elim (nat-dec-eq i p)
+        [ inl eq ↦
+          let hp_comb : matvec A x n p + c * matvec A x n q ≡ b p + c * b q =
+                sym (if-eq-yes p p refl _ _)
+                ∙ sym (row-add-matvec p q c A x n p)
+                ∙ hsol p hp
+                ∙ if-eq-yes p p refl _ _ in
+          let hp_eq : matvec A x n p ≡ b p =
+                cancel-right (matvec A x n p) (b p) (c * b q)
+                  (sym (ap (λ t. matvec A x n p + c * t) hq_eq) ∙ hp_comb) in
+          subst (λ k. matvec A x n k ≡ b k) (sym eq) hp_eq
+        | inr ne ↦
+          sym (if-eq-no i p ne _ _)
+          ∙ sym (row-add-matvec p q c A x n i)
+          ∙ hsol i hi
+          ∙ if-eq-no i p ne _ _ ]
+    where
+      cancel-right : (u v w : R) → u + w ≡ v + w → u ≡ v
+      cancel-right u v w h =
+          sym (add-zero u) ∙ ap (λ t. u + t) (sym (add-neg w)) ∙ sym (add_assoc u w (neg w))
+          ∙ ap (λ t. t + neg w) h ∙ add_assoc v w (neg w) ∙ ap (λ t. v + t) (add-neg w) ∙ add-zero v
+
+  -- LU factorization solve soundness for arbitrary n x n
+  pub thm-lu-solve-sound : (A L U : ℕ → ℕ → R) (x y b : ℕ → R) (n : ℕ)
+      → MatEq A (matmul L U n) n n
+      → VecEq (matvec L y n) b n
+      → VecEq (matvec U x n) y n
+      → VecEq (matvec A x n) b n
+  thm-lu-solve-sound A L U x y b n hALU hLy hUx i hi =
+      matvec-cong A (matmul L U n) x x n n hALU (λ _ _. refl) i hi
+      ∙ ap (λ f. f i) (matvec-mul L U x n n)
+      ∙ dot-cong (L i) (L i) (matvec U x n) y n (λ _ _. refl) hUx
+      ∙ hLy i hi
+
+  -- ===========================================================================
+  -- 4. Arbitrary k x k Symmetric LDL^T PSD, Realizability, Indefinite Witness
+  --    & Exact Schur Complement Inductive PSD Bi-Implication
+  -- ===========================================================================
+
+  abbrev pub ldlt-mat : (ℕ → ℕ → R) → (ℕ → R) → ℕ → ℕ → ℕ → R
+  ldlt-mat L d k i j = sum (λ r. d r * L i r * L j r) k
+
+  pub thm-ldlt-sym : (L : ℕ → ℕ → R) (d : ℕ → R) (k n : ℕ) → Symmetric (ldlt-mat L d k) n
+  thm-ldlt-sym L d k n i j _ _ =
+      ap (λ g. sum g k) (fun_ext λ r. swap-lr (d r) (L i r) (L j r))
+    where
+      swap-lr : (a b c : R) → a * b * c ≡ a * c * b
+      swap-lr = over (algebra R) 3 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  -- Exact quadratic form expansion: u^T (L D L^T) u = sum_{r<k} d_r * ((L^T u)_r)^2
+  pub thm-ldlt-quadratic-form : (L : ℕ → ℕ → R) (d u : ℕ → R) (k n : ℕ)
+      → form (ldlt-mat L d k) u u n
+        ≡ sum (λ r. d r * (matvec (transpose L) u n r * matvec (transpose L) u n r)) k
+  thm-ldlt-quadratic-form L d u k n =
+      ap (λ f. sum f n) (fun_ext λ i.
+        ap (λ s. u i * s) (
+          ap (λ g. sum g n) (fun_ext λ j.
+            mul_comm (ldlt-mat L d k i j) (u j) ∙ sym (sum-scale (u j) _ k))
+          ∙ sum-swap _ n k)
+        ∙ sym (sum-scale (u i) _ k))
+      ∙ sum-swap _ n k
+      ∙ ap (λ h. sum h k) (fun_ext λ r.
+          let v : R = matvec (transpose L) u n r in
+          let inner_eq : (i : ℕ) → u i * sum (λ j. u j * (d r * L i r * L j r)) n
+                         ≡ (d r * (L i r * u i)) * v = λ i.
+                ap (λ s. u i * s) (
+                  ap (λ g. sum g n) (fun_ext λ j. pull-inner (u j) (d r) (L i r) (L j r))
+                  ∙ sum-scale (d r * L i r) (λ j. L j r * u j) n)
+                ∙ pull-outer (u i) (d r) (L i r) v in
+          ap (λ g. sum g n) (fun_ext inner_eq)
+          ∙ ap (λ g. sum g n) (fun_ext λ i. mul_comm (d r * (L i r * u i)) v)
+          ∙ sum-scale v (λ i. d r * (L i r * u i)) n
+          ∙ ap (λ s. v * s) (sum-scale (d r) (λ i. L i r * u i) n)
+          ∙ finish-sq v (d r))
+    where
+      pull-inner : (uj dr lir ljr : R) → uj * (dr * lir * ljr) ≡ (dr * lir) * (ljr * uj)
+      pull-inner = over (algebra R) 4 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+      pull-outer : (ui dr lir v : R) → ui * ((dr * lir) * v) ≡ (dr * (lir * ui)) * v
+      pull-outer = over (algebra R) 4 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+      finish-sq : (v dr : R) → v * (dr * v) ≡ dr * (v * v)
+      finish-sq = over (algebra R) 2 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  -- Arbitrary k x k LDL^T PSD theorem (zero rank restriction, arbitrary n and k)
+  pub thm-ldlt-psd : (L : ℕ → ℕ → R) (d : ℕ → R) (k n : ℕ)
+      → ((r : ℕ) → r < k → 𝟘 ≤ d r)
+      → PSD (ldlt-mat L d k) n
+  thm-ldlt-psd L d k n hd =
+      record { sym = thm-ldlt-sym L d k n
+          ; nonneg = λ u. rw (thm-ldlt-quadratic-form L d u k n)
+              (sum_nonneg _ k λ r hr.
+                mul_nonneg _ _ (hd r hr) (square_nonneg (matvec (transpose L) u n r))) }
+
+  -- Arbitrary k x k real/rational Gram realizability given diagonal square roots s_r^2 = d_r
+  pub thm-ldlt-realizable-by-sqrt : (L : ℕ → ℕ → R) (d s : ℕ → R) (k : ℕ)
+      → ((r : ℕ) → r < k → s r * s r ≡ d r)
+      → (i j : ℕ) → ldlt-mat L d k i j ≡ matmul (transpose (λ r c. s r * L c r)) (λ r c. s r * L c r) k i j
+  thm-ldlt-realizable-by-sqrt L d s k hsq i j =
+      sum-cong _ _ k λ r hr.
+        ap (λ x. x * L i r * L j r) (sym (hsq r hr)) ∙ regroup (s r) (L i r) (L j r)
+    where
+      regroup : (sr lir ljr : R) → sr * sr * lir * ljr ≡ (sr * lir) * (sr * ljr)
+      regroup = over (algebra R) 3 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  -- Arbitrary k x k negative-pivot infeasibility witness: L^T u = e_p ==> u^T (L D L^T) u = d_p
+  pub thm-ldlt-indefinite-witness : (L : ℕ → ℕ → R) (d u : ℕ → R) (k n p : ℕ)
+      → p < k
+      → ((r : ℕ) → r < k → matvec (transpose L) u n r ≡ delta r p)
+      → form (ldlt-mat L d k) u u n ≡ d p
+  thm-ldlt-indefinite-witness L d u k n p hp hlt =
+      thm-ldlt-quadratic-form L d u k n
+      ∙ sum-cong _ _ k (λ r hr.
+          ap (λ t. d r * (t * t)) (hlt r hr)
+          ∙ ap (λ t. d r * t) (delta-sq r p))
+      ∙ sum-delta-right d k p hp
+    where
+      delta-sq : (r q : ℕ) → delta r q * delta r q ≡ delta r q
+      delta-sq r q = elim (nat-dec-eq r q)
+          [ inl eq ↦ subst (λ t. delta r t * delta r t ≡ delta r t) eq (rw (delta-refl r) (mul-one 𝟙))
+          | inr ne ↦ rw (delta-off r q ne) (mul-zero 𝟘) ]
+
+  -- Exact Schur complement matrix S (n x n) after eliminating pivot G 0 0 with inverse ainv
+  abbrev pub schur-comp : (ℕ → ℕ → R) → R → ℕ → ℕ → R
+  schur-comp G ainv i j = G (suc i) (suc j) - ainv * G (suc i) 0 * G 0 (suc j)
+
+  abbrev pub vec-tail : (ℕ → R) → ℕ → R
+  vec-tail u i = u (suc i)
+
+  abbrev pub schur-shift : (ℕ → ℕ → R) → R → (ℕ → R) → ℕ → R
+  schur-shift G ainv u n = u 0 + ainv * sum (λ j. G 0 (suc j) * u (suc j)) n
+
+  -- THEOREM: Exact Schur complement quadratic-form identity for arbitrary (suc n) x (suc n)
+  -- symmetric matrices with pivot a = G 0 0 and a * ainv = 1:
+  --   u^T G u = a * (u_0 + ainv * sum_{j<n} G_{0, j+1} u_{j+1})^2 + v^T S v
+  pub thm-schur-complement-identity : (G : ℕ → ℕ → R) (ainv : R) (u : ℕ → R) (n : ℕ)
+      → Symmetric G (suc n)
+      → G 0 0 * ainv ≡ 𝟙
+      → form G u u (suc n)
+        ≡ G 0 0 * (schur-shift G ainv u n * schur-shift G ainv u n)
+          + form (schur-comp G ainv) (vec-tail u) (vec-tail u) n
+  thm-schur-complement-identity G ainv u n hsym hinv =
+      let v : ℕ → R = vec-tail u in
+      let a : R = G 0 0 in
+      let c : R = sum (λ j. G 0 (suc j) * v j) n in
+      let w : R = u 0 + ainv * c in
+      let row0 : u 0 * matvec G u (suc n) 0 ≡ u 0 * (a * u 0 + c) =
+            ap (λ s. u 0 * s) (sum-peel-zero (λ j. G 0 j * u j) n) in
+      let tail-rows : sum (λ i. v i * matvec G u (suc n) (suc i)) n
+                      ≡ u 0 * c + form (λ i j. G (suc i) (suc j)) v v n =
+            ap (λ f. sum f n) (fun_ext λ i.
+              ap (λ s. v i * s) (sum-peel-zero (λ j. G (suc i) j * u j) n)
+              ∙ mul-add (v i) (G (suc i) 0 * u 0) (dot (λ j. G (suc i) (suc j)) v n))
+            ∙ sum-add _ _ n
+            ∙ ap (λ s. s + form (λ i j. G (suc i) (suc j)) v v n) (
+                sum-cong _ _ n (λ i hi.
+                  ap (λ g. v i * (g * u 0)) (hsym (suc i) 0 omega omega)
+                  ∙ pull-u0 (v i) (G 0 (suc i)) (u 0))
+                ∙ sum-scale (u 0) (λ i. G 0 (suc i) * v i) n) in
+      let lhs-expand : form G u u (suc n)
+                       ≡ u 0 * (a * u 0 + c) + (u 0 * c + form (λ i j. G (suc i) (suc j)) v v n) =
+            sum-peel-zero (λ i. u i * matvec G u (suc n) i) n
+            ∙ ap (λ x. x + sum (λ i. v i * matvec G u (suc n) (suc i)) n) row0
+            ∙ ap (λ y. u 0 * (a * u 0 + c) + y) tail-rows in
+      let rank1-eq : form (λ i j. ainv * G (suc i) 0 * G 0 (suc j)) v v n ≡ ainv * (c * c) =
+            sum-cong _ _ n (λ i hi.
+              ap (λ s. v i * s) (
+                ap (λ g. sum g n) (fun_ext λ j. r1-inner ainv (G (suc i) 0) (G 0 (suc j)) (v j))
+                ∙ sum-scale (ainv * G (suc i) 0) (λ j. G 0 (suc j) * v j) n)
+              ∙ ap (λ g. v i * ((ainv * g) * c)) (hsym (suc i) 0 omega omega)
+              ∙ r1-outer (v i) ainv (G 0 (suc i)) c)
+            ∙ sum-scale (ainv * c) (λ i. G 0 (suc i) * v i) n
+            ∙ mul_assoc ainv c c in
+      let schur-expand : form (schur-comp G ainv) v v n
+                         ≡ form (λ i j. G (suc i) (suc j)) v v n - ainv * (c * c) =
+            ap (λ f. sum f n) (fun_ext λ i.
+              ap (λ s. v i * s) (
+                ap (λ g. sum g n) (fun_ext λ j. sub-mul (G (suc i) (suc j)) (ainv * G (suc i) 0 * G 0 (suc j)) (v j))
+                ∙ sum-sub _ _ n)
+              ∙ mul-sub (v i) _ _)
+            ∙ sum-sub _ _ n
+            ∙ ap (λ t. form (λ i j. G (suc i) (suc j)) v v n - t) rank1-eq in
+      lhs-expand
+      ∙ complete-sq a ainv (u 0) c (form (λ i j. G (suc i) (suc j)) v v n) hinv
+      ∙ ap (λ t. a * (w * w) + t) (sym schur-expand)
+    where
+      pull-u0 : (vi g0i u0 : R) → vi * (g0i * u0) ≡ u0 * (g0i * vi)
+      pull-u0 = over (algebra R) 3 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+      r1-inner : (ai gi0 g0j vj : R) → ai * gi0 * g0j * vj ≡ (ai * gi0) * (g0j * vj)
+      r1-inner = over (algebra R) 4 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+      r1-outer : (vi ai g0i c : R) → vi * ((ai * g0i) * c) ≡ (ai * c) * (g0i * vi)
+      r1-outer = over (algebra R) 4 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+      sub-mul : (x y z : R) → (x - y) * z ≡ x * z - y * z
+      sub-mul = over (algebra R) 3 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+      mul-sub : (x y z : R) → x * (y - z) ≡ x * y - x * z
+      mul-sub = over (algebra R) 3 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+      complete-sq : (a ai u0 c q : R) → a * ai ≡ 𝟙
+          → u0 * (a * u0 + c) + (u0 * c + q) ≡ a * ((u0 + ai * c) * (u0 + ai * c)) + (q - ai * (c * c))
+      complete-sq a ai u0 c q h =
+          step1 a ai u0 c q
+          ∙ ap (λ t. a * u0 * u0 + (𝟙 + 𝟙) * (t * (u0 * c)) + (t * (ai * (c * c)) + (q - ai * (c * c)))) (sym h)
+          ∙ step2 a ai u0 c q
+        where
+          step1 : (a ai u0 c q : R)
+              → u0 * (a * u0 + c) + (u0 * c + q)
+                ≡ a * u0 * u0 + (𝟙 + 𝟙) * (𝟙 * (u0 * c)) + (𝟙 * (ai * (c * c)) + (q - ai * (c * c)))
+          step1 = over (algebra R) 5 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+          step2 : (a ai u0 c q : R)
+              → a * u0 * u0 + (𝟙 + 𝟙) * (a * ai * (u0 * c)) + (a * ai * (ai * (c * c)) + (q - ai * (c * c)))
+                ≡ a * ((u0 + ai * c) * (u0 + ai * c)) + (q - ai * (c * c))
+          step2 = over (algebra R) 5 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+
+  -- Schur complement sufficiency: G symmetric, G_00 >= 0, G_00*ainv = 1, S PSD ==> G PSD
+  pub thm-schur-psd-suff : (G : ℕ → ℕ → R) (ainv : R) (n : ℕ)
+      → Symmetric G (suc n) → 𝟘 ≤ G 0 0 → G 0 0 * ainv ≡ 𝟙
+      → PSD (schur-comp G ainv) n
+      → PSD G (suc n)
+  thm-schur-psd-suff G ainv n hsym ha hinv hS =
+      record { sym = hsym
+          ; nonneg = λ u.
+              let w : R = schur-shift G ainv u n in
+              rw (thm-schur-complement-identity G ainv u n hsym hinv)
+                (add_nonneg _ _ (mul_nonneg _ _ ha (square_nonneg w)) (hS.nonneg (vec-tail u))) }
+
+  abbrev pub schur-lift : R → (ℕ → R) → ℕ → R
+  schur-lift u0 v zero = u0
+  schur-lift u0 v (suc i) = v i
+
+  -- Schur complement necessity: G PSD & G_00*ainv = 1 ==> S PSD (exact bi-implication!)
+  pub thm-schur-psd-nec : (G : ℕ → ℕ → R) (ainv : R) (n : ℕ)
+      → PSD G (suc n) → G 0 0 * ainv ≡ 𝟙
+      → PSD (schur-comp G ainv) n
+  thm-schur-psd-nec G ainv n hG hinv =
+      record { sym = λ i j hi hj.
+                 ap (λ x. x - ainv * G (suc i) 0 * G 0 (suc j)) (hG.sym (suc i) (suc j) omega omega)
+                 ∙ ap (λ y. G (suc j) (suc i) - ainv * y * G 0 (suc j)) (hG.sym (suc i) 0 omega omega)
+                 ∙ ap (λ z. G (suc j) (suc i) - ainv * G 0 (suc i) * z) (hG.sym 0 (suc j) omega omega)
+                 ∙ flip-sub (G (suc j) (suc i)) ainv (G 0 (suc i)) (G (suc j) 0)
+             ; nonneg = λ v.
+                 let c : R = sum (λ j. G 0 (suc j) * v j) n in
+                 let u : ℕ → R = schur-lift (neg (ainv * c)) v in
+                 let w0 : schur-shift G ainv u n ≡ 𝟘 =
+                       add_comm (neg (ainv * c)) (ainv * c) ∙ add-neg (ainv * c) in
+                 let eqS : form G u u (suc n) ≡ form (schur-comp G ainv) v v n =
+                       thm-schur-complement-identity G ainv u n hG.sym hinv
+                       ∙ ap (λ t. G 0 0 * (t * t) + form (schur-comp G ainv) v v n) w0
+                       ∙ ap (λ t. G 0 0 * t + form (schur-comp G ainv) v v n) (mul-zero 𝟘)
+                       ∙ ap (λ t. t + form (schur-comp G ainv) v v n) (mul-zero (G 0 0))
+                       ∙ zero-add _ in
+                 rw (sym eqS) (hG.nonneg u) }
+    where
+      flip-sub : (g ai a b : R) → g - ai * a * b ≡ g - ai * b * a
+      flip-sub = over (algebra R) 4 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  -- ===========================================================================
+  -- 5. Arbitrary-Rank Orthonormal Projection, Pythagoras, Bessel & Best Approximation
+  -- ===========================================================================
+
+  abbrev pub Orthonormal : (ℕ → ℕ → R) → ℕ → ℕ → Type ℓ
+  Orthonormal Q n k = (a b : ℕ) → a < k → b < k → dot (Q a) (Q b) n ≡ delta a b
+
+  abbrev pub lincomb : (ℕ → ℕ → R) → (ℕ → R) → ℕ → ℕ → R
+  lincomb Q c k i = sum (λ a. c a * Q a i) k
+
+  abbrev pub proj : (ℕ → ℕ → R) → ℕ → ℕ → (ℕ → R) → ℕ → R
+  proj Q n k v = lincomb Q (λ a. dot (Q a) v n) k
+
+  pub thm-dot-lincomb : (Q : ℕ → ℕ → R) (u c : ℕ → R) (n k : ℕ)
+      → dot u (lincomb Q c k) n ≡ sum (λ a. c a * dot u (Q a) n) k
+  thm-dot-lincomb Q u c n k =
+      ap (λ f. sum f n) (fun_ext λ i. sym (sum-scale (u i) _ k))
+      ∙ sum-swap _ n k
+      ∙ ap (λ g. sum g k) (fun_ext λ a.
+          ap (λ h. sum h n) (fun_ext λ i. pull-c (u i) (c a) (Q a i))
+          ∙ sum-scale (c a) (λ i. u i * Q a i) n)
+    where
+      pull-c : (ui ca qai : R) → ui * (ca * qai) ≡ ca * (ui * qai)
+      pull-c = over (algebra R) 3 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  pub thm-orthonorm-coord : (Q : ℕ → ℕ → R) (c : ℕ → R) (n k b : ℕ)
+      → Orthonormal Q n k → b < k
+      → dot (Q b) (lincomb Q c k) n ≡ c b
+  thm-orthonorm-coord Q c n k b hon hb =
+      thm-dot-lincomb Q (Q b) c n k
+      ∙ sum-cong _ _ k (λ a ha.
+          ap (λ d. c a * d) (hon b a hb ha ∙ delta-sym b a))
+      ∙ sum-delta-right c k b hb
+
+  pub thm-proj-orthog-residual : (Q : ℕ → ℕ → R) (v : ℕ → R) (n k b : ℕ)
+      → Orthonormal Q n k → b < k
+      → dot (Q b) (λ i. v i - proj Q n k v i) n ≡ 𝟘
+  thm-proj-orthog-residual Q v n k b hon hb =
+      dot-sub-right (Q b) v (proj Q n k v) n
+      ∙ ap (λ t. dot (Q b) v n - t) (thm-orthonorm-coord Q (λ a. dot (Q a) v n) n k b hon hb)
+      ∙ add-neg (dot (Q b) v n)
+
+  pub thm-proj-idempotent : (Q : ℕ → ℕ → R) (v : ℕ → R) (n k i : ℕ)
+      → Orthonormal Q n k
+      → proj Q n k (proj Q n k v) i ≡ proj Q n k v i
+  thm-proj-idempotent Q v n k i hon =
+      sum-cong _ _ k λ a ha.
+        ap (λ t. t * Q a i) (thm-orthonorm-coord Q (λ b. dot (Q b) v n) n k a hon ha)
+
+  pub thm-proj-symmetric : (Q : ℕ → ℕ → R) (u v : ℕ → R) (n k : ℕ)
+      → dot u (proj Q n k v) n ≡ dot (proj Q n k u) v n
+  thm-proj-symmetric Q u v n k =
+      thm-dot-lincomb Q u (λ a. dot (Q a) v n) n k
+      ∙ ap (λ g. sum g k) (fun_ext λ a.
+          ap (λ t. dot (Q a) v n * t) (dot-sym u (Q a) n)
+          ∙ mul_comm (dot (Q a) v n) (dot (Q a) u n)
+          ∙ ap (λ t. dot (Q a) u n * t) (dot-sym (Q a) v n))
+      ∙ sym (thm-dot-lincomb Q v (λ a. dot (Q a) u n) n k)
+      ∙ dot-sym v (proj Q n k u) n
+
+  pub thm-proj-norm2-parseval : (Q : ℕ → ℕ → R) (v : ℕ → R) (n k : ℕ)
+      → Orthonormal Q n k
+      → norm2 (proj Q n k v) n ≡ sum (λ a. dot (Q a) v n * dot (Q a) v n) k
+  thm-proj-norm2-parseval Q v n k hon =
+      thm-dot-lincomb Q (proj Q n k v) (λ a. dot (Q a) v n) n k
+      ∙ sum-cong _ _ k λ a ha.
+          ap (λ t. dot (Q a) v n * t)
+            (dot-sym (proj Q n k v) (Q a) n ∙ thm-orthonorm-coord Q (λ b. dot (Q b) v n) n k a hon ha)
+
+  -- Residual is orthogonal to ANY vector in span(Q)
+  pub thm-residual-orthog-span : (Q : ℕ → ℕ → R) (v c : ℕ → R) (n k : ℕ)
+      → Orthonormal Q n k
+      → dot (lincomb Q c k) (λ i. v i - proj Q n k v i) n ≡ 𝟘
+  thm-residual-orthog-span Q v c n k hon =
+      dot-sym _ _ n
+      ∙ thm-dot-lincomb Q (λ i. v i - proj Q n k v i) c n k
+      ∙ sum-vanishes _ k λ a ha.
+          ap (λ t. c a * t) (dot-sym _ (Q a) n ∙ thm-proj-orthog-residual Q v n k a hon ha)
+          ∙ mul-zero (c a)
+
+  -- General Pythagoras identity for arbitrary-rank orthogonal projection
+  pub thm-pythagoras-proj : (Q : ℕ → ℕ → R) (v : ℕ → R) (n k : ℕ)
+      → Orthonormal Q n k
+      → norm2 v n ≡ norm2 (proj Q n k v) n + norm2 (λ i. v i - proj Q n k v i) n
+  thm-pythagoras-proj Q v n k hon =
+      let p : ℕ → R = proj Q n k v in
+      let r : ℕ → R = λ i. v i - p i in
+      let cross : dot p r n ≡ 𝟘 = thm-residual-orthog-span Q v (λ a. dot (Q a) v n) n k hon in
+      sum-cong _ _ n (λ i _. sq-decomp (v i) (p i))
+      ∙ sum-add _ _ n
+      ∙ ap (λ t. t + sum (λ i. r i * r i) n) (
+          sum-add _ _ n
+          ∙ ap (λ t. norm2 p n + t) (
+              sum-scale (𝟙 + 𝟙) (λ i. p i * r i) n
+              ∙ ap (λ s. (𝟙 + 𝟙) * s) cross
+              ∙ mul-zero (𝟙 + 𝟙))
+          ∙ add-zero (norm2 p n))
+    where
+      sq-decomp : (vi pi : R) → vi * vi ≡ (pi * pi + (𝟙 + 𝟙) * (pi * (vi - pi))) + (vi - pi) * (vi - pi)
+      sq-decomp = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+
+  -- Bessel's Inequality for arbitrary n and k: sum_{a<k} <q_a, v>^2 <= ||v||^2
+  pub thm-bessel-inequality : (Q : ℕ → ℕ → R) (v : ℕ → R) (n k : ℕ)
+      → Orthonormal Q n k
+      → sum (λ a. dot (Q a) v n * dot (Q a) v n) k ≤ norm2 v n
+  thm-bessel-inequality Q v n k hon =
+      rw (sym (thm-proj-norm2-parseval Q v n k hon), thm-pythagoras-proj Q v n k hon)
+        (le-add-nonneg (norm2 (proj Q n k v) n) (norm2 (λ i. v i - proj Q n k v i) n) (norm2-nonneg _ n))
+    where
+      le-add-nonneg : (a b : R) → 𝟘 ≤ b → a ≤ a + b
+      le-add-nonneg = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) λ hb. lin hb unfold follows in tt
+
+  -- Best-Approximation / Arbitrary-Rank Least-Squares Optimality:
+  --   for any w = lincomb Q c k in span(Q), ||v - proj v||^2 <= ||v - w||^2
+  pub thm-best-approximation : (Q : ℕ → ℕ → R) (v c : ℕ → R) (n k : ℕ)
+      → Orthonormal Q n k
+      → norm2 (λ i. v i - proj Q n k v i) n ≤ norm2 (λ i. v i - lincomb Q c k i) n
+  thm-best-approximation Q v c n k hon =
+      let p : ℕ → R = proj Q n k v in
+      let w : ℕ → R = lincomb Q c k in
+      let r : ℕ → R = λ i. v i - p i in
+      let d : ℕ → R = λ i. p i - w i in
+      let dc : ℕ → R = λ a. dot (Q a) v n - c a in
+      let d-is-span : (i : ℕ) → d i ≡ lincomb Q dc k i = λ i.
+            sym (sum-sub _ _ k)
+            ∙ ap (λ g. sum g k) (fun_ext λ a. sub-mul (dot (Q a) v n) (c a) (Q a i)) in
+      let cross : dot d r n ≡ 𝟘 =
+            dot-cong d (lincomb Q dc k) r r n (λ i _. d-is-span i) (λ _ _. refl)
+            ∙ thm-residual-orthog-span Q v dc n k hon in
+      let expand : norm2 (λ i. v i - w i) n ≡ norm2 r n + norm2 d n =
+            sum-cong _ _ n (λ i _. sq-split (v i) (p i) (w i))
+            ∙ sum-add _ _ n
+            ∙ ap (λ t. t + norm2 d n) (
+                sum-add _ _ n
+                ∙ ap (λ t. norm2 r n + t) (
+                    sum-scale (𝟙 + 𝟙) (λ i. d i * r i) n
+                    ∙ ap (λ s. (𝟙 + 𝟙) * s) cross
+                    ∙ mul-zero (𝟙 + 𝟙))
+                ∙ add-zero (norm2 r n)) in
+      rw expand (le-add-nonneg (norm2 r n) (norm2 d n) (norm2-nonneg d n))
+    where
+      sub-mul : (a b q : R) → a * q - b * q ≡ (a - b) * q
+      sub-mul = over (algebra R) 3 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+      sq-split : (vi pi wi : R)
+          → (vi - wi) * (vi - wi) ≡ ((vi - pi) * (vi - pi) + (𝟙 + 𝟙) * ((pi - wi) * (vi - pi))) + (pi - wi) * (pi - wi)
+      sq-split = over (algebra R) 3 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+      le-add-nonneg : (a b : R) → 𝟘 ≤ b → a ≤ a + b
+      le-add-nonneg = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) λ hb. lin hb unfold follows in tt
+
+  -- ===========================================================================
+  -- 6. Exact 2x2 and 3x3 Determinant, Adjugate Identity A * adj(A) = det(A) * I
+  --    & Cramer's Rule Soundness over any OrderedField R
+  -- ===========================================================================
+
+  abbrev pub det2 : (ℕ → ℕ → R) → R
+  det2 A = A 0 0 * A 1 1 - A 0 1 * A 1 0
+
+  abbrev pub adj2 : (ℕ → ℕ → R) → ℕ → ℕ → R
+  adj2 A zero zero = A 1 1
+  adj2 A zero (suc zero) = neg (A 0 1)
+  adj2 A (suc zero) zero = neg (A 1 0)
+  adj2 A (suc zero) (suc zero) = A 0 0
+  adj2 _ _ _ = 𝟘
+
+  not-lt2 : {k : ℕ} → suc (suc k) < 2 → ⊥
+  not-lt2 h = omega
+
+  not-lt3 : {k : ℕ} → suc (suc (suc k)) < 3 → ⊥
+  not-lt3 h = omega
+
+  pub thm-adj2-mul : (A : ℕ → ℕ → R) → MatEq (matmul A (adj2 A) 2) (λ i j. det2 A * delta i j) 2 2
+  unfolding sum
+  thm-adj2-mul A zero zero _ _ = alg00 (A 0 0) (A 0 1) (A 1 0) (A 1 1)
+    where
+      alg00 : (a b c d : R) → 𝟘 + a * d + b * neg c ≡ (a * d - b * c) * 𝟙
+      alg00 = over (algebra R) 4 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+  thm-adj2-mul A zero (suc zero) _ _ = alg01 (A 0 0) (A 0 1) (A 1 0) (A 1 1)
+    where
+      alg01 : (a b c d : R) → 𝟘 + a * neg b + b * a ≡ (a * d - b * c) * 𝟘
+      alg01 = over (algebra R) 4 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+  thm-adj2-mul A (suc zero) zero _ _ = alg10 (A 0 0) (A 0 1) (A 1 0) (A 1 1)
+    where
+      alg10 : (a b c d : R) → 𝟘 + c * d + d * neg c ≡ (a * d - b * c) * 𝟘
+      alg10 = over (algebra R) 4 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+  thm-adj2-mul A (suc zero) (suc zero) _ _ = alg11 (A 0 0) (A 0 1) (A 1 0) (A 1 1)
+    where
+      alg11 : (a b c d : R) → 𝟘 + c * neg b + d * a ≡ (a * d - b * c) * 𝟙
+      alg11 = over (algebra R) 4 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+  thm-adj2-mul A zero (suc (suc _)) _ hj = absurd (not-lt2 hj)
+  thm-adj2-mul A (suc zero) (suc (suc _)) _ hj = absurd (not-lt2 hj)
+  thm-adj2-mul A (suc (suc _)) _ hi _ = absurd (not-lt2 hi)
+
+  abbrev pub det3 : (ℕ → ℕ → R) → R
+  det3 A =
+      A 0 0 * (A 1 1 * A 2 2 - A 1 2 * A 2 1)
+      - A 0 1 * (A 1 0 * A 2 2 - A 1 2 * A 2 0)
+      + A 0 2 * (A 1 0 * A 2 1 - A 1 1 * A 2 0)
+
+  abbrev pub adj3 : (ℕ → ℕ → R) → ℕ → ℕ → R
+  adj3 A zero zero = A 1 1 * A 2 2 - A 1 2 * A 2 1
+  adj3 A zero (suc zero) = A 0 2 * A 2 1 - A 0 1 * A 2 2
+  adj3 A zero (suc (suc zero)) = A 0 1 * A 1 2 - A 0 2 * A 1 1
+  adj3 A (suc zero) zero = A 1 2 * A 2 0 - A 1 0 * A 2 2
+  adj3 A (suc zero) (suc zero) = A 0 0 * A 2 2 - A 0 2 * A 2 0
+  adj3 A (suc zero) (suc (suc zero)) = A 0 2 * A 1 0 - A 0 0 * A 1 2
+  adj3 A (suc (suc zero)) zero = A 1 0 * A 2 1 - A 1 1 * A 2 0
+  adj3 A (suc (suc zero)) (suc zero) = A 0 1 * A 2 0 - A 0 0 * A 2 1
+  adj3 A (suc (suc zero)) (suc (suc zero)) = A 0 0 * A 1 1 - A 0 1 * A 1 0
+  adj3 _ _ _ = 𝟘
+
+  pub thm-adj3-mul : (A : ℕ → ℕ → R) → MatEq (matmul A (adj3 A) 3) (λ i j. det3 A * delta i j) 3 3
+  unfolding sum
+  thm-adj3-mul A zero zero _ _ = c00 (A 0 0) (A 0 1) (A 0 2) (A 1 0) (A 1 1) (A 1 2) (A 2 0) (A 2 1) (A 2 2)
+    where
+      c00 : (a00 a01 a02 a10 a11 a12 a20 a21 a22 : R)
+          → 𝟘 + a00 * (a11 * a22 - a12 * a21) + a01 * (a12 * a20 - a10 * a22) + a02 * (a10 * a21 - a11 * a20)
+            ≡ (a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20)) * 𝟙
+      c00 = over (algebra R) 9 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+  thm-adj3-mul A zero (suc zero) _ _ = c01 (A 0 0) (A 0 1) (A 0 2) (A 1 0) (A 1 1) (A 1 2) (A 2 0) (A 2 1) (A 2 2)
+    where
+      c01 : (a00 a01 a02 a10 a11 a12 a20 a21 a22 : R)
+          → 𝟘 + a00 * (a02 * a21 - a01 * a22) + a01 * (a00 * a22 - a02 * a20) + a02 * (a01 * a20 - a00 * a21)
+            ≡ (a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20)) * 𝟘
+      c01 = over (algebra R) 9 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+  thm-adj3-mul A zero (suc (suc zero)) _ _ = c02 (A 0 0) (A 0 1) (A 0 2) (A 1 0) (A 1 1) (A 1 2) (A 2 0) (A 2 1) (A 2 2)
+    where
+      c02 : (a00 a01 a02 a10 a11 a12 a20 a21 a22 : R)
+          → 𝟘 + a00 * (a01 * a12 - a02 * a11) + a01 * (a02 * a10 - a00 * a12) + a02 * (a00 * a11 - a01 * a10)
+            ≡ (a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20)) * 𝟘
+      c02 = over (algebra R) 9 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+  thm-adj3-mul A (suc zero) zero _ _ = c10 (A 0 0) (A 0 1) (A 0 2) (A 1 0) (A 1 1) (A 1 2) (A 2 0) (A 2 1) (A 2 2)
+    where
+      c10 : (a00 a01 a02 a10 a11 a12 a20 a21 a22 : R)
+          → 𝟘 + a10 * (a11 * a22 - a12 * a21) + a11 * (a12 * a20 - a10 * a22) + a12 * (a10 * a21 - a11 * a20)
+            ≡ (a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20)) * 𝟘
+      c10 = over (algebra R) 9 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+  thm-adj3-mul A (suc zero) (suc zero) _ _ = c11 (A 0 0) (A 0 1) (A 0 2) (A 1 0) (A 1 1) (A 1 2) (A 2 0) (A 2 1) (A 2 2)
+    where
+      c11 : (a00 a01 a02 a10 a11 a12 a20 a21 a22 : R)
+          → 𝟘 + a10 * (a02 * a21 - a01 * a22) + a11 * (a00 * a22 - a02 * a20) + a12 * (a01 * a20 - a00 * a21)
+            ≡ (a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20)) * 𝟙
+      c11 = over (algebra R) 9 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+  thm-adj3-mul A (suc zero) (suc (suc zero)) _ _ = c12 (A 0 0) (A 0 1) (A 0 2) (A 1 0) (A 1 1) (A 1 2) (A 2 0) (A 2 1) (A 2 2)
+    where
+      c12 : (a00 a01 a02 a10 a11 a12 a20 a21 a22 : R)
+          → 𝟘 + a10 * (a01 * a12 - a02 * a11) + a11 * (a02 * a10 - a00 * a12) + a12 * (a00 * a11 - a01 * a10)
+            ≡ (a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20)) * 𝟘
+      c12 = over (algebra R) 9 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+  thm-adj3-mul A (suc (suc zero)) zero _ _ = c20 (A 0 0) (A 0 1) (A 0 2) (A 1 0) (A 1 1) (A 1 2) (A 2 0) (A 2 1) (A 2 2)
+    where
+      c20 : (a00 a01 a02 a10 a11 a12 a20 a21 a22 : R)
+          → 𝟘 + a20 * (a11 * a22 - a12 * a21) + a21 * (a12 * a20 - a10 * a22) + a22 * (a10 * a21 - a11 * a20)
+            ≡ (a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20)) * 𝟘
+      c20 = over (algebra R) 9 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+  thm-adj3-mul A (suc (suc zero)) (suc zero) _ _ = c21 (A 0 0) (A 0 1) (A 0 2) (A 1 0) (A 1 1) (A 1 2) (A 2 0) (A 2 1) (A 2 2)
+    where
+      c21 : (a00 a01 a02 a10 a11 a12 a20 a21 a22 : R)
+          → 𝟘 + a20 * (a02 * a21 - a01 * a22) + a21 * (a00 * a22 - a02 * a20) + a22 * (a01 * a20 - a00 * a21)
+            ≡ (a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20)) * 𝟘
+      c21 = over (algebra R) 9 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+  thm-adj3-mul A (suc (suc zero)) (suc (suc zero)) _ _ = c22 (A 0 0) (A 0 1) (A 0 2) (A 1 0) (A 1 1) (A 1 2) (A 2 0) (A 2 1) (A 2 2)
+    where
+      c22 : (a00 a01 a02 a10 a11 a12 a20 a21 a22 : R)
+          → 𝟘 + a20 * (a01 * a12 - a02 * a11) + a21 * (a02 * a10 - a00 * a12) + a22 * (a00 * a11 - a01 * a10)
+            ≡ (a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20)) * 𝟙
+      c22 = over (algebra R) 9 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+  thm-adj3-mul A zero (suc (suc (suc _))) _ hj = absurd (not-lt3 hj)
+  thm-adj3-mul A (suc zero) (suc (suc (suc _))) _ hj = absurd (not-lt3 hj)
+  thm-adj3-mul A (suc (suc zero)) (suc (suc (suc _))) _ hj = absurd (not-lt3 hj)
+  thm-adj3-mul A (suc (suc (suc _))) _ hi _ = absurd (not-lt3 hi)
+
+  -- Cramer's Rule soundness for any invertible 3x3 system over any OrderedField R
+  pub thm-cramer3-sound : (A : ℕ → ℕ → R) (b : ℕ → R) (dinv : R)
+      → det3 A * dinv ≡ 𝟙
+      → VecEq (matvec A (matvec (λ i j. dinv * adj3 A i j) b 3) 3) b 3
+  thm-cramer3-sound A b dinv hdinv =
+      thm-inv-solves A (λ i j. dinv * adj3 A i j) b 3 λ i j hi hj.
+        dot-scale-right dinv (A i) (transpose (adj3 A) j) 3
+        ∙ ap (λ t. dinv * t) (thm-adj3-mul A i j hi hj)
+        ∙ mul_comm dinv (det3 A * delta i j)
+        ∙ mul_assoc (det3 A) (delta i j) dinv
+        ∙ ap (λ t. det3 A * t) (mul_comm (delta i j) dinv)
+        ∙ sym (mul_assoc (det3 A) dinv (delta i j))
+        ∙ ap (λ t. t * delta i j) hdinv
+        ∙ one-mul (delta i j)
