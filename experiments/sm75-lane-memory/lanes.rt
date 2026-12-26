@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rattle)]
+
+// The count is constrained to the Huber emitter's launch domain.
+// The device's IMAD and unsigned comparison see no wrap in this domain.
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn sm75_blocks(n: u64) -> u64
+    ensures oversize { 2147483647 < n → result ≡ 0 }
+    ensures covers { n ≤ 2147483647 → n ≤ result * 128 }
+    ensures minimal { 0 < result → (result - 1) * 128 < n }
+    ensures limit { result ≤ 16777216 }
+{
+    if n > 2147483647 { 0 } else { (n + 127) / 128 }
+}
+
+// IMAD index, ISETP.GE.U32, @P0 EXIT and IMAD.WIDE.U32 with stride 4.
+// The exclusive byte end represents the full 4-byte access. Zero means no access.
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn sm75_word_end(block: u64, tid: u64, n: u64) -> u64
+    ensures oversize { 2147483647 < n → result ≡ 0 }
+    ensures bad_thread { 128 ≤ tid → result ≡ 0 }
+    ensures inactive { n ≤ block * 128 + tid → result ≡ 0 }
+    ensures active { n ≤ 2147483647 × tid < 128 × block * 128 + tid < n → result ≡ (block * 128 + tid) * 4 + 4 }
+    ensures sound { 0 < result → tid < 128 × block * 128 + tid < n × n ≤ 2147483647 × result ≡ (block * 128 + tid) * 4 + 4 }
+    ensures within { result ≤ n * 4 }
+    ensures span { 0 < result → 4 ≤ result }
+{
+    if tid >= 128 || block >= 16777216 || n > 2147483647 {
+        0
+    } else {
+        let index = block * 128 + tid;
+        prove! { index < 4294967296 };
+        if index >= n { 0 } else { index * 4 + 4 }
+    }
+}
+
+// Transition on a single observed 32-bit word following the store.
+// Both values are raw bits, including NaNs, signed zero and subnormals.
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn sm75_store(block: u64, tid: u64, n: u64, word: u64, old_bits: u32, new_bits: u32) -> u32
+    ensures no_tail { n ≤ block * 128 + tid → result ≡ old_bits }
+    ensures malformed { 128 ≤ tid → result ≡ old_bits }
+    ensures oversize { 2147483647 < n → result ≡ old_bits }
+    ensures outside { n ≤ word → result ≡ old_bits }
+    ensures frame { word ≢ block * 128 + tid → result ≡ old_bits }
+    ensures updated { n ≤ 2147483647 × tid < 128 × word < n × word ≡ block * 128 + tid → result ≡ new_bits }
+{
+    let end = sm75_word_end(block, tid, n);
+    if end == 0 || word >= n || word >= 2147483647 {
+        old_bits
+    } else if word * 4 + 4 == end {
+        new_bits
+    } else {
+        old_bits
+    }
+}
+
+// Memory effect by instruction slot in the 17-instruction Huber path.
+// 0 = no transaction, 1 = read prediction, 2 = read target, 3 = write output.
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn sm75_huber_event(block: u64, tid: u64, n: u64, pc: u64) -> u32
+    ensures pred { n ≤ 2147483647 × tid < 128 × block * 128 + tid < n × pc ≡ 9 → result ≡ 1 }
+    ensures target { n ≤ 2147483647 × tid < 128 × block * 128 + tid < n × pc ≡ 10 → result ≡ 2 }
+    ensures output { n ≤ 2147483647 × tid < 128 × block * 128 + tid < n × pc ≡ 15 → result ≡ 3 }
+    ensures other { pc ≢ 9 × pc ≢ 10 × pc ≢ 15 → result ≡ 0 }
+    ensures live { 0 < result → tid < 128 × block * 128 + tid < n × n ≤ 2147483647 }
+    ensures inactive { n ≤ block * 128 + tid → result ≡ 0 }
+    ensures tag { result ≤ 3 }
+{
+    if sm75_word_end(block, tid, n) == 0 {
+        0
+    } else if pc == 9 {
+        1
+    } else if pc == 10 {
+        2
+    } else if pc == 15 {
+        3
+    } else {
+        0
+    }
+}
+
+// Translate a relative access to an exclusive 64-bit end address.
+// A zero result rejects an inactive lane or an invalid span.
+// The allocation must fit, including its representable one-past address.
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn sm75_address_end(base: u64, block: u64, tid: u64, n: u64) -> u64
+    ensures invalid { 18446744073709551615 < base + n * 4 → result ≡ 0 }
+    ensures inactive { n ≤ block * 128 + tid → result ≡ 0 }
+    ensures complete { base + n * 4 ≤ 18446744073709551615 × n ≤ 2147483647 × tid < 128 × block * 128 + tid < n → result ≡ base + (block * 128 + tid) * 4 + 4 }
+    ensures sound { 0 < result → tid < 128 × block * 128 + tid < n × n ≤ 2147483647 × base + 4 ≤ result × result ≤ base + n * 4 × result ≡ base + (block * 128 + tid) * 4 + 4 }
+{
+    let end = sm75_word_end(block, tid, n);
+    if end == 0 || n > 2147483647 || base > 18446744073709551615u64 - n * 4 {
+        0
+    } else {
+        base + end
+    }
+}
+
+pub fn main() -> u8 {
+    if sm75_blocks(129) == 2 && sm75_word_end(1, 0, 129) == 516 &&
+       sm75_word_end(1, 1, 129) == 0 && sm75_store(1, 0, 129, 128, 12, 34) == 34 &&
+       sm75_store(1, 1, 129, 129, 12, 34) == 12 { 0 } else { 1 }
+}
