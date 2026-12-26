@@ -1,0 +1,194 @@
+-- SPDX-License-Identifier: Apache-2.0
+from Prim.Native.Nat use zero, suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use ltb, leb
+from Prim.Native.Nat use min, max
+from std.Bool use Bool, cond, false, true, ◌||◌, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+pub record Span : Type 0 where
+  pub lo : ℕ
+  pub hi : ℕ
+  pub valid : lo < hi
+
+abbrev pub has : Span → ℕ → Bool
+has s p = leb s.lo p && ltb p s.hi
+
+abbrev pub contains : List Span → ℕ → Bool
+contains [] p = false
+contains (s ∷ ss) p = has s p || contains ss p
+
+abbrev pub join : Span → Span → Span
+join s t = record { lo = min s.lo t.lo; hi = max s.hi t.hi; valid = omega (s.valid, t.valid) }
+
+pub join-has : (s t : Span) (p : ℕ) → t.lo ≤ s.hi → s.lo ≤ t.hi →
+  has (join s t) p ≡ (has s p || has t p)
+join-has s t p left right = grind (s.valid, t.valid)
+
+abbrev pub insert : Span → List Span → List Span
+insert s [] = s ∷ []
+insert s (t ∷ ts) = cond (ltb s.hi t.lo) (s ∷ t ∷ ts)
+  (cond (ltb t.hi s.lo) (t ∷ insert s ts) (insert (join s t) ts))
+
+pub contains-insert : (s : Span) (ss : List Span) (p : ℕ) →
+  contains (insert s ss) p ≡ (has s p || contains ss p)
+contains-insert s [] p = refl
+contains-insert s (t ∷ ts) p = grind (contains-insert s ts p, contains-insert (join s t) ts p,
+  join-has s t p)
+
+abbrev pub normalize : List Span → List Span
+normalize [] = []
+normalize (s ∷ ss) = insert s (normalize ss)
+
+pub normalize-membership : (ss : List Span) (p : ℕ) → contains (normalize ss) p ≡ contains ss p
+normalize-membership [] p = refl
+normalize-membership (s ∷ ss) p = grind (contains-insert s (normalize ss) p, normalize-membership ss p)
+
+abbrev pub after : ℕ → List Span → Bool
+after h [] = true
+after h (s ∷ ss) = ltb h s.lo && after h ss
+
+pub after-weaken : (a b : ℕ) (ss : List Span) → a ≤ b → after b ss ≡ true → after a ss ≡ true
+after-weaken a b [] low high = refl
+after-weaken a b (s ∷ ss) low high = grind (after-weaken a b ss)
+
+pub after-insert : (h : ℕ) (s : Span) (ss : List Span) →
+  h < s.lo → after h ss ≡ true → after h (insert s ss) ≡ true
+after-insert h s [] start rest = grind
+after-insert h s (t ∷ ts) start rest =
+  grind (after-insert h s ts, after-insert h (join s t) ts)
+
+abbrev pub separated : List Span → Bool
+separated [] = true
+separated (s ∷ ss) = after s.hi ss && separated ss
+
+pub separated-insert : (s : Span) (ss : List Span) → separated ss ≡ true → separated (insert s ss) ≡ true
+separated-insert s [] good = refl
+separated-insert s (t ∷ ts) good =
+  grind (separated-insert s ts, separated-insert (join s t) ts,
+    after-insert t.hi s ts, after-weaken s.hi t.hi ts, t.valid)
+
+pub normalize-separated : (ss : List Span) → separated (normalize ss) ≡ true
+normalize-separated [] = refl
+normalize-separated (s ∷ ss) = separated-insert s (normalize ss) (normalize-separated ss)
+
+abbrev pub count : ℕ → (ℕ → Bool) → ℕ
+count zero pred = 0
+count (suc n) pred = count n pred + cond (pred n) 1 0
+
+pub count-span : (n : ℕ) (s : Span) → count n (has s) ≡ min n s.hi - min n s.lo
+count-span zero s = omega
+count-span (suc n) s = grind (count-span n s, s.valid)
+
+pub count-or-disjoint : (n : ℕ) (left right : ℕ → Bool) →
+  ((p : ℕ) → left p ≡ true → right p ≡ false) →
+  count n (λ p. left p || right p) ≡ count n left + count n right
+count-or-disjoint zero left right disjoint = refl
+count-or-disjoint (suc n) left right disjoint = grind (count-or-disjoint n left right disjoint, disjoint n)
+
+pub contains-after : (s : Span) (ss : List Span) (p : ℕ) →
+  after s.hi ss ≡ true → has s p ≡ true → contains ss p ≡ false
+contains-after s [] p later hit = refl
+contains-after s (t ∷ ts) p later hit = grind (contains-after s ts p)
+
+abbrev pub clipped : ℕ → List Span → ℕ
+clipped n [] = 0
+clipped n (s ∷ ss) = min n s.hi - min n s.lo + clipped n ss
+
+pub count-empty : (n : ℕ) → count n (λ p. false) ≡ 0
+count-empty zero = refl
+count-empty (suc n) = omega (count-empty n)
+
+pub count-separated : (n : ℕ) (ss : List Span) → separated ss ≡ true →
+  count n (contains ss) ≡ clipped n ss
+count-separated n [] good = count-empty n
+count-separated n (s ∷ ss) good =
+  let later : after s.hi ss ≡ true = grind in
+  let tail : separated ss ≡ true = grind in
+  let disjoint : (p : ℕ) → has s p ≡ true → contains ss p ≡ false = λ p. contains-after s ss p later in
+  grind (count-or-disjoint n (has s) (contains ss) disjoint, count-span n s, count-separated n ss tail)
+
+abbrev pub before : ℕ → List Span → Bool
+before cap [] = true
+before cap (s ∷ ss) = leb s.hi cap && before cap ss
+
+pub before-insert : (cap : ℕ) (s : Span) (ss : List Span) →
+  s.hi ≤ cap → before cap ss ≡ true → before cap (insert s ss) ≡ true
+before-insert cap s [] head tail = grind
+before-insert cap s (t ∷ ts) head tail =
+  grind (before-insert cap s ts, before-insert cap (join s t) ts)
+
+pub normalize-before : (cap : ℕ) (ss : List Span) → before cap ss ≡ true → before cap (normalize ss) ≡ true
+normalize-before cap [] bound = refl
+normalize-before cap (s ∷ ss) bound = grind (normalize-before cap ss, before-insert cap s (normalize ss))
+
+abbrev pub measure : List Span → ℕ
+measure [] = 0
+measure (s ∷ ss) = s.hi - s.lo + measure ss
+
+pub clipped-measure : (cap : ℕ) (ss : List Span) → before cap ss ≡ true → clipped cap ss ≡ measure ss
+clipped-measure cap [] bound = refl
+clipped-measure cap (s ∷ ss) bound = grind (clipped-measure cap ss, s.valid)
+
+pub count-congr : (n : ℕ) (left right : ℕ → Bool) →
+  ((p : ℕ) → left p ≡ right p) → count n left ≡ count n right
+count-congr zero left right same = refl
+count-congr (suc n) left right same = grind (count-congr n left right same, same n)
+
+pub normalized-union-size : (cap : ℕ) (ss : List Span) → before cap ss ≡ true →
+  measure (normalize ss) ≡ count cap (contains ss)
+normalized-union-size cap ss bound =
+  grind (count-separated cap (normalize ss) (normalize-separated ss),
+    clipped-measure cap (normalize ss) (normalize-before cap ss bound),
+    count-congr cap (contains (normalize ss)) (contains ss) (normalize-membership ss))
+
+pub count-bound : (n : ℕ) (pred : ℕ → Bool) → count n pred ≤ n
+count-bound zero pred = omega
+count-bound (suc n) pred = grind (count-bound n pred)
+
+pub normalized-size-bound : (cap : ℕ) (ss : List Span) → before cap ss ≡ true →
+  measure (normalize ss) ≤ cap
+normalized-size-bound cap ss bound = omega (normalized-union-size cap ss bound, count-bound cap (contains ss))
+
+pub duplicate-no-gain : (cap : ℕ) (s : Span) (ss : List Span) → before cap (s ∷ ss) ≡ true →
+  measure (normalize (s ∷ s ∷ ss)) ≡ measure (normalize (s ∷ ss))
+duplicate-no-gain cap s ss bound =
+  let doubled : before cap (s ∷ s ∷ ss) ≡ true = grind in
+  let same : (p : ℕ) → contains (s ∷ s ∷ ss) p ≡ contains (s ∷ ss) p = λ p. grind in
+  grind (normalized-union-size cap (s ∷ s ∷ ss) doubled, normalized-union-size cap (s ∷ ss) bound,
+    count-congr cap (contains (s ∷ s ∷ ss)) (contains (s ∷ ss)) same)
+
+pub adjacent-swap-preserves-size : (cap : ℕ) (s t : Span) (ss : List Span) →
+  before cap (s ∷ t ∷ ss) ≡ true →
+  measure (normalize (s ∷ t ∷ ss)) ≡ measure (normalize (t ∷ s ∷ ss))
+adjacent-swap-preserves-size cap s t ss bound =
+  let swapped : before cap (t ∷ s ∷ ss) ≡ true = grind in
+  let same : (p : ℕ) → contains (s ∷ t ∷ ss) p ≡ contains (t ∷ s ∷ ss) p = λ p. grind in
+  grind (normalized-union-size cap (s ∷ t ∷ ss) bound, normalized-union-size cap (t ∷ s ∷ ss) swapped,
+    count-congr cap (contains (s ∷ t ∷ ss)) (contains (t ∷ s ∷ ss)) same)
+
+pub normalized-extensional : (cap : ℕ) (left right : List Span) →
+  before cap left ≡ true → before cap right ≡ true →
+  ((p : ℕ) → contains left p ≡ contains right p) →
+  measure (normalize left) ≡ measure (normalize right)
+normalized-extensional cap left right lb rb same =
+  grind (normalized-union-size cap left lb, normalized-union-size cap right rb,
+    count-congr cap (contains left) (contains right) same)
+
+pub normalized-idempotent-size : (cap : ℕ) (ss : List Span) → before cap ss ≡ true →
+  measure (normalize (normalize ss)) ≡ measure (normalize ss)
+normalized-idempotent-size cap ss bound =
+  normalized-extensional cap (normalize ss) ss (normalize-before cap ss bound) bound (normalize-membership ss)
+
+pub count-monotone : (n : ℕ) (left right : ℕ → Bool) →
+  ((p : ℕ) → left p ≡ true → right p ≡ true) → count n left ≤ count n right
+count-monotone zero left right includes = omega
+count-monotone (suc n) left right includes = grind (count-monotone n left right includes, includes n)
+
+pub normalized-monotone : (cap : ℕ) (left right : List Span) →
+  before cap left ≡ true → before cap right ≡ true →
+  ((p : ℕ) → contains left p ≡ true → contains right p ≡ true) →
+  measure (normalize left) ≤ measure (normalize right)
+normalized-monotone cap left right lb rb includes =
+  omega (normalized-union-size cap left lb, normalized-union-size cap right rb,
+    count-monotone cap (contains left) (contains right) includes)
