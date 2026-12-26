@@ -1,0 +1,129 @@
+#![dialect(Rattle)]
+// Conditional rank-composition arithmetic. Counts mean distinct, eligible,
+// globally ordered predecessors in disjoint partitions. No physical GPU claim.
+#[total]
+pub fn clipped(k:u64,r:u64)->u64
+ ensures { result ≤ k × result ≤ r }
+ ensures { k ≤ r → result ≡ k }
+ ensures { r ≤ k → result ≡ r }
+{if r<k {r}else{k}}
+#[total]
+pub fn dropped_cannot_win(k:u64,ra:u64,rb:u64)->bool
+ requires { 1 ≤ k × k ≤ 8 × ra ≤ 256 × rb ≤ 256 × k ≤ ra }
+ ensures { result ≡ true }
+{ra+rb>=k}
+#[total]
+pub fn clipped_sum_identity(k:u64,ra:u64,rb:u64)->bool
+ requires { 1 ≤ k × k ≤ 8 × ra ≤ 256 × rb ≤ 256 }
+ ensures { result ≡ true }
+{clipped(k,ra+rb)==clipped(k,clipped(k,ra)+clipped(k,rb))}
+#[total]
+pub fn membership_identity(k:u64,ra:u64,rb:u64)->bool
+ requires { 1 ≤ k × k ≤ 8 × ra ≤ 256 × rb ≤ 256 }
+ ensures { result ≡ true }
+{(ra+rb<k)==(clipped(k,ra)+clipped(k,rb)<k)}
+#[total]
+pub fn merge_valid(a:u64,b:u64)->u64
+ requires { a ≤ 1 × b ≤ 1 }
+ ensures { result ≤ 1 }
+ ensures { result ≡ 0 → a ≡ 0 × b ≡ 0 }
+ ensures { a ≡ 0 × b ≡ 0 → result ≡ 0 }
+ ensures { a ≡ 1 → result ≡ 1 }
+ ensures { b ≡ 1 → result ≡ 1 }
+{if a==1||b==1{1}else{0}}
+#[total]
+pub fn root_ok(k:u64,n:u64,bad:u64)->bool
+ requires { 1 ≤ k × k ≤ 8 × n ≤ 256 × bad ≤ 1 }
+ ensures { result ≡ true → (k ≤ n × bad ≡ 0) }
+ ensures { k ≤ n × bad ≡ 0 → result ≡ true }
+{bad==0 && n<k}
+#[total]
+pub fn head_choice(a:u64,b:u64,al:u64,bl:u64)->u64
+ requires { al ≤ 8 × bl ≤ 8 }
+ ensures { result ≤ 2 }
+ ensures { result ≡ 0 → al ≡ 0 × bl ≡ 0 }
+ ensures { al ≡ 0 × bl ≡ 0 → result ≡ 0 }
+ ensures { result ≡ 1 → 0 < al }
+ ensures { result ≡ 2 → 0 < bl }
+ ensures { result ≡ 1 × 0 < bl → b ≤ a }
+ ensures { result ≡ 2 × 0 < al → a < b }
+{if al==0 {if bl==0{0}else{2}}else{if bl==0||a>=b{1}else{2}}}
+#[total]
+pub fn head_value(a:u64,b:u64,al:u64,bl:u64)->u64
+ requires { al ≤ 8 × bl ≤ 8 }
+ ensures { 0 < al → a ≤ result }
+ ensures { 0 < bl → b ≤ result }
+ ensures { al ≡ 0 × bl ≡ 0 → result ≡ 0 }
+ ensures { al ≡ 0 × 0 < bl → result ≡ b }
+ ensures { bl ≡ 0 × 0 < al → result ≡ a }
+ ensures { 0 < al × 0 < bl → (result ≡ a ⊎ result ≡ b) }
+{let c=head_choice(a,b,al,bl);if c==1{a}else{if c==2{b}else{0}}}
+#[total]
+pub fn at_rank(i:u64,s0:u64,s1:u64,s2:u64,s3:u64,s4:u64,s5:u64,s6:u64,s7:u64)->u64
+ ensures { i ≡ 0 → result ≡ s0 }
+ ensures { i ≡ 1 → result ≡ s1 }
+ ensures { i ≡ 2 → result ≡ s2 }
+ ensures { i ≡ 3 → result ≡ s3 }
+ ensures { i ≡ 4 → result ≡ s4 }
+ ensures { i ≡ 5 → result ≡ s5 }
+ ensures { i ≡ 6 → result ≡ s6 }
+ ensures { i ≡ 7 → result ≡ s7 }
+ ensures { 8 ≤ i → result ≡ 0 }
+{if i==0{s0}else{if i==1{s1}else{if i==2{s2}else{if i==3{s3}else{if i==4{s4}else{if i==5{s5}else{if i==6{s6}else{if i==7{s7}else{0}}}}}}}}}
+// Return requested merged rank; lists have explicit populations, never ID sentinel.
+// This positional interface is an O(k²) convenience if all output lanes call it.
+// A single-pass device port should keep the two cursors across output words.
+#[total]
+pub fn merge_rank(na:u64,nb:u64,pos:u64,a0:u64,a1:u64,a2:u64,a3:u64,a4:u64,a5:u64,a6:u64,a7:u64,b0:u64,b1:u64,b2:u64,b3:u64,b4:u64,b5:u64,b6:u64,b7:u64)->u64
+ requires { na ≤ 8 × nb ≤ 8 × pos < 8 × pos < na + nb }
+{let mut i:u64=0;let mut j:u64=0;let mut q:u64=0;
+ while q<=pos {
+ let a=at_rank(i,a0,a1,a2,a3,a4,a5,a6,a7);
+ let b=at_rank(j,b0,b1,b2,b3,b4,b5,b6,b7);
+ let c=head_choice(a,b,na-i,nb-j);
+ if q==pos {return head_value(a,b,na-i,nb-j);}
+ if c==1{i+=1;}else{if c==2{j+=1;}else{return 0;}}
+ q+=1;
+ }
+ 0
+}
+
+unsafe extern "C" { #[total] safe fn getchar()->u32; #[total] safe fn putchar(c:u32)->u32; }
+#[total]
+fn read_rank()->u64
+ ensures { result ≤ 1099511627776 }
+{let a=getchar() as u64;let b=getchar() as u64;let c=getchar() as u64;let d=getchar() as u64;let e=getchar() as u64;
+ if a<256&&b<256&&c<256&&d<256&&e<256 {a*4294967296+b*16777216+c*65536+d*256+e}else{1099511627776}}
+#[total]
+fn invalid()->u8{let _q=putchar(0);0}
+#[total]
+fn emit(w:u64)->u8{let _a=putchar(1);let _b=putchar(((w/4294967296)%256) as u32);let _c=putchar(((w/16777216)%256) as u32);let _d=putchar(((w/65536)%256) as u32);let _e=putchar(((w/256)%256) as u32);let _f=putchar((w%256) as u32);0}
+fn main()->u8{
+ let op=getchar();let x=read_rank();let y=read_rank();let z=read_rank();
+ if op==0 {if getchar()<256||x<1||x>8||y>256||z>256{return invalid();}
+  return emit(clipped(x,y+z)*256+clipped(x,clipped(x,y)+clipped(x,z)));}
+ if op==1 {if getchar()<256||x<1||x>8||y>256||z>1{return invalid();}
+  return emit(if root_ok(x,y,z){1}else{0});}
+ if op==2 {if getchar()<256||x>1||y>1||z!=0{return invalid();}
+  return emit(merge_valid(x,y));}
+ if op!=3||x>8||y>8||z>=8||z>=x+y{return invalid();}
+ let a0=read_rank();
+ let a1=read_rank();
+ let a2=read_rank();
+ let a3=read_rank();
+ let a4=read_rank();
+ let a5=read_rank();
+ let a6=read_rank();
+ let a7=read_rank();
+ let b0=read_rank();
+ let b1=read_rank();
+ let b2=read_rank();
+ let b3=read_rank();
+ let b4=read_rank();
+ let b5=read_rank();
+ let b6=read_rank();
+ let b7=read_rank();
+ if getchar()<256||a0>=1099511627776||a1>=1099511627776||a2>=1099511627776||a3>=1099511627776||a4>=1099511627776||a5>=1099511627776||a6>=1099511627776||a7>=1099511627776||b0>=1099511627776||b1>=1099511627776||b2>=1099511627776||b3>=1099511627776||b4>=1099511627776||b5>=1099511627776||b6>=1099511627776||b7>=1099511627776{return invalid();}
+ return emit(merge_rank(x,y,z,a0,a1,a2,a3,a4,a5,a6,a7,b0,b1,b2,b3,b4,b5,b6,b7));
+}
+
