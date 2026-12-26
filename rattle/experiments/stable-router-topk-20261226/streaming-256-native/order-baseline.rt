@@ -1,0 +1,222 @@
+#![dialect(Rattle)]
+// Stable streaming bounded expert router; no arrays, pointers or heap.
+// Integer representation of the finite binary32 ordering; no floating instruction needed.
+#[total]
+pub fn order_key(w:u64)->u64
+ requires { w ≤ 4294967295 }
+ ensures { 1 ≤ result × result ≤ 4294967295 }
+ ensures { w < 2147483648 → result ≡ 2147483648 + w }
+ ensures { 2147483648 ≤ w → result ≡ 4294967296 - w }
+{if w<2147483648 {2147483648+w}else{4294967296-w}}
+#[total]
+pub fn finite_word(w:u64)->bool
+ ensures { result ≡ true → (w < 2139095040 ⊎ (2147483648 ≤ w × w < 4286578688)) }
+ ensures { (w < 2139095040 ⊎ (2147483648 ≤ w × w < 4286578688)) → result ≡ true }
+{w<2139095040 || (w>=2147483648 && w<4286578688)}
+#[total]
+pub fn slot_ok(w:u64,m:u64)->bool
+ ensures { result ≡ true → w ≤ 4294967295 × m ≤ 1 }
+ ensures { w ≤ 4294967295 × m ≡ 0 → result ≡ true }
+ ensures { m ≡ 1 × w < 2139095040 → result ≡ true }
+ ensures { m ≡ 1 × 2147483648 ≤ w × w < 4286578688 → result ≡ true }
+ ensures { m ≡ 1 × 2139095040 ≤ w × w < 2147483648 → result ≡ false }
+ ensures { m ≡ 1 × 4286578688 ≤ w → result ≡ false }
+{w<=4294967295 && m<=1 && (m==0 || finite_word(w))}
+#[total]
+pub fn prefer(a:u64,b:u64,i:u64,j:u64)->bool
+ ensures { result ≡ true → (b < a ⊎ (a ≡ b × i < j)) }
+ ensures { (b < a ⊎ (a ≡ b × i < j)) → result ≡ true }
+{a>b || (a==b && i<j)}
+#[total]
+pub fn strict_total(a:u64,b:u64,i:u64,j:u64)->bool
+ requires { i < j ⊎ j < i }
+ ensures { result ≡ true }
+{prefer(a,b,i,j)!=prefer(b,a,j,i)}
+#[total]
+pub fn transitive(a:u64,b:u64,c:u64,i:u64,j:u64,k:u64)->bool
+ ensures { result ≡ true }
+{if prefer(a,b,i,j) && prefer(b,c,j,k) {prefer(a,c,i,k)}else{true}}
+#[total]
+pub fn word_before(a:u64,b:u64,i:u64,j:u64)->bool
+ requires { a ≤ 4294967295 × b ≤ 4294967295 }
+ ensures { a < 2147483648 × b < 2147483648 × b < a → result ≡ true }
+ ensures { 2147483648 ≤ a × 2147483648 ≤ b × a < b → result ≡ true }
+ ensures { a < 2147483648 × 2147483648 ≤ b × (0 < a ⊎ 2147483648 < b) → result ≡ true }
+ ensures { a ≡ b × i < j → result ≡ true }
+ ensures { a ≡ 0 × b ≡ 2147483648 × i < j → result ≡ true }
+ ensures { a ≡ 2147483648 × b ≡ 0 × i < j → result ≡ true }
+{prefer(order_key(a),order_key(b),i,j)}
+
+#[total]
+pub fn rank_word(key:u64,i:u64)->u64
+ requires { 1 ≤ key × key ≤ 4294967295 × i ≤ 255 }
+ ensures { result ≡ key * 256 + (255 - i) }
+ ensures { 256 ≤ result × result ≤ 1099511627775 }
+{key*256+(255-i)}
+#[total]
+pub fn encoded_prefer(a:u64,b:u64,i:u64,j:u64)->bool
+ requires { 1 ≤ a × a ≤ 4294967295 × 1 ≤ b × b ≤ 4294967295 × i ≤ 255 × j ≤ 255 }
+ ensures { result ≡ true → (b < a ⊎ (a ≡ b × i < j)) }
+ ensures { (b < a ⊎ (a ≡ b × i < j)) → result ≡ true }
+{rank_word(a,i)>rank_word(b,j)}
+#[total]
+pub fn decode_index(w:u64)->u64
+ ensures { result ≤ 255 }
+ ensures { result ≡ 255 - (w % 256) }
+{255-(w%256)}
+#[total]
+pub fn hi(a:u64,b:u64)->u64
+ ensures { a ≤ result × b ≤ result }
+ ensures { (a ≤ b × result ≡ b) ⊎ (b ≤ a × result ≡ a) }
+{if a>=b {a}else{b}}
+#[total]
+pub fn lo(a:u64,b:u64)->u64
+ ensures { result ≤ a × result ≤ b }
+ ensures { (a ≤ b × result ≡ a) ⊎ (b ≤ a × result ≡ b) }
+{if a<=b {a}else{b}}
+#[total]
+pub fn swap_is_permutation(a:u64,b:u64)->bool
+ ensures { result ≡ true }
+{let high=hi(a,b);let low=lo(a,b);(high==a && low==b)||(high==b && low==a)}
+#[total]
+pub fn adjacent_after_insert(a:u64,b:u64,x:u64)->bool
+ requires { b ≤ a }
+ ensures { result ≡ true }
+{hi(a,x)>=hi(b,lo(a,x))}
+#[total]
+pub fn ordered_insertion_step(x:u64,s0:u64,s1:u64,s2:u64,s3:u64,s4:u64,s5:u64,s6:u64,s7:u64)->bool
+ requires { s1 ≤ s0 × s2 ≤ s1 × s3 ≤ s2 × s4 ≤ s3 × s5 ≤ s4 × s6 ≤ s5 × s7 ≤ s6 }
+ ensures { result ≡ true }
+{let h0=hi(s0,x);let c0=lo(s0,x);
+ let h1=hi(s1,c0);let c1=lo(s1,c0);
+ let h2=hi(s2,c1);let c2=lo(s2,c1);
+ let h3=hi(s3,c2);let c3=lo(s3,c2);
+ let h4=hi(s4,c3);let c4=lo(s4,c3);
+ let h5=hi(s5,c4);let c5=lo(s5,c4);
+ let h6=hi(s6,c5);let c6=lo(s6,c5);
+ let h7=hi(s7,c6);let c7=lo(s7,c6);
+ h0>=h1 && h1>=h2 && h2>=h3 && h3>=h4 && h4>=h5 && h5>=h6 && h6>=h7}
+#[total]
+pub fn valid_slots(k:u64,s0:u64,s1:u64,s2:u64,s3:u64,s4:u64,s5:u64,s6:u64,s7:u64)->bool
+ requires { 1 ≤ k × k ≤ 8 }
+ ensures { result ≡ true × 0 < k → 0 < s0 }
+ ensures { result ≡ true × 1 < k → 0 < s1 }
+ ensures { result ≡ true × 2 < k → 0 < s2 }
+ ensures { result ≡ true × 3 < k → 0 < s3 }
+ ensures { result ≡ true × 4 < k → 0 < s4 }
+ ensures { result ≡ true × 5 < k → 0 < s5 }
+ ensures { result ≡ true × 6 < k → 0 < s6 }
+ ensures { result ≡ true × 7 < k → 0 < s7 }
+ ensures { result ≡ true × 1 < k → s1 < s0 }
+ ensures { result ≡ true × 2 < k → s2 < s1 }
+ ensures { result ≡ true × 3 < k → s3 < s2 }
+ ensures { result ≡ true × 4 < k → s4 < s3 }
+ ensures { result ≡ true × 5 < k → s5 < s4 }
+ ensures { result ≡ true × 6 < k → s6 < s5 }
+ ensures { result ≡ true × 7 < k → s7 < s6 }
+{(k<=0 || s0>0) && (k<=1 || s1>0) && (k<=2 || s2>0) && (k<=3 || s3>0) && (k<=4 || s4>0) && (k<=5 || s5>0) && (k<=6 || s6>0) && (k<=7 || s7>0) && (k<=1 || s0>s1) && (k<=2 || s1>s2) && (k<=3 || s2>s3) && (k<=4 || s3>s4) && (k<=5 || s4>s5) && (k<=6 || s5>s6) && (k<=7 || s6>s7)}
+#[total]
+pub fn valid_ids(n:u64,k:u64,d0:u64,d1:u64,d2:u64,d3:u64,d4:u64,d5:u64,d6:u64,d7:u64)->bool
+ requires { 1 ≤ n × n ≤ 256 × 1 ≤ k × k ≤ 8 }
+ ensures { result ≡ true × 0 < k → d0 < n }
+ ensures { result ≡ true × 1 < k → d1 < n }
+ ensures { result ≡ true × 2 < k → d2 < n }
+ ensures { result ≡ true × 3 < k → d3 < n }
+ ensures { result ≡ true × 4 < k → d4 < n }
+ ensures { result ≡ true × 5 < k → d5 < n }
+ ensures { result ≡ true × 6 < k → d6 < n }
+ ensures { result ≡ true × 7 < k → d7 < n }
+ 
+ ensures { result ≡ true × 1 < k → (d0 < d1 ⊎ d1 < d0) }
+ ensures { result ≡ true × 2 < k → (d0 < d2 ⊎ d2 < d0) }
+ ensures { result ≡ true × 2 < k → (d1 < d2 ⊎ d2 < d1) }
+ ensures { result ≡ true × 3 < k → (d0 < d3 ⊎ d3 < d0) }
+ ensures { result ≡ true × 3 < k → (d1 < d3 ⊎ d3 < d1) }
+ ensures { result ≡ true × 3 < k → (d2 < d3 ⊎ d3 < d2) }
+ ensures { result ≡ true × 4 < k → (d0 < d4 ⊎ d4 < d0) }
+ ensures { result ≡ true × 4 < k → (d1 < d4 ⊎ d4 < d1) }
+ ensures { result ≡ true × 4 < k → (d2 < d4 ⊎ d4 < d2) }
+ ensures { result ≡ true × 4 < k → (d3 < d4 ⊎ d4 < d3) }
+ ensures { result ≡ true × 5 < k → (d0 < d5 ⊎ d5 < d0) }
+ ensures { result ≡ true × 5 < k → (d1 < d5 ⊎ d5 < d1) }
+ ensures { result ≡ true × 5 < k → (d2 < d5 ⊎ d5 < d2) }
+ ensures { result ≡ true × 5 < k → (d3 < d5 ⊎ d5 < d3) }
+ ensures { result ≡ true × 5 < k → (d4 < d5 ⊎ d5 < d4) }
+ ensures { result ≡ true × 6 < k → (d0 < d6 ⊎ d6 < d0) }
+ ensures { result ≡ true × 6 < k → (d1 < d6 ⊎ d6 < d1) }
+ ensures { result ≡ true × 6 < k → (d2 < d6 ⊎ d6 < d2) }
+ ensures { result ≡ true × 6 < k → (d3 < d6 ⊎ d6 < d3) }
+ ensures { result ≡ true × 6 < k → (d4 < d6 ⊎ d6 < d4) }
+ ensures { result ≡ true × 6 < k → (d5 < d6 ⊎ d6 < d5) }
+ ensures { result ≡ true × 7 < k → (d0 < d7 ⊎ d7 < d0) }
+ ensures { result ≡ true × 7 < k → (d1 < d7 ⊎ d7 < d1) }
+ ensures { result ≡ true × 7 < k → (d2 < d7 ⊎ d7 < d2) }
+ ensures { result ≡ true × 7 < k → (d3 < d7 ⊎ d7 < d3) }
+ ensures { result ≡ true × 7 < k → (d4 < d7 ⊎ d7 < d4) }
+ ensures { result ≡ true × 7 < k → (d5 < d7 ⊎ d7 < d5) }
+ ensures { result ≡ true × 7 < k → (d6 < d7 ⊎ d7 < d6) }
+{(k<=0 || d0<n) && (k<=1 || d1<n) && (k<=2 || d2<n) && (k<=3 || d3<n) && (k<=4 || d4<n) && (k<=5 || d5<n) && (k<=6 || d6<n) && (k<=7 || d7<n) && (k<=1 || d0!=d1) && (k<=2 || d0!=d2) && (k<=2 || d1!=d2) && (k<=3 || d0!=d3) && (k<=3 || d1!=d3) && (k<=3 || d2!=d3) && (k<=4 || d0!=d4) && (k<=4 || d1!=d4) && (k<=4 || d2!=d4) && (k<=4 || d3!=d4) && (k<=5 || d0!=d5) && (k<=5 || d1!=d5) && (k<=5 || d2!=d5) && (k<=5 || d3!=d5) && (k<=5 || d4!=d5) && (k<=6 || d0!=d6) && (k<=6 || d1!=d6) && (k<=6 || d2!=d6) && (k<=6 || d3!=d6) && (k<=6 || d4!=d6) && (k<=6 || d5!=d6) && (k<=7 || d0!=d7) && (k<=7 || d1!=d7) && (k<=7 || d2!=d7) && (k<=7 || d3!=d7) && (k<=7 || d4!=d7) && (k<=7 || d5!=d7) && (k<=7 || d6!=d7)}
+unsafe extern "C" { #[total] safe fn getchar()->u32; #[total] safe fn putchar(c:u32)->u32; }
+#[total]
+fn read_word()->u64
+ ensures { result ≤ 4294967296 }
+{let a=getchar() as u64;let b=getchar() as u64;let c=getchar() as u64;let d=getchar() as u64;
+ if a<256 && b<256 && c<256 && d<256 { a*16777216+b*65536+c*256+d } else {4294967296}}
+#[total]
+fn combine(h:u64,l:u64)->u64
+ requires { h < 4294967296 × l < 4294967296 }
+ ensures { result ≡ h * 4294967296 + l }
+{h * 4294967296 + l}
+#[total]
+fn emit_invalid()->u8 {let _x=putchar(0);let _x0=putchar(255); let _x1=putchar(255); let _x2=putchar(255); let _x3=putchar(255); let _x4=putchar(255); let _x5=putchar(255); let _x6=putchar(255); let _x7=putchar(255);0}
+#[total]
+fn emit_valid(k:u64,d0:u64,d1:u64,d2:u64,d3:u64,d4:u64,d5:u64,d6:u64,d7:u64)->u8
+ requires { 1 ≤ k × k ≤ 8 × d0 ≤ 255 × d1 ≤ 255 × d2 ≤ 255 × d3 ≤ 255 × d4 ≤ 255 × d5 ≤ 255 × d6 ≤ 255 × d7 ≤ 255 }
+{let _v=putchar(1);
+ let _x0=putchar((if k>0{d0}else{255}) as u32);
+ let _x1=putchar((if k>1{d1}else{255}) as u32);
+ let _x2=putchar((if k>2{d2}else{255}) as u32);
+ let _x3=putchar((if k>3{d3}else{255}) as u32);
+ let _x4=putchar((if k>4{d4}else{255}) as u32);
+ let _x5=putchar((if k>5{d5}else{255}) as u32);
+ let _x6=putchar((if k>6{d6}else{255}) as u32);
+ let _x7=putchar((if k>7{d7}else{255}) as u32);0}
+#[total]
+pub fn select_stream(n:u64,k:u64)->u8 {
+ if n==0 || n>256 || k==0 || k>8 || k>n{return emit_invalid();}
+ let mut i:u64=0;
+ let mut s0:u64=0; let mut s1:u64=0; let mut s2:u64=0; let mut s3:u64=0; let mut s4:u64=0; let mut s5:u64=0; let mut s6:u64=0; let mut s7:u64=0;
+ while i<n {
+  let w=read_word();let m=getchar() as u64;
+  if !slot_ok(w,m){return emit_invalid();}
+  if m==1 {
+   let x=rank_word(order_key(w),i);
+   let t0=lo(s0,x);s0=hi(s0,x);
+   let t1=lo(s1,t0);s1=hi(s1,t0);
+   let t2=lo(s2,t1);s2=hi(s2,t1);
+   let t3=lo(s3,t2);s3=hi(s3,t2);
+   let t4=lo(s4,t3);s4=hi(s4,t3);
+   let t5=lo(s5,t4);s5=hi(s5,t4);
+   let t6=lo(s6,t5);s6=hi(s6,t5);
+   let t7=lo(s7,t6);s7=hi(s7,t6);
+  }
+  i+=1;
+ }
+ if getchar()<256{return emit_invalid();}
+ if !valid_slots(k,s0,s1,s2,s3,s4,s5,s6,s7){return emit_invalid();}
+ let d0=decode_index(s0);
+ let d1=decode_index(s1);
+ let d2=decode_index(s2);
+ let d3=decode_index(s3);
+ let d4=decode_index(s4);
+ let d5=decode_index(s5);
+ let d6=decode_index(s6);
+ let d7=decode_index(s7);
+ if !valid_ids(n,k,d0,d1,d2,d3,d4,d5,d6,d7){return emit_invalid();}
+ emit_valid(k,d0,d1,d2,d3,d4,d5,d6,d7)
+}
+fn main()->u8 {
+ let nh=read_word();let nl=read_word();let kh=read_word();let kl=read_word();
+ if nh>=4294967296||nl>=4294967296||kh>=4294967296||kl>=4294967296{return emit_invalid();}
+ select_stream(combine(nh,nl),combine(kh,kl))
+}
