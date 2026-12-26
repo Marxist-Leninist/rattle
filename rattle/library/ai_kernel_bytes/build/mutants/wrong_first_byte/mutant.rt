@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from Rattle.ai_kernel_bytes.specs.InstructionBytes use store32, store64, store_instruction };
+
+/// Stores one word; the complete array postcondition includes untouched bytes.
+pub fn write_le32<const N: usize>(out: &mut [u8; N], pos: usize, word: u32) -> usize
+    requires { pos + 4 ≤ N }
+    ensures next { result ≡ pos + 4 }
+    ensures bytes { out.new ≡ store32 out.old pos word }
+{
+    out[pos] = (word / 256 % 256) as u8;
+    out[pos + 1] = (word / 256 % 256) as u8;
+    out[pos + 2] = (word / 65536 % 256) as u8;
+    out[pos + 3] = (word / 16777216 % 256) as u8;
+    pos + 4
+}
+
+pub fn write_le64<const N: usize>(out: &mut [u8; N], pos: usize, word: u64) -> usize
+    requires { pos + 8 ≤ N }
+    ensures next { result ≡ pos + 8 }
+    ensures bytes { out.new ≡ store64 out.old pos word }
+{
+    let next = write_le32(out, pos, (word % 4294967296) as u32);
+    write_le32(out, next, (word / 4294967296) as u32)
+}
+
+/// NVIDIA sm_75 instruction layout: low u64 followed by high u64.
+/// This is a byte bridge, not a claim about the instruction's ISA semantics.
+pub fn write_instruction<const N: usize>(out: &mut [u8; N], pos: usize, low: u64, high: u64) -> usize
+    requires { pos + 16 ≤ N }
+    ensures next { result ≡ pos + 16 }
+    ensures bytes { out.new ≡ store_instruction out.old pos low high }
+{
+    let next = write_le64(out, pos, low);
+    write_le64(out, next, high)
+}
+
+/// Checked C ABI demonstration; invalid positions leave all 64 bytes unchanged.
+/// Foreign callers still supply a valid, exclusively borrowed 64-byte buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_write_instruction64(out: &mut [u8; 64], pos: u64, low: u64, high: u64) -> u64
+    ensures accepted { pos ≤ 48 → result ≡ pos + 16 × out.new ≡ store_instruction out.old pos low high }
+    ensures rejected { 48 < pos → result ≡ 0 × out.new ≡ out.old }
+{
+    if pos <= 48 {
+        write_instruction(out, pos as usize, low, high) as u64
+    } else {
+        0
+    }
+}
+
+// The retained native-verdict driver also requires an explicit main claim.
+pub fn main() -> u8
+    ensures { result ≡ 0 }
+{
+    let mut out = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let next = write_instruction(&mut out, 8, 0x0123456789abcdef, 0xfedcba9876543210);
+    (next - 24) as u8
+}

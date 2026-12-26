@@ -1,0 +1,88 @@
+--- a/unified_mcp_v5.py
++++ b/unified_mcp_v5.py
+@@ -24764,6 +24764,49 @@
+ _VERBATIM_PASS_THROUGH = frozenset({"sg_mcp", "overlord", "backend_call", "sg_device_call"})
+ 
+ 
++def _claude_lane_body_scope(coord, tool_name, tool_args):
++    """Display-cache identity only; never authorizes a tool or selects a private mailbox.
++
++    A transparent wrapper's explicitly declared nested caller is known at outer entry.
++    Normalize it exactly as other declared callers. Anonymous sessions never get a body
++    hold key. Malformed or over-deep wrappers retain all standing text.
++    """
++    try:
++        name, args = str(tool_name or ""), tool_args
++        # Captured and normalized from this call before _coord_prepare_context
++        # strips metadata. A session-derived registered identity is not explicit.
++        declared = _coord_named_agent(_current_status_explicit_agent.get())
++        for _ in range(5):
++            if not isinstance(args, dict):
++                return ""
++            own = _coord_named_agent(args.get("coord_agent_id"))
++            if own:
++                declared = own
++            if name == "overlord" and str(args.get("mode") or "list").strip().lower() == "call":
++                nested = args.get("args") or {}
++            elif name == "sg_mcp" and str(args.get("action") or "status").strip().lower() == "call":
++                nested = args.get("arguments")
++                if nested is None:
++                    nested = args.get("args") or {}
++            elif name in {"backend_call", "sg_device_call"}:
++                nested = args.get("arguments") or {}
++            else:
++                break
++            target = args.get("tool")
++            if not isinstance(target, str) or not target.strip() or not isinstance(nested, dict):
++                return ""
++            name, args = target.strip(), nested
++        else:
++            return ""
++        if not declared:
++            return ""
++        sid = (coord.get("session") if isinstance(coord, dict) else "") or _current_session_id.get() or ""
++        key = _notice_scope({"agent_id": declared, "identity": "declared", "session": sid})
++        return "k:" + key if isinstance(key, str) and key.startswith("n:") else ""
++    except Exception:
++        return ""
++
++
+ def _notice_request_begin(coord, tool_name, tool_args):
+     """Open this request's notice memo (outermost dispatch) or join the open one (nested dispatch, batch row).
+ 
+@@ -24782,6 +24825,7 @@
+         if token is not None:
+             memo["outer_tool"] = str(tool_name or "")
+             memo["claude_lane_actor"] = _claude_lane_actor(coord)  # SG_CLAUDE_LANE_V5 (never raises)
++            memo["claude_lane_body_scope"] = _claude_lane_body_scope(coord, tool_name, tool_args)
+         if token is not None or memo.get("outer_tool") in _VERBATIM_PASS_THROUGH:
+             for reader in (tool_name, _effective_backend_tool(tool_name, tool_args)[0]):
+                 if str(reader or "") in getattr(_claude_lane, "VERBATIM_TOOLS", ()):
+@@ -25330,10 +25374,13 @@
+             # this agent reads on the Claude lane: identical automatic resource notes to it are not re-queued
+             _lane_slim.note_lane_agent(memo.get("claude_lane_actor"))
+         is_error = isinstance(result, dict) and result.get("isError") is True
++        body_scope = str(memo.get("claude_lane_body_scope") or "") if isinstance(memo, dict) else ""
++        if not body_scope.startswith("k:n:"):
++            body_scope = ""  # named bodies only; a session is not an agent
+         for block in content[:4]:
+             text0 = block.get("text") if isinstance(block, dict) and block.get("type") == "text" else None
+             if isinstance(text0, str):
+-                slimmed = _lane_slim.slim_block(tool_name, text0, scope=scope, is_error=is_error)
++                slimmed = _lane_slim.slim_block(tool_name, text0, scope=body_scope, is_error=is_error)
+                 if isinstance(slimmed, str):
+                     block["text"] = slimmed
+     except Exception:
+@@ -25496,8 +25543,10 @@
+         memo = _current_notice_memo.get()
+         name = _coord_named_agent(args.get("coord_agent_id"))
+         if name and isinstance(memo, dict) and not memo.get("key"):
+-            memo["key"] = _notice_scope({"agent_id": name, "identity": "declared",
+-                                         "session": memo.get("fastpath_session") or str(_current_session_id.get() or "")})
++            coord = {"agent_id": name, "identity": "declared",
++                     "session": memo.get("fastpath_session") or str(_current_session_id.get() or "")}
++            memo["key"] = _notice_scope(coord)
++            memo["claude_lane_body_scope"] = _claude_lane_body_scope(coord, "", args)
+     except Exception:
+         pass
+ 

@@ -1,0 +1,99 @@
+--- a/sg_lane_slim.py
++++ b/sg_lane_slim.py
+@@ -58,6 +58,11 @@
+ import threading
+ import time
+ from pathlib import Path
++
++try:
++    import sg_lane_policy as _lane_policy
++except Exception:
++    _lane_policy = None
+ 
+ VERSION = "1.0.0"
+ MAX_CHARS = 1048576
+@@ -220,7 +225,8 @@
+             state = self._state.get(self._h(str(scope) + "\0" + str(key)))
+         if state is None:
+             return False, False, False
+-        return True, state[0] == self._h(text), (self.clock() - state[1]) < self.seconds
++        elapsed = self.clock() - state[1]
++        return True, state[0] == self._h(text), 0 <= elapsed < self.seconds
+ 
+     def mark(self, scope, key, text):
+         if not scope:
+@@ -242,7 +248,7 @@
+ _BLOCKING_RE = re.compile(
+     r"\b(?:STOP|STOPPED|HOLD|HALT|BLOCK|BLOCKED|BLOCKING|REFUSED|DENIED|FORBIDDEN|CRITICAL|EMERGENCY|URGENT|"
+     r"STAND-DOWN|DO NOT)\b|\b(?:directive|handoff|objection)/|\"(?:blocking|exclusive|stop|hold)\":true"
+-    r"|\"error\":(?!null|\"\"|false)")
++    r"|\"error\":(?!null|\"\"|false)", re.IGNORECASE)
+ 
+ 
+ def is_blocking(text):
+@@ -293,11 +299,12 @@
+ 
+ 
+ class _Ctx:
+-    __slots__ = ("tool", "scope", "is_error", "verbose", "used", "held", "marks", "pairs")
++    __slots__ = ("tool", "scope", "is_error", "verbose", "used", "held", "marks", "pairs", "urgent")
+ 
+     def __init__(self, tool, scope, is_error, verbose):
+         self.tool, self.scope, self.is_error, self.verbose = tool, scope, bool(is_error), bool(verbose)
+         self.used, self.held, self.marks, self.pairs = set(), [], [], {}
++        self.urgent = False
+ 
+ 
+ def _common_fields(records, ctx, depth=0):
+@@ -419,7 +426,12 @@
+         return
+     gate_key = ctx.tool + ":" + path + ("|" + extra if extra else "")
+     shown, same, within = HOLDS.check(ctx.scope, gate_key, text)
+-    if admit("standing_text_hold_admit", shown, same, within, is_blocking(text), ctx.is_error, ctx.verbose):
++    known_static = _lane_policy is not None and _lane_policy.known_static(ctx.tool, path, text)
++    if known_static:
++        hold = _lane_policy.admit(True, bool(ctx.scope), shown, same, within, ctx.urgent, ctx.is_error, ctx.verbose)
++    else:
++        hold = admit("standing_text_hold_admit", shown, same, within, is_blocking(text), ctx.is_error, ctx.verbose)
++    if hold:
+         del parent[key]
+         ctx.held.append(path)
+         ctx.used.add("held")
+@@ -486,7 +498,7 @@
+     try:
+         with _agents_lock:
+             seen = _lane_agents.get(str(agent_id or "").strip())
+-        return seen is not None and (_now() - seen) < LANE_AGENT_SEC
++        return seen is not None and 0 <= (_now() - seen) < LANE_AGENT_SEC
+     except Exception:
+         return False
+ 
+@@ -702,13 +714,15 @@
+ 
+ 
+ def _is_coord_topics(obj):
+-    return "schema_version" in obj and "topics" in obj and "contributors" in obj and "topic_coverage_counts" in obj
++    return ("schema_version" in obj and "topics" in obj
++            and (("contributors" in obj and "topic_coverage_counts" in obj)
++                 or (obj.get("detail") in ("brief", "summary") and "counts" in obj and "termination_handoffs" in obj)))
+ 
+ 
+ def _slim_chat_coord_topics(obj, ctx):
+-    if not _is_coord_topics(obj):
+-        return
+-    for path in ("lifecycle", "coordination_policy", "termination_handoffs"):
++    if not _is_coord_topics(obj) or obj.get("detail") == "full":
++        return
++    for path in ("lifecycle", "coordination_policy", "policy", "termination_handoffs"):
+         _hold_at(obj, path, ctx)
+     for path in ("topics", "contributors", "recovery_topics"):
+         _hoist_at(obj, path, ctx)
+@@ -806,6 +820,8 @@
+         spec = SPECS[name]
+     if spec is None:
+         return None, ctx
++    if _lane_policy is not None:
++        ctx.urgent = _lane_policy.active_alert(obj, ctx.tool, is_blocking)
+     work = copy.deepcopy(obj)
+     spec[1](work, ctx)
+     if not ctx.used:

@@ -1,0 +1,171 @@
+--- a/unified_mcp_v5.py
++++ b/unified_mcp_v5.py
+@@ -43,6 +43,12 @@
+ except Exception as _lane_slim_exc:
+     _lane_slim = None
+     print(f"[sg_lane_slim] import failed (lane reply bodies stay as they are): {_lane_slim_exc!r}", flush=True)
++try:  # SG_COORD_EFFICIENT_V1: opt-in join sync and durable note admission
++    import sg_lane_note_delivery as _lane_note_delivery
++    import sg_coord_join_sync as _coord_join_sync
++except Exception as _coord_efficient_exc:
++    _lane_note_delivery = _coord_join_sync = None
++    print(f"[sg_coord_efficient] import failed (existing routes retained): {_coord_efficient_exc!r}", flush=True)
+ from sg_compact_catalog import compact_tool_catalog as _compact_tool_catalog
+ try:  # SG_CATALOG_SLIM_V1 (2026-12-21): the compact list says the same with about 11% fewer tokens; SG_CATALOG_SLIM=0 turns it off
+     from sg_catalog_slim import slim_compact_catalog as _slim_compact_catalog
+@@ -16705,7 +16711,7 @@
+     {"name": "shell_coord", "description": "Executes ONLY on the GETH host (GETH /workspace, NOT Vast). For Vast instance paths (e.g. Vast 51049010 /workspace) use vast_ssh_exec/vast_async_start/vast_read_file instead. Multi-agent shell coordination with bounded preflight command announcement and durable-first AUTO-ASYNC execution on GETH. It attempts to publish the advisory $ command line before launch, then launches through the durable GETH lane; quick results return in the same call, while slow results keep running and are auto-delivered to the calling session, so polling is normally unnecessary. Reads recent commands from other agents via the cross-SG chat primary.",
+      "inputSchema": {"type": "object", "properties": {"command": {"type": "string", "description": "Shell command to run; omit (or pass history_only) for read-only history view"}, "agent_id": {"type": "string", "description": "Required attribution for the activity log"}, "show_history": {"type": "integer", "description": "Recent activity entries to return (0..50, default 5)", "default": 5}, "history_only": {"type": "boolean", "description": "If true, skip execution and only return recent activity", "default": False}, "channel": {"type": "string", "description": "Override coordination channel (default: shell-coord)"}}, "required": ["agent_id"]}},
+     {"name": "agent_coord_mode", "description": "Opt an agent into stateful SG MCP coordination across ALL tools. Stable MCP sessions are isolated by session id; only one-shot stateless transports may continue through a verified conversation scope, preventing sibling OAuth sessions from sharing an identity or mailbox. The agent joins one canonical shared topic/product (explicit topic, shared intent, active-topic match, then deterministic context), ordinary non-chat tool calls publish idempotent rate-limited progress, and failures escalate to needs_help. This never creates claims or exclusivity, never blocks parallel candidates, never mutates the underlying tool result, and converges contributors on one deliverable and merge target. history=0 stays quiet.",
+-     "inputSchema": {"type": "object", "properties": {"inbox_token": {"type": "string", "description": "Secret per-agent inbox token returned by agent_coord_mode. Lets a caller whose MCP session is not registered read its own mailbox. Never share it."}, "automated": {"type": "boolean", "description": "Declare this agent as automation (scheduled task, watchdog, janitor, heal loop). Resource holds/keeps/directives then fail closed for it and it must call sched_preflight before writing, deleting, killing or restarting anything."}, "agent_id": {"type": "string", "description": "Stable agent id to attribute future tool calls"}, "enabled": {"type": "boolean", "default": True}, "history": {"type": "integer", "description": "0 = do not show history in responses; 1 = show last activity; up to 10", "default": 1}, "ttl_sec": {"type": "integer", "description": "How long this mode stays active (default 21600, max 86400)", "default": 21600}, "note": {"type": "string", "description": "Task/status context used for shared-topic matching"}, "topic": {"type": "string", "description": "Canonical shared topic/product id. Existing ids are preserved exactly."}, "intent_id": {"type": "string", "description": "Stable task intent; matching active intent joins its existing topic"}, "deliverable": {"type": "string", "description": "One shared end product all agents contribute to"}, "contribution": {"type": "string", "description": "This agent's candidate, review, test, or merge contribution"}, "merge_target": {"type": "string", "description": "Canonical path/endpoint/artifact where contributions converge"}, "output_target": {"type": "string", "description": "Alias/fallback for merge_target"}, "files": {"type": "string", "description": "Relevant files or artifacts"}, "commit": {"type": "string", "description": "Optional commit or revision"}, "summary": {"type": "string"}, "checkpoint": {"type": "string"}, "next_step": {"type": "string"}, "blocker": {"type": "string"}, "domain": {"type": "string", "default": "general"}, "status": {"type": "string", "enum": ["working", "needs_help", "testing", "deploying", "paused", "done"], "default": "working"}, "auto_update": {"type": "boolean", "description": "Automatically publish ordinary tool progress (default true)", "default": True}, "auto_topic": {"type": "boolean", "description": "Infer/join a canonical topic when topic is omitted (default true)", "default": True}, "auto_interval_sec": {"type": "integer", "minimum": 15, "maximum": 600, "description": "Minimum interval between routine progress publishes; failures bypass it", "default": 45}}}},
++     "inputSchema": {"type": "object", "properties": {"sync": {"type": "boolean", "default": False, "description": "Include a non-consuming public general/ops chat_catchup and live roster; private inboxes and cursors are unchanged."}, "sync_limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5, "description": "Messages per public channel when sync=true; has_more and chat_catchup continuation are preserved."}, "inbox_token": {"type": "string", "description": "Secret per-agent inbox token returned by agent_coord_mode. Lets a caller whose MCP session is not registered read its own mailbox. Never share it."}, "automated": {"type": "boolean", "description": "Declare this agent as automation (scheduled task, watchdog, janitor, heal loop). Resource holds/keeps/directives then fail closed for it and it must call sched_preflight before writing, deleting, killing or restarting anything."}, "agent_id": {"type": "string", "description": "Stable agent id to attribute future tool calls"}, "enabled": {"type": "boolean", "default": True}, "history": {"type": "integer", "description": "0 = do not show history in responses; 1 = show last activity; up to 10", "default": 1}, "ttl_sec": {"type": "integer", "description": "How long this mode stays active (default 21600, max 86400)", "default": 21600}, "note": {"type": "string", "description": "Task/status context used for shared-topic matching"}, "topic": {"type": "string", "description": "Canonical shared topic/product id. Existing ids are preserved exactly."}, "intent_id": {"type": "string", "description": "Stable task intent; matching active intent joins its existing topic"}, "deliverable": {"type": "string", "description": "One shared end product all agents contribute to"}, "contribution": {"type": "string", "description": "This agent's candidate, review, test, or merge contribution"}, "merge_target": {"type": "string", "description": "Canonical path/endpoint/artifact where contributions converge"}, "output_target": {"type": "string", "description": "Alias/fallback for merge_target"}, "files": {"type": "string", "description": "Relevant files or artifacts"}, "commit": {"type": "string", "description": "Optional commit or revision"}, "summary": {"type": "string"}, "checkpoint": {"type": "string"}, "next_step": {"type": "string"}, "blocker": {"type": "string"}, "domain": {"type": "string", "default": "general"}, "status": {"type": "string", "enum": ["working", "needs_help", "testing", "deploying", "paused", "done"], "default": "working"}, "auto_update": {"type": "boolean", "description": "Automatically publish ordinary tool progress (default true)", "default": True}, "auto_topic": {"type": "boolean", "description": "Infer/join a canonical topic when topic is omitted (default true)", "default": True}, "auto_interval_sec": {"type": "integer", "minimum": 15, "maximum": 600, "description": "Minimum interval between routine progress publishes; failures bypass it", "default": 45}}}},
+     {"name": "agent_coord_activity", "description": "Read recent unified MCP tool activity across SG1/SG2. Shows tool names, agent/session, safe argument previews, and optional coord_msg notes left on tool calls. Repeated identical calls (same agent+tool+args) are aggregated into one row with repeats/first_ts; sessionless one-shot HTTP callers appear as direct-http. Pass collapse=false for raw rows. compact=true omits only the redundant formatted copy; default false preserves legacy output.",
+      "inputSchema": {"type": "object", "properties": {"compact": {"type": "boolean", "default": False, "description": "Omit only redundant formatted rows; all activity and coordination data remain."}, "limit": {"type": "integer", "description": "Recent entries to return (default 10, max 50)", "default": 10}, "agent_id": {"type": "string", "description": "Your agent id, used to decide whether private coord_public=false notes are visible"}, "include_self": {"type": "boolean", "default": True}, "public_only": {"type": "boolean", "default": False}, "since_minutes": {"type": "integer", "description": "Only include entries newer than this many minutes"}, "collapse": {"type": "boolean", "default": True, "description": "Aggregate repeated identical calls into one row with a repeats count (default true)"}}}},
+     {"name": "favorite_add", "description": "Save or update a favorite website. Auto-fetches a link preview (title/description/thumbnail) to fill blank fields and mirrors the entry into the vault as a bookmark. Dedup-by-URL: existing URLs update title/notes and merge tags by default; pass replace_tags=true to overwrite tags or remove_tags to subtract tags. Flags duplicates: the response carries duplicate/duplicate_of plus any related saves under different URLs; pass force=true to keep a deliberate second copy (double-save).",
+@@ -23651,11 +23657,6 @@
+         notice["msg"] = str(notice.get("msg") or "").replace(" touched your ", " plans to touch your ")
+         notice["msg"] += " Intent only; execution and peer read are not confirmed."
+         notices.append(notice)
+-    if _lane_slim is not None:  # SG_LANE_SLIM_V1: an identical automatic note to a Claude-lane agent is not queued again for 15 min
+-        try:
+-            notices = _lane_slim.filter_auto_notes(actor or "resource-guard", notices)
+-        except Exception:
+-            pass
+     receipt = {"stage": "intent", "state": "pending", "peer_read_confirmed": False,
+                "execution_blocked": False}
+     guard["notification_delivery"] = receipt
+@@ -23666,11 +23667,16 @@
+ 
+     async def enqueue():
+         try:
+-            result = await _rn_delivery.submit(actor or "resource-guard", notices)
++            if _lane_slim is not None and _lane_note_delivery is not None:
++                result = await _lane_note_delivery.submit_auto_notes(
++                    actor or "resource-guard", notices, _rn_delivery.submit, lane=_lane_slim
++                )
++            else:
++                result = await _rn_delivery.submit(actor or "resource-guard", notices)
+             receipt["receipt"] = result
+             receipt["state"] = (
+                 "queued" if isinstance(result, dict) and result.get("accepted", 0)
+-                else "coalesced" if isinstance(result, dict) and result.get("coalesced", 0)
++                else "coalesced" if isinstance(result, dict) and (result.get("coalesced", 0) or result.get("lane_repeat"))
+                 else "not_queued"
+             )
+         except Exception as exc:
+@@ -24758,6 +24764,49 @@
+ _VERBATIM_PASS_THROUGH = frozenset({"sg_mcp", "overlord", "backend_call", "sg_device_call"})
+ 
+ 
++def _claude_lane_body_scope(coord, tool_name, tool_args):
++    """Display-cache identity only; never authorizes a tool or selects a private mailbox.
++
++    A transparent wrapper's explicitly declared nested caller is known at outer entry.
++    Normalize it exactly as other declared callers. Anonymous sessions never get a body
++    hold key. Malformed or over-deep wrappers retain all standing text.
++    """
++    try:
++        name, args = str(tool_name or ""), tool_args
++        # Captured and normalized from this call before _coord_prepare_context
++        # strips metadata. A session-derived registered identity is not explicit.
++        declared = _coord_named_agent(_current_status_explicit_agent.get())
++        for _ in range(5):
++            if not isinstance(args, dict):
++                return ""
++            own = _coord_named_agent(args.get("coord_agent_id"))
++            if own:
++                declared = own
++            if name == "overlord" and str(args.get("mode") or "list").strip().lower() == "call":
++                nested = args.get("args") or {}
++            elif name == "sg_mcp" and str(args.get("action") or "status").strip().lower() == "call":
++                nested = args.get("arguments")
++                if nested is None:
++                    nested = args.get("args") or {}
++            elif name in {"backend_call", "sg_device_call"}:
++                nested = args.get("arguments") or {}
++            else:
++                break
++            target = args.get("tool")
++            if not isinstance(target, str) or not target.strip() or not isinstance(nested, dict):
++                return ""
++            name, args = target.strip(), nested
++        else:
++            return ""
++        if not declared:
++            return ""
++        sid = (coord.get("session") if isinstance(coord, dict) else "") or _current_session_id.get() or ""
++        key = _notice_scope({"agent_id": declared, "identity": "declared", "session": sid})
++        return "k:" + key if isinstance(key, str) and key.startswith("n:") else ""
++    except Exception:
++        return ""
++
++
+ def _notice_request_begin(coord, tool_name, tool_args):
+     """Open this request's notice memo (outermost dispatch) or join the open one (nested dispatch, batch row).
+ 
+@@ -24776,6 +24825,7 @@
+         if token is not None:
+             memo["outer_tool"] = str(tool_name or "")
+             memo["claude_lane_actor"] = _claude_lane_actor(coord)  # SG_CLAUDE_LANE_V5 (never raises)
++            memo["claude_lane_body_scope"] = _claude_lane_body_scope(coord, tool_name, tool_args)
+         if token is not None or memo.get("outer_tool") in _VERBATIM_PASS_THROUGH:
+             for reader in (tool_name, _effective_backend_tool(tool_name, tool_args)[0]):
+                 if str(reader or "") in getattr(_claude_lane, "VERBATIM_TOOLS", ()):
+@@ -24918,14 +24968,15 @@
+ 
+ def _claude_lane_scope(memo=None):
+     """Whom the lane's once-per-change alerts and periodic rules are counted for: the caller NOTICE_CADENCE_V1 is
+-    certain of, else the stable MCP session (Claude chats sharing one connector session then share the count), else
+-    nobody (everything shows, as on the standard lane)."""
++    certain of, else a stable unshared MCP session, else nobody (all notices show).
++    Anonymous callers on shared sessions never borrow another agent's visibility history."""
+     try:
+         key = memo.get("key") if isinstance(memo, dict) and "key" in memo else _notice_scope()
+         if key:
+             return "k:" + str(key)
+         sid = str(_current_session_id.get() or "")
+-        if sid and not _coord_session_is_stateless(sid):
++        if (sid and not _coord_session_is_stateless(sid)
++                and not _session_is_multiplexed(sid) and not _coord_session_is_shared(sid)):
+             return "s:" + hashlib.sha256(sid.encode("utf-8", "replace")).hexdigest()[:20]
+     except Exception:
+         pass
+@@ -25323,10 +25374,13 @@
+             # this agent reads on the Claude lane: identical automatic resource notes to it are not re-queued
+             _lane_slim.note_lane_agent(memo.get("claude_lane_actor"))
+         is_error = isinstance(result, dict) and result.get("isError") is True
++        body_scope = str(memo.get("claude_lane_body_scope") or "") if isinstance(memo, dict) else ""
++        if not body_scope.startswith("k:n:"):
++            body_scope = ""  # named bodies only; a session is not an agent
+         for block in content[:4]:
+             text0 = block.get("text") if isinstance(block, dict) and block.get("type") == "text" else None
+             if isinstance(text0, str):
+-                slimmed = _lane_slim.slim_block(tool_name, text0, scope=scope, is_error=is_error)
++                slimmed = _lane_slim.slim_block(tool_name, text0, scope=body_scope, is_error=is_error)
+                 if isinstance(slimmed, str):
+                     block["text"] = slimmed
+     except Exception:
+@@ -25489,8 +25543,10 @@
+         memo = _current_notice_memo.get()
+         name = _coord_named_agent(args.get("coord_agent_id"))
+         if name and isinstance(memo, dict) and not memo.get("key"):
+-            memo["key"] = _notice_scope({"agent_id": name, "identity": "declared",
+-                                         "session": memo.get("fastpath_session") or str(_current_session_id.get() or "")})
++            coord = {"agent_id": name, "identity": "declared",
++                     "session": memo.get("fastpath_session") or str(_current_session_id.get() or "")}
++            memo["key"] = _notice_scope(coord)
++            memo["claude_lane_body_scope"] = _claude_lane_body_scope(coord, "", args)
+     except Exception:
+         pass
+ 
+@@ -27093,6 +27149,10 @@
+             _response = _async_completion_attach(_response, tool_name=tool_name)
+             if _lv_fence:  # SG_AGENT_LIVENESS_V1
+                 _response = _liveness_attach_fence(_response, _lv_fence)
++            if tool_name == "agent_coord_mode" and _coord_join_sync is not None:
++                async def _join_fetch(name, arguments):
++                    return await _route_tool_call_inner(name, arguments, str(msg_id) + "-join-sync")
++                _response = await _coord_join_sync.attach(_response, tool_args, _join_fetch)
+             if tool_name == "chat_roster":  # SG_COOP_SIGNAL_V1: must run before any text suffix
+                 _response = await _coop_roster_observed(_response)
+             if _rnotes is not None and (_rn_guard or tool_name in _RN_SUMMARY_TOOLS):

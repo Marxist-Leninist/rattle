@@ -1,0 +1,22 @@
+[
+  {
+    "old": "def _notice_request_begin(coord, tool_name, tool_args):\n",
+    "new": "def _claude_lane_body_scope(coord, tool_name, tool_args):\n    \"\"\"Display-cache identity only; never authorizes a tool or selects a private mailbox.\n\n    A transparent wrapper's explicitly declared nested caller is known at outer entry.\n    Normalize it exactly as other declared callers. Anonymous sessions never get a body\n    hold key. Malformed or over-deep wrappers retain all standing text.\n    \"\"\"\n    try:\n        name, args = str(tool_name or \"\"), tool_args\n        # Captured and normalized from this call before _coord_prepare_context\n        # strips metadata. A session-derived registered identity is not explicit.\n        declared = _coord_named_agent(_current_status_explicit_agent.get())\n        for _ in range(5):\n            if not isinstance(args, dict):\n                return \"\"\n            own = _coord_named_agent(args.get(\"coord_agent_id\"))\n            if own:\n                declared = own\n            if name == \"overlord\" and str(args.get(\"mode\") or \"list\").strip().lower() == \"call\":\n                nested = args.get(\"args\") or {}\n            elif name == \"sg_mcp\" and str(args.get(\"action\") or \"status\").strip().lower() == \"call\":\n                nested = args.get(\"arguments\")\n                if nested is None:\n                    nested = args.get(\"args\") or {}\n            elif name in {\"backend_call\", \"sg_device_call\"}:\n                nested = args.get(\"arguments\") or {}\n            else:\n                break\n            target = args.get(\"tool\")\n            if not isinstance(target, str) or not target.strip() or not isinstance(nested, dict):\n                return \"\"\n            name, args = target.strip(), nested\n        else:\n            return \"\"\n        if not declared:\n            return \"\"\n        sid = (coord.get(\"session\") if isinstance(coord, dict) else \"\") or _current_session_id.get() or \"\"\n        key = _notice_scope({\"agent_id\": declared, \"identity\": \"declared\", \"session\": sid})\n        return \"k:\" + key if isinstance(key, str) and key.startswith(\"n:\") else \"\"\n    except Exception:\n        return \"\"\n\n\ndef _notice_request_begin(coord, tool_name, tool_args):\n"
+  },
+  {
+    "old": "            memo[\"claude_lane_actor\"] = _claude_lane_actor(coord)  # SG_CLAUDE_LANE_V5 (never raises)\n",
+    "new": "            memo[\"claude_lane_actor\"] = _claude_lane_actor(coord)  # SG_CLAUDE_LANE_V5 (never raises)\n            memo[\"claude_lane_body_scope\"] = _claude_lane_body_scope(coord, tool_name, tool_args)\n"
+  },
+  {
+    "old": "        is_error = isinstance(result, dict) and result.get(\"isError\") is True\n        for block in content[:4]:\n",
+    "new": "        is_error = isinstance(result, dict) and result.get(\"isError\") is True\n        body_scope = str(memo.get(\"claude_lane_body_scope\") or \"\") if isinstance(memo, dict) else \"\"\n        if not body_scope.startswith(\"k:n:\"):\n            body_scope = \"\"  # named bodies only; a session is not an agent\n        for block in content[:4]:\n"
+  },
+  {
+    "old": "                slimmed = _lane_slim.slim_block(tool_name, text0, scope=scope, is_error=is_error)\n",
+    "new": "                slimmed = _lane_slim.slim_block(tool_name, text0, scope=body_scope, is_error=is_error)\n"
+  },
+  {
+    "old": "            memo[\"key\"] = _notice_scope({\"agent_id\": name, \"identity\": \"declared\",\n                                         \"session\": memo.get(\"fastpath_session\") or str(_current_session_id.get() or \"\")})\n",
+    "new": "            coord = {\"agent_id\": name, \"identity\": \"declared\",\n                     \"session\": memo.get(\"fastpath_session\") or str(_current_session_id.get() or \"\")}\n            memo[\"key\"] = _notice_scope(coord)\n            memo[\"claude_lane_body_scope\"] = _claude_lane_body_scope(coord, \"\", args)\n"
+  }
+]
