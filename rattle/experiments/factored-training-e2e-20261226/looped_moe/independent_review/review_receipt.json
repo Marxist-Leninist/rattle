@@ -1,0 +1,96 @@
+{
+  "reviewer": "gpt6-rattle-gpu-extension-20261226",
+  "reviewed_utc_date": "2026-12-26",
+  "status": "pass_with_explicit_scope",
+  "decision": "No outstanding defect identified within the documented isolated mechanism contract; production training and the new native bridge physical integration remain unqualified.",
+  "source_sha256": {
+    "make_controls.py": "e7278ae91e824d3cf551b0961ff27c6467cccb3c24f77620a4b7288d715d1648",
+    "mechanisms.py": "a6a180236b616a628c16e9b0454736743b6b8c0fd41377daef5a627e9eb02a9f",
+    "rattle_beta.py": "8ae25a6e0d68d52485f45cb42a918d5e6c133d7cdeb0def4f50ef75054da0c72",
+    "run_tests.py": "0aded0b79ca20534a25f4c1215786cb872d2080706745a8f28af04e8ee044423",
+    "test_mechanisms.py": "65128d86bc90e3dd527a4bbdea6ed11369ad2edb8e0cbf674abbcb259bd73175",
+    "matched_controls.json": "bc074b0528354b23754366e3c0406f8c484b4975dd1f4cfcf8e5b64088c3aaf6"
+  },
+  "document_and_receipt_sha256": {
+    "REVIEW.md": "f24746ec4f149916a6e91743b690d371e73190b6717b75ffcb1fdb6ad623b7c8",
+    "source_evidence.json": "ef009ed214cbcd616341d1ed8da82ba4d1b5f02de883182039b7b220475d5986",
+    "test_receipt.json": "ddb10a6174c752e3b39652b266f984e388a1ef2153e94c1cd0c2f703d6cb0220",
+    "test_run_v3.log": "5bffa2446999e32ebc83a651378cc2a0915d08249a4b648a2a92b2ada040a6a8",
+    "independent_review/source_checks.json": "86b83cbb2469ace0bb64db20fadac91ea3188a6b061a235d5a8ac510834df88e"
+  },
+  "verification": {
+    "final_suite": {
+      "origin": "author execution receipt independently hash-bound to reviewed files; not rerun by reviewer",
+      "tests_run": 33,
+      "failures": 0,
+      "errors": 0,
+      "skips": 0,
+      "cpu_seconds": 1.7330280942842364,
+      "device": "cpu",
+      "cuda_visible_devices": "",
+      "torch": "2.10.0+cu128",
+      "torch_threads": 1
+    },
+    "independent_runtime_probes": [
+      {
+        "case": "fixed_preloop_and_previous_input_aliasing",
+        "rejected_source_sha256": "ef3b72bf1584aa85bf7da0b139c4942ebf0fb67a04bfde3652b9c3cc636a1351",
+        "witness": "Two in-place +1 passes from input 1 with beta .25 produced 3.0 instead of 2.75; caller input and previous input were mutated.",
+        "receipt": "independent_review/alias_probe_before.json",
+        "sha256": "c5c43a00cccf6be67bced2ec3bd5fe263e37d6cb2cb2d5830841b0aefa6ea00a"
+      },
+      {
+        "case": "cross_block_saved_autograd_tensor_mutation",
+        "rejected_source_sha256": "8538a1a53787d90a7ab7cbedebce9d03d1d082c21932f33679646b7cadf41dc8",
+        "witness": "Tanh followed by in-place add, two passes, rejected backward because TanhBackward0 saved output was modified.",
+        "receipt": "independent_review/cross_block_probe_before.json",
+        "sha256": "251b26b61adf1118e885eeeb35eaebd8f96d7ab629dc8ac8b1ff9071b9dceb93"
+      }
+    ],
+    "configuration_arms": 8,
+    "known_profiles": 5,
+    "one_factor_pairs_independently_checked": 12,
+    "new_gpu_jobs": 0,
+    "new_training_runs": 0,
+    "duplicate_full_suites_run_by_reviewer": 0
+  },
+  "resolved_findings": [
+    {
+      "id": "R1",
+      "issue": "Fixed pre-loop and same-block previous-input values aliased mutable caller block storage.",
+      "resolution": "Differentiable isolated pre-loop and initial-state copies, stable pre-call history, and cloned previous-history arguments.",
+      "regressions": [
+        "test_input_mutation_keeps_fixed_preloop_and_previous_value",
+        "test_previous_argument_mutation_cannot_modify_fixed_input"
+      ]
+    },
+    {
+      "id": "R2",
+      "issue": "The first snapshot correction still allowed a following block to mutate a preceding block output saved for backward.",
+      "resolution": "Every block receives state.clone(); the untouched pre-call state is retained as history.",
+      "regression": "test_inplace_next_block_does_not_mutate_saved_autograd_output"
+    },
+    {
+      "id": "R3",
+      "issue": "A supplied native Driver could have been initialized in a different CUDA device context.",
+      "resolution": "Factory constructs the Driver inside one selected context and records that device; unknown load contexts and mismatching state devices are rejected.",
+      "qualification": "Source review and mocked CPU admission test only; physical bridge integration remains pending."
+    }
+  ],
+  "reviewed_contracts": {
+    "delta": "Current input minus the immediately preceding pass input of the same shared block; zero first-pass delta; attached history unless explicitly detached.",
+    "beta": "Fixed pre-loop state is mixed before repeated passes with constant beta; first-pass identity skipped; both derivative paths retained.",
+    "attention": "Causal visibility, 1024-token local window including current token, explicit global phase and per-pass reset, document isolation, and offset-position masks.",
+    "autograd": "Clone operations preserve derivatives and protect core-owned values across block boundaries; blocks still own valid internal autograd behavior and masks must remain read-only.",
+    "budget": "Eight-arm matrix and twelve one-factor comparisons are valid. Delta parameter increase and copy costs are disclosed; equal-token and equal-time budgets remain separate.",
+    "ranking": "Documentation uses a labeled judgment-based experiment-priority order, not a measured quality or throughput ranking."
+  },
+  "scope_limits": [
+    "This review inspects the source/evidence boundary; external author-reported BPB or throughput measurements were not independently reproduced or re-audited here.",
+    "The 40 tiny arm/profile executions are mechanical checks; their short sequence length does not distinguish a 1024-token window from full attention. Separate boundary tests exercise the mask.",
+    "Dense masks and the tiny test block do not establish sparse attention or sparse expert execution throughput.",
+    "The core is full-sequence; per-pass KV caches and batch-specific packed document layouts are not implemented.",
+    "The new native bridge has CPU emitter/hash preflight and a reference-forward analytical PyTorch backward test, not physical end-to-end bridge qualification or a Rattle differentiation theorem.",
+    "No complete 404M training recipe, long matched training, new GPU work or live-trainer modification is included."
+  ]
+}
