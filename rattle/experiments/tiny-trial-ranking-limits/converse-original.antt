@@ -1,0 +1,105 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Finite observed losses, stored newest first; smaller is better.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌
+from native.Rat use ℚ, ◌≤◌, ◌<◌, ≤_refl, ≤_trans, ≤_antisymm, ≤_of_≡, total, <_of_≤_of_<, <_of_<_of_≤
+from std.List use List, [], ◌∷◌, head-eq_of_cons-eq, nil≢cons
+from native.List use length
+from std.Path use ◌≡◌, refl, sym, ◌∙◌
+from std.Logic use ◌↔◌
+
+-- A reversed history chain is monotonically nondecreasing towards
+-- older observations. Its newest loss is explicitly floor bounded.
+abbrev pub chain : ℚ → List ℚ → Type 0
+chain a [] = Unit {0}
+chain a (b ∷ xs) = (a ≤ b) × chain b xs
+
+abbrev pub History : ℚ → ℚ → List ℚ → Type 0
+History floor newest older = (floor ≤ newest) × chain newest older
+
+-- Prepend n extra equal observations. Together with the new head in
+-- extend this means horizon h = n+1 (every positive natural horizon).
+abbrev pub copies : ℚ → ℕ → List ℚ → List ℚ
+copies x zero xs = xs
+copies x (suc n) xs = x ∷ copies x n xs
+
+abbrev pub extend : ℚ → ℕ → ℚ → List ℚ → List ℚ
+extend x n a xs = x ∷ copies x n (a ∷ xs)
+
+abbrev pub drop : ℕ → List ℚ → List ℚ
+drop zero xs = xs
+drop (suc n) [] = []
+drop (suc n) (x ∷ xs) = drop n xs
+
+pub drop_copies : (x : ℚ) (n : ℕ) (xs : List ℚ) → drop n (copies x n xs) ≡ xs
+drop_copies x zero xs = refl
+drop_copies x (suc n) xs = drop_copies x n xs
+
+pub recover_prefix : (x : ℚ) (n : ℕ) (a : ℚ) (xs : List ℚ) → drop (suc n) (extend x n a xs) ≡ a ∷ xs
+recover_prefix x n a xs = drop_copies x n (a ∷ xs)
+
+pub length_copies : (x : ℚ) (n : ℕ) (xs : List ℚ) → length (copies x n xs) ≡ n + length xs
+length_copies x zero xs = grind_qf
+length_copies x (suc n) xs = grind_qf (length_copies x n xs)
+
+pub horizon_length : (x : ℚ) (n : ℕ) (a : ℚ) (xs : List ℚ) → length (extend x n a xs) ≡ suc n + length (a ∷ xs)
+horizon_length x n a xs = grind_qf (length_copies x n (a ∷ xs))
+
+-- Reachability: each loss x in [floor,a] can be reached in one
+-- observation, then held for the rest of any positive horizon.
+pub pad_chain : (x a : ℚ) (n : ℕ) (xs : List ℚ) → x ≤ a → chain a xs → chain x (copies x n (a ∷ xs))
+pad_chain x a zero xs h t = (h,t)
+pad_chain x a (suc n) xs h t = (≤_refl x,pad_chain x a n xs h t)
+
+pub reach : (floor x a : ℚ) (n : ℕ) (xs : List ℚ) →
+    floor ≤ x → x ≤ a → chain a xs → History floor x (copies x n (a ∷ xs))
+reach floor x a n xs lo hi t = (lo,pad_chain x a n xs hi t)
+
+-- Two worlds: identical observed prefixes and any fixed horizon.
+-- World one: hold both losses; A remains strictly better than B.
+-- World two: hold A and move B to the floor; B is strictly better.
+pub opposite_worlds : (floor a b : ℚ) (n : ℕ) (xs ys : List ℚ) →
+    History floor a xs → History floor b ys → floor < a → a < b →
+    (History floor a (copies a n (a ∷ xs)) × History floor b (copies b n (b ∷ ys)) × (a < b)) ×
+    (History floor a (copies a n (a ∷ xs)) × History floor floor (copies floor n (b ∷ ys)) × (floor < a))
+opposite_worlds floor a b n xs ys (fa,ca) (fb,cb) lower ordered =
+    ((reach floor a a n xs fa (≤_refl a) ca,reach floor b b n ys fb (≤_refl b) cb,ordered),
+     (reach floor a a n xs fa (≤_refl a) ca,reach floor floor b n ys (≤_refl floor) fb cb,lower))
+
+-- Floor exception: an already floor-valued loss stays equal to the
+-- floor. A competitor whose loss is floor-bounded cannot beat it.
+pub floor_fixed : (floor x : ℚ) → floor ≤ x → x ≤ floor → x ≡ floor
+floor_fixed floor x lo hi = ≤_antisymm x floor hi lo
+pub floor_no_reverse : (floor x y : ℚ) → x ≤ floor → floor ≤ y → ¬ (y < x)
+floor_no_reverse floor x y hi lo rev = rev (≤_trans x floor y hi lo)
+
+-- Rectangular intervals of possible final losses: precisely the strict
+-- separation of A's upper bound and B's lower bound guarantees A<B
+-- for every independently admissible pair in the two intervals.
+abbrev pub AllRank : ℚ → ℚ → ℚ → ℚ → Type 0
+AllRank la ua lb ub = (x y : ℚ) → la ≤ x → x ≤ ua → lb ≤ y → y ≤ ub → x < y
+pub rank_iff_separation : (la ua lb ub : ℚ) → la ≤ ua → lb ≤ ub → AllRank la ua lb ub ↔ (ua < lb)
+rank_iff_separation la ua lb ub aa bb =
+    (λ h. h ua lb aa (≤_refl ua) (≤_refl lb) bb,
+     λ gap x y al au bl bu. <_of_≤_of_< x ua y au (<_of_<_of_≤ ua lb y gap bl))
+
+-- Converse: any admitted later history with preserved prefix must keep
+-- its latest loss within [floor, previously observed latest].
+pub drop_empty : (n : ℕ) → drop n [] ≡ ([] : List ℚ)
+drop_empty zero = refl
+drop_empty (suc n) = refl
+
+pub chain_drop : (a : ℚ) (n : ℕ) (xs : List ℚ) (b : ℚ) (ys : List ℚ) →
+    chain a xs → drop n (a ∷ xs) ≡ b ∷ ys → a ≤ b
+chain_drop a zero xs b ys h eq = ≤_of_≡ a b (head-eq_of_cons-eq eq)
+chain_drop a (suc n) [] b ys h eq = absurd (nil≢cons (sym (drop_empty n) ∙ eq))
+chain_drop a (suc n) (c ∷ cs) b ys (ac,tail) eq = ≤_trans a c b ac (chain_drop c n cs b ys tail eq)
+
+pub attainable_bounds : (floor x a : ℚ) (n : ℕ) (xs ys : List ℚ) →
+    History floor x xs → drop n (x ∷ xs) ≡ a ∷ ys → (floor ≤ x) × (x ≤ a)
+attainable_bounds floor x a n xs ys (lo,chainproof) recovered =
+    (lo,chain_drop x n xs a ys chainproof recovered)
+
+pub floor_persists : (floor x : ℚ) (n : ℕ) (xs ys : List ℚ) →
+    History floor x xs → drop n (x ∷ xs) ≡ floor ∷ ys → x ≡ floor
+floor_persists floor x n xs ys (lo,t) eq =
+    floor_fixed floor x lo (chain_drop x n xs floor ys t eq)
