@@ -1,0 +1,220 @@
+#![dialect(Rattle)]
+
+// Formally Proved, Foreign-Caller-Safe (ZERO unchecked `requires` on `extern "C"` exports!)
+// Simplex-Projected Target-Free K=64 DiffusionBlocks Verification Contracts:
+//   1. Appendix E.4 2T x 2T causal clean-prefix / zero-noisy-crosstalk mask
+//   2. Simplex-projected Euler ODE convex-hull norm invariance across arbitrary K steps
+//   3. Target-free Pass-2 non-leakage & zero-c_skip contract
+//   4. Multi-step K=64 ODE drift fail-closed judge (rejects legacy c_skip drift)
+//   5. Strict multi-step ODE + GenPPL wall-clock win judge (zero metric conflation)
+//   6. Monotonic Karras sigma schedule contract
+// Compiled via rattle theorem -> typing -> unconditional native verdict ELF + cdylib (ZERO --unproved)!
+
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn dblock_can_attend_2t(t_len: u64, q: u64, k: u64) -> u64
+    ensures binary { result ≤ 1 }
+    ensures reject_zero_t { t_len ≡ 0 → result ≡ 0 }
+    ensures reject_q_oob { t_len + t_len ≤ q → result ≡ 0 }
+    ensures reject_k_oob { t_len + t_len ≤ k → result ≡ 0 }
+    ensures clean_no_future { q < t_len × q < k → result ≡ 0 }
+    ensures noisy_no_future_clean { t_len ≤ q × q < t_len + t_len × k < t_len × q < t_len + k → result ≡ 0 }
+    ensures noisy_no_crosstalk_lo { t_len ≤ q × t_len ≤ k × k < q → result ≡ 0 }
+    ensures noisy_no_crosstalk_hi { t_len ≤ q × q < k → result ≡ 0 }
+    ensures noisy_self_allowed { 1 ≤ t_len × t_len ≤ 1000000 × t_len ≤ q × q < t_len + t_len × k ≡ q → result ≡ 1 }
+{
+    if t_len == 0 || t_len > 1000000 { return 0; }
+    let two_t = t_len + t_len;
+    if q >= two_t || k >= two_t { return 0; }
+    if q < t_len {
+        if k <= q { 1 } else { 0 }
+    } else {
+        let q_rel = q - t_len;
+        if k <= q_rel || k == q { 1 } else { 0 }
+    }
+}
+
+// Proves that for the d=128 unit-RMS Simplex codebook ball (radius = ceil(1000*sqrt(128)) = 11314 milli-units),
+// if ||z|| <= 11314 and ||y_hat|| <= 11314 and Karras ratio in [0, 1000], then the Euler step
+// z_next = (ratio*z + (1000 - ratio)*y_hat) / 1000 satisfies ||z_next|| <= 11314 (ZERO norm blowup!).
+// General parametric ball theorem for arbitrary R : Nat is proved in SimplexDBlockOde.antt (thm-convex-mul-bound).
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn dblock_simplex_euler_norm_milli(
+    z_norm_m: u64,
+    yhat_norm_m: u64,
+    ratio_m: u64,
+) -> u64
+    ensures bounded_in_ball { result ≤ 11314 }
+    ensures reject_bad_ratio { 1000 < ratio_m → result ≡ 0 }
+    ensures reject_z_escape { 11314 < z_norm_m → result ≡ 0 }
+    ensures reject_yhat_escape { 11314 < yhat_norm_m → result ≡ 0 }
+    ensures endpoint_zero_ratio { z_norm_m ≤ 11314 × yhat_norm_m ≤ 11314 × ratio_m ≡ 0 → result ≡ yhat_norm_m }
+{
+    if ratio_m > 1000 || z_norm_m > 11314 || yhat_norm_m > 11314 {
+        0
+    } else {
+        let inv = 1000 - ratio_m;
+        (ratio_m * z_norm_m + inv * yhat_norm_m) / 1000
+    }
+}
+
+// Target-Free Pass-2 Non-Leakage & Zero-c_skip Contract:
+// Admits Pass-2 cross-entropy ONLY when z0 has ZERO ground-truth y0, y_hat1 is detached,
+// 2T causal mask holds, Karras sigma decreases, and c_skip is disabled (simplex projection).
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn dblock_target_free_pass2_ok(
+    z0_has_y0: u64,
+    yhat_detached: u64,
+    mask_2t_ok: u64,
+    sigma_nxt_le_cur: u64,
+    c_skip_zero: u64,
+) -> u64
+    ensures binary { result ≤ 1 }
+    ensures reject_y0_leak { 1 ≤ z0_has_y0 → result ≡ 0 }
+    ensures reject_un_detached { yhat_detached ≡ 0 → result ≡ 0 }
+    ensures reject_bad_detach_flag { 1 < yhat_detached → result ≡ 0 }
+    ensures reject_bad_mask { mask_2t_ok ≡ 0 → result ≡ 0 }
+    ensures reject_mask_malformed { 1 < mask_2t_ok → result ≡ 0 }
+    ensures reject_bad_sigma { sigma_nxt_le_cur ≡ 0 → result ≡ 0 }
+    ensures reject_sigma_malformed { 1 < sigma_nxt_le_cur → result ≡ 0 }
+    ensures reject_c_skip_leak { c_skip_zero ≡ 0 → result ≡ 0 }
+    ensures reject_c_skip_malformed { 1 < c_skip_zero → result ≡ 0 }
+    ensures admitted {
+        z0_has_y0 ≡ 0 × yhat_detached ≡ 1 × mask_2t_ok ≡ 1
+        × sigma_nxt_le_cur ≡ 1 × c_skip_zero ≡ 1 → result ≡ 1
+    }
+    ensures soundness {
+        result ≡ 1 →
+        z0_has_y0 ≡ 0 × yhat_detached ≡ 1 × mask_2t_ok ≡ 1
+        × sigma_nxt_le_cur ≡ 1 × c_skip_zero ≡ 1
+    }
+{
+    if z0_has_y0 != 0 { return 0; }
+    if yhat_detached != 1 { return 0; }
+    if mask_2t_ok != 1 { return 0; }
+    if sigma_nxt_le_cur != 1 { return 0; }
+    if c_skip_zero != 1 { return 0; }
+    1
+}
+
+// Fail-closed Multi-Step Drift Guard: rejects if K=64 Euler ODE bpb drifts above 1-step MMSE + max_drift.
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn dblock_multistep_drift_ok(
+    bpb_1step_m: u64,
+    bpb_k64_m: u64,
+    max_drift_m: u64,
+) -> u64
+    ensures binary { result ≤ 1 }
+    ensures reject_zero_1step { bpb_1step_m ≡ 0 → result ≡ 0 }
+    ensures reject_zero_k64 { bpb_k64_m ≡ 0 → result ≡ 0 }
+    ensures reject_excess_drift {
+        bpb_1step_m ≤ 1000000 × max_drift_m ≤ 1000000 × bpb_1step_m + max_drift_m < bpb_k64_m
+        → result ≡ 0
+    }
+    ensures admit_stable_or_improving {
+        1 ≤ bpb_1step_m × bpb_1step_m ≤ 1000000 × 1 ≤ bpb_k64_m
+        × max_drift_m ≤ 1000000 × bpb_k64_m ≤ bpb_1step_m + max_drift_m
+        → result ≡ 1
+    }
+{
+    if bpb_1step_m == 0 || bpb_1step_m > 1000000 { return 0; }
+    if bpb_k64_m == 0 || max_drift_m > 1000000 { return 0; }
+    if bpb_k64_m <= bpb_1step_m + max_drift_m { 1 } else { 0 }
+}
+
+// Strict Fail-Closed Multi-Step ODE + GenPPL + Anti-Repetition Wall-Clock Win Judge (ZERO Metric Conflation!):
+// Refuses to declare a win unless:
+//   - same_metric_ok == 1 (evaluating REAL K=64 ODE crossing, not 1-step MMSE vs AR!)
+//   - 0 < t_cand_ms < t_base_ms (strict wall-clock win, uncrossed 0 rejected!)
+//   - 0 < k64_ode_bpb_m <= base_bpb_m (final real K=64 ODE bpb matches/beats baseline!)
+//   - 0 < gen_ppl_cand_x100 <= gen_ppl_max_x100 (real multi-step generation non-degenerate!)
+//   - repeat4_m <= max_repeat4_m (blocks repetition collapse faking low GenPPL, e.g. 'the the the')
+//   - late_drift_m <= max_late_drift_m (zero late training collapse!)
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn dblock_judge_multistep_gen_win(
+    t_cand_ms: u64,
+    t_base_ms: u64,
+    k64_ode_bpb_m: u64,
+    base_bpb_m: u64,
+    gen_ppl_cand_x100: u64,
+    gen_ppl_max_x100: u64,
+    repeat4_m: u64,
+    max_repeat4_m: u64,
+    late_drift_m: u64,
+    max_late_drift_m: u64,
+    same_metric_ok: u64,
+) -> u64
+    ensures binary { result ≤ 1 }
+    ensures reject_metric_conflation { same_metric_ok ≡ 0 → result ≡ 0 }
+    ensures reject_metric_malformed { 1 < same_metric_ok → result ≡ 0 }
+    ensures reject_uncrossed_cand { t_cand_ms ≡ 0 → result ≡ 0 }
+    ensures reject_slower_or_tied { t_base_ms ≤ t_cand_ms → result ≡ 0 }
+    ensures reject_worse_k64_bpb { base_bpb_m < k64_ode_bpb_m → result ≡ 0 }
+    ensures reject_bad_gen_ppl { gen_ppl_max_x100 < gen_ppl_cand_x100 → result ≡ 0 }
+    ensures reject_zero_gen_ppl { gen_ppl_cand_x100 ≡ 0 → result ≡ 0 }
+    ensures reject_repetition_collapse { max_repeat4_m < repeat4_m → result ≡ 0 }
+    ensures reject_late_collapse { max_late_drift_m < late_drift_m → result ≡ 0 }
+    ensures soundness {
+        result ≡ 1 →
+        same_metric_ok ≡ 1 × 1 ≤ t_cand_ms × t_cand_ms < t_base_ms
+        × 1 ≤ k64_ode_bpb_m × k64_ode_bpb_m ≤ base_bpb_m
+        × 1 ≤ gen_ppl_cand_x100 × gen_ppl_cand_x100 ≤ gen_ppl_max_x100
+        × repeat4_m ≤ max_repeat4_m
+        × late_drift_m ≤ max_late_drift_m
+    }
+{
+    if same_metric_ok != 1 { return 0; }
+    if t_cand_ms == 0 || t_cand_ms >= t_base_ms { return 0; }
+    if k64_ode_bpb_m == 0 || k64_ode_bpb_m > base_bpb_m { return 0; }
+    if gen_ppl_cand_x100 == 0 || gen_ppl_cand_x100 > gen_ppl_max_x100 { return 0; }
+    if repeat4_m > max_repeat4_m { return 0; }
+    if late_drift_m > max_late_drift_m { return 0; }
+    1
+}
+
+// Monotonic Karras sigma schedule contract: sigma_min <= sigma_nxt <= sigma_cur <= sigma_max, or final step sigma_nxt == 0.
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn dblock_karras_step_ok(
+    sigma_min_m: u64,
+    sigma_cur_m: u64,
+    sigma_nxt_m: u64,
+    sigma_max_m: u64,
+) -> u64
+    ensures binary { result ≤ 1 }
+    ensures reject_inverted_bounds { sigma_max_m < sigma_min_m → result ≡ 0 }
+    ensures reject_cur_oob_hi { sigma_max_m < sigma_cur_m → result ≡ 0 }
+    ensures reject_cur_oob_lo { sigma_cur_m < sigma_min_m → result ≡ 0 }
+    ensures reject_non_decreasing { sigma_cur_m < sigma_nxt_m → result ≡ 0 }
+    ensures reject_nonzero_below_min { 1 ≤ sigma_nxt_m × sigma_nxt_m < sigma_min_m → result ≡ 0 }
+{
+    if sigma_min_m == 0 || sigma_min_m > sigma_max_m { return 0; }
+    if sigma_cur_m < sigma_min_m || sigma_cur_m > sigma_max_m { return 0; }
+    if sigma_nxt_m > sigma_cur_m { return 0; }
+    if sigma_nxt_m != 0 && sigma_nxt_m < sigma_min_m { return 0; }
+    1
+}
+
+pub fn main() -> u8 {
+    let m1 = dblock_can_attend_2t(64, 70, 6);
+    let m2 = dblock_can_attend_2t(64, 70, 7);
+    let m3 = dblock_can_attend_2t(64, 70, 70);
+    let m4 = dblock_can_attend_2t(64, 70, 69);
+    let b1 = dblock_simplex_euler_norm_milli(11314, 9800, 625);
+    let p2 = dblock_target_free_pass2_ok(0, 1, 1, 1, 1);
+    let p2_bad = dblock_target_free_pass2_ok(1, 1, 1, 1, 1);
+    let dr_ok = dblock_multistep_drift_ok(3288, 3315, 100);
+    let dr_bad = dblock_multistep_drift_ok(3287, 5552, 100);
+    let win_old_rep = dblock_judge_multistep_gen_win(9186, 15935, 3315, 3469, 934, 1500, 491, 150, 0, 50, 1);
+    let win_new = dblock_judge_multistep_gen_win(9186, 15935, 3315, 3469, 1093, 1500, 4, 150, 0, 50, 1);
+    let ks_ok = dblock_karras_step_ok(20, 16000, 12000, 16000);
+    if m1 == 1 && m2 == 0 && m3 == 1 && m4 == 0 && b1 <= 11314 && p2 == 1 && p2_bad == 0 && dr_ok == 1 && dr_bad == 0 && win_old_rep == 0 && win_new == 1 && ks_ok == 1 {
+        0
+    } else {
+        1
+    }
+}
