@@ -1,0 +1,1141 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Explicit IEEE-754 binary32 rounding, no-overflow, non-negativity,
+-- forward/backward error-bound, and CPU<->GPU FFMA parity contracts.
+-- Uses RattleFloats (real IEEE-754 binary32 + exact rationals Q), NOT integer abstractions.
+
+from Prim.Native.Nat use ℕ, ◌^◌
+use RattleFloats.Ieee as F
+from RattleFloats.Ieee use Float, Format, binary32, fin, inf, nan
+from RattleFloats.Ordered use Between, Within
+from RattleFloats.Proofs.FloatOps use InRange, add_val, mul_add_val, mul_val, neg_val, sub_val
+from RattleFloats.Proofs.Held use abs_cases
+from RattleFloats.Proofs.Rounding use abs-fl, fl_error, fl_nonneg
+from RattleFloats.Solve.Rat use alike, atom, follows, lin, multiple, ring, square, ◌&◌, ◌✕◌
+from RattleFloats.Support.Numbers use T
+from RattleFloats.Value use HasVal, IsFinite, fl, largest, least_normal, underflow_error, unit_error, val
+use RattleSep.Proofs.Ieee.Class as SepClass
+from reals.Rational.Rat use abs, nat, neg, ℚ, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌, ◌//◌, ◌≤◌
+from reals.Rational.RatLaws use //_nonneg, ℚ_algebra
+from reals.Solver.Order use abs-add, abs-neg, abs_nonneg, abs_of_nonneg, abs_of_nonpos, neg-≤-abs, ≤-abs
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- =============================================================================
+-- 1. IEEE-754 binary32 Constants & RattleSep <-> RattleFloats IsFinite Bridge
+-- =============================================================================
+
+abbrev pub u32 : ℚ
+u32 = unit_error binary32
+
+abbrev pub eta32 : ℚ
+eta32 = underflow_error binary32
+
+abbrev pub box_val : ℚ
+box_val = nat (2 ^ 20)
+
+abbrev pub box_coeff : ℚ
+box_coeff = nat (2 ^ 10)
+
+abbrev pub safe_cap32 : ℚ
+safe_cap32 = nat (2 ^ 120)
+
+pub u32_nonneg : 𝟘 ≤ u32
+u32_nonneg = //_nonneg _ _
+
+pub eta32_nonneg : 𝟘 ≤ eta32
+eta32_nonneg = //_nonneg _ _
+
+pub rfloats-finite-of-sep : (x : Float) → SepClass.IsFinite x → IsFinite x
+unfolding SepClass.is_finite
+rfloats-finite-of-sep (fin _ _ _) _ = tt
+rfloats-finite-of-sep (inf _) h = absurd h
+rfloats-finite-of-sep (nan _ _ _) h = absurd h
+
+pub sep-finite-of-rfloats : (x : Float) → IsFinite x → SepClass.IsFinite x
+unfolding SepClass.is_finite
+sep-finite-of-rfloats (fin _ _ _) _ = tt
+sep-finite-of-rfloats (inf _) h = absurd h
+sep-finite-of-rfloats (nan _ _ _) h = absurd h
+
+-- =============================================================================
+-- 2. Rational Error & Box-Bound Algebra Helpers
+-- =============================================================================
+
+sizes : (x : ℚ) → (x ≤ abs x) × (neg x ≤ abs x)
+sizes x = (≤-abs ℚ_algebra x, neg-≤-abs ℚ_algebra x)
+
+pub in_range32 : (q : ℚ) → abs q ≤ safe_cap32 → InRange binary32 q
+in_range32 q h = lin (h & sizes q) (reify atom) unfold follows in tt
+
+pub within-of-abs : (e x y : ℚ) → abs (x - y) ≤ e → Within ℚ_algebra e x y
+within-of-abs e x y h = lin (h & sizes (x - y)) (reify atom) unfold follows in tt
+
+pub abs-of-within : (e x y : ℚ) → Within ℚ_algebra e x y → abs (x - y) ≤ e
+abs-of-within e x y w = elim (abs_cases (x - y)) [
+  | inl (_, eq) ↦ lin (w & eq) (reify atom) unfold follows in tt
+  | inr (_, eq) ↦ lin (w & eq) (reify atom) unfold follows in tt
+]
+
+pub within-sym : (e x y : ℚ) → Within ℚ_algebra e x y → Within ℚ_algebra e y x
+within-sym e x y w = lin w (reify atom) unfold follows in tt
+
+pub within-weaken : (e1 e2 x y : ℚ) → e1 ≤ e2 → Within ℚ_algebra e1 x y → Within ℚ_algebra e2 x y
+within-weaken e1 e2 x y le w = lin (le & w) (reify atom) unfold follows in tt
+
+pub within-triangle :
+    (e1 e2 x y z : ℚ)
+    → Within ℚ_algebra e1 x y
+    → Within ℚ_algebra e2 y z
+    → Within ℚ_algebra (e1 + e2) x z
+within-triangle e1 e2 x y z w1 w2 = lin (w1 & w2) (reify atom) unfold follows in tt
+
+pub abs-le-of-within : (e x y : ℚ) → Within ℚ_algebra e x y → abs x ≤ abs y + e
+abs-le-of-within e x y w = elim (abs_cases x) [
+  | inl (_, eq) ↦ lin (w & eq & sizes y) (reify atom) unfold follows in tt
+  | inr (_, eq) ↦ lin (w & eq & sizes y) (reify atom) unfold follows in tt
+]
+
+pub within-scale-abs :
+    (e x y c : ℚ)
+    → Within ℚ_algebra e x y
+    → Within ℚ_algebra (abs c * e) (c * x) (c * y)
+within-scale-abs e x y c w = elim (abs_cases c) [
+  | inl (pos_c, eq_c) ↦
+      let h1 : x ≤ y + e = w.0 in
+      let h2 : y ≤ x + e = w.1 in
+      (lin (pos_c ✕ h1 & multiple e eq_c) (reify atom) unfold follows in tt,
+       lin (pos_c ✕ h2 & multiple e eq_c) (reify atom) unfold follows in tt)
+  | inr (neg_c, eq_c) ↦
+      let p : 𝟘 ≤ neg c = lin neg_c (reify atom) unfold follows in tt in
+      let h1 : x ≤ y + e = w.0 in
+      let h2 : y ≤ x + e = w.1 in
+      (lin (p ✕ h2 & multiple e eq_c) (reify atom) unfold follows in tt,
+       lin (p ✕ h1 & multiple e eq_c) (reify atom) unfold follows in tt)
+]
+
+pub abs-mul-eq : (x y : ℚ) → abs (x * y) ≡ abs x * abs y
+abs-mul-eq x y = elim (abs_cases x) [
+  | inl (px, ex) ↦ elim (abs_cases y) [
+      | inl (py, ey) ↦
+          let pxy : 𝟘 ≤ x * y = lin (px ✕ py) (reify atom) unfold follows in tt in
+          abs_of_nonneg ℚ_algebra (x * y) pxy ∙
+          lin (multiple (abs y) ex & multiple x ey) (reify atom) unfold follows in tt
+      | inr (ny, ey) ↦
+          let pny : 𝟘 ≤ neg y = lin ny (reify atom) unfold follows in tt in
+          let nxy : x * y ≤ 𝟘 = lin (px ✕ pny) (reify atom) unfold follows in tt in
+          abs_of_nonpos ℚ_algebra (x * y) nxy ∙
+          lin (multiple (abs y) ex & multiple x ey) (reify atom) unfold follows in tt
+    ]
+  | inr (nx, ex) ↦ elim (abs_cases y) [
+      | inl (py, ey) ↦
+          let pnx : 𝟘 ≤ neg x = lin nx (reify atom) unfold follows in tt in
+          let nxy : x * y ≤ 𝟘 = lin (pnx ✕ py) (reify atom) unfold follows in tt in
+          abs_of_nonpos ℚ_algebra (x * y) nxy ∙
+          lin (multiple (abs y) ex & multiple x ey) (reify atom) unfold follows in tt
+      | inr (ny, ey) ↦
+          let pnx : 𝟘 ≤ neg x = lin nx (reify atom) unfold follows in tt in
+          let pny : 𝟘 ≤ neg y = lin ny (reify atom) unfold follows in tt in
+          let pxy : 𝟘 ≤ x * y = lin (pnx ✕ pny) (reify atom) unfold follows in tt in
+          abs_of_nonneg ℚ_algebra (x * y) pxy ∙
+          lin (multiple (abs y) ex & multiple x ey) (reify atom) unfold follows in tt
+    ]
+]
+
+pub abs-mul-bound :
+    (x y mx my : ℚ)
+    → abs x ≤ mx
+    → abs y ≤ my
+    → abs (x * y) ≤ mx * my
+abs-mul-bound x y mx my hx hy =
+    let ax : 𝟘 ≤ abs x = abs_nonneg ℚ_algebra x in
+    let my_nn : 𝟘 ≤ my = lin (abs_nonneg ℚ_algebra y & hy) (reify atom) unfold follows in tt in
+    let h1 : abs x * abs y ≤ abs x * my = lin (ax ✕ hy) (reify atom) unfold follows in tt in
+    let h2 : abs x * my ≤ mx * my = lin (hx ✕ my_nn) (reify atom) unfold follows in tt in
+    lin (abs-mul-eq x y & h1 & h2) (reify atom) unfold follows in tt
+
+pub fl32-abs-bound :
+    (q : ℚ)
+    → abs (fl binary32 q) ≤ (𝟙 + u32) * abs q + eta32
+fl32-abs-bound q =
+    let err = fl_error binary32 q in
+    let b = abs-le-of-within _ _ _ err in
+    lin b (reify atom) unfold follows in tt
+
+fl32_within_of_val : (r : Float) (q : ℚ)
+    → val r ≡ fl binary32 q
+    → Within ℚ_algebra (u32 * abs q + eta32) (val r) q
+fl32_within_of_val r q eq =
+    subst⁻¹ (λ v. Within ℚ_algebra (u32 * abs q + eta32) v q) eq (fl_error binary32 q)
+
+fl32_abs_of_val : (r : Float) (q : ℚ)
+    → val r ≡ fl binary32 q
+    → abs (val r) ≤ (𝟙 + u32) * abs q + eta32
+fl32_abs_of_val r q eq =
+    subst⁻¹ (λ v. abs v ≤ (𝟙 + u32) * abs q + eta32) eq (fl32-abs-bound q)
+
+-- =============================================================================
+-- 3. Atomic IEEE-754 binary32 Operation Contracts
+-- =============================================================================
+
+pub fp32-mul-contract : (x y : Float)
+    → IsFinite x → IsFinite y
+    → InRange binary32 (val x * val y)
+    → IsFinite (F.mul binary32 x y)
+      × Within ℚ_algebra (u32 * abs (val x * val y) + eta32)
+          (val (F.mul binary32 x y)) (val x * val y)
+fp32-mul-contract x y xf yf r =
+    let (rf, rv) = mul_val binary32 x y xf yf r in
+    (rf, fl32_within_of_val _ (val x * val y) rv)
+
+pub fp32-add-contract : (x y : Float)
+    → IsFinite x → IsFinite y
+    → InRange binary32 (val x + val y)
+    → IsFinite (F.add binary32 x y)
+      × Within ℚ_algebra (u32 * abs (val x + val y) + eta32)
+          (val (F.add binary32 x y)) (val x + val y)
+fp32-add-contract x y xf yf r =
+    let (rf, rv) = add_val binary32 x y xf yf r in
+    (rf, fl32_within_of_val _ (val x + val y) rv)
+
+pub fp32-sub-contract : (x y : Float)
+    → IsFinite x → IsFinite y
+    → InRange binary32 (val x - val y)
+    → IsFinite (F.sub binary32 x y)
+      × Within ℚ_algebra (u32 * abs (val x - val y) + eta32)
+          (val (F.sub binary32 x y)) (val x - val y)
+fp32-sub-contract x y xf yf r =
+    let (rf, rv) = sub_val binary32 x y xf yf r in
+    (rf, fl32_within_of_val _ (val x - val y) rv)
+
+pub fp32-ffma-contract : (x y z : Float)
+    → IsFinite x → IsFinite y → IsFinite z
+    → InRange binary32 (val x * val y + val z)
+    → IsFinite (F.mul_add binary32 x y z)
+      × Within ℚ_algebra (u32 * abs (val x * val y + val z) + eta32)
+          (val (F.mul_add binary32 x y z)) (val x * val y + val z)
+fp32-ffma-contract x y z xf yf zf r =
+    let (rf, rv) = mul_add_val binary32 x y z xf yf zf r in
+    (rf, fl32_within_of_val _ (val x * val y + val z) rv)
+
+-- =============================================================================
+-- 4. Composed Forward & Backward GPU Math Error Envelopes (Exact binary32)
+-- =============================================================================
+
+-- Mode 0 forward: out = FFMA(z, b, FMUL(x, a))
+abbrev pub axpby_fwd_err : ℚ → ℚ → ℚ → ℚ → ℚ
+axpby_fwd_err x z a b =
+    u32 * abs (z * b + x * a) + (𝟙 + u32) * (u32 * abs (x * a) + eta32) + eta32
+
+pub fwd-axpby-fp32-contract : (x z a b : Float)
+    → IsFinite x → IsFinite z → IsFinite a → IsFinite b
+    → abs (val x) ≤ box_val → abs (val z) ≤ box_val
+    → abs (val a) ≤ box_coeff → abs (val b) ≤ box_coeff
+    → let t = F.mul binary32 x a in
+      let out = F.mul_add binary32 z b t in
+      IsFinite t
+      × IsFinite out
+      × Within ℚ_algebra (axpby_fwd_err (val x) (val z) (val a) (val b))
+          (val out) (val a * val x + val b * val z)
+fwd-axpby-fp32-contract x z a b xf zf af bf bx bz ba bb =
+    let b_xa : abs (val x * val a) ≤ box_val * box_coeff = abs-mul-bound _ _ _ _ bx ba in
+    let b_zb : abs (val z * val b) ≤ box_val * box_coeff = abs-mul-bound _ _ _ _ bz bb in
+    let r_t : InRange binary32 (val x * val a) =
+        in_range32 _ (lin b_xa (reify atom) unfold follows in tt) in
+    let (tf, tv) = mul_val binary32 x a xf af r_t in
+    let e_t : Within ℚ_algebra (u32 * abs (val x * val a) + eta32) (val (F.mul binary32 x a)) (val x * val a) =
+        fl32_within_of_val _ (val x * val a) tv in
+    let b_t : abs (val (F.mul binary32 x a)) ≤ (𝟙 + u32) * abs (val x * val a) + eta32 =
+        fl32_abs_of_val _ (val x * val a) tv in
+    let b_arg : abs (val z * val b + val (F.mul binary32 x a)) ≤ safe_cap32 =
+        lin (abs-add ℚ_algebra (val z * val b) (val (F.mul binary32 x a)) & b_zb & b_t & b_xa)
+          (reify atom) unfold follows in tt in
+    let r_out : InRange binary32 (val z * val b + val (F.mul binary32 x a)) = in_range32 _ b_arg in
+    let (ofin, oval) = mul_add_val binary32 z b (F.mul binary32 x a) zf bf tf r_out in
+    let e_out_step : Within ℚ_algebra (u32 * abs (val z * val b + val (F.mul binary32 x a)) + eta32)
+                       (val (F.mul_add binary32 z b (F.mul binary32 x a)))
+                       (val z * val b + val (F.mul binary32 x a)) =
+        fl32_within_of_val _ (val z * val b + val (F.mul binary32 x a)) oval in
+    let e_shift : Within ℚ_algebra (u32 * abs (val x * val a) + eta32)
+                    (val z * val b + val (F.mul binary32 x a))
+                    (val z * val b + val x * val a) =
+        lin e_t (reify atom) unfold follows in tt in
+    let abs_shift : abs (val z * val b + val (F.mul binary32 x a))
+                    ≤ abs (val z * val b + val x * val a) + (u32 * abs (val x * val a) + eta32) =
+        abs-le-of-within _ _ _ e_shift in
+    let combined : Within ℚ_algebra (axpby_fwd_err (val x) (val z) (val a) (val b))
+                     (val (F.mul_add binary32 z b (F.mul binary32 x a)))
+                     (val a * val x + val b * val z) =
+        lin (e_out_step & e_shift & u32_nonneg ✕ abs_shift) (reify atom) unfold follows in tt in
+    (tf, ofin, combined)
+
+-- Mode 0 backward: gx = FMUL(g, a), gz = FMUL(g, b)
+pub bwd-axpby-fp32-contract : (g a b : Float)
+    → IsFinite g → IsFinite a → IsFinite b
+    → abs (val g) ≤ box_val → abs (val a) ≤ box_coeff → abs (val b) ≤ box_coeff
+    → IsFinite (F.mul binary32 g a)
+      × IsFinite (F.mul binary32 g b)
+      × Within ℚ_algebra (u32 * abs (val g * val a) + eta32) (val (F.mul binary32 g a)) (val a * val g)
+      × Within ℚ_algebra (u32 * abs (val g * val b) + eta32) (val (F.mul binary32 g b)) (val b * val g)
+bwd-axpby-fp32-contract g a b gf af bf bg ba bb =
+    let r1 = in_range32 _ (lin (abs-mul-bound _ _ _ _ bg ba) (reify atom) unfold follows in tt) in
+    let r2 = in_range32 _ (lin (abs-mul-bound _ _ _ _ bg bb) (reify atom) unfold follows in tt) in
+    let (f1, e1) = fp32-mul-contract g a gf af r1 in
+    let (f2, e2) = fp32-mul-contract g b gf bf r2 in
+    (f1, f2,
+     lin e1 (reify atom) unfold follows in tt,
+     lin e2 (reify atom) unfold follows in tt)
+
+-- Mode 6 forward (Euler / Heun): d = FADD(-z, x), r = FFMA(d, a, x), out = FADD(r, b)
+abbrev pub euler_d_err : ℚ → ℚ → ℚ
+euler_d_err x z = u32 * abs (x - z) + eta32
+
+abbrev pub euler_r_err : ℚ → ℚ → ℚ → ℚ
+euler_r_err x z a =
+    u32 * abs (x + a * (x - z)) + (𝟙 + u32) * (abs a * euler_d_err x z) + eta32
+
+abbrev pub euler_fwd_err : ℚ → ℚ → ℚ → ℚ → ℚ
+euler_fwd_err x z a b =
+    u32 * abs (x + a * (x - z) + b) + (𝟙 + u32) * euler_r_err x z a + eta32
+
+pub fwd-euler-fp32-contract : (x z a b : Float)
+    → IsFinite x → IsFinite z → IsFinite a → IsFinite b
+    → abs (val x) ≤ box_val → abs (val z) ≤ box_val
+    → abs (val a) ≤ box_coeff → abs (val b) ≤ box_coeff
+    → let d = F.add binary32 (F.neg z) x in
+      let r = F.mul_add binary32 d a x in
+      let out = F.add binary32 r b in
+      IsFinite d
+      × IsFinite r
+      × IsFinite out
+      × Within ℚ_algebra (euler_fwd_err (val x) (val z) (val a) (val b))
+          (val out) (val x + val a * (val x - val z) + val b)
+fwd-euler-fp32-contract x z a b xf zf af bf bx bz ba bb =
+    let (nzf, nzv) = neg_val z zf in
+    let d_exact_eq : val (F.neg z) + val x ≡ val x - val z =
+        lin nzv (reify atom) unfold follows in tt in
+    let b_d_exact : abs (val x - val z) ≤ box_val + box_val =
+        lin (abs-add ℚ_algebra (val x) (neg (val z)) & abs-neg ℚ_algebra (val z) & bx & bz)
+          (reify atom) unfold follows in tt in
+    let b_d_arg : abs (val (F.neg z) + val x) ≤ safe_cap32 =
+        subst⁻¹ (λ v. abs v ≤ safe_cap32) d_exact_eq (lin b_d_exact (reify atom) unfold follows in tt) in
+    let (df, dv) = add_val binary32 (F.neg z) x nzf xf (in_range32 _ b_d_arg) in
+    let d = F.add binary32 (F.neg z) x in
+    let e_d_raw = fl32_within_of_val _ (val (F.neg z) + val x) dv in
+    let e_d : Within ℚ_algebra (euler_d_err (val x) (val z)) (val d) (val x - val z) =
+        subst (λ v. Within ℚ_algebra (u32 * abs v + eta32) (val d) v) d_exact_eq e_d_raw in
+    let b_d : abs (val d) ≤ (𝟙 + u32) * (box_val + box_val) + eta32 =
+        let h1 = abs-le-of-within _ _ _ e_d in
+        lin (h1 & b_d_exact) (reify atom) unfold follows in tt in
+    let b_da : abs (val d * val a) ≤ ((𝟙 + u32) * (box_val + box_val) + eta32) * box_coeff =
+        abs-mul-bound _ _ _ _ b_d ba in
+    let b_r_arg : abs (val d * val a + val x) ≤ safe_cap32 =
+        lin (abs-add ℚ_algebra (val d * val a) (val x) & b_da & bx) (reify atom) unfold follows in tt in
+    let (rf, rv) = mul_add_val binary32 d a x df af xf (in_range32 _ b_r_arg) in
+    let r = F.mul_add binary32 d a x in
+    let e_r_step = fl32_within_of_val _ (val d * val a + val x) rv in
+    let e_da : Within ℚ_algebra (abs (val a) * euler_d_err (val x) (val z))
+                 (val a * val d) (val a * (val x - val z)) =
+        within-scale-abs _ _ _ (val a) e_d in
+    let e_r_in : Within ℚ_algebra (abs (val a) * euler_d_err (val x) (val z))
+                   (val d * val a + val x) (val x + val a * (val x - val z)) =
+        lin e_da (reify atom) unfold follows in tt in
+    let abs_r_in = abs-le-of-within _ _ _ e_r_in in
+    let e_r : Within ℚ_algebra (euler_r_err (val x) (val z) (val a))
+                (val r) (val x + val a * (val x - val z)) =
+        lin (e_r_step & e_r_in & u32_nonneg ✕ abs_r_in) (reify atom) unfold follows in tt in
+    let b_r_exact : abs (val x + val a * (val x - val z)) ≤ box_val + box_coeff * (box_val + box_val) =
+        let h_mul = abs-mul-bound (val a) (val x - val z) box_coeff (box_val + box_val) ba b_d_exact in
+        lin (abs-add ℚ_algebra (val x) (val a * (val x - val z)) & bx & h_mul) (reify atom) unfold follows in tt in
+    let b_ed : euler_d_err (val x) (val z) ≤ u32 * (box_val + box_val) + eta32 =
+        lin b_d_exact (reify atom) unfold follows in tt in
+    let ed_nn : 𝟘 ≤ euler_d_err (val x) (val z) =
+        lin (abs_nonneg ℚ_algebra (val x - val z)) (reify atom) unfold follows in tt in
+    let b_aed : abs (val a) * euler_d_err (val x) (val z) ≤ box_coeff * (u32 * (box_val + box_val) + eta32) =
+        let ed_cap_nn : 𝟘 ≤ u32 * (box_val + box_val) + eta32 =
+            lin (abs_nonneg ℚ_algebra (val x - val z) & b_d_exact) (reify atom) unfold follows in tt in
+        lin (abs_nonneg ℚ_algebra (val a) ✕ b_ed & ba ✕ ed_cap_nn) (reify atom) unfold follows in tt in
+    let b_r : abs (val r) ≤ box_val + box_coeff * (box_val + box_val) +
+                             (u32 * (box_val + box_coeff * (box_val + box_val)) +
+                              (𝟙 + u32) * (box_coeff * (u32 * (box_val + box_val) + eta32)) + eta32) =
+        let h_abs = abs-le-of-within _ _ _ e_r in
+        lin (h_abs & b_r_exact & b_aed) (reify atom) unfold follows in tt in
+    let b_out_arg : abs (val r + val b) ≤ safe_cap32 =
+        lin (abs-add ℚ_algebra (val r) (val b) & b_r & bb) (reify atom) unfold follows in tt in
+    let (ofin, oval) = add_val binary32 r b rf bf (in_range32 _ b_out_arg) in
+    let out = F.add binary32 r b in
+    let e_out_step = fl32_within_of_val _ (val r + val b) oval in
+    let e_out_in : Within ℚ_algebra (euler_r_err (val x) (val z) (val a))
+                     (val r + val b) (val x + val a * (val x - val z) + val b) =
+        lin e_r (reify atom) unfold follows in tt in
+    let abs_out_in = abs-le-of-within _ _ _ e_out_in in
+    let e_out : Within ℚ_algebra (euler_fwd_err (val x) (val z) (val a) (val b))
+                  (val out) (val x + val a * (val x - val z) + val b) =
+        lin (e_out_step & e_out_in & u32_nonneg ✕ abs_out_in) (reify atom) unfold follows in tt in
+    (df, rf, ofin, e_out)
+
+-- Mode 6 backward: detached g_z = FMUL(g, -a), attached g_x = FFMA(g, a, g)
+pub bwd-euler-fp32-contract : (g a : Float)
+    → IsFinite g → IsFinite a
+    → abs (val g) ≤ box_val → abs (val a) ≤ box_coeff
+    → let gz = F.mul binary32 g (F.neg a) in
+      let gx = F.mul_add binary32 g a g in
+      IsFinite gz
+      × IsFinite gx
+      × Within ℚ_algebra (u32 * abs (neg (val a) * val g) + eta32) (val gz) (neg (val a) * val g)
+      × Within ℚ_algebra (u32 * abs ((𝟙 + val a) * val g) + eta32) (val gx) ((𝟙 + val a) * val g)
+bwd-euler-fp32-contract g a gf af bg ba =
+    let (naf, nav) = neg_val a af in
+    let eq_gz : val g * val (F.neg a) ≡ neg (val a) * val g =
+        lin (multiple (val g) nav) (reify atom) unfold follows in tt in
+    let b_ga : abs (val g * val a) ≤ box_val * box_coeff = abs-mul-bound _ _ _ _ bg ba in
+    let b_gna : abs (val g * val (F.neg a)) ≤ safe_cap32 =
+        let h_neg : abs (neg (val a) * val g) ≡ abs (val g * val a) =
+            let eq1 : neg (val a) * val g ≡ neg (val g * val a) = ring (reify atom) unfold alike in tt in
+            ap abs eq1 ∙ abs-neg ℚ_algebra (val g * val a) in
+        subst⁻¹ (λ v. abs v ≤ safe_cap32) eq_gz
+          (lin (h_neg & b_ga) (reify atom) unfold follows in tt) in
+    let (gzf, eg_raw) = fp32-mul-contract g (F.neg a) gf naf (in_range32 _ b_gna) in
+    let eg : Within ℚ_algebra (u32 * abs (neg (val a) * val g) + eta32)
+               (val (F.mul binary32 g (F.neg a))) (neg (val a) * val g) =
+        subst (λ v. Within ℚ_algebra (u32 * abs v + eta32) (val (F.mul binary32 g (F.neg a))) v) eq_gz eg_raw in
+    let eq_gx : val g * val a + val g ≡ (𝟙 + val a) * val g = ring (reify atom) unfold alike in tt in
+    let b_gx : abs (val g * val a + val g) ≤ safe_cap32 =
+        lin (abs-add ℚ_algebra (val g * val a) (val g) & b_ga & bg) (reify atom) unfold follows in tt in
+    let (gxf, ex_raw) = fp32-ffma-contract g a g gf af gf (in_range32 _ b_gx) in
+    let ex : Within ℚ_algebra (u32 * abs ((𝟙 + val a) * val g) + eta32)
+               (val (F.mul_add binary32 g a g)) ((𝟙 + val a) * val g) =
+        subst (λ v. Within ℚ_algebra (u32 * abs v + eta32) (val (F.mul_add binary32 g a g)) v) eq_gx ex_raw in
+    (gzf, gxf, eg, ex)
+
+-- Mode 3 forward (sqdiff): d = FSUB(x, z), d2 = FMUL(d, d), out = FFMA(d2, a, b)
+abbrev pub sqdiff_d2_err : ℚ → ℚ → ℚ
+sqdiff_d2_err x z =
+    let d_star = x - z in
+    let ed = u32 * abs d_star + eta32 in
+    let quad = (abs d_star + abs d_star + ed) * ed in
+    u32 * (abs (d_star * d_star) + quad) + quad + eta32
+
+abbrev pub sqdiff_fwd_err : ℚ → ℚ → ℚ → ℚ → ℚ
+sqdiff_fwd_err x z a b =
+    let d2_star = (x - z) * (x - z) in
+    let e2 = sqdiff_d2_err x z in
+    u32 * abs (a * d2_star + b) + (𝟙 + u32) * (abs a * e2) + eta32
+
+pub square_within :
+    (e d ds : ℚ)
+    → Within ℚ_algebra e d ds
+    → Within ℚ_algebra ((abs ds + abs ds + e) * e) (d * d) (ds * ds)
+square_within e d ds w =
+    let e_nn : 𝟘 ≤ e = lin w (reify atom) unfold follows in tt in
+    let abs_diff : abs (d - ds) ≤ e = abs-of-within e d ds w in
+    let abs_d : abs d ≤ abs ds + e = abs-le-of-within e d ds w in
+    let abs_sum : abs (d + ds) ≤ abs ds + abs ds + e =
+        lin (abs-add ℚ_algebra d ds & abs_d) (reify atom) unfold follows in tt in
+    let prod : abs ((d + ds) * (d - ds)) ≤ (abs ds + abs ds + e) * e =
+        abs-mul-bound (d + ds) (d - ds) (abs ds + abs ds + e) e abs_sum abs_diff in
+    let eq : d * d - ds * ds ≡ (d + ds) * (d - ds) = ring (reify atom) unfold alike in tt in
+    within-of-abs _ (d * d) (ds * ds) (subst⁻¹ (λ v. abs v ≤ (abs ds + abs ds + e) * e) eq prod)
+
+pub fwd-sqdiff-fp32-contract : (x z a b : Float)
+    → IsFinite x → IsFinite z → IsFinite a → IsFinite b
+    → abs (val x) ≤ box_val → abs (val z) ≤ box_val
+    → abs (val a) ≤ box_coeff → abs (val b) ≤ box_coeff
+    → let d = F.sub binary32 x z in
+      let d2 = F.mul binary32 d d in
+      let out = F.mul_add binary32 d2 a b in
+      IsFinite d
+      × IsFinite d2
+      × (𝟘 ≤ val d2)
+      × IsFinite out
+      × Within ℚ_algebra (sqdiff_fwd_err (val x) (val z) (val a) (val b))
+          (val out) (val a * ((val x - val z) * (val x - val z)) + val b)
+fwd-sqdiff-fp32-contract x z a b xf zf af bf bx bz ba bb =
+    let ds = val x - val z in
+    let b_ds : abs ds ≤ box_val + box_val =
+        lin (abs-add ℚ_algebra (val x) (neg (val z)) & abs-neg ℚ_algebra (val z) & bx & bz)
+          (reify atom) unfold follows in tt in
+    let (df, dv) = sub_val binary32 x z xf zf (in_range32 _ (lin b_ds (reify atom) unfold follows in tt)) in
+    let d = F.sub binary32 x z in
+    let e_d = fl32_within_of_val _ ds dv in
+    let b_d : abs (val d) ≤ (𝟙 + u32) * (box_val + box_val) + eta32 =
+        lin (abs-le-of-within _ _ _ e_d & b_ds) (reify atom) unfold follows in tt in
+    let b_d2_arg : abs (val d * val d) ≤ safe_cap32 =
+        let hm = abs-mul-bound (val d) (val d) _ _ b_d b_d in
+        lin hm (reify atom) unfold follows in tt in
+    let (d2f, d2v) = mul_val binary32 d d df df (in_range32 _ b_d2_arg) in
+    let d2 = F.mul binary32 d d in
+    let d2_nonneg : 𝟘 ≤ val d2 =
+        subst⁻¹ (λ v. 𝟘 ≤ v) d2v (fl_nonneg binary32 (val d * val d) (square (val d))) in
+    let e_d2_step = fl32_within_of_val _ (val d * val d) d2v in
+    let e_d2_in = square_within (u32 * abs ds + eta32) (val d) ds e_d in
+    let abs_d2_in = abs-le-of-within _ _ _ e_d2_in in
+    let e_d2 : Within ℚ_algebra (sqdiff_d2_err (val x) (val z)) (val d2) (ds * ds) =
+        lin (e_d2_step & e_d2_in & u32_nonneg ✕ abs_d2_in) (reify atom) unfold follows in tt in
+    let b_d2 : abs (val d2) ≤ (𝟙 + u32) * (((𝟙 + u32) * (box_val + box_val) + eta32) *
+                                           ((𝟙 + u32) * (box_val + box_val) + eta32)) + eta32 =
+        let hm = abs-mul-bound (val d) (val d) _ _ b_d b_d in
+        let hf = fl32_abs_of_val _ (val d * val d) d2v in
+        lin (hf & hm) (reify atom) unfold follows in tt in
+    let b_d2a : abs (val d2 * val a) ≤ ((𝟙 + u32) * (((𝟙 + u32) * (box_val + box_val) + eta32) *
+                                           ((𝟙 + u32) * (box_val + box_val) + eta32)) + eta32) * box_coeff =
+        abs-mul-bound _ _ _ _ b_d2 ba in
+    let b_out_arg : abs (val d2 * val a + val b) ≤ safe_cap32 =
+        lin (abs-add ℚ_algebra (val d2 * val a) (val b) & b_d2a & bb) (reify atom) unfold follows in tt in
+    let (ofin, oval) = mul_add_val binary32 d2 a b d2f af bf (in_range32 _ b_out_arg) in
+    let out = F.mul_add binary32 d2 a b in
+    let e_out_step = fl32_within_of_val _ (val d2 * val a + val b) oval in
+    let e_ad2 = within-scale-abs _ _ _ (val a) e_d2 in
+    let e_out_in : Within ℚ_algebra (abs (val a) * sqdiff_d2_err (val x) (val z))
+                     (val d2 * val a + val b) (val a * (ds * ds) + val b) =
+        lin e_ad2 (reify atom) unfold follows in tt in
+    let abs_out_in = abs-le-of-within _ _ _ e_out_in in
+    let e_out : Within ℚ_algebra (sqdiff_fwd_err (val x) (val z) (val a) (val b))
+                  (val out) (val a * (ds * ds) + val b) =
+        lin (e_out_step & e_out_in & u32_nonneg ✕ abs_out_in) (reify atom) unfold follows in tt in
+    (df, d2f, d2_nonneg, ofin, e_out)
+
+-- Mode 3 backward: d = FSUB(x, z), gx = FMUL(d, two_a)
+abbrev pub sqdiff_bwd_err : ℚ → ℚ → ℚ → ℚ
+sqdiff_bwd_err x z two_a =
+    u32 * abs (two_a * (x - z)) + (𝟙 + u32) * (abs two_a * (u32 * abs (x - z) + eta32)) + eta32
+
+pub bwd-sqdiff-fp32-contract : (x z two_a : Float)
+    → IsFinite x → IsFinite z → IsFinite two_a
+    → abs (val x) ≤ box_val → abs (val z) ≤ box_val → abs (val two_a) ≤ box_coeff
+    → let d = F.sub binary32 x z in
+      let gx = F.mul binary32 d two_a in
+      IsFinite d
+      × IsFinite gx
+      × Within ℚ_algebra (sqdiff_bwd_err (val x) (val z) (val two_a))
+          (val gx) (val two_a * (val x - val z))
+bwd-sqdiff-fp32-contract x z two_a xf zf af bx bz ba =
+    let ds = val x - val z in
+    let b_ds : abs ds ≤ box_val + box_val =
+        lin (abs-add ℚ_algebra (val x) (neg (val z)) & abs-neg ℚ_algebra (val z) & bx & bz)
+          (reify atom) unfold follows in tt in
+    let (df, dv) = sub_val binary32 x z xf zf (in_range32 _ (lin b_ds (reify atom) unfold follows in tt)) in
+    let d = F.sub binary32 x z in
+    let e_d = fl32_within_of_val _ ds dv in
+    let b_d : abs (val d) ≤ (𝟙 + u32) * (box_val + box_val) + eta32 =
+        lin (abs-le-of-within _ _ _ e_d & b_ds) (reify atom) unfold follows in tt in
+    let b_da : abs (val d * val two_a) ≤ safe_cap32 =
+        lin (abs-mul-bound _ _ _ _ b_d ba) (reify atom) unfold follows in tt in
+    let (gf, gv) = mul_val binary32 d two_a df af (in_range32 _ b_da) in
+    let gx = F.mul binary32 d two_a in
+    let e_step = fl32_within_of_val _ (val d * val two_a) gv in
+    let e_in : Within ℚ_algebra (abs (val two_a) * (u32 * abs ds + eta32))
+                 (val d * val two_a) (val two_a * ds) =
+        lin (within-scale-abs _ _ _ (val two_a) e_d) (reify atom) unfold follows in tt in
+    let abs_in = abs-le-of-within _ _ _ e_in in
+    let e_all : Within ℚ_algebra (sqdiff_bwd_err (val x) (val z) (val two_a))
+                  (val gx) (val two_a * ds) =
+        lin (e_step & e_in & u32_nonneg ✕ abs_in) (reify atom) unfold follows in tt in
+    (df, gf, e_all)
+
+-- Mode 11 AdamW 2nd moment: g2 = FMUL(g, g), bg2 = FMUL(g2, b), v_new = FFMA(v, a, bg2)
+abbrev pub adamw_bg2_err : ℚ → ℚ → ℚ
+adamw_bg2_err g b =
+    u32 * abs (b * (g * g)) + (𝟙 + u32) * (abs b * (u32 * abs (g * g) + eta32)) + eta32
+
+abbrev pub adamw_m2_err : ℚ → ℚ → ℚ → ℚ → ℚ
+adamw_m2_err v g a b =
+    u32 * abs (a * v + b * (g * g)) + (𝟙 + u32) * adamw_bg2_err g b + eta32
+
+pub adamw-m2-fp32-contract : (v g a b : Float)
+    → IsFinite v → IsFinite g → IsFinite a → IsFinite b
+    → 𝟘 ≤ val v → 𝟘 ≤ val a → 𝟘 ≤ val b
+    → abs (val v) ≤ box_val → abs (val g) ≤ box_val
+    → abs (val a) ≤ box_coeff → abs (val b) ≤ box_coeff
+    → let g2 = F.mul binary32 g g in
+      let bg2 = F.mul binary32 g2 b in
+      let v_new = F.mul_add binary32 v a bg2 in
+      IsFinite g2
+      × IsFinite bg2
+      × IsFinite v_new
+      × (𝟘 ≤ val v_new)
+      × Within ℚ_algebra (adamw_m2_err (val v) (val g) (val a) (val b))
+          (val v_new) (val a * val v + val b * (val g * val g))
+adamw-m2-fp32-contract v g a b vf gf af bf v_nn a_nn b_nn bv bg ba bb =
+    let b_g2_arg : abs (val g * val g) ≤ box_val * box_val = abs-mul-bound _ _ _ _ bg bg in
+    let (g2f, g2v) = mul_val binary32 g g gf gf (in_range32 _ (lin b_g2_arg (reify atom) unfold follows in tt)) in
+    let g2 = F.mul binary32 g g in
+    let g2_nn : 𝟘 ≤ val g2 =
+        subst⁻¹ (λ q. 𝟘 ≤ q) g2v (fl_nonneg binary32 (val g * val g) (square (val g))) in
+    let e_g2 = fl32_within_of_val _ (val g * val g) g2v in
+    let b_g2 : abs (val g2) ≤ (𝟙 + u32) * (box_val * box_val) + eta32 =
+        lin (fl32_abs_of_val _ (val g * val g) g2v & b_g2_arg)
+          (reify atom) unfold follows in tt in
+    let b_bg2_arg : abs (val g2 * val b) ≤ ((𝟙 + u32) * (box_val * box_val) + eta32) * box_coeff =
+        abs-mul-bound _ _ _ _ b_g2 bb in
+    let (bg2f, bg2v) = mul_val binary32 g2 b g2f bf (in_range32 _ (lin b_bg2_arg (reify atom) unfold follows in tt)) in
+    let bg2 = F.mul binary32 g2 b in
+    let bg2_nn : 𝟘 ≤ val bg2 =
+        let prod_nn : 𝟘 ≤ val g2 * val b = lin (g2_nn ✕ b_nn) (reify atom) unfold follows in tt in
+        subst⁻¹ (λ q. 𝟘 ≤ q) bg2v (fl_nonneg binary32 (val g2 * val b) prod_nn) in
+    let e_bg2_step = fl32_within_of_val _ (val g2 * val b) bg2v in
+    let e_bg2_in : Within ℚ_algebra (abs (val b) * (u32 * abs (val g * val g) + eta32))
+                     (val g2 * val b) (val b * (val g * val g)) =
+        lin (within-scale-abs _ _ _ (val b) e_g2) (reify atom) unfold follows in tt in
+    let abs_bg2_in = abs-le-of-within _ _ _ e_bg2_in in
+    let e_bg2 : Within ℚ_algebra (adamw_bg2_err (val g) (val b)) (val bg2) (val b * (val g * val g)) =
+        lin (e_bg2_step & e_bg2_in & u32_nonneg ✕ abs_bg2_in) (reify atom) unfold follows in tt in
+    let b_bg2 : abs (val bg2) ≤ (𝟙 + u32) * (((𝟙 + u32) * (box_val * box_val) + eta32) * box_coeff) + eta32 =
+        lin (fl32_abs_of_val _ (val g2 * val b) bg2v & b_bg2_arg)
+          (reify atom) unfold follows in tt in
+    let b_va : abs (val v * val a) ≤ box_val * box_coeff = abs-mul-bound _ _ _ _ bv ba in
+    let b_vnew_arg : abs (val v * val a + val bg2) ≤ safe_cap32 =
+        lin (abs-add ℚ_algebra (val v * val a) (val bg2) & b_va & b_bg2) (reify atom) unfold follows in tt in
+    let (vnf, vnv) = mul_add_val binary32 v a bg2 vf af bg2f (in_range32 _ b_vnew_arg) in
+    let v_new = F.mul_add binary32 v a bg2 in
+    let vnew_nn : 𝟘 ≤ val v_new =
+        let sum_nn : 𝟘 ≤ val v * val a + val bg2 =
+            lin (v_nn ✕ a_nn & bg2_nn) (reify atom) unfold follows in tt in
+        subst⁻¹ (λ q. 𝟘 ≤ q) vnv (fl_nonneg binary32 (val v * val a + val bg2) sum_nn) in
+    let e_vn_step = fl32_within_of_val _ (val v * val a + val bg2) vnv in
+    let e_vn_in : Within ℚ_algebra (adamw_bg2_err (val g) (val b))
+                    (val v * val a + val bg2) (val a * val v + val b * (val g * val g)) =
+        lin e_bg2 (reify atom) unfold follows in tt in
+    let abs_vn_in = abs-le-of-within _ _ _ e_vn_in in
+    let e_vn : Within ℚ_algebra (adamw_m2_err (val v) (val g) (val a) (val b))
+                 (val v_new) (val a * val v + val b * (val g * val g)) =
+        lin (e_vn_step & e_vn_in & u32_nonneg ✕ abs_vn_in) (reify atom) unfold follows in tt in
+    (g2f, bg2f, vnf, vnew_nn, e_vn)
+
+-- =============================================================================
+-- 5. CPU <-> GPU Numerical Parity Theorems (FFMA vs Non-FMA Scalar FP32)
+-- =============================================================================
+
+-- Core single-FFMA vs FMUL+FADD parity gap:
+--   gpu = F.mul_add binary32 p q acc   (single rounding of p*q + acc)
+--   cpu = F.add binary32 acc (F.mul binary32 p q)  (two roundings)
+abbrev pub ffma_vs_nofma_gap : ℚ → ℚ → ℚ → ℚ
+ffma_vs_nofma_gap p q acc =
+    (u32 + u32) * abs (p * q + acc) + (𝟙 + u32) * (u32 * abs (p * q) + eta32) + (eta32 + eta32)
+
+pub ffma-vs-nofma-parity-contract : (p q acc : Float)
+    → IsFinite p → IsFinite q → IsFinite acc
+    → InRange binary32 (val p * val q)
+    → InRange binary32 (val p * val q + val acc)
+    → InRange binary32 (val acc + val (F.mul binary32 p q))
+    → let gpu = F.mul_add binary32 p q acc in
+      let cpu = F.add binary32 acc (F.mul binary32 p q) in
+      IsFinite gpu
+      × IsFinite cpu
+      × Within ℚ_algebra (ffma_vs_nofma_gap (val p) (val q) (val acc)) (val gpu) (val cpu)
+ffma-vs-nofma-parity-contract p q acc pf qf accf r_pq r_fma r_add =
+    let (gf, gv) = mul_add_val binary32 p q acc pf qf accf r_fma in
+    let (mf, mv) = mul_val binary32 p q pf qf r_pq in
+    let (cf, cv) = add_val binary32 acc (F.mul binary32 p q) accf mf r_add in
+    let gpu = F.mul_add binary32 p q acc in
+    let prod = F.mul binary32 p q in
+    let cpu = F.add binary32 acc prod in
+    let e_gpu : Within ℚ_algebra (u32 * abs (val p * val q + val acc) + eta32)
+                  (val gpu) (val p * val q + val acc) =
+        fl32_within_of_val _ (val p * val q + val acc) gv in
+    let e_prod : Within ℚ_algebra (u32 * abs (val p * val q) + eta32) (val prod) (val p * val q) =
+        fl32_within_of_val _ (val p * val q) mv in
+    let e_cpu_step : Within ℚ_algebra (u32 * abs (val acc + val prod) + eta32)
+                       (val cpu) (val acc + val prod) =
+        fl32_within_of_val _ (val acc + val prod) cv in
+    let e_shift : Within ℚ_algebra (u32 * abs (val p * val q) + eta32)
+                    (val acc + val prod) (val p * val q + val acc) =
+        lin e_prod (reify atom) unfold follows in tt in
+    let abs_shift = abs-le-of-within _ _ _ e_shift in
+    let e_cpu : Within ℚ_algebra (u32 * abs (val p * val q + val acc) +
+                                  (𝟙 + u32) * (u32 * abs (val p * val q) + eta32) + eta32)
+                  (val cpu) (val p * val q + val acc) =
+        lin (e_cpu_step & e_shift & u32_nonneg ✕ abs_shift) (reify atom) unfold follows in tt in
+    let parity : Within ℚ_algebra (ffma_vs_nofma_gap (val p) (val q) (val acc)) (val gpu) (val cpu) =
+        lin (e_gpu & e_cpu) (reify atom) unfold follows in tt in
+    (gf, cf, parity)
+
+-- Exact FMA CPU <-> GPU parity (0 error: bit-identical)
+pub cpu-fma-gpu-axpby-exact-parity : (x z a b : Float)
+    → F.mul_add binary32 z b (F.mul binary32 x a) ≡ F.mul_add binary32 z b (F.mul binary32 x a)
+cpu-fma-gpu-axpby-exact-parity x z a b = refl
+
+-- Box-qualified CPU(non-FMA) <-> GPU(FFMA) parity for Mode 0 axpby
+pub cpu-gpu-axpby-parity-contract : (x z a b : Float)
+    → IsFinite x → IsFinite z → IsFinite a → IsFinite b
+    → abs (val x) ≤ box_val → abs (val z) ≤ box_val
+    → abs (val a) ≤ box_coeff → abs (val b) ≤ box_coeff
+    → let t = F.mul binary32 x a in
+      let gpu = F.mul_add binary32 z b t in
+      let cpu = F.add binary32 t (F.mul binary32 z b) in
+      IsFinite gpu
+      × IsFinite cpu
+      × Within ℚ_algebra (ffma_vs_nofma_gap (val z) (val b) (val t)) (val gpu) (val cpu)
+cpu-gpu-axpby-parity-contract x z a b xf zf af bf bx bz ba bb =
+    let b_xa : abs (val x * val a) ≤ box_val * box_coeff = abs-mul-bound _ _ _ _ bx ba in
+    let b_zb : abs (val z * val b) ≤ box_val * box_coeff = abs-mul-bound _ _ _ _ bz bb in
+    let (tf, tv) = mul_val binary32 x a xf af (in_range32 _ (lin b_xa (reify atom) unfold follows in tt)) in
+    let t = F.mul binary32 x a in
+    let b_t : abs (val t) ≤ (𝟙 + u32) * (box_val * box_coeff) + eta32 =
+        lin (fl32_abs_of_val _ (val x * val a) tv & b_xa)
+          (reify atom) unfold follows in tt in
+    let (sf, sv) = mul_val binary32 z b zf bf (in_range32 _ (lin b_zb (reify atom) unfold follows in tt)) in
+    let s = F.mul binary32 z b in
+    let b_s : abs (val s) ≤ (𝟙 + u32) * (box_val * box_coeff) + eta32 =
+        lin (fl32_abs_of_val _ (val z * val b) sv & b_zb)
+          (reify atom) unfold follows in tt in
+    let r_zb = in_range32 _ (lin b_zb (reify atom) unfold follows in tt) in
+    let r_fma = in_range32 _ (lin (abs-add ℚ_algebra (val z * val b) (val t) & b_zb & b_t)
+                                (reify atom) unfold follows in tt) in
+    let r_add = in_range32 _ (lin (abs-add ℚ_algebra (val t) (val s) & b_t & b_s)
+                                (reify atom) unfold follows in tt) in
+    ffma-vs-nofma-parity-contract z b t zf bf tf r_zb r_fma r_add
+
+-- Box-qualified CPU(non-FMA) <-> GPU(FFMA) parity for Mode 11 AdamW 2nd moment
+pub cpu-gpu-adamw-m2-parity-contract : (v g a b : Float)
+    → IsFinite v → IsFinite g → IsFinite a → IsFinite b
+    → abs (val v) ≤ box_val → abs (val g) ≤ box_val
+    → abs (val a) ≤ box_coeff → abs (val b) ≤ box_coeff
+    → let bg2 = F.mul binary32 (F.mul binary32 g g) b in
+      let gpu = F.mul_add binary32 v a bg2 in
+      let cpu = F.add binary32 bg2 (F.mul binary32 v a) in
+      IsFinite gpu
+      × IsFinite cpu
+      × Within ℚ_algebra (ffma_vs_nofma_gap (val v) (val a) (val bg2)) (val gpu) (val cpu)
+cpu-gpu-adamw-m2-parity-contract v g a b vf gf af bf bv bg ba bb =
+    let b_g2_arg : abs (val g * val g) ≤ box_val * box_val = abs-mul-bound _ _ _ _ bg bg in
+    let (g2f, g2v) = mul_val binary32 g g gf gf (in_range32 _ (lin b_g2_arg (reify atom) unfold follows in tt)) in
+    let g2 = F.mul binary32 g g in
+    let b_g2 : abs (val g2) ≤ (𝟙 + u32) * (box_val * box_val) + eta32 =
+        lin (fl32_abs_of_val _ (val g * val g) g2v & b_g2_arg)
+          (reify atom) unfold follows in tt in
+    let b_bg2_arg : abs (val g2 * val b) ≤ ((𝟙 + u32) * (box_val * box_val) + eta32) * box_coeff =
+        abs-mul-bound _ _ _ _ b_g2 bb in
+    let (bg2f, bg2v) = mul_val binary32 g2 b g2f bf (in_range32 _ (lin b_bg2_arg (reify atom) unfold follows in tt)) in
+    let bg2 = F.mul binary32 g2 b in
+    let b_bg2 : abs (val bg2) ≤ (𝟙 + u32) * (((𝟙 + u32) * (box_val * box_val) + eta32) * box_coeff) + eta32 =
+        lin (fl32_abs_of_val _ (val g2 * val b) bg2v & b_bg2_arg)
+          (reify atom) unfold follows in tt in
+    let b_va : abs (val v * val a) ≤ box_val * box_coeff = abs-mul-bound _ _ _ _ bv ba in
+    let (vaf, vav) = mul_val binary32 v a vf af (in_range32 _ (lin b_va (reify atom) unfold follows in tt)) in
+    let va = F.mul binary32 v a in
+    let b_va_fl : abs (val va) ≤ (𝟙 + u32) * (box_val * box_coeff) + eta32 =
+        lin (fl32_abs_of_val _ (val v * val a) vav & b_va)
+          (reify atom) unfold follows in tt in
+    let r_va = in_range32 _ (lin b_va (reify atom) unfold follows in tt) in
+    let r_fma = in_range32 _ (lin (abs-add ℚ_algebra (val v * val a) (val bg2) & b_va & b_bg2)
+                                (reify atom) unfold follows in tt) in
+    let r_add = in_range32 _ (lin (abs-add ℚ_algebra (val bg2) (val va) & b_bg2 & b_va_fl)
+                                (reify atom) unfold follows in tt) in
+    ffma-vs-nofma-parity-contract v a bg2 vf af bg2f r_va r_fma r_add
+
+-- =============================================================================
+-- 6. Additional Kernel Contracts (Mode 1 mul_add, Mode 2 ReLU, Mode 8 clamp,
+--    and FP32 Detached-vs-Attached Gradient Gap)
+-- =============================================================================
+
+bool-cases : (b : std.Bool.Bool) → (b ≡ std.Bool.true) ⊎ (b ≡ std.Bool.false)
+bool-cases std.Bool.true = inl refl
+bool-cases std.Bool.false = inr refl
+
+-- IEEE-754 finite min/max helpers (matching Turing FMNMX PT / !PT on finite inputs)
+abbrev pub fmax32 : Float → Float → Float
+fmax32 x y = std.Bool.cond (F.le x y) y x
+
+abbrev pub fmin32 : Float → Float → Float
+fmin32 x y = std.Bool.cond (F.le x y) x y
+
+abbrev pub zero32 : Float
+zero32 = fin std.Bool.false 0 (RattleIntegers.Integer.pos 0)
+
+pub zero32_fin : IsFinite zero32
+zero32_fin = tt
+
+pub zero32_val : val zero32 ≡ 𝟘
+zero32_val = RattleFloats.Proofs.FloatOps.val-zero std.Bool.false (RattleIntegers.Integer.pos 0)
+
+pub fmax32-contract : (x y : Float)
+    → IsFinite x → IsFinite y
+    → IsFinite (fmax32 x y) × (val x ≤ val (fmax32 x y)) × (val y ≤ val (fmax32 x y))
+fmax32-contract x y xf yf =
+    let le_xy = RattleFloats.Proofs.Compare.le_iff x y xf yf in
+    elim (bool-cases (F.le x y)) [
+      | inl eq_t ↦
+          let h_le : val x ≤ val y = le_xy.0 (subst⁻¹ T eq_t tt) in
+          subst⁻¹ (λ b. IsFinite (std.Bool.cond b y x) × (val x ≤ val (std.Bool.cond b y x)) × (val y ≤ val (std.Bool.cond b y x)))
+            eq_t (yf, h_le, lin h_le (reify atom) unfold follows in tt)
+      | inr eq_f ↦
+          let not_le : ¬ (val x ≤ val y) = λ h. subst T eq_f (le_xy.1 h) in
+          let h_yx : val y ≤ val x = reals.Rational.RatLaws.total (val x) (val y) not_le in
+          subst⁻¹ (λ b. IsFinite (std.Bool.cond b y x) × (val x ≤ val (std.Bool.cond b y x)) × (val y ≤ val (std.Bool.cond b y x)))
+            eq_f (xf, lin h_yx (reify atom) unfold follows in tt, h_yx)
+    ]
+
+pub fmin32-contract : (x y : Float)
+    → IsFinite x → IsFinite y
+    → IsFinite (fmin32 x y) × (val (fmin32 x y) ≤ val x) × (val (fmin32 x y) ≤ val y)
+fmin32-contract x y xf yf =
+    let le_xy = RattleFloats.Proofs.Compare.le_iff x y xf yf in
+    elim (bool-cases (F.le x y)) [
+      | inl eq_t ↦
+          let h_le : val x ≤ val y = le_xy.0 (subst⁻¹ T eq_t tt) in
+          subst⁻¹ (λ b. IsFinite (std.Bool.cond b x y) × (val (std.Bool.cond b x y) ≤ val x) × (val (std.Bool.cond b x y) ≤ val y))
+            eq_t (xf, lin h_le (reify atom) unfold follows in tt, h_le)
+      | inr eq_f ↦
+          let not_le : ¬ (val x ≤ val y) = λ h. subst T eq_f (le_xy.1 h) in
+          let h_yx : val y ≤ val x = reals.Rational.RatLaws.total (val x) (val y) not_le in
+          subst⁻¹ (λ b. IsFinite (std.Bool.cond b x y) × (val (std.Bool.cond b x y) ≤ val x) × (val (std.Bool.cond b x y) ≤ val y))
+            eq_f (yf, h_yx, lin h_yx (reify atom) unfold follows in tt)
+    ]
+
+-- Mode 1 forward: r = FFMA(x, z, b), out = FMUL(r, a)
+abbrev pub mul_add_fwd_err : ℚ → ℚ → ℚ → ℚ → ℚ
+mul_add_fwd_err x z a b =
+    u32 * abs (a * (x * z + b)) + (𝟙 + u32) * (abs a * (u32 * abs (x * z + b) + eta32)) + eta32
+
+pub fwd-mul-add-fp32-contract : (x z a b : Float)
+    → IsFinite x → IsFinite z → IsFinite a → IsFinite b
+    → abs (val x) ≤ box_val → abs (val z) ≤ box_val
+    → abs (val a) ≤ box_coeff → abs (val b) ≤ box_coeff
+    → let r = F.mul_add binary32 x z b in
+      let out = F.mul binary32 r a in
+      IsFinite r
+      × IsFinite out
+      × Within ℚ_algebra (mul_add_fwd_err (val x) (val z) (val a) (val b))
+          (val out) (val a * (val x * val z + val b))
+fwd-mul-add-fp32-contract x z a b xf zf af bf bx bz ba bb =
+    let b_xz : abs (val x * val z) ≤ box_val * box_val = abs-mul-bound _ _ _ _ bx bz in
+    let b_r_arg : abs (val x * val z + val b) ≤ box_val * box_val + box_coeff =
+        lin (abs-add ℚ_algebra (val x * val z) (val b) & b_xz & bb) (reify atom) unfold follows in tt in
+    let (rf, rv) = mul_add_val binary32 x z b xf zf bf (in_range32 _ (lin b_r_arg (reify atom) unfold follows in tt)) in
+    let r = F.mul_add binary32 x z b in
+    let e_r = fl32_within_of_val _ (val x * val z + val b) rv in
+    let b_r : abs (val r) ≤ (𝟙 + u32) * (box_val * box_val + box_coeff) + eta32 =
+        lin (fl32_abs_of_val _ (val x * val z + val b) rv & b_r_arg) (reify atom) unfold follows in tt in
+    let b_out_arg : abs (val r * val a) ≤ safe_cap32 =
+        lin (abs-mul-bound _ _ _ _ b_r ba) (reify atom) unfold follows in tt in
+    let (ofin, oval) = mul_val binary32 r a rf af (in_range32 _ b_out_arg) in
+    let out = F.mul binary32 r a in
+    let e_step = fl32_within_of_val _ (val r * val a) oval in
+    let e_in : Within ℚ_algebra (abs (val a) * (u32 * abs (val x * val z + val b) + eta32))
+                 (val r * val a) (val a * (val x * val z + val b)) =
+        lin (within-scale-abs _ _ _ (val a) e_r) (reify atom) unfold follows in tt in
+    let abs_in = abs-le-of-within _ _ _ e_in in
+    let e_all : Within ℚ_algebra (mul_add_fwd_err (val x) (val z) (val a) (val b))
+                  (val out) (val a * (val x * val z + val b)) =
+        lin (e_step & e_in & u32_nonneg ✕ abs_in) (reify atom) unfold follows in tt in
+    (rf, ofin, e_all)
+
+-- Mode 2 forward: ReLU(axpby) = fmax32 zero32 (FFMA(z, b, FMUL(x, a)))
+pub fwd-relu-axpby-fp32-contract : (x z a b : Float)
+    → IsFinite x → IsFinite z → IsFinite a → IsFinite b
+    → abs (val x) ≤ box_val → abs (val z) ≤ box_val
+    → abs (val a) ≤ box_coeff → abs (val b) ≤ box_coeff
+    → let raw = F.mul_add binary32 z b (F.mul binary32 x a) in
+      let out = fmax32 zero32 raw in
+      IsFinite out × (𝟘 ≤ val out) × (val raw ≤ val out)
+fwd-relu-axpby-fp32-contract x z a b xf zf af bf bx bz ba bb =
+    let (_, rawf, _) = fwd-axpby-fp32-contract x z a b xf zf af bf bx bz ba bb in
+    let (ofin, ge_z, ge_raw) = fmax32-contract zero32 (F.mul_add binary32 z b (F.mul binary32 x a)) zero32_fin rawf in
+    (ofin, subst (λ q. q ≤ val (fmax32 zero32 (F.mul_add binary32 z b (F.mul binary32 x a)))) zero32_val ge_z, ge_raw)
+
+-- Mode 8 forward: add_clamp = fmin32 (fmax32 (FADD(z, x)) a) b
+pub fwd-add-clamp-fp32-contract : (x z a b : Float)
+    → IsFinite x → IsFinite z → IsFinite a → IsFinite b
+    → val a ≤ val b
+    → abs (val x) ≤ box_val → abs (val z) ≤ box_val
+    → let s = F.add binary32 z x in
+      let out = fmin32 (fmax32 s a) b in
+      IsFinite s
+      × IsFinite out
+      × (val a ≤ val out)
+      × (val out ≤ val b)
+      × Within ℚ_algebra (u32 * abs (val z + val x) + eta32) (val s) (val x + val z)
+fwd-add-clamp-fp32-contract x z a b xf zf af bf hab bx bz =
+    let b_s : abs (val z + val x) ≤ box_val + box_val =
+        lin (abs-add ℚ_algebra (val z) (val x) & bz & bx) (reify atom) unfold follows in tt in
+    let (sf, sv) = add_val binary32 z x zf xf (in_range32 _ (lin b_s (reify atom) unfold follows in tt)) in
+    let s = F.add binary32 z x in
+    let es = fl32_within_of_val _ (val z + val x) sv in
+    let (mf, _, ge_a) = fmax32-contract s a sf af in
+    let (ofin, _, le_b) = fmin32-contract (fmax32 s a) b mf bf in
+    let out_ge_a : val a ≤ val (fmin32 (fmax32 s a) b) =
+        elim (bool-cases (F.le (fmax32 s a) b)) [
+          | inl eq_t ↦ subst⁻¹ (λ c. val a ≤ val (std.Bool.cond c (fmax32 s a) b)) eq_t ge_a
+          | inr eq_f ↦ subst⁻¹ (λ c. val a ≤ val (std.Bool.cond c (fmax32 s a) b)) eq_f hab
+        ] in
+    (sf, ofin, out_ge_a, le_b, lin es (reify atom) unfold follows in tt)
+
+-- Exact FP32 Detached-vs-Attached Euler Backward Gap
+abbrev pub euler_bwd_gap_err : ℚ → ℚ → ℚ
+euler_bwd_gap_err g a =
+    u32 * abs ((𝟙 + a) * g) + u32 * abs (neg a * g) + (eta32 + eta32)
+
+pub bwd-euler-detached-vs-attached-gap-fp32 : (g a : Float)
+    → IsFinite g → IsFinite a
+    → abs (val g) ≤ box_val → abs (val a) ≤ box_coeff
+    → let attached = F.mul_add binary32 g a g in
+      let detached = F.mul binary32 g (F.neg a) in
+      Within ℚ_algebra (euler_bwd_gap_err (val g) (val a))
+        (val attached - val detached) ((𝟙 + val a + val a) * val g)
+bwd-euler-detached-vs-attached-gap-fp32 g a gf af bg ba =
+    let (_, _, ed, ea) = bwd-euler-fp32-contract g a gf af bg ba in
+    lin (ea & ed) (reify atom) unfold follows in tt
+
+-- =============================================================================
+-- 7. Runtime Float-Comparison Box Guards & Complete Fwd/Bwd CPU<->GPU Parity
+-- =============================================================================
+
+-- Extract IsFinite from `F.le lo x ≡ true` and `F.le x hi ≡ true` for finite endpoints
+le_finite_between : (lo x hi : Float)
+    → IsFinite lo → IsFinite hi
+    → F.le lo x ≡ std.Bool.true
+    → F.le x hi ≡ std.Bool.true
+    → IsFinite x × (val lo ≤ val x) × (val x ≤ val hi)
+le_finite_between (fin sl ml el) (fin sx mx ex) (fin sh mh eh) _ _ hlo hhi =
+    let le1 = (RattleFloats.Proofs.Compare.le_iff (fin sl ml el) (fin sx mx ex) tt tt).0 (subst⁻¹ T hlo tt) in
+    let le2 = (RattleFloats.Proofs.Compare.le_iff (fin sx mx ex) (fin sh mh eh) tt tt).0 (subst⁻¹ T hhi tt) in
+    (tt, le1, le2)
+le_finite_between (fin _ _ _) (inf std.Bool.false) (fin _ _ _) _ _ _ hhi = absurd (subst⁻¹ T hhi tt)
+le_finite_between (fin _ _ _) (inf std.Bool.true) (fin _ _ _) _ _ hlo _ = absurd (subst⁻¹ T hlo tt)
+le_finite_between (fin _ _ _) (nan _ _ _) (fin _ _ _) _ _ hlo _ = absurd (subst⁻¹ T hlo tt)
+le_finite_between (inf _) _ _ h _ _ _ = absurd h
+le_finite_between (nan _ _ _) _ _ h _ _ _ = absurd h
+le_finite_between _ _ (inf _) _ h _ _ = absurd h
+le_finite_between _ _ (nan _ _ _) _ h _ _ = absurd h
+
+abs_le_of_between : (q B : ℚ) → neg B ≤ q → q ≤ B → abs q ≤ B
+abs_le_of_between q B lo hi = elim (abs_cases q) [
+  | inl (_, eq) ↦ lin (hi & eq) (reify atom) unfold follows in tt
+  | inr (_, eq) ↦ lin (lo & eq) (reify atom) unfold follows in tt
+]
+
+-- Concrete binary32 bit constants:
+--   +1048576.0f = 0x49800000 = 1233125376, -1048576.0f = 0xc9800000 = 3380609024
+--   +1024.0f    = 0x44800000 = 1149239296, -1024.0f    = 0xc4800000 = 3296722944
+--   +0.0f       = 0x00000000 = 0
+val_pos_box_val : val (F.of_bits binary32 1233125376) ≡ box_val
+unfolding val
+val_pos_box_val = ring (reify atom) unfold alike in tt
+
+val_neg_box_val : val (F.of_bits binary32 3380609024) ≡ neg box_val
+unfolding val
+val_neg_box_val = ring (reify atom) unfold alike in tt
+
+val_pos_box_coeff : val (F.of_bits binary32 1149239296) ≡ box_coeff
+unfolding val
+val_pos_box_coeff = ring (reify atom) unfold alike in tt
+
+val_neg_box_coeff : val (F.of_bits binary32 3296722944) ≡ neg box_coeff
+unfolding val
+val_neg_box_coeff = ring (reify atom) unfold alike in tt
+
+val_zero_bits : val (F.of_bits binary32 0) ≡ 𝟘
+unfolding val
+val_zero_bits = ring (reify atom) unfold alike in tt
+
+pub box-val-of-le : (x : Float)
+    → F.le (F.of_bits binary32 3380609024) x ≡ std.Bool.true
+    → F.le x (F.of_bits binary32 1233125376) ≡ std.Bool.true
+    → IsFinite x × (abs (val x) ≤ box_val)
+box-val-of-le x hlo hhi =
+    let (xf, lo, hi) = le_finite_between (F.of_bits binary32 3380609024) x (F.of_bits binary32 1233125376) tt tt hlo hhi in
+    (xf, abs_le_of_between (val x) box_val
+           (subst (λ q. q ≤ val x) val_neg_box_val lo)
+           (subst (λ q. val x ≤ q) val_pos_box_val hi))
+
+pub box-coeff-of-le : (x : Float)
+    → F.le (F.of_bits binary32 3296722944) x ≡ std.Bool.true
+    → F.le x (F.of_bits binary32 1149239296) ≡ std.Bool.true
+    → IsFinite x × (abs (val x) ≤ box_coeff)
+box-coeff-of-le x hlo hhi =
+    let (xf, lo, hi) = le_finite_between (F.of_bits binary32 3296722944) x (F.of_bits binary32 1149239296) tt tt hlo hhi in
+    (xf, abs_le_of_between (val x) box_coeff
+           (subst (λ q. q ≤ val x) val_neg_box_coeff lo)
+           (subst (λ q. val x ≤ q) val_pos_box_coeff hi))
+
+pub nonneg-box-val-of-le : (x : Float)
+    → F.le (F.of_bits binary32 0) x ≡ std.Bool.true
+    → F.le x (F.of_bits binary32 1233125376) ≡ std.Bool.true
+    → IsFinite x × (𝟘 ≤ val x) × (abs (val x) ≤ box_val)
+nonneg-box-val-of-le x hlo hhi =
+    let (xf, lo, hi) = le_finite_between (F.of_bits binary32 0) x (F.of_bits binary32 1233125376) tt tt hlo hhi in
+    let nn : 𝟘 ≤ val x = subst (λ q. q ≤ val x) val_zero_bits lo in
+    let up : val x ≤ box_val = subst (λ q. val x ≤ q) val_pos_box_val hi in
+    (xf, nn, abs_le_of_between (val x) box_val (lin nn (reify atom) unfold follows in tt) up)
+
+pub nonneg-box-coeff-of-le : (x : Float)
+    → F.le (F.of_bits binary32 0) x ≡ std.Bool.true
+    → F.le x (F.of_bits binary32 1149239296) ≡ std.Bool.true
+    → IsFinite x × (𝟘 ≤ val x) × (abs (val x) ≤ box_coeff)
+nonneg-box-coeff-of-le x hlo hhi =
+    let (xf, lo, hi) = le_finite_between (F.of_bits binary32 0) x (F.of_bits binary32 1149239296) tt tt hlo hhi in
+    let nn : 𝟘 ≤ val x = subst (λ q. q ≤ val x) val_zero_bits lo in
+    let up : val x ≤ box_coeff = subst (λ q. val x ≤ q) val_pos_box_coeff hi in
+    (xf, nn, abs_le_of_between (val x) box_coeff (lin nn (reify atom) unfold follows in tt) up)
+
+-- Non-FMA CPU vs GPU FFMA parity for Mode 1 mul_add:
+--   gpu = FMUL(FFMA(x, z, b), a), cpu = FMUL(FADD(FMUL(x, z), b), a)
+abbrev pub mul_add_cpu_gpu_gap : ℚ → ℚ → ℚ → ℚ → ℚ
+mul_add_cpu_gpu_gap x z a b =
+    u32 * abs (a * (x * z + b)) + u32 * abs (a * (x * z + b)) +
+    (𝟙 + u32) * (abs a * (u32 * abs (x * z + b) + eta32)) +
+    (𝟙 + u32) * (abs a * (u32 * abs (x * z + b) + (𝟙 + u32) * (u32 * abs (x * z) + eta32) + eta32)) +
+    (eta32 + eta32)
+
+pub cpu-gpu-mul-add-parity-contract : (x z a b : Float)
+    → IsFinite x → IsFinite z → IsFinite a → IsFinite b
+    → abs (val x) ≤ box_val → abs (val z) ≤ box_val
+    → abs (val a) ≤ box_coeff → abs (val b) ≤ box_coeff
+    → let gpu = F.mul binary32 (F.mul_add binary32 x z b) a in
+      let cpu = F.mul binary32 (F.add binary32 (F.mul binary32 x z) b) a in
+      IsFinite gpu × IsFinite cpu
+      × Within ℚ_algebra (mul_add_cpu_gpu_gap (val x) (val z) (val a) (val b)) (val gpu) (val cpu)
+cpu-gpu-mul-add-parity-contract x z a b xf zf af bf bx bz ba bb =
+    let (_, gf, e_gpu) = fwd-mul-add-fp32-contract x z a b xf zf af bf bx bz ba bb in
+    let b_xz : abs (val x * val z) ≤ box_val * box_val = abs-mul-bound _ _ _ _ bx bz in
+    let (mxf, mxv) = mul_val binary32 x z xf zf (in_range32 _ (lin b_xz (reify atom) unfold follows in tt)) in
+    let mx = F.mul binary32 x z in
+    let e_mx = fl32_within_of_val _ (val x * val z) mxv in
+    let b_mx : abs (val mx) ≤ (𝟙 + u32) * (box_val * box_val) + eta32 =
+        lin (fl32_abs_of_val _ (val x * val z) mxv & b_xz) (reify atom) unfold follows in tt in
+    let b_s_arg : abs (val mx + val b) ≤ safe_cap32 =
+        lin (abs-add ℚ_algebra (val mx) (val b) & b_mx & bb) (reify atom) unfold follows in tt in
+    let (sf, sv) = add_val binary32 mx b mxf bf (in_range32 _ b_s_arg) in
+    let s = F.add binary32 mx b in
+    let e_s_step = fl32_within_of_val _ (val mx + val b) sv in
+    let e_s_in : Within ℚ_algebra (u32 * abs (val x * val z) + eta32) (val mx + val b) (val x * val z + val b) =
+        lin e_mx (reify atom) unfold follows in tt in
+    let abs_s_in = abs-le-of-within _ _ _ e_s_in in
+    let e_s : Within ℚ_algebra (u32 * abs (val x * val z + val b) + (𝟙 + u32) * (u32 * abs (val x * val z) + eta32) + eta32)
+                (val s) (val x * val z + val b) =
+        lin (e_s_step & e_s_in & u32_nonneg ✕ abs_s_in) (reify atom) unfold follows in tt in
+    let b_s : abs (val s) ≤ (𝟙 + u32) * (((𝟙 + u32) * (box_val * box_val) + eta32) + box_coeff) + eta32 =
+        lin (fl32_abs_of_val _ (val mx + val b) sv & abs-add ℚ_algebra (val mx) (val b) & b_mx & bb) (reify atom) unfold follows in tt in
+    let b_c_arg : abs (val s * val a) ≤ safe_cap32 =
+        lin (abs-mul-bound _ _ _ _ b_s ba) (reify atom) unfold follows in tt in
+    let (cf, cv) = mul_val binary32 s a sf af (in_range32 _ b_c_arg) in
+    let cpu = F.mul binary32 s a in
+    let e_c_step = fl32_within_of_val _ (val s * val a) cv in
+    let e_c_in : Within ℚ_algebra (abs (val a) * (u32 * abs (val x * val z + val b) + (𝟙 + u32) * (u32 * abs (val x * val z) + eta32) + eta32))
+                   (val s * val a) (val a * (val x * val z + val b)) =
+        lin (within-scale-abs _ _ _ (val a) e_s) (reify atom) unfold follows in tt in
+    let abs_c_in = abs-le-of-within _ _ _ e_c_in in
+    let e_cpu : Within ℚ_algebra (u32 * abs (val a * (val x * val z + val b)) +
+                                  (𝟙 + u32) * (abs (val a) * (u32 * abs (val x * val z + val b) + (𝟙 + u32) * (u32 * abs (val x * val z) + eta32) + eta32)) + eta32)
+                  (val cpu) (val a * (val x * val z + val b)) =
+        lin (e_c_step & e_c_in & u32_nonneg ✕ abs_c_in) (reify atom) unfold follows in tt in
+    (gf, cf, lin (e_gpu & e_cpu) (reify atom) unfold follows in tt)
+
+-- Non-FMA CPU vs GPU FFMA parity for Mode 3 sqdiff:
+--   d = FSUB(x, z), d2 = FMUL(d, d) are IDENTICAL on CPU and GPU!
+--   Only final step differs: GPU = FFMA(d2, a, b), CPU = FADD(b, FMUL(d2, a))!
+pub cpu-gpu-sqdiff-parity-contract : (x z a b : Float)
+    → IsFinite x → IsFinite z → IsFinite a → IsFinite b
+    → abs (val x) ≤ box_val → abs (val z) ≤ box_val
+    → abs (val a) ≤ box_coeff → abs (val b) ≤ box_coeff
+    → let d = F.sub binary32 x z in
+      let d2 = F.mul binary32 d d in
+      let gpu = F.mul_add binary32 d2 a b in
+      let cpu = F.add binary32 b (F.mul binary32 d2 a) in
+      IsFinite gpu × IsFinite cpu
+      × Within ℚ_algebra (ffma_vs_nofma_gap (val d2) (val a) (val b)) (val gpu) (val cpu)
+cpu-gpu-sqdiff-parity-contract x z a b xf zf af bf bx bz ba bb =
+    let ds = val x - val z in
+    let b_ds : abs ds ≤ box_val + box_val =
+        lin (abs-add ℚ_algebra (val x) (neg (val z)) & abs-neg ℚ_algebra (val z) & bx & bz)
+          (reify atom) unfold follows in tt in
+    let (df, dv) = sub_val binary32 x z xf zf (in_range32 _ (lin b_ds (reify atom) unfold follows in tt)) in
+    let d = F.sub binary32 x z in
+    let b_d : abs (val d) ≤ (𝟙 + u32) * (box_val + box_val) + eta32 =
+        lin (fl32_abs_of_val _ ds dv & b_ds) (reify atom) unfold follows in tt in
+    let b_d2_arg : abs (val d * val d) ≤ ((𝟙 + u32) * (box_val + box_val) + eta32) * ((𝟙 + u32) * (box_val + box_val) + eta32) =
+        abs-mul-bound _ _ _ _ b_d b_d in
+    let (d2f, d2v) = mul_val binary32 d d df df (in_range32 _ (lin b_d2_arg (reify atom) unfold follows in tt)) in
+    let d2 = F.mul binary32 d d in
+    let b_d2 : abs (val d2) ≤ (𝟙 + u32) * (((𝟙 + u32) * (box_val + box_val) + eta32) * ((𝟙 + u32) * (box_val + box_val) + eta32)) + eta32 =
+        lin (fl32_abs_of_val _ (val d * val d) d2v & b_d2_arg) (reify atom) unfold follows in tt in
+    let b_d2a : abs (val d2 * val a) ≤ ((𝟙 + u32) * (((𝟙 + u32) * (box_val + box_val) + eta32) * ((𝟙 + u32) * (box_val + box_val) + eta32)) + eta32) * box_coeff =
+        abs-mul-bound _ _ _ _ b_d2 ba in
+    let (mf, mv) = mul_val binary32 d2 a d2f af (in_range32 _ (lin b_d2a (reify atom) unfold follows in tt)) in
+    let m = F.mul binary32 d2 a in
+    let b_m : abs (val m) ≤ (𝟙 + u32) * (((𝟙 + u32) * (((𝟙 + u32) * (box_val + box_val) + eta32) * ((𝟙 + u32) * (box_val + box_val) + eta32)) + eta32) * box_coeff) + eta32 =
+        lin (fl32_abs_of_val _ (val d2 * val a) mv & b_d2a) (reify atom) unfold follows in tt in
+    let r_d2a = in_range32 _ (lin b_d2a (reify atom) unfold follows in tt) in
+    let r_fma = in_range32 _ (lin (abs-add ℚ_algebra (val d2 * val a) (val b) & b_d2a & bb) (reify atom) unfold follows in tt) in
+    let r_add = in_range32 _ (lin (abs-add ℚ_algebra (val b) (val m) & bb & b_m) (reify atom) unfold follows in tt) in
+    ffma-vs-nofma-parity-contract d2 a b d2f af bf r_d2a r_fma r_add
+
+-- Non-FMA CPU vs GPU FFMA parity for Mode 6 Euler/Heun:
+--   d = FADD(-z, x) is IDENTICAL on CPU and GPU!
+--   r_gpu = FFMA(d, a, x), r_cpu = FADD(x, FMUL(d, a)) -> gap <= ffma_vs_nofma_gap d a x
+--   Then adding b on both sides propagates by (1 + u32) + final rounding!
+abbrev pub euler_cpu_gpu_gap : ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ
+euler_cpu_gpu_gap d a x b r_gpu r_cpu =
+    u32 * abs (r_gpu + b) + u32 * abs (r_cpu + b) + ffma_vs_nofma_gap d a x + (eta32 + eta32)
+
+pub cpu-gpu-euler-parity-contract : (x z a b : Float)
+    → IsFinite x → IsFinite z → IsFinite a → IsFinite b
+    → abs (val x) ≤ box_val → abs (val z) ≤ box_val
+    → abs (val a) ≤ box_coeff → abs (val b) ≤ box_coeff
+    → let d = F.add binary32 (F.neg z) x in
+      let r_gpu = F.mul_add binary32 d a x in
+      let r_cpu = F.add binary32 x (F.mul binary32 d a) in
+      let gpu = F.add binary32 r_gpu b in
+      let cpu = F.add binary32 r_cpu b in
+      IsFinite gpu × IsFinite cpu
+      × Within ℚ_algebra (euler_cpu_gpu_gap (val d) (val a) (val x) (val b) (val r_gpu) (val r_cpu))
+          (val gpu) (val cpu)
+cpu-gpu-euler-parity-contract x z a b xf zf af bf bx bz ba bb =
+    let (nzf, nzv) = neg_val z zf in
+    let d_eq : val (F.neg z) + val x ≡ val x - val z = lin nzv (reify atom) unfold follows in tt in
+    let b_dxz : abs (val x - val z) ≤ box_val + box_val =
+        lin (abs-add ℚ_algebra (val x) (neg (val z)) & abs-neg ℚ_algebra (val z) & bx & bz)
+          (reify atom) unfold follows in tt in
+    let b_d_arg : abs (val (F.neg z) + val x) ≤ box_val + box_val =
+        subst⁻¹ (λ q. abs q ≤ box_val + box_val) d_eq b_dxz in
+    let (df, dv) = add_val binary32 (F.neg z) x nzf xf (in_range32 _ (lin b_d_arg (reify atom) unfold follows in tt)) in
+    let d = F.add binary32 (F.neg z) x in
+    let b_d : abs (val d) ≤ (𝟙 + u32) * (box_val + box_val) + eta32 =
+        lin (fl32_abs_of_val _ (val (F.neg z) + val x) dv & b_d_arg) (reify atom) unfold follows in tt in
+    let b_da : abs (val d * val a) ≤ ((𝟙 + u32) * (box_val + box_val) + eta32) * box_coeff =
+        abs-mul-bound _ _ _ _ b_d ba in
+    let (mf, mv) = mul_val binary32 d a df af (in_range32 _ (lin b_da (reify atom) unfold follows in tt)) in
+    let m = F.mul binary32 d a in
+    let b_m : abs (val m) ≤ (𝟙 + u32) * (((𝟙 + u32) * (box_val + box_val) + eta32) * box_coeff) + eta32 =
+        lin (fl32_abs_of_val _ (val d * val a) mv & b_da) (reify atom) unfold follows in tt in
+    let r_da = in_range32 _ (lin b_da (reify atom) unfold follows in tt) in
+    let b_rg_arg : abs (val d * val a + val x) ≤ ((𝟙 + u32) * (box_val + box_val) + eta32) * box_coeff + box_val =
+        lin (abs-add ℚ_algebra (val d * val a) (val x) & b_da & bx) (reify atom) unfold follows in tt in
+    let b_rc_arg : abs (val x + val m) ≤ box_val + ((𝟙 + u32) * (((𝟙 + u32) * (box_val + box_val) + eta32) * box_coeff) + eta32) =
+        lin (abs-add ℚ_algebra (val x) (val m) & bx & b_m) (reify atom) unfold follows in tt in
+    let (rgf, rcf, e_r_par) = ffma-vs-nofma-parity-contract d a x df af xf r_da
+        (in_range32 _ (lin b_rg_arg (reify atom) unfold follows in tt))
+        (in_range32 _ (lin b_rc_arg (reify atom) unfold follows in tt)) in
+    let r_gpu = F.mul_add binary32 d a x in
+    let r_cpu = F.add binary32 x m in
+    let (_, rgv) = mul_add_val binary32 d a x df af xf (in_range32 _ (lin b_rg_arg (reify atom) unfold follows in tt)) in
+    let (_, rcv) = add_val binary32 x m xf mf (in_range32 _ (lin b_rc_arg (reify atom) unfold follows in tt)) in
+    let b_rg : abs (val r_gpu) ≤ (𝟙 + u32) * (((𝟙 + u32) * (box_val + box_val) + eta32) * box_coeff + box_val) + eta32 =
+        lin (fl32_abs_of_val _ (val d * val a + val x) rgv & b_rg_arg) (reify atom) unfold follows in tt in
+    let b_rc : abs (val r_cpu) ≤ (𝟙 + u32) * (box_val + ((𝟙 + u32) * (((𝟙 + u32) * (box_val + box_val) + eta32) * box_coeff) + eta32)) + eta32 =
+        lin (fl32_abs_of_val _ (val x + val m) rcv & b_rc_arg) (reify atom) unfold follows in tt in
+    let (gf, gv) = add_val binary32 r_gpu b rgf bf
+        (in_range32 _ (lin (abs-add ℚ_algebra (val r_gpu) (val b) & b_rg & bb) (reify atom) unfold follows in tt)) in
+    let (cf, cv) = add_val binary32 r_cpu b rcf bf
+        (in_range32 _ (lin (abs-add ℚ_algebra (val r_cpu) (val b) & b_rc & bb) (reify atom) unfold follows in tt)) in
+    let eg = fl32_within_of_val _ (val r_gpu + val b) gv in
+    let ec = fl32_within_of_val _ (val r_cpu + val b) cv in
+    (gf, cf, lin (eg & ec & e_r_par) (reify atom) unfold follows in tt)
+
+-- Non-FMA CPU vs GPU FFMA parity for Mode 6 Euler attached backward (g*a + g):
+pub cpu-gpu-bwd-euler-attached-parity : (g a : Float)
+    → IsFinite g → IsFinite a
+    → abs (val g) ≤ box_val → abs (val a) ≤ box_coeff
+    → let gpu = F.mul_add binary32 g a g in
+      let cpu = F.add binary32 g (F.mul binary32 g a) in
+      IsFinite gpu × IsFinite cpu
+      × Within ℚ_algebra (ffma_vs_nofma_gap (val g) (val a) (val g)) (val gpu) (val cpu)
+cpu-gpu-bwd-euler-attached-parity g a gf af bg ba =
+    let b_ga : abs (val g * val a) ≤ box_val * box_coeff = abs-mul-bound _ _ _ _ bg ba in
+    let (mf, mv) = mul_val binary32 g a gf af (in_range32 _ (lin b_ga (reify atom) unfold follows in tt)) in
+    let b_m : abs (val (F.mul binary32 g a)) ≤ (𝟙 + u32) * (box_val * box_coeff) + eta32 =
+        lin (fl32_abs_of_val _ (val g * val a) mv & b_ga) (reify atom) unfold follows in tt in
+    let r_ga = in_range32 _ (lin b_ga (reify atom) unfold follows in tt) in
+    let r_fma = in_range32 _ (lin (abs-add ℚ_algebra (val g * val a) (val g) & b_ga & bg) (reify atom) unfold follows in tt) in
+    let r_add = in_range32 _ (lin (abs-add ℚ_algebra (val g) (val (F.mul binary32 g a)) & bg & b_m) (reify atom) unfold follows in tt) in
+    ffma-vs-nofma-parity-contract g a g gf af gf r_ga r_fma r_add

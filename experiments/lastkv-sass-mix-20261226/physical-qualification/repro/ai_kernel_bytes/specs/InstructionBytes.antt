@@ -1,0 +1,66 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Exact little-endian instruction storage and its untouched-byte frame.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from native.List use get_or, set, length, lengths, elements
+from std.List use List
+from std.Path use refl, ◌≡◌
+from std.Logic use ◌⊎◌, inl, inr
+
+abbrev pub store32 : List ℕ → ℕ → ℕ → List ℕ
+store32 bytes pos word =
+    set (set (set (set bytes pos (word % 256))
+        (pos + 1) (word / 256 % 256))
+        (pos + 2) (word / 65536 % 256))
+        (pos + 3) (word / 16777216 % 256)
+
+abbrev pub store64 : List ℕ → ℕ → ℕ → List ℕ
+store64 bytes pos word = store32 (store32 bytes pos (word % 4294967296)) (pos + 4) (word / 4294967296)
+
+abbrev pub store_instruction : List ℕ → ℕ → ℕ → ℕ → List ℕ
+store_instruction bytes pos low high = store64 (store64 bytes pos low) (pos + 8) high
+
+abbrev pub load32 : List ℕ → ℕ → ℕ
+load32 bytes pos = get_or bytes pos 0 + 256 * get_or bytes (pos + 1) 0
+    + 65536 * get_or bytes (pos + 2) 0 + 16777216 * get_or bytes (pos + 3) 0
+
+abbrev pub load64 : List ℕ → ℕ → ℕ
+load64 bytes pos = load32 bytes pos + 4294967296 * load32 bytes (pos + 4)
+
+pub store32-length : (bytes : List ℕ) (pos word : ℕ) → length (store32 bytes pos word) ≡ length bytes
+store32-length bytes pos word = grind lengths
+
+pub store32-frame : (bytes : List ℕ) (pos word index : ℕ) →
+    (index < pos) ⊎ (pos + 4 ≤ index) → get_or (store32 bytes pos word) index 0 ≡ get_or bytes index 0
+store32-frame bytes pos word index outside = grind (lengths, elements)
+
+pub store32-roundtrip : (bytes : List ℕ) (pos word : ℕ) → pos + 4 ≤ length bytes → word < 4294967296 →
+    load32 (store32 bytes pos word) pos ≡ word
+store32-roundtrip bytes pos word room bounded = grind (lengths, elements)
+
+pub store64-length : (bytes : List ℕ) (pos word : ℕ) → length (store64 bytes pos word) ≡ length bytes
+store64-length bytes pos word = grind lengths
+
+pub store64-frame : (bytes : List ℕ) (pos word index : ℕ) →
+    (index < pos) ⊎ (pos + 8 ≤ index) → get_or (store64 bytes pos word) index 0 ≡ get_or bytes index 0
+store64-frame bytes pos word index outside = grind (lengths, elements)
+
+pub store64-roundtrip : (bytes : List ℕ) (pos word : ℕ) → pos + 8 ≤ length bytes → word < 18446744073709551616 →
+    load64 (store64 bytes pos word) pos ≡ word
+store64-roundtrip bytes pos word room bounded = grind (lengths, elements)
+
+pub instruction-length : (bytes : List ℕ) (pos low high : ℕ) →
+    length (store_instruction bytes pos low high) ≡ length bytes
+instruction-length bytes pos low high = grind lengths
+
+pub instruction-frame : (bytes : List ℕ) (pos low high index : ℕ) →
+    (index < pos) ⊎ (pos + 16 ≤ index) →
+    get_or (store_instruction bytes pos low high) index 0 ≡ get_or bytes index 0
+instruction-frame bytes pos low high index outside = grind (lengths, elements)
+
+pub instruction-low : (bytes : List ℕ) (pos low high : ℕ) → pos + 16 ≤ length bytes →
+    low < 18446744073709551616 → load64 (store_instruction bytes pos low high) pos ≡ low
+instruction-low bytes pos low high room bounded = grind (lengths, elements)
+
+pub instruction-high : (bytes : List ℕ) (pos low high : ℕ) → pos + 16 ≤ length bytes →
+    high < 18446744073709551616 → load64 (store_instruction bytes pos low high) (pos + 8) ≡ high
+instruction-high bytes pos low high room bounded = grind (lengths, elements)

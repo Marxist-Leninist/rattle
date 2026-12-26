@@ -1,0 +1,102 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Exact normalized two-page mix: two separately rounded FMUL then FADD.
+-- No SFU operation; inherited machine quantified over arbitrary SfuSpec.
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ, zero, suc
+use native.Bool as NB
+use RattleFloats.Ieee as F
+from RattleFloats.Ieee use Float, binary32
+from std.Bool use true, false
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, ◌≡◌
+from Rattle.native_sass_fp32.specs.GpuSfuAndDotContracts use SfuSpec
+from Rattle.native_sass_fp32.specs.SassFullIsaV2 use
+    sm75_imm_word, sm75_const_word, sm75_fadd_neg_word, sm75_top_word,
+    append_insns, prog_epilogue_ctrl, full_prog_ctrl, init_machine_1d,
+    run_sm75_full, thm-prologue-inbounds, ltb-true-of-lt, run-cond-true, trans,
+    Sm75Machine, step_sm75_full, cond-true, run-sm75-add, thm-prologue-oob-safe
+
+-- ABI: (out*, x*, z*, a:f32, b:f32, n:u32).
+-- Inputs are normalized page outputs; a,b are host-computed stable page masses.
+-- One thread writes one output; tid >= n exits before either load or store.
+abbrev pub body_lastkv : List (ℕ × ℕ)
+body_lastkv =
+    (sm75_imm_word 30722 7 0 4, sm75_top_word 4042 3840)
+  ∷ (sm75_const_word 30245 2 6 360, sm75_top_word 4040 126746631)
+  ∷ (sm75_const_word 30245 4 6 368, sm75_top_word 4040 126746631)
+  ∷ (sm75_imm_word 29569 2 2 0, sm75_top_word 3752 2025728)
+  ∷ (sm75_imm_word 29569 4 4 0, sm75_top_word 3810 2025728)
+  ∷ (sm75_const_word 30245 6 6 352, sm75_top_word 4040 126746631)
+  ∷ (sm75_const_word 31264 9 2 376, sm75_top_word 20424 4194304)
+  ∷ (sm75_const_word 31264 4 4 380, sm75_top_word 36808 4194304)
+  ∷ (sm75_fadd_neg_word 29217 9 9 4 0, sm75_top_word 4062 0)
+  ∷ []
+
+abbrev pub lastkv_fp32 : SfuSpec → Float → Float → Float → Float → Float
+lastkv_fp32 sfu x z a b =
+    F.add binary32 (F.mul binary32 x a) (F.mul binary32 z b)
+
+pub thm-lastkv-full : (sfu : SfuSpec) → (ctaid ntid tidx n : ℕ)
+    → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌<◌ (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n
+    → let tid = N.◌+◌ (N.◌*◌ ctaid ntid) tidx in
+      let stf = run_sm75_full sfu (full_prog_ctrl 4066 body_lastkv) 17
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ true) × (stf.oob_fault ≡ false)
+      × (stf.out_idx ≡ tid) × (stf.out_mem ≡ lastkv_fp32 sfu (mx tid) (mz tid) a b)
+thm-lastkv-full sfu ctaid ntid tidx n mx mz a b hlt =
+    let prog = full_prog_ctrl 4066 body_lastkv in
+    let ht = ltb-true-of-lt _ _ hlt in
+    let p1 = ap (run_sm75_full sfu prog 11)
+      (thm-prologue-inbounds sfu (append_insns body_lastkv (prog_epilogue_ctrl 4066))
+        ctaid ntid tidx n 0 n n mx mz a b hlt) in
+    let p2 = run-cond-true sfu prog 7 (NB.ltb (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n) _ _ ht in
+    let p3 = run-cond-true sfu prog 6 (NB.ltb (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n) _ _ ht in
+    let p4 = run-cond-true sfu prog 1 (NB.ltb (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n) _ _ ht in
+    let pf = trans p1 (trans p2 (trans p3 p4)) in
+    (ap (λ s. s.halted) pf, ap (λ s. s.mem_written) pf, ap (λ s. s.oob_fault) pf,
+     ap (λ s. s.out_idx) pf, ap (λ s. s.out_mem) pf)
+
+pub run-halted-lastkv : (sfu : SfuSpec) → (prog : List (ℕ × ℕ))
+    → (k : ℕ) → (st : Sm75Machine) → st.halted ≡ true
+    → run_sm75_full sfu prog k st ≡ st
+run-halted-lastkv sfu prog zero st h = refl
+run-halted-lastkv sfu prog (suc k) st h =
+    let hs : step_sm75_full sfu prog st ≡ st = cond-true st.halted st _ h in
+    trans (ap (run_sm75_full sfu prog k) hs) (run-halted-lastkv sfu prog k st h)
+
+pub thm-lastkv-oob : (sfu : SfuSpec) → (bd : List (ℕ × ℕ))
+    → (ctaid ntid tidx n : ℕ) → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌≤◌ n (N.◌+◌ (N.◌*◌ ctaid ntid) tidx)
+    → let stf = run_sm75_full sfu (full_prog_ctrl 4066 bd) 17
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ false) × (stf.oob_fault ≡ false)
+thm-lastkv-oob sfu bd ctaid ntid tidx n mx mz a b hge =
+    let prog = full_prog_ctrl 4066 bd in
+    let st0 = init_machine_1d ctaid ntid tidx n mx mz a b in
+    let st6 = run_sm75_full sfu prog 6 st0 in
+    let (hh, hw, ho) = thm-prologue-oob-safe sfu (append_insns bd (prog_epilogue_ctrl 4066))
+      ctaid ntid tidx n 0 n n mx mz a b hge in
+    let pf = trans (run-sm75-add sfu prog 6 11 st0) (run-halted-lastkv sfu prog 11 st6 hh) in
+    (trans (ap (λ s. s.halted) pf) hh,
+     trans (ap (λ s. s.mem_written) pf) hw,
+     trans (ap (λ s. s.oob_fault) pf) ho)
+
+pub record LastKVFullSpec (bd : List (ℕ × ℕ)) : Type 0 where
+  pub proof : (sfu : SfuSpec) → (ctaid ntid tidx n : ℕ)
+    → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌<◌ (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n
+    → let tid = N.◌+◌ (N.◌*◌ ctaid ntid) tidx in
+      let stf = run_sm75_full sfu (full_prog_ctrl 4066 bd) 17
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ true) × (stf.oob_fault ≡ false)
+      × (stf.out_idx ≡ tid) × (stf.out_mem ≡ lastkv_fp32 sfu (mx tid) (mz tid) a b)
+  pub oob : (sfu : SfuSpec) → (ctaid ntid tidx n : ℕ)
+    → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌≤◌ n (N.◌+◌ (N.◌*◌ ctaid ntid) tidx)
+    → let stf = run_sm75_full sfu (full_prog_ctrl 4066 bd) 17
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ false) × (stf.oob_fault ≡ false)
+
+pub lastkv-full-witness : LastKVFullSpec body_lastkv
+lastkv-full-witness = record { proof = thm-lastkv-full; oob = λ sfu. thm-lastkv-oob sfu body_lastkv }
