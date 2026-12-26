@@ -1,0 +1,75 @@
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+ghost { from Rattle.bostan_list_parity.specs.ParityLists use evens, odds, weave, reconstruct, even_projection, odd_projection };
+ghost { from native.List use get_elem? };
+ghost { from std.Option use some };
+#[total]
+pub fn select6(xs:[u64;6], half:usize, parity:usize) -> u64
+    requires { half ≤ 2 × parity ≤ 1 }
+    ensures even { parity ≡ 0 → get_elem? (evens xs) half ≡ some result }
+    ensures odd { parity ≡ 1 → get_elem? (odds xs) half ≡ some result }
+{
+    xs[half * 2 + 1 - parity]
+}
+
+// Total numeric boundary, no sentinel collision: status separate from value.
+ghost { from std.Logic use ◌⊎◌ };
+pub struct Answer { ok:bool, value:u64 }
+#[total]
+pub fn select_guard(xs:[u64;6], half:u64, parity:u64)->Answer
+    ensures admitted { half < 3 × parity < 2 → result.ok ≡ true }
+    ensures even { half < 3 × parity ≡ 0 → get_elem? (evens xs) half ≡ some result.value }
+    ensures odd { half < 3 × parity ≡ 1 → get_elem? (odds xs) half ≡ some result.value }
+    ensures refused { (3 ≤ half ⊎ 2 ≤ parity) → result.ok ≡ false × result.value ≡ 0 }
+{
+    if half<3 && parity<2 {
+        Answer{ok:true, value:select6(xs,half as usize,parity as usize)}
+    } else {
+        Answer{ok:false,value:0}
+    }
+}
+// Explicit foreign stdio assumptions; actual libc and stream behavior are not proved.
+unsafe extern "C" {
+ #[total] safe fn getchar()->u32;
+ #[total] safe fn putchar(c:u32)->u32;
+}
+#[total]
+fn read32()->u64
+ ensures { result ≤ 4294967296 }
+{
+ let a=getchar();let b=getchar();let c=getchar();let d=getchar();
+ if a<256 && b<256 && c<256 && d<256 { (a as u64)*16777216 + (b as u64)*65536 + (c as u64)*256 + d as u64 } else { 4294967296 }
+}
+pub struct Word { ok:bool, value:u64 }
+#[total]
+fn read64()->Word {
+ let hi=read32();let lo=read32();
+ if hi<4294967296 && lo<4294967296 {
+  Word{ok:true,value:hi*4294967296 + lo}
+ } else { Word{ok:false,value:0} }
+}
+#[total]
+fn write64(n:u64) {
+ let _=putchar((n%256) as u32);
+ let _=putchar(((n/256)%256) as u32);
+ let _=putchar(((n/65536)%256) as u32);
+ let _=putchar(((n/16777216)%256) as u32);
+ let _=putchar(((n/4294967296)%256) as u32);
+ let _=putchar(((n/1099511627776)%256) as u32);
+ let _=putchar(((n/281474976710656)%256) as u32);
+ let _=putchar(((n/72057594037927936)%256) as u32);
+}
+#[total]
+fn main()->u8 {
+ let h=getchar();let p=getchar();
+ let Word{ok:oa,value:a}=read64();let Word{ok:ob,value:b}=read64();
+ let Word{ok:oc,value:c}=read64();let Word{ok:od,value:d}=read64();
+ let Word{ok:oe,value:e}=read64();let Word{ok:of,value:f}=read64();
+ let tail=getchar();
+ let Answer{ok,value}=if h<256 && p<256 && oa && ob && oc && od && oe && of && tail>=256 {
+    select_guard([a,b,c,d,e,f],h as u64,p as u64)
+ } else { Answer{ok:false,value:0} };
+ let _=putchar(if ok {1} else {0});
+ write64(value);0
+}
+
