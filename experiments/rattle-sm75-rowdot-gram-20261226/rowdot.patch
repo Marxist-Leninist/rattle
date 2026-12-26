@@ -1,0 +1,439 @@
+--- a/proofs/SassFullIsaV2.antt
++++ b/proofs/SassFullIsaV2.antt
+@@ -1701,3 +1701,308 @@
+ 
+ pub mode12-full-witness : Mode12FullSpec body_mode12
+ mode12-full-witness = record { proof = thm-mode12-full-matvec }
++
++-- Arithmetic invariant for the shifted integer domain. This natural-number
++-- bound is separate from the binary32 machine theorem below.
++pub rowdot-bounded-step :
++    (i x y acc : ℕ) → N.◌<◌ i 64 → N.◌≤◌ x 512 → N.◌≤◌ y 512
++    → N.◌≤◌ acc (N.◌*◌ i 262144)
++    → (N.◌≤◌ (N.◌+◌ acc (N.◌*◌ x y)) (N.◌*◌ (suc i) 262144))
++      × (N.◌≤◌ (N.◌+◌ acc (N.◌*◌ x y)) 16777216)
++rowdot-bounded-step i x y acc hi hx hy ha =
++    let ht = mul-mono-l x 512 y hx in
++    let hp : N.◌≤◌ (N.◌*◌ x y) 262144 = omega (ht, hy) in
++    (omega (ha, hp), omega (ha, hp, hi))
++
++
++
++-- Both input matrices are row-major M by K. R8 indexes both operands.
++-- R0 is the column counter, independent of memory addresses.
++abbrev pub row_fma_tail : (ℕ → Float) → (ℕ → Float) → ℕ → ℕ → Float → Float
++row_fma_tail A B i zero acc = acc
++row_fma_tail A B i (suc rem) acc =
++    row_fma_tail A B (N.◌+◌ i 1) rem (F.mul_add binary32 (A i) (B i) acc)
++
++abbrev pub init_machine_rowdot : ℕ → ℕ → ℕ → ℕ → ℕ → (ℕ → Float) → (ℕ → Float) → Float → Sm75Machine
++init_machine_rowdot ctaid ntid tidx M K mA mx bias = record {
++  pc = 0; halted = false; mem_written = false; oob_fault = false; p0 = false;
++  u32_regs = λ _. 0; f32_regs = λ _. zero32; ptrs = λ _. PtrNone;
++  ctaid_x = ctaid; ntid_x = ntid; tid_x = tidx;
++  m_bound = M; k_bound = K; x_limit = N.◌*◌ M K; z_limit = N.◌*◌ M K;
++  mem_x = mA; mem_z = mx; a_cb = zero32; b_cb = bias;
++  out_idx = 0; out_mem = canonical_nan
++}
++
++abbrev pub body_rowdot : List (ℕ × ℕ)
++body_rowdot =
++    (sm75_imm_word 30722 7 0 4, sm75_top_word 4079 3840)
++  ∷ (sm75_const_word 31234 9 0 380, sm75_top_word 4079 3840)
++  ∷ (sm75_imm_word 30722 0 0 0, sm75_top_word 4079 3840)
++  ∷ (sm75_const_word 31268 8 6 376, sm75_top_word 4079 126747391)
++  ∷ (sm75_const_word 30245 2 8 360, sm75_top_word 4079 126746631)
++  ∷ (sm75_imm_word 29569 2 2 0, sm75_top_word 3746 2025728)
++  ∷ (sm75_const_word 30245 4 8 368, sm75_top_word 4079 126746631)
++  ∷ (sm75_imm_word 29569 5 4 0, sm75_top_word 3810 2025728)
++  ∷ (sm75_imm_word 30736 8 8 1, sm75_top_word 4079 134209791)
++  ∷ (sm75_imm_word 30736 0 0 1, sm75_top_word 4079 134209791)
++  ∷ (sm75_const_word 31244 0 0 376, sm75_top_word 4079 66084976)
++  ∷ (sm75_imm_word 29219 9 2 5, sm75_top_word 262127 9)
++  ∷ (sm75_imm_word 35143 0 0 4294967152, sm75_top_word 4079 58982399)
++  ∷ (sm75_const_word 30245 6 6 352, sm75_top_word 4079 126746631)
++  ∷ []
++
++abbrev pub prog_rowdot : List (ℕ × ℕ)
++prog_rowdot = full_prog_ctrl 4079 body_rowdot
++
++abbrev pub mk_rd_st :
++    ℕ → ℕ → ℕ → ℕ → ℕ → (ℕ → Float) → (ℕ → Float) → Float
++    → ℕ → Bool → (ℕ → ℕ) → (ℕ → Float) → (ℕ → PtrBind) → ℕ → Float → Sm75Machine
++mk_rd_st ctaid ntid tidx M K mA mx bias pc0 p0v u f p oi om = record {
++  pc = pc0; halted = false; mem_written = false; oob_fault = false; p0 = p0v;
++  u32_regs = u; f32_regs = f; ptrs = p;
++  ctaid_x = ctaid; ntid_x = ntid; tid_x = tidx;
++  m_bound = M; k_bound = K; x_limit = N.◌*◌ M K; z_limit = N.◌*◌ M K;
++  mem_x = mA; mem_z = mx; a_cb = zero32; b_cb = bias;
++  out_idx = oi; out_mem = om
++}
++
++-- Single 9-instruction loop iteration (slots 10..18) for Row dot!
++-- Case A: Non-final iteration (k + 1 < K): @!P0 BRA branches back to pc = 10!
++pub thm-rowdot-loop-step-cont :
++    (sfu : SfuSpec) → (ctaid ntid tidx M K idxA k : ℕ) → (mA mx : ℕ → Float) → (bias : Float)
++    → (p0v : Bool) → (u : ℕ → ℕ) → (f : ℕ → Float) → (p : ℕ → PtrBind) → (oi : ℕ) → (om : Float)
++    → u 7 ≡ 4 → u 8 ≡ idxA → u 0 ≡ k
++    → N.◌<◌ idxA (N.◌*◌ M K) → N.◌<◌ (N.◌+◌ k 1) K
++    → let st_in = mk_rd_st ctaid ntid tidx M K mA mx bias 10 p0v u f p oi om in
++      let st_out = run_sm75_full sfu prog_rowdot 9 st_in in
++      let u1 = upd_u32 (upd_u32 u 8 (N.◌+◌ idxA 1)) 0 (N.◌+◌ k 1) in
++      let f1 = upd_f32 (upd_f32 (upd_f32 f 2 (mA idxA)) 5 (mx idxA)) 9 (F.mul_add binary32 (mA idxA) (mx idxA) (f 9)) in
++      let p1 = upd_ptr (upd_ptr p 2 (PtrAt TagX idxA)) 4 (PtrAt TagZ idxA) in
++      st_out ≡ mk_rd_st ctaid ntid tidx M K mA mx bias 10 false u1 f1 p1 oi om
++thm-rowdot-loop-step-cont sfu ctaid ntid tidx M K idxA k mA mx bias p0v u f p oi om hu7 hu8 hu0 hidx hkp1 =
++    let hk : N.◌<◌ k K = omega hkp1 in
++    let hlt_a : NB.ltb idxA (N.◌*◌ M K) ≡ true = ltb-true-of-lt _ _ hidx in
++    let hlt_k1 : NB.ltb (N.◌+◌ k 1) K ≡ true = ltb-true-of-lt _ _ hkp1 in
++    let st_in = mk_rd_st ctaid ntid tidx M K mA mx bias 10 p0v u f p oi om in
++    -- Step 0 (pc=10, IMAD.WIDE R2, R8, R7, A): rewrite u 7 ≡ 4 and u 8 ≡ idxA
++    let s10 = mk_rd_st ctaid ntid tidx M K mA mx bias 11 p0v u f (upd_ptr p 2 (PtrAt TagX idxA)) oi om in
++    let q0 : step_sm75_full sfu prog_rowdot st_in ≡ s10 =
++      let qa = subst (λ r7. cond (NB.eqb r7 4) (set_pc_ptr st_in 11 2 (PtrAt TagX (u 8))) (fault_machine st_in) ≡ set_pc_ptr st_in 11 2 (PtrAt TagX (u 8))) (sym hu7) refl in
++      let qb = ap (λ ix. set_pc_ptr st_in 11 2 (PtrAt TagX ix)) hu8 in
++      trans qa qb in
++    -- Step 1 (pc=11, LDG R2=[R2]): rewrite NB.ltb idxA (M*K) ≡ true
++    let s11 = mk_rd_st ctaid ntid tidx M K mA mx bias 12 p0v u (upd_f32 f 2 (mA idxA)) (upd_ptr p 2 (PtrAt TagX idxA)) oi om in
++    let q1 : step_sm75_full sfu prog_rowdot s10 ≡ s11 =
++      cond-true (NB.ltb idxA (N.◌*◌ M K)) s11 (fault_machine s10) hlt_a in
++    let p_after = upd_ptr (upd_ptr p 2 (PtrAt TagX idxA)) 4 (PtrAt TagZ idxA) in
++    let s12 = mk_rd_st ctaid ntid tidx M K mA mx bias 13 p0v u (upd_f32 f 2 (mA idxA)) p_after oi om in
++    let q2 : step_sm75_full sfu prog_rowdot s11 ≡ s12 =
++      let qa = subst (λ r7. cond (NB.eqb r7 4) (set_pc_ptr s11 13 4 (PtrAt TagZ (u 8))) (fault_machine s11) ≡ set_pc_ptr s11 13 4 (PtrAt TagZ (u 8))) (sym hu7) refl in
++      let qb = ap (λ kk. set_pc_ptr s11 13 4 (PtrAt TagZ kk)) hu8 in
++      trans qa qb in
++    let f_loaded = upd_f32 (upd_f32 f 2 (mA idxA)) 5 (mx idxA) in
++    let s13 = mk_rd_st ctaid ntid tidx M K mA mx bias 14 p0v u f_loaded p_after oi om in
++    let q3 : step_sm75_full sfu prog_rowdot s12 ≡ s13 =
++      cond-true (NB.ltb idxA (N.◌*◌ M K)) s13 (fault_machine s12) hlt_a in
++    -- Steps 4..8 (IADD3 R8, IADD3 R0, ISETP.GE P0, FFMA R9, @!P0 BRA -0x90):
++    -- Rewrite u 8 ≡ idxA, u 0 ≡ k, and NB.ltb (k + 1) K ≡ true!
++    let u1 = upd_u32 (upd_u32 u 8 (N.◌+◌ idxA 1)) 0 (N.◌+◌ k 1) in
++    let f1 = upd_f32 f_loaded 9 (F.mul_add binary32 (mA idxA) (mx idxA) (f 9)) in
++    let s_target = mk_rd_st ctaid ntid tidx M K mA mx bias 10 false u1 f1 p_after oi om in
++    let s14 = mk_rd_st ctaid ntid tidx M K mA mx bias 15 p0v (upd_u32 u 8 (N.◌+◌ idxA 1)) f_loaded p_after oi om in
++    let q4 : step_sm75_full sfu prog_rowdot s13 ≡ s14 =
++      ap (λ ix. mk_rd_st ctaid ntid tidx M K mA mx bias 15 p0v (upd_u32 u 8 (N.◌+◌ ix 1)) f_loaded p_after oi om) hu8 in
++    let s15 = mk_rd_st ctaid ntid tidx M K mA mx bias 16 p0v u1 f_loaded p_after oi om in
++    let q5 : step_sm75_full sfu prog_rowdot s14 ≡ s15 =
++      ap (λ kk. mk_rd_st ctaid ntid tidx M K mA mx bias 16 p0v (upd_u32 (upd_u32 u 8 (N.◌+◌ idxA 1)) 0 (N.◌+◌ kk 1)) f_loaded p_after oi om) hu0 in
++    let s16 = mk_rd_st ctaid ntid tidx M K mA mx bias 17 false u1 f_loaded p_after oi om in
++    let q6 : step_sm75_full sfu prog_rowdot s15 ≡ s16 =
++      ap (λ b0. mk_rd_st ctaid ntid tidx M K mA mx bias 17 b0 u1 f_loaded p_after oi om) (cond-true (NB.ltb (N.◌+◌ k 1) K) false true hlt_k1) in
++    -- Steps 7 (FFMA) and 8 (@!P0 BRA -0x90 with p0=false -> pc = 19 - 9 = 10) reduce definitionally to s_target!
++    let r0 = ap (run_sm75_full sfu prog_rowdot 8) q0 in
++    let r1 = ap (run_sm75_full sfu prog_rowdot 7) q1 in
++    let r2 = ap (run_sm75_full sfu prog_rowdot 6) q2 in
++    let r3 = ap (run_sm75_full sfu prog_rowdot 5) q3 in
++    let r4 = ap (run_sm75_full sfu prog_rowdot 4) q4 in
++    let r5 = ap (run_sm75_full sfu prog_rowdot 3) q5 in
++    let r6 = ap (run_sm75_full sfu prog_rowdot 2) q6 in
++    trans r0 (trans r1 (trans r2 (trans r3 (trans r4 (trans r5 r6)))))
++
++-- Case B: Final iteration (k + 1 == K): @!P0 BRA falls through to pc = 19!
++pub thm-rowdot-loop-step-exit :
++    (sfu : SfuSpec) → (ctaid ntid tidx M K idxA k : ℕ) → (mA mx : ℕ → Float) → (bias : Float)
++    → (p0v : Bool) → (u : ℕ → ℕ) → (f : ℕ → Float) → (p : ℕ → PtrBind) → (oi : ℕ) → (om : Float)
++    → u 7 ≡ 4 → u 8 ≡ idxA → u 0 ≡ k
++    → N.◌<◌ idxA (N.◌*◌ M K) → N.◌<◌ k K → N.◌≤◌ K (N.◌+◌ k 1)
++    → let st_in = mk_rd_st ctaid ntid tidx M K mA mx bias 10 p0v u f p oi om in
++      let st_out = run_sm75_full sfu prog_rowdot 9 st_in in
++      let u1 = upd_u32 (upd_u32 u 8 (N.◌+◌ idxA 1)) 0 (N.◌+◌ k 1) in
++      let f1 = upd_f32 (upd_f32 (upd_f32 f 2 (mA idxA)) 5 (mx idxA)) 9 (F.mul_add binary32 (mA idxA) (mx idxA) (f 9)) in
++      let p1 = upd_ptr (upd_ptr p 2 (PtrAt TagX idxA)) 4 (PtrAt TagZ idxA) in
++      st_out ≡ mk_rd_st ctaid ntid tidx M K mA mx bias 19 true u1 f1 p1 oi om
++thm-rowdot-loop-step-exit sfu ctaid ntid tidx M K idxA k mA mx bias p0v u f p oi om hu7 hu8 hu0 hidx hk hge =
++    let hlt_a : NB.ltb idxA (N.◌*◌ M K) ≡ true = ltb-true-of-lt _ _ hidx in
++    let hlt_k1 : NB.ltb (N.◌+◌ k 1) K ≡ false = ltb-false-of-ge _ _ hge in
++    let st_in = mk_rd_st ctaid ntid tidx M K mA mx bias 10 p0v u f p oi om in
++    let s10 = mk_rd_st ctaid ntid tidx M K mA mx bias 11 p0v u f (upd_ptr p 2 (PtrAt TagX idxA)) oi om in
++    let q0 : step_sm75_full sfu prog_rowdot st_in ≡ s10 =
++      let qa = subst (λ r7. cond (NB.eqb r7 4) (set_pc_ptr st_in 11 2 (PtrAt TagX (u 8))) (fault_machine st_in) ≡ set_pc_ptr st_in 11 2 (PtrAt TagX (u 8))) (sym hu7) refl in
++      let qb = ap (λ ix. set_pc_ptr st_in 11 2 (PtrAt TagX ix)) hu8 in
++      trans qa qb in
++    let s11 = mk_rd_st ctaid ntid tidx M K mA mx bias 12 p0v u (upd_f32 f 2 (mA idxA)) (upd_ptr p 2 (PtrAt TagX idxA)) oi om in
++    let q1 : step_sm75_full sfu prog_rowdot s10 ≡ s11 =
++      cond-true (NB.ltb idxA (N.◌*◌ M K)) s11 (fault_machine s10) hlt_a in
++    let p_after = upd_ptr (upd_ptr p 2 (PtrAt TagX idxA)) 4 (PtrAt TagZ idxA) in
++    let s12 = mk_rd_st ctaid ntid tidx M K mA mx bias 13 p0v u (upd_f32 f 2 (mA idxA)) p_after oi om in
++    let q2 : step_sm75_full sfu prog_rowdot s11 ≡ s12 =
++      let qa = subst (λ r7. cond (NB.eqb r7 4) (set_pc_ptr s11 13 4 (PtrAt TagZ (u 8))) (fault_machine s11) ≡ set_pc_ptr s11 13 4 (PtrAt TagZ (u 8))) (sym hu7) refl in
++      let qb = ap (λ kk. set_pc_ptr s11 13 4 (PtrAt TagZ kk)) hu8 in
++      trans qa qb in
++    let f_loaded = upd_f32 (upd_f32 f 2 (mA idxA)) 5 (mx idxA) in
++    let s13 = mk_rd_st ctaid ntid tidx M K mA mx bias 14 p0v u f_loaded p_after oi om in
++    let q3 : step_sm75_full sfu prog_rowdot s12 ≡ s13 =
++      cond-true (NB.ltb idxA (N.◌*◌ M K)) s13 (fault_machine s12) hlt_a in
++    let u1 = upd_u32 (upd_u32 u 8 (N.◌+◌ idxA 1)) 0 (N.◌+◌ k 1) in
++    let f1 = upd_f32 f_loaded 9 (F.mul_add binary32 (mA idxA) (mx idxA) (f 9)) in
++    let s14 = mk_rd_st ctaid ntid tidx M K mA mx bias 15 p0v (upd_u32 u 8 (N.◌+◌ idxA 1)) f_loaded p_after oi om in
++    let q4 : step_sm75_full sfu prog_rowdot s13 ≡ s14 =
++      ap (λ ix. mk_rd_st ctaid ntid tidx M K mA mx bias 15 p0v (upd_u32 u 8 (N.◌+◌ ix 1)) f_loaded p_after oi om) hu8 in
++    let s15 = mk_rd_st ctaid ntid tidx M K mA mx bias 16 p0v u1 f_loaded p_after oi om in
++    let q5 : step_sm75_full sfu prog_rowdot s14 ≡ s15 =
++      ap (λ kk. mk_rd_st ctaid ntid tidx M K mA mx bias 16 p0v (upd_u32 (upd_u32 u 8 (N.◌+◌ idxA 1)) 0 (N.◌+◌ kk 1)) f_loaded p_after oi om) hu0 in
++    let s16 = mk_rd_st ctaid ntid tidx M K mA mx bias 17 true u1 f_loaded p_after oi om in
++    let q6 : step_sm75_full sfu prog_rowdot s15 ≡ s16 =
++      ap (λ b0. mk_rd_st ctaid ntid tidx M K mA mx bias 17 b0 u1 f_loaded p_after oi om) (cond-false (NB.ltb (N.◌+◌ k 1) K) false true hlt_k1) in
++    let r0 = ap (run_sm75_full sfu prog_rowdot 8) q0 in
++    let r1 = ap (run_sm75_full sfu prog_rowdot 7) q1 in
++    let r2 = ap (run_sm75_full sfu prog_rowdot 6) q2 in
++    let r3 = ap (run_sm75_full sfu prog_rowdot 5) q3 in
++    let r4 = ap (run_sm75_full sfu prog_rowdot 4) q4 in
++    let r5 = ap (run_sm75_full sfu prog_rowdot 3) q5 in
++    let r6 = ap (run_sm75_full sfu prog_rowdot 2) q6 in
++    trans r0 (trans r1 (trans r2 (trans r3 (trans r4 (trans r5 r6)))))
++
++-- Inductive loop invariant and epilogue for the row-wise dot product.
++-- Proves that starting from pc=10 with (rem + 1) remaining iterations and then running 3 epilogue steps
++-- (IMAD.WIDE R6, STG.E.SYS, EXIT), total fuel = 9*(rem+1) + 3, halts cleanly with ZERO OOB faults
++-- and out_mem ≡ row_fma_tail mA mx idxA (rem+1) (f 9)!
++pub thm-rowdot-loop-and-epilogue :
++    (sfu : SfuSpec) → (rem : ℕ) → (ctaid ntid tidx M K row idxA k : ℕ) → (mA mx : ℕ → Float) → (bias : Float)
++    → (p0v : Bool) → (u : ℕ → ℕ) → (f : ℕ → Float) → (p : ℕ → PtrBind) → (oi : ℕ) → (om : Float)
++    → N.◌<◌ row M
++    → idxA ≡ N.◌+◌ (N.◌*◌ row K) k
++    → N.◌+◌ k (suc rem) ≡ K
++    → u 6 ≡ row → u 7 ≡ 4 → u 8 ≡ idxA → u 0 ≡ k
++    → let st_in = mk_rd_st ctaid ntid tidx M K mA mx bias 10 p0v u f p oi om in
++      let stf = run_sm75_full sfu prog_rowdot (N.◌+◌ (N.◌*◌ 9 (suc rem)) 3) st_in in
++      (stf.halted ≡ true) × (stf.mem_written ≡ true) × (stf.oob_fault ≡ false)
++      × (stf.out_idx ≡ row) × (stf.out_mem ≡ row_fma_tail mA mx idxA (suc rem) (f 9))
++thm-rowdot-loop-and-epilogue sfu zero ctaid ntid tidx M K row idxA k mA mx bias p0v u f p oi om hrow hidx_eq hkeq hu6 hu7 hu8 hu0 =
++    let hk : N.◌<◌ k K = omega hkeq in
++    let hge : N.◌≤◌ K (N.◌+◌ k 1) = omega hkeq in
++    let hidx : N.◌<◌ idxA (N.◌*◌ M K) =
++      subst (λ v. N.◌<◌ v (N.◌*◌ M K)) (sym hidx_eq) (row-k-lt-mk row M K k hrow hk) in
++    let st_in = mk_rd_st ctaid ntid tidx M K mA mx bias 10 p0v u f p oi om in
++    let hloop = thm-rowdot-loop-step-exit sfu ctaid ntid tidx M K idxA k mA mx bias p0v u f p oi om hu7 hu8 hu0 hidx hk hge in
++    let u1 = upd_u32 (upd_u32 u 8 (N.◌+◌ idxA 1)) 0 (N.◌+◌ k 1) in
++    let f1 = upd_f32 (upd_f32 (upd_f32 f 2 (mA idxA)) 5 (mx idxA)) 9 (F.mul_add binary32 (mA idxA) (mx idxA) (f 9)) in
++    let p1 = upd_ptr (upd_ptr p 2 (PtrAt TagX idxA)) 4 (PtrAt TagZ idxA) in
++    let s19 = mk_rd_st ctaid ntid tidx M K mA mx bias 19 true u1 f1 p1 oi om in
++    -- Epilogue (3 steps: slot 19 IMAD.WIDE R6, slot 20 STG.E.SYS, slot 21 EXIT)
++    let p_epi_fuel : N.◌+◌ (N.◌*◌ 9 1) 3 ≡ 12 = omega refl in
++    let h_pre : run_sm75_full sfu prog_rowdot (N.◌+◌ (N.◌*◌ 9 1) 3) st_in ≡ run_sm75_full sfu prog_rowdot 3 s19 =
++      let a0 = subst (λ n. run_sm75_full sfu prog_rowdot n st_in ≡ run_sm75_full sfu prog_rowdot 3 (run_sm75_full sfu prog_rowdot 9 st_in)) (sym p_epi_fuel) refl in
++      trans a0 (ap (run_sm75_full sfu prog_rowdot 3) hloop) in
++    let s20 = mk_rd_st ctaid ntid tidx M K mA mx bias 20 true u1 f1 (upd_ptr p1 6 (PtrAt TagOut row)) oi om in
++    let q19 : step_sm75_full sfu prog_rowdot s19 ≡ s20 =
++      let qa = subst (λ r7. cond (NB.eqb r7 4) (set_pc_ptr s19 20 6 (PtrAt TagOut (u 6))) (fault_machine s19) ≡ set_pc_ptr s19 20 6 (PtrAt TagOut (u 6))) (sym hu7) refl in
++      let qb = ap (λ rr. set_pc_ptr s19 20 6 (PtrAt TagOut rr)) hu6 in
++      trans qa qb in
++    let hlt_row : NB.ltb row M ≡ true = ltb-true-of-lt _ _ hrow in
++    let q20 = run-cond-true sfu prog_rowdot 1 (NB.ltb row M) _ _ hlt_row in
++    let pf = trans h_pre (trans (ap (run_sm75_full sfu prog_rowdot 2) q19) q20) in
++    (ap (λ s. s.halted) pf, ap (λ s. s.mem_written) pf, ap (λ s. s.oob_fault) pf, ap (λ s. s.out_idx) pf, ap (λ s. s.out_mem) pf)
++thm-rowdot-loop-and-epilogue sfu (suc rem) ctaid ntid tidx M K row idxA k mA mx bias p0v u f p oi om hrow hidx_eq hkeq hu6 hu7 hu8 hu0 =
++    let hk : N.◌<◌ k K = omega hkeq in
++    let hkp1 : N.◌<◌ (N.◌+◌ k 1) K = omega hkeq in
++    let hidx : N.◌<◌ idxA (N.◌*◌ M K) =
++      subst (λ v. N.◌<◌ v (N.◌*◌ M K)) (sym hidx_eq) (row-k-lt-mk row M K k hrow hk) in
++    let st_in = mk_rd_st ctaid ntid tidx M K mA mx bias 10 p0v u f p oi om in
++    let hstep = thm-rowdot-loop-step-cont sfu ctaid ntid tidx M K idxA k mA mx bias p0v u f p oi om hu7 hu8 hu0 hidx hkp1 in
++    let u1 = upd_u32 (upd_u32 u 8 (N.◌+◌ idxA 1)) 0 (N.◌+◌ k 1) in
++    let f1 = upd_f32 (upd_f32 (upd_f32 f 2 (mA idxA)) 5 (mx idxA)) 9 (F.mul_add binary32 (mA idxA) (mx idxA) (f 9)) in
++    let p1 = upd_ptr (upd_ptr p 2 (PtrAt TagX idxA)) 4 (PtrAt TagZ idxA) in
++    let s_next = mk_rd_st ctaid ntid tidx M K mA mx bias 10 false u1 f1 p1 oi om in
++    let hfuel : N.◌+◌ (N.◌*◌ 9 (suc (suc rem))) 3 ≡ N.◌+◌ 9 (N.◌+◌ (N.◌*◌ 9 (suc rem)) 3) =
++      let hm : N.◌*◌ 9 (suc (suc rem)) ≡ N.◌+◌ (N.◌*◌ 9 (suc rem)) 9 = Nat.mul-suc 9 (suc rem) in
++      omega hm in
++    let h_split : run_sm75_full sfu prog_rowdot (N.◌+◌ (N.◌*◌ 9 (suc (suc rem))) 3) st_in
++                ≡ run_sm75_full sfu prog_rowdot (N.◌+◌ (N.◌*◌ 9 (suc rem)) 3) s_next =
++      let a0 = subst (λ n. run_sm75_full sfu prog_rowdot (N.◌+◌ (N.◌*◌ 9 (suc (suc rem))) 3) st_in ≡ run_sm75_full sfu prog_rowdot n st_in) hfuel refl in
++      let a1 = trans a0 (run-sm75-add sfu prog_rowdot 9 (N.◌+◌ (N.◌*◌ 9 (suc rem)) 3) st_in) in
++      trans a1 (ap (run_sm75_full sfu prog_rowdot (N.◌+◌ (N.◌*◌ 9 (suc rem)) 3)) hstep) in
++    let hidx1 : N.◌+◌ idxA 1 ≡ N.◌+◌ (N.◌*◌ row K) (N.◌+◌ k 1) = omega hidx_eq in
++    let hkeq1 : N.◌+◌ (N.◌+◌ k 1) (suc rem) ≡ K = omega hkeq in
++    let (ih_h, ih_mw, ih_oob, ih_oi, ih_om) =
++      thm-rowdot-loop-and-epilogue sfu rem ctaid ntid tidx M K row (N.◌+◌ idxA 1) (N.◌+◌ k 1) mA mx bias false u1 f1 p1 oi om
++        hrow hidx1 hkeq1 hu6 hu7 refl refl in
++    (trans (ap (λ s. s.halted) h_split) ih_h,
++     trans (ap (λ s. s.mem_written) h_split) ih_mw,
++     trans (ap (λ s. s.oob_fault) h_split) ih_oob,
++     trans (ap (λ s. s.out_idx) h_split) ih_oi,
++     trans (ap (λ s. s.out_mem) h_split) ih_om)
++
++-- COMPLETE FULL-KERNEL ROW DOT THEOREM FROM pc = 0!
++-- Proves: starting from pc=0 (prologue 6 + init 4 + K*9 loop + 3 epilogue = 10 + 9*K + 3),
++-- for ANY K >= 1 and in-bounds thread row = ctaid*ntid + tidx < M,
++-- Row dot halts cleanly with ZERO OOB faults and writes EXACT row_fma_tail mA mx (row*K) K bias to out[row]!
++pub thm-rowdot-full-rowdot :
++    (sfu : SfuSpec) → (ctaid ntid tidx M Km1 : ℕ) → (mA mx : ℕ → Float) → (bias : Float)
++    → let K = suc Km1 in
++      let row = N.◌+◌ (N.◌*◌ ctaid ntid) tidx in
++      N.◌<◌ row M
++    → let st0 = init_machine_rowdot ctaid ntid tidx M (suc Km1) mA mx bias in
++      let stf = run_sm75_full sfu prog_rowdot (N.◌+◌ 10 (N.◌+◌ (N.◌*◌ 9 (suc Km1)) 3)) st0 in
++      (stf.halted ≡ true) × (stf.mem_written ≡ true) × (stf.oob_fault ≡ false)
++      × (stf.out_idx ≡ N.◌+◌ (N.◌*◌ ctaid ntid) tidx)
++      × (stf.out_mem ≡ row_fma_tail mA mx (N.◌*◌ (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) (suc Km1)) (suc Km1) bias)
++thm-rowdot-full-rowdot sfu ctaid ntid tidx M Km1 mA mx bias hrow =
++    let K = suc Km1 in
++    let row = N.◌+◌ (N.◌*◌ ctaid ntid) tidx in
++    let st0 = init_machine_rowdot ctaid ntid tidx M K mA mx bias in
++    let rem_fuel = N.◌+◌ (N.◌*◌ 9 K) 3 in
++    let p_pro = thm-prologue-inbounds sfu (append_insns body_rowdot (prog_epilogue_ctrl 4079)) ctaid ntid tidx M K (N.◌*◌ M K) (N.◌*◌ M K) mA mx zero32 bias hrow in
++    let s6 = st_after_prologue ctaid ntid tidx M K (N.◌*◌ M K) (N.◌*◌ M K) mA mx zero32 bias in
++    let p_split = run-sm75-add sfu prog_rowdot 10 rem_fuel st0 in
++    let p_to_10 : run_sm75_full sfu prog_rowdot 10 st0 ≡ run_sm75_full sfu prog_rowdot 4 s6 =
++      ap (run_sm75_full sfu prog_rowdot 4) p_pro in
++    let p_all : run_sm75_full sfu prog_rowdot (N.◌+◌ 10 rem_fuel) st0
++              ≡ run_sm75_full sfu prog_rowdot rem_fuel (run_sm75_full sfu prog_rowdot 4 s6) =
++      trans p_split (ap (run_sm75_full sfu prog_rowdot rem_fuel) p_to_10) in
++    let h_idx0 : N.◌+◌ (N.◌*◌ row K) 0 ≡ N.◌+◌ (N.◌*◌ row K) 0 = refl in
++    let h_k0 : N.◌+◌ 0 K ≡ K = omega refl in
++    let (lh, lmw, loob, loi, lom) =
++      thm-rowdot-loop-and-epilogue sfu Km1 ctaid ntid tidx M K row (N.◌+◌ (N.◌*◌ row K) 0) 0 mA mx bias false _ _ _ 0 (canonical_nan)
++        hrow h_idx0 h_k0 refl refl refl refl in
++    let h_zero_off : N.◌+◌ (N.◌*◌ row K) 0 ≡ N.◌*◌ row K = omega refl in
++    let lom2 : (run_sm75_full sfu prog_rowdot rem_fuel (run_sm75_full sfu prog_rowdot 4 s6)).out_mem
++             ≡ row_fma_tail mA mx (N.◌*◌ row K) K bias =
++      subst (λ ix. (run_sm75_full sfu prog_rowdot rem_fuel (run_sm75_full sfu prog_rowdot 4 s6)).out_mem ≡ row_fma_tail mA mx ix K bias) h_zero_off lom in
++    (trans (ap (λ s. s.halted) p_all) lh,
++     trans (ap (λ s. s.mem_written) p_all) lmw,
++     trans (ap (λ s. s.oob_fault) p_all) loob,
++     trans (ap (λ s. s.out_idx) p_all) loi,
++     trans (ap (λ s. s.out_mem) p_all) lom2)
++
++pub record RowDotFullSpec (bd : List (ℕ × ℕ)) : Type 0 where
++  pub proof : (sfu : SfuSpec) → (ctaid ntid tidx M Km1 : ℕ) → (mA mx : ℕ → Float) → (bias : Float)
++    → N.◌<◌ (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) M
++    → let stf = run_sm75_full sfu (full_prog_ctrl 4079 bd)
++                  (N.◌+◌ 10 (N.◌+◌ (N.◌*◌ 9 (suc Km1)) 3))
++                  (init_machine_rowdot ctaid ntid tidx M (suc Km1) mA mx bias) in
++      (stf.halted ≡ true) × (stf.mem_written ≡ true) × (stf.oob_fault ≡ false)
++      × (stf.out_idx ≡ N.◌+◌ (N.◌*◌ ctaid ntid) tidx)
++      × (stf.out_mem ≡ row_fma_tail mA mx (N.◌*◌ (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) (suc Km1)) (suc Km1) bias)
++
++pub rowdot-full-witness : RowDotFullSpec body_rowdot
++rowdot-full-witness = record { proof = thm-rowdot-full-rowdot }
+--- a/proofs/ElfLib.antt
++++ b/proofs/ElfLib.antt
+@@ -16,13 +16,14 @@
+     Mode0FullSpec, Mode1FullSpec, Mode2FullSpec, Mode3FullSpec,
+     Mode4FullSpec, Mode5FullSpec, Mode6FullSpec, Mode7FullSpec,
+     Mode8FullSpec, Mode9FullSpec, Mode10FullSpec, Mode11FullSpec,
+-    Mode12FullSpec,
++    RowDotFullSpec, Mode12FullSpec,
+     body_mode0, body_mode1, body_mode2, body_mode3,
+     body_mode4, body_mode5, body_mode6, body_mode7,
+-    body_mode8, body_mode9, body_mode10, body_mode11, body_mode12,
++    body_mode8, body_mode9, body_mode10, body_mode11, body_rowdot, body_mode12,
+     mode0-full-witness, mode1-full-witness, mode2-full-witness, mode3-full-witness,
+     mode4-full-witness, mode5-full-witness, mode6-full-witness, mode7-full-witness,
+     mode8-full-witness, mode9-full-witness, mode10-full-witness, mode11-full-witness,
++    rowdot-full-witness,
+     mode12-full-witness
+ from Rattle.rattle_gpu_full_isa_elf.crate.needs use
+     in_box_val_elf-returns-goal,
+@@ -40,6 +41,7 @@
+     put_mode9_rsqrt_norm-put_verified_mode9_rsqrt_norm-requires-goal,
+     put_mode10_grad_clip-put_verified_mode10_grad_clip-requires-goal,
+     put_mode11_adamw_m2-put_verified_mode11_adamw_m2-requires-goal,
++    put_rowdot-put_verified_rowdot-requires-goal,
+     put_mode12_matvec-put_verified_mode12_matvec-requires-goal
+ 
+ pub from native.List use lengths as default_tactic
+@@ -91,3 +93,6 @@
+ 
+ pub put_mode12_matvec-put_verified_mode12_matvec-requires {𝓁} : put_mode12_matvec-put_verified_mode12_matvec-requires-goal {𝓁}
+ put_mode12_matvec-put_verified_mode12_matvec-requires known = (known.requires, transport_body_spec Mode12FullSpec {ys = body_mode12} grind_qf mode12-full-witness)
++
++pub put_rowdot-put_verified_rowdot-requires {𝓁} : put_rowdot-put_verified_rowdot-requires-goal {𝓁}
++put_rowdot-put_verified_rowdot-requires known = (known.requires, transport_body_spec RowDotFullSpec {ys = body_rowdot} grind_qf rowdot-full-witness)
+--- a/src/rattle_gpu_full_isa_v2.rt
++++ b/src/rattle_gpu_full_isa_v2.rt
+@@ -15,7 +15,7 @@
+ ghost { use reals.Rational.Rat as Q };
+ ghost { from Rattle.rattle_gpu_full_isa_elf.specs.GpuFp32RoundingContracts use box_val, fmax32, fmin32, zero32 };
+ ghost { from Rattle.rattle_gpu_full_isa_elf.specs.GpuSfuAndDotContracts use SfuSpec, dot_fma_fp32 };
+-ghost { from Rattle.rattle_gpu_full_isa_elf.specs.SassFullIsaV2 use PtrBind, PtrNone, Sm75Machine, sm75_imm_word, sm75_const_word, sm75_fadd_neg_word, sm75_top_word, append_insns, prog_prologue, prog_epilogue_ctrl, full_prog_ctrl, init_machine_1d, init_machine_matvec, run_sm75_full, elf64_sm75_header_ok, Mode0FullSpec, Mode1FullSpec, Mode2FullSpec, Mode3FullSpec, Mode4FullSpec, Mode5FullSpec, Mode6FullSpec, Mode7FullSpec, Mode8FullSpec, Mode9FullSpec, Mode10FullSpec, Mode11FullSpec, Mode12FullSpec };
++ghost { from Rattle.rattle_gpu_full_isa_elf.specs.SassFullIsaV2 use PtrBind, PtrNone, Sm75Machine, sm75_imm_word, sm75_const_word, sm75_fadd_neg_word, sm75_top_word, append_insns, prog_prologue, prog_epilogue_ctrl, full_prog_ctrl, init_machine_1d, init_machine_matvec, run_sm75_full, elf64_sm75_header_ok, Mode0FullSpec, Mode1FullSpec, Mode2FullSpec, Mode3FullSpec, Mode4FullSpec, Mode5FullSpec, Mode6FullSpec, Mode7FullSpec, Mode8FullSpec, Mode9FullSpec, Mode10FullSpec, Mode11FullSpec, Mode12FullSpec, RowDotFullSpec };
+ 
+ const ZERO_CUBIN: [u8; 2984] = [
+     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+@@ -1216,6 +1216,8 @@
+ }
+ 
+ pub fn main() {
++    let mut rowdot_buf: [u8; 2984] = ZERO_CUBIN;
++    if rattle_emit_sm75_rowdot(&mut rowdot_buf) != 2984 { loop {} }
+     if self_test_all_13_cubins() != 13 { loop {} }
+     if !self_test_fma_dot4() { loop {} }
+     if !launch_matvec_allowed(4, 256, 512, 256, 4096, 8192, 65536) { loop {} }
+@@ -1283,3 +1285,73 @@
+         && z_addr > 0 && z_addr % 4 == 0 && z_addr <= max_base
+     { 1 } else { 0 }
+ }
++
++#[total]
++fn put_verified_rowdot(
++    out: &mut [u8; 2984], pos: usize,
++    lo0: u64, hi0: u64, lo1: u64, hi1: u64, lo2: u64, hi2: u64, lo3: u64, hi3: u64, lo4: u64, hi4: u64, lo5: u64, hi5: u64, lo6: u64, hi6: u64, lo7: u64, hi7: u64, lo8: u64, hi8: u64, lo9: u64, hi9: u64, lo10: u64, hi10: u64, lo11: u64, hi11: u64, lo12: u64, hi12: u64, lo13: u64, hi13: u64,
++) -> usize
++    requires {
++        pos ≡ 1760 × RowDotFullSpec ((lo0, hi0) ∷ (lo1, hi1) ∷ (lo2, hi2) ∷ (lo3, hi3) ∷ (lo4, hi4) ∷ (lo5, hi5) ∷ (lo6, hi6) ∷ (lo7, hi7) ∷ (lo8, hi8) ∷ (lo9, hi9) ∷ (lo10, hi10) ∷ (lo11, hi11) ∷ (lo12, hi12) ∷ (lo13, hi13) ∷ [])
++    }
++    ensures { result ≡ 1984 }
++{
++    let p1 = put_insn(out, pos, lo0, hi0);
++    let p2 = put_insn(out, p1, lo1, hi1);
++    let p3 = put_insn(out, p2, lo2, hi2);
++    let p4 = put_insn(out, p3, lo3, hi3);
++    let p5 = put_insn(out, p4, lo4, hi4);
++    let p6 = put_insn(out, p5, lo5, hi5);
++    let p7 = put_insn(out, p6, lo6, hi6);
++    let p8 = put_insn(out, p7, lo7, hi7);
++    let p9 = put_insn(out, p8, lo8, hi8);
++    let p10 = put_insn(out, p9, lo9, hi9);
++    let p11 = put_insn(out, p10, lo10, hi10);
++    let p12 = put_insn(out, p11, lo11, hi11);
++    let p13 = put_insn(out, p12, lo12, hi12);
++    put_insn(out, p13, lo13, hi13)
++}
++
++#[total]
++fn put_rowdot(out: &mut [u8; 2984], pos: usize) -> usize
++    requires { pos ≡ 1760 }
++    ensures { result ≡ 1984 }
++{
++    put_verified_rowdot(out, pos,
++        imm_word(0x7802, 7, 0, 4),          top_word(0x000fef, 0x0000000f00),
++        const_word(0x7a02, 9, 0, 0x17c),    top_word(0x000fef, 0x0000000f00),
++        imm_word(0x7802, 0, 0, 0),          top_word(0x000fef, 0x0000000f00),
++        const_word(0x7a24, 8, 6, 0x178),    top_word(0x000fef, 0x00078e02ff),
++        const_word(0x7625, 2, 8, 0x168),    top_word(0x000fef, 0x00078e0007),
++        imm_word(0x7381, 2, 2, 0),          top_word(0x000ea2, 0x00001ee900),
++        const_word(0x7625, 4, 8, 0x170),    top_word(0x000fef, 0x00078e0007),
++        imm_word(0x7381, 5, 4, 0),          top_word(0x000ee2, 0x00001ee900),
++        imm_word(0x7810, 8, 8, 1),          top_word(0x000fef, 0x0007ffe0ff),
++        imm_word(0x7810, 0, 0, 1),          top_word(0x000fef, 0x0007ffe0ff),
++        const_word(0x7a0c, 0, 0, 0x178),    top_word(0x000fef, 0x0003f06070),
++        imm_word(0x7223, 9, 2, 5),          top_word(0x03ffef, 0x0000000009),
++        imm_word(0x8947, 0, 0, 0xffffff70), top_word(0x000fef, 0x000383ffff),
++        const_word(0x7625, 6, 6, 0x160),    top_word(0x000fef, 0x00078e0007))
++}
++
++
++// Launch (out, A, B, K, bias, M). Both A and B must contain M*K floats.
++#[unsafe(no_mangle)]
++#[total]
++pub extern "C" fn rattle_emit_sm75_rowdot(out: &mut [u8; 2984]) -> u64
++    ensures exact_len { result ≡ 2984 }
++{
++    let _hdr_ok = verify_elf64_sm75_hdr();
++    let exit_slot = exit_slot_for_mode_v3(12);
++    let p1 = put_bytes(out, 0, &HDR_PART1);
++    let p2 = put_u8(out, p1, debug_frame_cfa_byte(exit_slot));
++    let p3 = put_bytes(out, p2, &HDR_PART2);
++    let p4 = put_u16(out, p3, exit_instr_offset(exit_slot));
++    let p5 = put_bytes(out, p4, &HDR_PART3);
++    let p6 = put_zeros(out, p5, (nv_constant0_size() + text_pad()) as usize);
++    let p7 = put_parallel_prologue(out, p6);
++    let p8 = put_rowdot(out, p7);
++    let p9 = put_parallel_epilogue_ctrl(out, p8, 0x000fef);
++    let p10 = put_nops(out, p9, 1);
++    put_bytes(out, p10, &ELF_SUFFIX) as u64
++}

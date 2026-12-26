@@ -9,6 +9,14 @@
 
 ## Included on main
 
+| Latest addition | What passed |
+| --- | --- |
+| [Looped MoE](experiments/looped-moe-window-delta/README.md) | Four Rattle references for sliding windows, 25% input mixing and routing by state and change. Separate CPU pilots report held-out bits per byte at fixed time and fixed tokens. |
+| [Real Gram factors](antt/real-gram/README.md) · [Matrices](antt/gram-matrix/README.md) | Finite real-vector Cauchy–Schwarz, constructive 2×2 real Gram factors, rectangular products and weighted least squares over ordered fields. |
+| [Exact moments and rational factors](antt/gram-construction/README.md) | Finite-list provenance, signed rational 2×2 realisability and executable certificates for a fixed sample count. Both AnTT kernels rechecked [119 modules including dependencies](antt/gram-construction/dual.json). |
+| [Native replay](https://github.com/Marxist-Leninist/rattle/tree/5bb2850aa9309caf3b4e041881b53f92c998d3c6/rattle/experiments/finite-moments-gram/native-ffi) · [Compiled arithmetic](https://github.com/Marxist-Leninist/rattle/tree/5bb2850aa9309caf3b4e041881b53f92c998d3c6/rattle/experiments/finite-moments-gram/translation-check) | All 17,828 signed pairs matched the C exports. The restricted x86-64 model checked all 14 arithmetic bodies. |
+| [GPU raw moments](experiments/rattle-sm75-rowdot-gram-20261226/README.md) | The direct Rattle sm_75 kernel produced 106,968 correct raw totals on a GTX 1650. The host calculated and checked centred quantities. |
+
 | New work | What you can use | Checked scope |
 | --- | --- | --- |
 | [Weighted finite moments](antt/finite-moments/README.md) | Import weighted dot products, Cauchy–Schwarz, variance merging and least-squares results. [See a worked fit](antt/finite-moments/example/src/Lib.antt). | AnTT checked 17 public theorems over natural numbers for arbitrary finite lists. |

@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Exact scalar references for causal WIN, BETA25 and W*x + D*(x-prev).
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+ghost { from std.Logic use ◌⊎◌ };
+
+// Zero-based layer, current token included. Every fourth layer is global.
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn first_key(layer: u32, pos: u32) -> u32
+    ensures {
+        (layer % 4 ≡ 3 × result ≡ 0)
+        ⊎ (layer % 4 ≤ 2 × result ≡ pos - 1023)
+    }
+    ensures range { result ≤ pos }
+{
+    if layer % 4 == 3 { 0 }
+    else if pos > 1023 { pos - 1023 }
+    else { 0 }
+}
+
+// Return the exact numerator. Do not quantize the value after mixing.
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn beta25_num(current: u8, anchor: u8) -> u32
+    ensures { result ≡ 3 * current + anchor }
+    ensures bound { result ≤ 1020 }
+{
+    3 * (current as u32) + (anchor as u32)
+}
+
+// All four bytes encode signed values with zero at 128. Sum positive
+// and negative terms separately to keep each intermediate unsigned.
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn route_pos(x: u8, prev: u8, w: u8, d: u8) -> u32
+    ensures { result ≡ w * x + d * x + 16384 + 128 * prev }
+    ensures bound { result ≤ 179074 }
+{
+    (w as u32) * (x as u32) + (d as u32) * (x as u32) + 16384 + 128 * (prev as u32)
+}
+
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn route_neg(x: u8, prev: u8, w: u8, d: u8) -> u32
+    ensures { result ≡ 256 * x + 128 * w + d * prev }
+    ensures bound { result ≤ 162945 }
+{
+    256 * (x as u32) + 128 * (w as u32) + (d as u32) * (prev as u32)
+}
+
+#[total]
+fn main() -> u8 {
+    if first_key(0, 1023) == 0 && first_key(2, 1024) == 1 &&
+       first_key(3, 4095) == 0 && first_key(4, 4095) == 3072 &&
+       beta25_num(0, 255) == 255 && beta25_num(255, 255) == 1020 &&
+       route_pos(129, 127, 130, 131) == route_neg(129, 127, 130, 131) + 8 &&
+       route_pos(130, 130, 125, 255) + 6 == route_neg(130, 130, 125, 255)
+    { 42 } else { 1 }
+}
