@@ -1,3 +1,294 @@
+# ScAGI / Rattle — fork research and contributions
+
+**Independent research fork of [Anthropic’s Rattle](https://github.com/anthropics/rattle).** We extend its code-and-proof workflow toward reusable mathematical libraries, executable machine semantics, efficient neural training and inference, and multi-agent infrastructure.
+
+> [!WARNING]
+> Rattle and these additions are research previews, not security audited or production-qualified. Proofs, empirical tests and staged source have different scopes. No upstream affiliation or endorsement is implied. The [original upstream README](#rattle) is preserved below, including its license, warnings and attribution.
+
+[Our additions on main](#included-on-main) · [Research highlights](#research-highlights) · [All experiment branches](#experiment-branch-catalog) · [Original Anthropic README](#rattle)
+
+## Included on main
+
+- [Optional Linux child-process library](rattle/library/child_process/README.md): spawning trusted executables and monitoring exits, selected contracts/adapter checks.
+- [Proof coverage and composition ledger](rattle/library/child_process/verification/COMPOSITION.md): what is checked, trusted, or still open.
+- [Solana compiler boundary and offline checks](docs/solana-rattlec-evaluation.md): toolchain boundaries and scoped regressions, not a verified target.
+
+## Research highlights
+
+The following **separate experimental branches** are not automatically merged into `main` or part of the default build. Follow each branch for its actual source, build instructions, receipts and limitations. The fork includes 185 enumerated `experiments/` branches as of 26 December 2026; this is a branch count, not a count of proved capabilities.
+
+| Research area | Selected experiments | Evidence and scope |
+| --- | --- | --- |
+| **Mathematical libraries and proof synthesis** | [rattle-universal-closedform-math](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-universal-closedform-math-20261224) · [gcd-traversal-qualified](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gcd-traversal-qualified-20261225) · [recurrence-step-qualified](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/recurrence-step-qualified-20261226) · [rattle-autodiscover-layered-proof](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-autodiscover-layered-proof-20261224) | Exact algebra, polynomial certificate composition and bounded recurrence steps; scope varies by proof. General symbolic solving and full arbitrary-size composition remain open. |
+| **Logic and formal evidence** | [rattle-unified-logic-patterns](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-unified-logic-patterns-20261225) · [logic-patterns-reference](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/logic-patterns-reference-20261225) · [proof-portfolio-verified](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/proof-portfolio-verified-20261224) | Machine-readable validity/countermodel receipts and proof-selection contracts. Reference enumeration is distinct from compiler-checked execution. |
+| **Optimisation and certificates** | [rattle-pcc-bnb-optimizer](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-pcc-bnb-optimizer-20261225) · [general-sparse-milp](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/general-sparse-milp-20261225) · [scalable-sparse-milp-hybrid-exact](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/scalable-sparse-milp-hybrid-exact-20261225) | Feasible solutions, bound/gap receipts and independent verification; no unlimited or universally optimal solver claim. |
+| **Compiler, OS and executable semantics** | [openrattle-wasm-formal-proof](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/openrattle-wasm-formal-proof-20261225) · [rattle-linux-kernel-systems-proof](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-linux-kernel-systems-proof-20261225) · [rattle-linux-kernel-deep-proof](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-linux-kernel-deep-proof-20261225) · [rattle-cdylib-verdict](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-cdylib-verdict-20261225) · [distributed-verification (public)](https://github.com/Marxist-Leninist/rattle/tree/experiments/distributed-verification-20261223) | Selected translator/kernel/interface contracts, native verdicts and explicit obligations. Not a whole Linux/kernel, all-ISA or compiler-bootstrap proof. |
+| **GPU machine-code research** | [rattle-gpu-native-sass-fp32-k32](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-gpu-native-sass-fp32-k32-20261225) · [rattle-gpu-full-isa-zero-axiom-elf](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-gpu-full-isa-zero-axiom-elf-20261225) · [lastkv-sass-mix](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/lastkv-sass-mix-20261226) · [gpu-shared-prefix-kv-sm75 (public)](https://github.com/Marxist-Leninist/rattle/tree/experiments/gpu-shared-prefix-kv-sm75-20261225) | Scoped direct sm75 SASS emitters and physical-kernel studies. Latest LastKV static disassembly verified; its compiler/device qualification remains open. Proprietary driver and universal GPU semantics are not proved. |
+| **ML framework and numerical training** | [open-ml-monorepo](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/open-ml-monorepo-20261225) · [rattle-fullgraph-gpu-nn-sm75](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-fullgraph-gpu-nn-sm75-20261225) · [neural-quality-planner](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/neural-quality-planner-20261224) · [whole-training-flat-qualified](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/whole-training-flat-qualified-20261226) · [factored-training-e2e](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/factored-training-e2e-20261226) | FP32 kernels, hardware-aware planning, training parity and workload-specific timing (matched and negative controls preserved). A 9.6% whole-graph gain was also obtained by the optimized C control; no general language-speed claim. |
+| **DiffusionBlocks and depth research** | [rattle-diffusionblocks-fp32-stability-v2](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-diffusionblocks-fp32-stability-v2-20261225) · [rattle-dblock-auto-model-checker](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-dblock-auto-model-checker-20261225) · [k64-simplex-multistep-genppl](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/k64-simplex-multistep-genppl-20261226) · [rattle-cross-table-likelihood-bridge](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-cross-table-likelihood-bridge-20261225) | Causal masking, stabilization, target-free evaluation and limited GPU training runs; distinguish MMSE, finite mixture NLL and actual generation. No general LLM or full graph proof. |
+| **Inference and memory** | [stable-router-topk](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/stable-router-topk-20261226) · [stable-expert-pack](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/stable-expert-pack-20261226) · [shared-prefix-kv](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/shared-prefix-kv-20261225) · [counts13b-rattle-longctx-32k-20261222 (public)](https://github.com/Marxist-Leninist/rattle/tree/experiments/counts13b-rattle-longctx-32k-20261222) | Shared-cache reuse, stable routing/packing references and long-context experiments. Logical memory savings or source tests are not equivalent to measured full inference speed. |
+| **SG MCP and agent coordination** | [safe-read-batch-plan](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/safe-read-batch-plan-20261226) · [sg-fenced-coordination](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/sg-fenced-coordination-20261225) · [rattle-mcp-stream-relay (public)](https://github.com/Marxist-Leninist/rattle/tree/experiments/rattle-mcp-stream-relay) | Scoped batching and coordination contracts, dependency/epoch checks and explicit authorization boundaries; staged policies are not claimed live or fully proved. |
+
+### How our code-and-proof programme advances Rattle
+
+- Reuse AnTT's existing Mathlib translation (upstream already reports over 230,000 translated and checked theorems); build reusable computational libraries with exact certificates, not duplicate Lean's mathematical corpus.
+- Connect each mathematical contract to the implementation, MIR typing and native verdict where supported; prove composition and make remaining environment assumptions explicit.
+- Extend applicable machine semantics across targets, ABI, arithmetic and concurrency; qualify actual emitted bytes with independent tests on the physical hardware when available.
+- Evaluate performance with fixed workloads, matched hardware and quality, independent oracles, negative controls, and reproducible receipts. Preserve failures and distinguish speed from proof.
+
+**Status vocabulary:** *checked* means precisely identified theorem/typing/verdict evidence; *tested* means empirical/reference or physical execution evidence; *staged* means a candidate awaiting qualification. None of these automatically establishes full compiler, kernel or device correctness.
+
+## Experiment branch catalog
+
+<details>
+<summary>Expand all 185 enumerated experiment branches (snapshot, 26 Dec 2026)</summary>
+
+#### Compiler, runtime and machine semantics (17)
+
+- [`contract-build-memory-diagnostics-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/contract-build-memory-diagnostics-20261225)
+- [`dot-unified-source-proof-workflow-20261223`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/dot-unified-source-proof-workflow-20261223)
+- [`gpu-ptx-unified-codeproof-sm75-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gpu-ptx-unified-codeproof-sm75-20261224)
+- [`gpu-sass-unified-codeproof-sm75-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gpu-sass-unified-codeproof-sm75-20261224)
+- [`openrattle-wasm-formal-proof-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/openrattle-wasm-formal-proof-20261225)
+- [`rattle-cdylib-verdict-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-cdylib-verdict-20261225)
+- [`rattle-linux-kernel-proof-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-linux-kernel-proof-20261225)
+- [`rattle-linux-kernel-systems-proof-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-linux-kernel-systems-proof-20261225)
+- [`unified-codeproof-suite-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/unified-codeproof-suite-20261224)
+- [`unify-rattle-code-and-proof`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/unify-rattle-code-and-proof)
+- [`upstream-review/antt-readers`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/upstream-review/antt-readers)
+- [`upstream-review/antt-trust-untested`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/upstream-review/antt-trust-untested)
+- [`upstream-review/build-scripts`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/upstream-review/build-scripts)
+- [`upstream-review/compiler-small`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/upstream-review/compiler-small)
+- [`upstream-review/contract-names`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/upstream-review/contract-names)
+- [`upstream-review/issue-142`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/upstream-review/issue-142)
+- [`upstream-review/type-checker`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/upstream-review/type-checker)
+
+#### Compression, storage and complexity (13)
+
+- [`complexity-adaptive-planner-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/complexity-adaptive-planner-20261224)
+- [`complexity-io-overlap-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/complexity-io-overlap-20261224)
+- [`complexity-physical-io-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/complexity-physical-io-20261224)
+- [`complexity-space-io-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/complexity-space-io-20261224)
+- [`complexity-witnesses-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/complexity-witnesses-20261224)
+- [`hardware-aware-bottleneck-selector-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/hardware-aware-bottleneck-selector-20261224)
+- [`pi-native-ntt-multiply-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/pi-native-ntt-multiply-20261224)
+- [`pi-ntt-twiddle-cache-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/pi-ntt-twiddle-cache-20261224)
+- [`rattle-compress`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-compress)
+- [`rattle-compress-lzma-ppm`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-compress-lzma-ppm)
+- [`rattle-physical-ram-pagecache-disk-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-physical-ram-pagecache-disk-20261224)
+- [`rattle-pi-mul-steps-karatsuba-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-pi-mul-steps-karatsuba-20261224)
+- [`rattle-ppmd`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-ppmd)
+
+#### Diffusion and recurrent training (28)
+
+- [`dblock-budgeted-byte-mixture-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/dblock-budgeted-byte-mixture-20261225)
+- [`dblock-byte-misranking-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/dblock-byte-misranking-20261225)
+- [`dblock-finite-probability-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/dblock-finite-probability-20261225)
+- [`dblock-probability-foundations-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/dblock-probability-foundations-20261225)
+- [`diffusionblocks-composed-cpu-update-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/diffusionblocks-composed-cpu-update-20261225)
+- [`diffusionblocks-direct-graph-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/diffusionblocks-direct-graph-20261225)
+- [`diffusionblocks-fma-closure-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/diffusionblocks-fma-closure-20261225)
+- [`diffusionblocks-fp32-arithmetic-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/diffusionblocks-fp32-arithmetic-20261225)
+- [`diffusionblocks-graph-obligations-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/diffusionblocks-graph-obligations-20261225)
+- [`diffusionblocks-k32-calibration-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/diffusionblocks-k32-calibration-20261225)
+- [`diffusionblocks-native-closure-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/diffusionblocks-native-closure-20261225)
+- [`diffusionblocks-q40-adjoint-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/diffusionblocks-q40-adjoint-20261225)
+- [`diffusionblocks-q40-layernorm-adamw-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/diffusionblocks-q40-layernorm-adamw-20261225)
+- [`diffusionblocks-sakana-subword-k32-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/diffusionblocks-sakana-subword-k32-20261225)
+- [`diffusionblocks-sakana-subword-repair-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/diffusionblocks-sakana-subword-repair-20261225)
+- [`diffusionblocks-w128-anchor-repair-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/diffusionblocks-w128-anchor-repair-20261225)
+- [`diffusionblocks-w128-negative-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/diffusionblocks-w128-negative-20261225)
+- [`k16-k32-k64-wallclock-paper-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/k16-k32-k64-wallclock-paper-20261225)
+- [`k64-simplex-multistep-genppl-20261226`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/k64-simplex-multistep-genppl-20261226)
+- [`multihop-ood-simplex-attractor-20261226`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/multihop-ood-simplex-attractor-20261226)
+- [`rattle-dblock-auto-model-checker-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-dblock-auto-model-checker-20261225)
+- [`rattle-dblock-auto-repair-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-dblock-auto-repair-20261225)
+- [`rattle-dblock-edm-ce-collapse-fix-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-dblock-edm-ce-collapse-fix-20261225)
+- [`rattle-diffusionblocks-fp32-stability-v2-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-diffusionblocks-fp32-stability-v2-20261225)
+- [`rattle-diffusionblocks-scale-k32-mdm-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-diffusionblocks-scale-k32-mdm-20261225)
+- [`rattle-k16-k32-k64-wallclock-breakeven-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-k16-k32-k64-wallclock-breakeven-20261225)
+- [`subword-bpe4096-k64-simplex-20261226`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/subword-bpe4096-k64-simplex-20261226)
+- [`subword-k32-k64-dblock-huginn-bptt-genppl-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/subword-k32-k64-dblock-huginn-bptt-genppl-20261225)
+
+#### GPU, ML primitives and hardware (31)
+
+- [`broadcast-gather-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/broadcast-gather-20261225)
+- [`gpu-optimizer-boundary-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gpu-optimizer-boundary-20261224)
+- [`gpu-ptx-dyadic-hybrid-562k-sm75-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gpu-ptx-dyadic-hybrid-562k-sm75-20261224)
+- [`gpu-ptx-dyadic-rope-567k-sm75-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gpu-ptx-dyadic-rope-567k-sm75-20261224)
+- [`gpu-ptx-dyadic-scaled-562k-sm75-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gpu-ptx-dyadic-scaled-562k-sm75-20261224)
+- [`gpu-ptx-dyadic-sm75-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gpu-ptx-dyadic-sm75-20261224)
+- [`gpu-ptx-dyadic-training-sm75-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gpu-ptx-dyadic-training-sm75-20261224)
+- [`gpu-ptx-dyadic-weighted-567k-sm75-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gpu-ptx-dyadic-weighted-567k-sm75-20261224)
+- [`gpu-ptx-sign4-fused-sm75-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gpu-ptx-sign4-fused-sm75-20261224)
+- [`gpu-ptx-sign4-hybrid-sm75-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gpu-ptx-sign4-hybrid-sm75-20261224)
+- [`gpu-ptx-sign4-sm75-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gpu-ptx-sign4-sm75-20261224)
+- [`gpu-ptx-tq1-hadamard`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gpu-ptx-tq1-hadamard)
+- [`gpu-ptx-tq1-hadamard-width-guards-20261223`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gpu-ptx-tq1-hadamard-width-guards-20261223)
+- [`gpu-sass-sm75-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gpu-sass-sm75-20261224)
+- [`gpu-vendor-research-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gpu-vendor-research-20261225)
+- [`isaac-compact-indices-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/isaac-compact-indices-20261225)
+- [`lastkv-sass-mix-20261226`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/lastkv-sass-mix-20261226)
+- [`neural-optimizer-gpu-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/neural-optimizer-gpu-20261224)
+- [`neural-quality-gpu-qualification-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/neural-quality-gpu-qualification-20261224)
+- [`open-ml-monorepo-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/open-ml-monorepo-20261225)
+- [`open-ml-monorepo-qualified-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/open-ml-monorepo-qualified-20261225)
+- [`rattle-fullgraph-gpu-nn-sm75-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-fullgraph-gpu-nn-sm75-20261225)
+- [`rattle-gpu-fp-graph-stability-v2-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-gpu-fp-graph-stability-v2-20261225)
+- [`rattle-gpu-fp32-rounding-sass-parity-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-gpu-fp32-rounding-sass-parity-20261225)
+- [`rattle-gpu-full-isa-zero-axiom-elf-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-gpu-full-isa-zero-axiom-elf-20261225)
+- [`rattle-gpu-native-sass-fp32-k32-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-gpu-native-sass-fp32-k32-20261225)
+- [`shared-prefix-kv-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/shared-prefix-kv-20261225)
+- [`sm75-lane-pure-emitter-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/sm75-lane-pure-emitter-20261225)
+- [`stable-expert-pack-20261226`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/stable-expert-pack-20261226)
+- [`stable-router-topk-20261226`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/stable-router-topk-20261226)
+- [`stable-segmented-add-20261226`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/stable-segmented-add-20261226)
+
+#### Inference, context and serving (9)
+
+- [`native-suffix-packed-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/native-suffix-packed-20261224)
+- [`rattle-ar-smart-fast-decode`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-ar-smart-fast-decode)
+- [`rattle-bink-sign4-arithmetic-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-bink-sign4-arithmetic-20261224)
+- [`rattle-bink-sign4-cpu-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-bink-sign4-cpu-20261224)
+- [`rattle-bink-sign4-i5-physical-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-bink-sign4-i5-physical-20261224)
+- [`rattle-bink-sign4-ivy-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-bink-sign4-ivy-20261224)
+- [`rattle-bink-sign4-sse2-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-bink-sign4-sse2-20261224)
+- [`rattle-streamed-decode-opt`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-streamed-decode-opt)
+- [`rattle-transformer-space-io-kernels-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-transformer-space-io-kernels-20261224)
+
+#### Mathematics, logic and exact certificates (40)
+
+- [`analytical-codeproof-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/analytical-codeproof-20261224)
+- [`causal-fir-qualified-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/causal-fir-qualified-20261224)
+- [`core-gcd-selected-proof-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/core-gcd-selected-proof-20261224)
+- [`gaussian-norm-loop-20261223`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gaussian-norm-loop-20261223)
+- [`gcd-carry-native-qualified-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gcd-carry-native-qualified-20261225)
+- [`gcd-carry-vector-qualified-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gcd-carry-vector-qualified-20261225)
+- [`gcd-convolution-qualified-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gcd-convolution-qualified-20261225)
+- [`gcd-invariant-qualified-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gcd-invariant-qualified-20261225)
+- [`gcd-mac-qualified-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gcd-mac-qualified-20261225)
+- [`gcd-product-cert-qualified-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gcd-product-cert-qualified-20261225)
+- [`gcd-signed-add-qualified-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gcd-signed-add-qualified-20261225)
+- [`gcd-signed-pack-qualified-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gcd-signed-pack-qualified-20261225)
+- [`gcd-traversal-qualified-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/gcd-traversal-qualified-20261225)
+- [`logic-patterns-dispatch-reference-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/logic-patterns-dispatch-reference-20261225)
+- [`logic-patterns-reference-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/logic-patterns-reference-20261225)
+- [`nonmonic-quadratic-qualified-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/nonmonic-quadratic-qualified-20261224)
+- [`polynomial-gcd-qualified-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/polynomial-gcd-qualified-20261224)
+- [`polynomial-transform-qualified-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/polynomial-transform-qualified-20261224)
+- [`primitive-remainder-qualified-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/primitive-remainder-qualified-20261225)
+- [`proof-portfolio-verified-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/proof-portfolio-verified-20261224)
+- [`quadratic-common-qualified-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/quadratic-common-qualified-20261224)
+- [`rational-closedform-codeproof-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rational-closedform-codeproof-20261224)
+- [`rational-derivative-qualified-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rational-derivative-qualified-20261224)
+- [`rational-revised-fast-division-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rational-revised-fast-division-20261225)
+- [`rational-revised-refactor-negative-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rational-revised-refactor-negative-20261225)
+- [`rational-revised-simplex-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rational-revised-simplex-20261225)
+- [`rational-simplex-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rational-simplex-20261225)
+- [`rational-simplex-canonical-opt-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rational-simplex-canonical-opt-20261225)
+- [`rational-simplex-sparse-pivot-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rational-simplex-sparse-pivot-20261225)
+- [`rattle-autodiscover-layered-proof-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-autodiscover-layered-proof-20261224)
+- [`rattle-closedform-boundary-eb-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-closedform-boundary-eb-20261224)
+- [`rattle-fallacy-encyclopedia-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-fallacy-encyclopedia-20261225)
+- [`rattle-unified-logic-patterns-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-unified-logic-patterns-20261225)
+- [`rattle-universal-analytical-closedform-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-universal-analytical-closedform-20261224)
+- [`rattle-universal-closedform-math-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-universal-closedform-math-20261224)
+- [`recurrence-domain-codeproof-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/recurrence-domain-codeproof-20261224)
+- [`recurrence-step-qualified-20261226`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/recurrence-step-qualified-20261226)
+- [`signed-algebra-qualified-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/signed-algebra-qualified-20261224)
+- [`slh-preflight-qualified-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/slh-preflight-qualified-20261224)
+- [`wide-quadratic-qualified-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/wide-quadratic-qualified-20261224)
+
+#### MCP and agent systems (2)
+
+- [`safe-read-batch-plan-20261226`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/safe-read-batch-plan-20261226)
+- [`sg-fenced-coordination-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/sg-fenced-coordination-20261225)
+
+#### ML training and optimisation (25)
+
+- [`factored-cache-qualified-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/factored-cache-qualified-20261224)
+- [`factored-fullstep-20261226`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/factored-fullstep-20261226)
+- [`factored-guard-dispatch-qualified-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/factored-guard-dispatch-qualified-20261224)
+- [`factored-guard-dispatch-timing-qualified-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/factored-guard-dispatch-timing-qualified-20261224)
+- [`factored-guard-portfolio-qualified-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/factored-guard-portfolio-qualified-20261224)
+- [`factored-pairrows-qualified-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/factored-pairrows-qualified-20261224)
+- [`factored-pairrows-training-qualified-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/factored-pairrows-training-qualified-20261224)
+- [`factored-state-qualified-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/factored-state-qualified-20261224)
+- [`factored-training-e2e-20261226`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/factored-training-e2e-20261226)
+- [`factored-training-qualified-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/factored-training-qualified-20261224)
+- [`fusion-admission-qualified-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/fusion-admission-qualified-20261224)
+- [`hardware-aware-optimizer-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/hardware-aware-optimizer-20261225)
+- [`huber-scatter-sync-20261226`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/huber-scatter-sync-20261226)
+- [`neural-adamw-3seed-overfit-fix-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/neural-adamw-3seed-overfit-fix-20261224)
+- [`neural-adamw-fused-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/neural-adamw-fused-20261224)
+- [`neural-quality-planner-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/neural-quality-planner-20261224)
+- [`optimizer-ir-admission-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/optimizer-ir-admission-20261224)
+- [`optimizer-training-descent-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/optimizer-training-descent-20261224)
+- [`rattle-adamw-22insn-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-adamw-22insn-20261224)
+- [`rattle-backward-compute-opt`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-backward-compute-opt)
+- [`rattle-backward-compute-optimizer`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-backward-compute-optimizer)
+- [`rattle-io-cache-optimizer`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-io-cache-optimizer)
+- [`rattle-nn-optimizers-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-nn-optimizers-20261224)
+- [`step-cost-qualified-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/step-cost-qualified-20261224)
+- [`whole-training-flat-qualified-20261226`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/whole-training-flat-qualified-20261226)
+
+#### Optimisation and solver certificates (9)
+
+- [`bounded-exact-optimizer-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/bounded-exact-optimizer-20261225)
+- [`general-sparse-milp-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/general-sparse-milp-20261225)
+- [`optimizer-exact-hint-certificates-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/optimizer-exact-hint-certificates-20261225)
+- [`optimizer-native-exact-hint-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/optimizer-native-exact-hint-20261225)
+- [`proof-carrying-optimizer-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/proof-carrying-optimizer-20261225)
+- [`rattle-gpu-cpu-dblock-nll-solver-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-gpu-cpu-dblock-nll-solver-20261225)
+- [`rattle-pcc-bnb-optimizer-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-pcc-bnb-optimizer-20261225)
+- [`rattle-universal-solver-tower-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-universal-solver-tower-20261224)
+- [`scalable-sparse-milp-hybrid-exact-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/scalable-sparse-milp-hybrid-exact-20261225)
+
+#### Other research branches (11)
+
+- [`adafactor-rounding-qualified-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/adafactor-rounding-qualified-20261224)
+- [`native-windows/open-rattle`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/native-windows/open-rattle)
+- [`rattle-1p4m-overfit-promotion-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-1p4m-overfit-promotion-20261224)
+- [`rattle-cross-table-likelihood-bridge-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-cross-table-likelihood-bridge-20261225)
+- [`rattle-inclusive-target-free-crossover-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-inclusive-target-free-crossover-20261225)
+- [`rattle-linux-kernel-deep-proof-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-linux-kernel-deep-proof-20261225)
+- [`rattle-lowmem-opt-calibrated-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-lowmem-opt-calibrated-20261224)
+- [`rattle-machine-steps-beats-c-20261224`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-machine-steps-beats-c-20261224)
+- [`rattle-prob-foundations-w128-k32-20261225`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-prob-foundations-w128-k32-20261225)
+- [`rattle-self-calibrating-selector`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-self-calibrating-selector)
+- [`rattle-vram-budget-guard`](https://github.com/Marxist-Leninist/rattle-private/tree/experiments/rattle-vram-budget-guard)
+
+</details>
+
+[Live branch listing](https://github.com/Marxist-Leninist/rattle-private/branches)
+
+## Earlier fork contributions
+
+These contributions were documented before the expanded research programme. They are independent work in this fork, not supported or endorsed by Anthropic. **Upstream’s research-preview and security warnings still apply.**
+
+### Original main-contribution descriptions
+
+- **[Optional Linux child-process library](rattle/library/child_process/README.md):** spawn a trusted executable, poll or wait for its exit, and use pidfd-based control where supported. Includes a deadline-monitor example, a C bridge, regression tests, and separate checks for selected Rattle contracts, C functions and native adapters.
+- **[Proof coverage and composition ledger](rattle/library/child_process/verification/):** links checks to their exact source or artifact and states which dependencies are still assumed. The [composition checklist](rattle/library/child_process/verification/COMPOSITION.md) separates component evidence from a complete executable theorem.
+- **[Solana compiler boundary and offline checks](docs/solana-rattlec-evaluation.md):** records the toolchain boundary and regression scope, rather than claiming a new verified target.
+
+### Separate experiment branches
+
+These are not part of the default build. Each has its own build instructions and proof limits.
+
+| Experiment | What the fork adds | Not established |
+| --- | --- | --- |
+| [ML boundaries](https://github.com/Marxist-Leninist/rattle/tree/experiments/ml-boundaries/rattle/experiments/ml-boundaries) and [native ML worker](https://github.com/Marxist-Leninist/rattle/tree/experiments/native-ml-worker/rattle/experiments/ml-boundaries/python) | Software bf16 conversions, checked tensor spans, read-only sealed weight snapshots, and a native byte worker with an optional CPU PyTorch adapter. The worker's pure encoding, length and slot arithmetic has checked contracts. | Native bf16 MIR support, a proved FFI or Linux mapping boundary, or a whole-worker proof. |
+| [GPU barrier model](https://github.com/Marxist-Leninist/rattle/tree/experiments/gpu-barrier-model/rattle/experiments/gpu-barrier-model) | Bounds and synchronization reasoning for a small shared-memory example, with a separate physical CUDA parity test. | A verified CUDA backend, PTX JIT, driver or GPU. |
+| [MCP streaming relay](https://github.com/Marxist-Leninist/rattle/tree/experiments/rattle-mcp-stream-relay/rattle/experiments/mcp-stream-relay) | Bounded relay for an existing authenticated gateway; the gateway remains responsible for authorization. | Production ingress and failover qualification. |
+| [Boros proof and older-CPU experiments](https://github.com/Marxist-Leninist/rattle/tree/experiments/boros-proof/experiments/boros) | A pinned upstream proof workflow and a separately labeled scalar compatibility experiment. See the branch for the actual test receipts and AVX2 runtime blocker. | A fully verified or demonstrated i5 build. |
+| [Compression](https://github.com/Marxist-Leninist/rattle/tree/experiments/rattle-compress/experiments/rattle-compress) and [PPMd](https://github.com/Marxist-Leninist/rattle/tree/experiments/rattle-ppmd/rattle/examples/ppmd) | Codec prototypes, test fixtures and benchmark drivers. | General speed or full-verification claims beyond each recorded test. |
+| Fixes from upstream's open issues and pull requests: [type checker](https://github.com/Marxist-Leninist/rattle/tree/experiments/upstream-review/type-checker), [compiler](https://github.com/Marxist-Leninist/rattle/tree/experiments/upstream-review/compiler-small), [readers of checked files](https://github.com/Marxist-Leninist/rattle/tree/experiments/upstream-review/antt-readers), [names in contracts](https://github.com/Marxist-Leninist/rattle/tree/experiments/upstream-review/contract-names), [build scripts](https://github.com/Marxist-Leninist/rattle/tree/experiments/upstream-review/build-scripts), [sweep tool](https://github.com/Marxist-Leninist/rattle/tree/experiments/upstream-review/issue-142) | Selected commits with their authors, each naming the upstream commit it comes from, and our own corrections. Each branch was tested on its own, without the prover. | Any proof: none has been rerun for these branches, so they are not on `main`. Their changes in `antt-elab`, and some in the facade, were read but not compiled. |
+
+**How to read the results:** a passing theorem or typing check applies to the named component under its stated assumptions. A native regression or benchmark is an execution result, not a proof. The whole-program chain across the compiler, foreign calls, and kernel is still open; the experiments do not remove any upstream trust assumptions.
+
+---
+
 # Rattle
 
 Research preview. Not maintained and not accepting contributions.
