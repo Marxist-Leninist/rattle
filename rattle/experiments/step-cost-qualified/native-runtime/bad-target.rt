@@ -1,0 +1,64 @@
+#![dialect(Rattle)]
+ghost { from std.Logic use ◌⊎◌ };
+// Exact integer microsecond model of a serial, additive net saving.
+// A 1.1x throughput improvement requires 11*new_time <= 10*baseline_time.
+// Does not assume measured kernel time is an end-to-end saving.
+#[total]
+pub fn new_time(step:u64,saved:u64)->u64
+ requires { 1 ≤ step × step ≤ 10000000000 × saved ≤ step }
+ ensures { result ≡ step - saved × result ≤ step }
+{step-saved}
+#[total]
+pub fn target_11_10(step:u64,saved:u64)->u64
+ requires { 1 ≤ step × step ≤ 10000000000 × saved ≤ step }
+ ensures { result ≤ 1 × (result ≡ 1 → 11 * (step - saved) ≤ 10 * step) }
+ ensures { (11 * (step - saved) ≤ 10 * step) → result ≡ 1 }
+{if 12*saved>=step {1}else{0}}
+
+// U64_MAX is an out-of-domain sentinel, disjoint from valid projected time and target codes.
+#[total]
+pub fn time_guard(step:u64,saved:u64)->u64
+ ensures valid { 1 ≤ step × step ≤ 10000000000 × saved ≤ step → result ≡ step - saved }
+ ensures invalid { (step ≡ 0 ⊎ (10000000000 < step ⊎ step < saved)) → result ≡ 18446744073709551615 }
+{ if step>=1 && step<=10000000000 && saved<=step {new_time(step,saved)} else {18446744073709551615} }
+#[total]
+pub fn target_guard(step:u64,saved:u64)->u64
+ ensures range { 1 ≤ step × step ≤ 10000000000 × saved ≤ step → result ≤ 1 }
+ ensures sound { 1 ≤ step × step ≤ 10000000000 × saved ≤ step × result ≡ 1 → 11 * (step - saved) ≤ 10 * step }
+ ensures complete { 1 ≤ step × step ≤ 10000000000 × saved ≤ step × 11 * (step - saved) ≤ 10 * step → result ≡ 1 }
+ ensures invalid { (step ≡ 0 ⊎ (10000000000 < step ⊎ step < saved)) → result ≡ 18446744073709551615 }
+{ if step>=1 && step<=10000000000 && saved<=step {target_11_10(step,saved)} else {18446744073709551615} }
+// Explicit foreign stdio assumptions; no libc or executable proof.
+unsafe extern "C" {
+ #[total] safe fn getchar()->u32;
+ #[total] safe fn putchar(c:u32)->u32;
+}
+#[total]
+fn read_word()->u64
+ ensures bounded { result ≤ 4294967296 }
+{ let a=getchar();let b=getchar();let c=getchar();let d=getchar();
+ if a<256 && b<256 && c<256 && d<256 {(a as u64)*16777216+(b as u64)*65536+(c as u64)*256+d as u64}else{4294967296} }
+#[total]
+fn combine(h:u64,l:u64)->u64
+ requires { h < 4294967296 × l < 4294967296 }
+ ensures { result ≡ h * 4294967296 + l }
+{ h * 4294967296 + l }
+#[total]
+fn write_word(n:u64) {
+ let _=putchar((n%256) as u32);
+ let _=putchar(((n/256)%256) as u32);
+ let _=putchar(((n/65536)%256) as u32);
+ let _=putchar(((n/16777216)%256) as u32);
+ let _=putchar(((n/4294967296)%256) as u32);
+ let _=putchar(((n/1099511627776)%256) as u32);
+ let _=putchar(((n/281474976710656)%256) as u32);
+ let _=putchar(((n/72057594037927936)%256) as u32);
+}
+#[total]
+fn main()->u8 {
+ let op=getchar();let sh=read_word();let sl=read_word();let vh=read_word();let vl=read_word();
+ let v=if sh>=4294967296 || sl>=4294967296 || vh>=4294967296 || vl>=4294967296 {18446744073709551615} else {
+  let step=combine(sh,sl);let saved=combine(vh,vl);
+  if op==0 {time_guard(step,saved)} else if op==1 {target_guard(step,saved)} else {18446744073709551615}
+ };write_word(v);0
+}
