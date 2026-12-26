@@ -1,0 +1,619 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Single-source unified code + formal mathematical proof direct `sm_75` PARALLEL FP32 TENSOR
+//! SASS + ELF64 CUDA `.cubin` compiler.
+//!
+//! Compiled directly from its proved `.theorem` MIR via `rattle theorem -> typing -> verdict`
+//! (zero `--unproved`, zero `ptxas`, zero PTX, zero Python ELF packer).
+//!
+//! Emits 5 complete 2,984-byte multi-thread parallel FP32 tensor `.cubin` binaries (`sm_75`):
+//!   - mode 0: `rgpu_axpby_f32`      out[i] = a*x[i] + b*z[i]        (EDM blend / Euler step / residual)
+//!   - mode 1: `rgpu_mul_add_f32`    out[i] = a*(x[i]*z[i] + b)      (AdaLN / gated modulation)
+//!   - mode 2: `rgpu_relu_axpby_f32` out[i] = max(0, a*x[i] + b*z[i])(fused affine + ReLU)
+//!   - mode 3: `rgpu_sqdiff_f32`     out[i] = a*(x[i] - z[i])^2 + b  (weighted EDM MSE loss)
+//!   - mode 4: `rgpu_tensor_f32`    out[i] = RN(RN(a*x[i]) + RN(b*z[i])) (LastKV normalized partition mix, separate rounding)
+//!   - mode 99: parallel grid launch safety guard (`blocks`, `threads`, `n`, `out`, `x`, `z`)
+
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+ghost { from std.List use List, [], ◌∷◌ };
+ghost { from Rattle.native_sass_fp32.specs.LastKVSm75 use LastKVFullSpec };
+ghost { from Rattle.native_sass_fp32.specs.SassFullIsaV2 use sm75_imm_word, sm75_const_word, sm75_fadd_neg_word, sm75_top_word };
+
+
+unsafe extern "C" {
+    #[total]
+    safe fn getchar() -> u32;
+
+    #[total]
+    safe fn putchar(c: u32) -> u32;
+}
+
+// =============================================================================
+// PART 1: FORMALLY PROVED TURING sm_75 128-BIT PARALLEL FP32 SASS ENCODERS
+// =============================================================================
+
+#[total]
+pub fn imm_word(op: u64, rd: u64, rs: u64, imm: u64) -> u64
+    requires { op < 65536 × rd < 256 × rs < 256 × imm < 4294967296 }
+    ensures opcode { result % 65536 ≡ op }
+    ensures dest { (result / 65536) % 256 ≡ rd }
+    ensures source { (result / 16777216) % 256 ≡ rs }
+    ensures imm_field { result / 4294967296 ≡ imm }
+    ensures exact_word { result ≡ sm75_imm_word op rd rs imm }
+{ op + rd * 65536 + rs * 16777216 + imm * 4294967296 }
+
+#[total]
+pub fn const_word(op: u64, rd: u64, rs: u64, c_bytes: u64) -> u64
+    requires { op < 65536 × rd < 256 × rs < 256 × c_bytes < 1024 × c_bytes % 4 ≡ 0 }
+    ensures opcode { result % 65536 ≡ op }
+    ensures dest { (result / 65536) % 256 ≡ rd }
+    ensures source { (result / 16777216) % 256 ≡ rs }
+    ensures address { (result / 1099511627776) * 4 ≡ c_bytes }
+    ensures reserved_zero { (result / 4294967296) % 256 ≡ 0 }
+    ensures exact_word { result ≡ sm75_const_word op rd rs c_bytes }
+{ op + rd * 65536 + rs * 16777216 + (c_bytes / 4) * 1099511627776 }
+
+#[total]
+pub fn fadd_neg_word(op: u64, rd: u64, rs: u64, rs2: u64, neg_rs2: u64) -> u64
+    requires { op < 65536 × rd < 256 × rs < 256 × rs2 < 256 × neg_rs2 ≤ 1 }
+    ensures opcode { result % 65536 ≡ op }
+    ensures dest { (result / 65536) % 256 ≡ rd }
+    ensures src1 { (result / 16777216) % 256 ≡ rs }
+    ensures src2 { (result / 4294967296) % 256 ≡ rs2 }
+    ensures neg_bit { result / 9223372036854775808 ≡ neg_rs2 }
+    ensures exact_word { result ≡ sm75_fadd_neg_word op rd rs rs2 neg_rs2 }
+{ op + rd * 65536 + rs * 16777216 + rs2 * 4294967296 + neg_rs2 * 9223372036854775808 }
+
+#[total]
+pub fn top_word(control: u64, body: u64) -> u64
+    requires { control < 16777216 × body < 1099511627776 }
+    ensures control_field { result / 1099511627776 ≡ control }
+    ensures body_field { result % 1099511627776 ≡ body }
+    ensures exact_word { result ≡ sm75_top_word control body }
+{ control * 1099511627776 + body }
+
+// =============================================================================
+// PART 2: FORMALLY PROVED 2,984-BYTE CUDA ELF64 .cubin LAYOUT & PARALLEL GUARD
+// =============================================================================
+
+#[total]
+pub fn pad_len(pos: u64, align: u64) -> u64
+    requires { pos < 65536 × 0 < align × align ≤ 256 }
+    ensures aligned { (pos + result) % align ≡ 0 }
+    ensures minimal { result < align }
+{ (align - (pos % align)) % align }
+
+#[total]
+pub fn nv_constant0_off() -> u64
+    ensures exact { result ≡ 1168 }
+    ensures aligned4 { result % 4 ≡ 0 }
+{ 909 + 1 + 186 + 2 + 70 }
+
+#[total]
+pub fn nv_constant0_size() -> u64
+    ensures exact { result ≡ 388 }
+{ 352 + 36 }
+
+#[total]
+pub fn text_pad() -> u64
+    ensures exact { result ≡ 108 }
+{ pad_len(nv_constant0_off() + nv_constant0_size(), 128) }
+
+#[total]
+pub fn text_section_off() -> u64
+    ensures exact { result ≡ 1664 }
+    ensures aligned128 { result % 128 ≡ 0 }
+    ensures no_overlap_const { 1168 + 388 ≤ result }
+{ nv_constant0_off() + nv_constant0_size() + text_pad() }
+
+#[total]
+pub fn sass_text_bytes() -> u64
+    ensures exact { result ≡ 384 }
+    ensures insn_slots { result ≡ 24 * 16 }
+{ 24 * 16 }
+
+#[total]
+pub fn shoff_exact() -> u64
+    ensures exact { result ≡ 2048 }
+    ensures after_text { result ≡ 1664 + 384 }
+{ text_section_off() + sass_text_bytes() }
+
+#[total]
+pub fn phoff_exact() -> u64
+    ensures exact { result ≡ 2816 }
+    ensures after_shdrs { result ≡ 2048 + 12 * 64 }
+{ shoff_exact() + 12 * 64 }
+
+#[total]
+pub fn total_cubin_bytes() -> u64
+    ensures exact { result ≡ 2984 }
+    ensures exact_sum { result ≡ 2816 + 3 * 56 }
+{ phoff_exact() + 3 * 56 }
+
+#[total]
+pub fn exit_slot_for_mode(mode: u64) -> u64
+    requires { mode < 5 }
+    ensures range { 15 ≤ result × result ≤ 17 }
+{
+    if mode == 0 { 15 }
+    else if mode == 1 { 15 }
+    else if mode == 2 || mode == 4 { 16 }
+    else { 17 }
+}
+
+#[total]
+pub fn debug_frame_cfa_byte(exit_slot: u64) -> u64
+    requires { 15 ≤ exit_slot × exit_slot ≤ 17 }
+    ensures fits_u8 { result < 256 }
+    ensures exact { result ≡ exit_slot * 4 - 24 }
+{ exit_slot * 4 - 24 }
+
+#[total]
+pub fn exit_instr_offset(exit_slot: u64) -> u64
+    requires { 15 ≤ exit_slot × exit_slot ≤ 17 }
+    ensures exact { result ≡ exit_slot * 16 }
+    ensures aligned16 { result % 16 ≡ 0 }
+    ensures fits_u16 { result < 65536 }
+{ exit_slot * 16 }
+
+#[total]
+pub fn nop_pad_count(exit_slot: u64) -> u64
+    requires { 15 ≤ exit_slot × exit_slot ≤ 17 }
+    ensures total_24_insns { (exit_slot + 2) + result ≡ 24 }
+{ 22 - exit_slot }
+
+/// Parallel 1D grid launch safety guard for FP32 tensor kernels (`out[i] = f(x[i], z[i])`).
+/// Checks: valid warp-aligned block size (32..=1024, % 32 == 0), grid covers all `n` elements,
+/// non-null 4-byte-aligned FP32 device buffers, and zero 64-bit address wraparound.
+#[total]
+pub fn parallel_launch_allowed(
+    blocks: u64,
+    threads: u64,
+    n: u64,
+    out_addr: u64,
+    x_addr: u64,
+    z_addr: u64,
+) -> bool
+    requires { blocks ≤ 65535 × threads ≤ 1024 × n ≤ 1073741824 }
+    ensures yes {
+        result ≡ true →
+            0 < blocks × 32 ≤ threads × threads % 32 ≡ 0 ×
+            0 < n × n ≤ blocks * threads ×
+            0 < out_addr × out_addr % 4 ≡ 0 × out_addr ≤ 18446744073709551615 - n * 4 ×
+            0 < x_addr × x_addr % 4 ≡ 0 × x_addr ≤ 18446744073709551615 - n * 4 ×
+            0 < z_addr × z_addr % 4 ≡ 0 × z_addr ≤ 18446744073709551615 - n * 4
+    }
+{
+    let byte_span = n * 4;
+    let max_base = 18446744073709551615 - byte_span;
+    blocks > 0
+        && threads >= 32
+        && threads % 32 == 0
+        && n > 0
+        && n <= blocks * threads
+        && out_addr > 0 && out_addr % 4 == 0 && out_addr <= max_base
+        && x_addr > 0 && x_addr % 4 == 0 && x_addr <= max_base
+        && z_addr > 0 && z_addr % 4 == 0 && z_addr <= max_base
+}
+
+// =============================================================================
+// PART 3: VERIFIED ELF64 HEADER/FOOTER TABLES & TOTAL BINARY EMITTERS
+// =============================================================================
+
+const HDR_PART1: [u8; 909] = [
+    127, 69, 76, 70, 2, 1, 1, 51, 7, 0, 0, 0, 0, 0, 0, 0,
+    2, 0, 190, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 11, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0,
+    75, 5, 75, 0, 64, 0, 56, 0, 3, 0, 64, 0, 12, 0, 1, 0,
+    0, 46, 115, 104, 115, 116, 114, 116, 97, 98, 0, 46, 115, 116, 114, 116,
+    97, 98, 0, 46, 115, 121, 109, 116, 97, 98, 0, 46, 115, 121, 109, 116,
+    97, 98, 95, 115, 104, 110, 100, 120, 0, 46, 110, 118, 46, 105, 110, 102,
+    111, 0, 46, 116, 101, 120, 116, 46, 114, 103, 112, 117, 95, 116, 101, 110,
+    115, 111, 114, 95, 102, 51, 50, 0, 46, 110, 118, 46, 105, 110, 102, 111,
+    46, 114, 103, 112, 117, 95, 116, 101, 110, 115, 111, 114, 95, 102, 51, 50,
+    0, 46, 110, 118, 46, 115, 104, 97, 114, 101, 100, 46, 114, 103, 112, 117,
+    95, 116, 101, 110, 115, 111, 114, 95, 102, 51, 50, 0, 46, 110, 118, 46,
+    99, 111, 110, 115, 116, 97, 110, 116, 48, 46, 114, 103, 112, 117, 95, 116,
+    101, 110, 115, 111, 114, 95, 102, 51, 50, 0, 46, 114, 101, 108, 46, 110,
+    118, 46, 99, 111, 110, 115, 116, 97, 110, 116, 48, 46, 114, 103, 112, 117,
+    95, 116, 101, 110, 115, 111, 114, 95, 102, 51, 50, 0, 46, 100, 101, 98,
+    117, 103, 95, 102, 114, 97, 109, 101, 0, 46, 114, 101, 108, 46, 100, 101,
+    98, 117, 103, 95, 102, 114, 97, 109, 101, 0, 46, 114, 101, 108, 97, 46,
+    100, 101, 98, 117, 103, 95, 102, 114, 97, 109, 101, 0, 46, 110, 118, 46,
+    99, 97, 108, 108, 103, 114, 97, 112, 104, 0, 46, 110, 118, 46, 112, 114,
+    111, 116, 111, 116, 121, 112, 101, 0, 46, 110, 118, 46, 114, 101, 108, 46,
+    97, 99, 116, 105, 111, 110, 0, 0, 46, 115, 104, 115, 116, 114, 116, 97,
+    98, 0, 46, 115, 116, 114, 116, 97, 98, 0, 46, 115, 121, 109, 116, 97,
+    98, 0, 46, 115, 121, 109, 116, 97, 98, 95, 115, 104, 110, 100, 120, 0,
+    46, 110, 118, 46, 105, 110, 102, 111, 0, 46, 116, 101, 120, 116, 46, 114,
+    103, 112, 117, 95, 116, 101, 110, 115, 111, 114, 95, 102, 51, 50, 0, 46,
+    110, 118, 46, 105, 110, 102, 111, 46, 114, 103, 112, 117, 95, 116, 101, 110,
+    115, 111, 114, 95, 102, 51, 50, 0, 46, 110, 118, 46, 115, 104, 97, 114,
+    101, 100, 46, 114, 103, 112, 117, 95, 116, 101, 110, 115, 111, 114, 95, 102,
+    51, 50, 0, 46, 114, 101, 108, 46, 110, 118, 46, 99, 111, 110, 115, 116,
+    97, 110, 116, 48, 46, 114, 103, 112, 117, 95, 116, 101, 110, 115, 111, 114,
+    95, 102, 51, 50, 0, 46, 110, 118, 46, 99, 111, 110, 115, 116, 97, 110,
+    116, 48, 46, 114, 103, 112, 117, 95, 116, 101, 110, 115, 111, 114, 95, 102,
+    51, 50, 0, 46, 100, 101, 98, 117, 103, 95, 102, 114, 97, 109, 101, 0,
+    46, 114, 101, 108, 46, 100, 101, 98, 117, 103, 95, 102, 114, 97, 109, 101,
+    0, 46, 114, 101, 108, 97, 46, 100, 101, 98, 117, 103, 95, 102, 114, 97,
+    109, 101, 0, 46, 110, 118, 46, 99, 97, 108, 108, 103, 114, 97, 112, 104,
+    0, 46, 110, 118, 46, 112, 114, 111, 116, 111, 116, 121, 112, 101, 0, 46,
+    110, 118, 46, 114, 101, 108, 46, 97, 99, 116, 105, 111, 110, 0, 114, 103,
+    112, 117, 95, 116, 101, 110, 115, 111, 114, 95, 102, 51, 50, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 50, 0, 0, 0, 3, 0, 11, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    158, 0, 0, 0, 3, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 188, 0, 0, 0, 3, 0, 4, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    236, 0, 0, 0, 3, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 8, 1, 0, 0, 3, 0, 8, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    23, 1, 0, 0, 18, 16, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    128, 1, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 36, 0, 0, 0,
+    0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 3, 0, 4, 124,
+    255, 255, 255, 255, 15, 12, 129, 128, 128, 40, 0, 8, 255, 129, 128, 40,
+    8, 129, 128, 128, 40, 0, 0, 0, 255, 255, 255, 255, 52, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 128, 1, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0,
+    0, 4, 20, 0, 0, 0, 12, 129, 128, 128, 40, 0, 4,
+];
+
+const HDR_PART2: [u8; 186] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 47, 8, 0, 6, 0,
+    0, 0, 12, 0, 0, 0, 4, 17, 8, 0, 6, 0, 0, 0, 0, 0,
+    0, 0, 4, 18, 8, 0, 6, 0, 0, 0, 0, 0, 0, 0, 4, 54,
+    4, 0, 1, 0, 0, 0, 4, 55, 4, 0, 128, 0, 0, 0, 4, 10,
+    8, 0, 2, 0, 0, 0, 96, 1, 36, 0, 3, 25, 36, 0, 4, 23,
+    12, 0, 0, 0, 0, 0, 5, 0, 32, 0, 0, 240, 17, 0, 4, 23,
+    12, 0, 0, 0, 0, 0, 4, 0, 28, 0, 0, 240, 17, 0, 4, 23,
+    12, 0, 0, 0, 0, 0, 3, 0, 24, 0, 0, 240, 17, 0, 4, 23,
+    12, 0, 0, 0, 0, 0, 2, 0, 16, 0, 0, 240, 33, 0, 4, 23,
+    12, 0, 0, 0, 0, 0, 1, 0, 8, 0, 0, 240, 33, 0, 4, 23,
+    12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 240, 33, 0, 3, 27,
+    255, 0, 4, 28, 8, 0, 80, 0, 0, 0,
+];
+
+const HDR_PART3: [u8; 70] = [
+    0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 254, 255,
+    255, 255, 0, 0, 0, 0, 253, 255, 255, 255, 0, 0, 0, 0, 252, 255,
+    255, 255, 0, 0, 0, 0, 115, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 17, 37, 0, 5, 54, 68, 0, 0, 0, 0, 0, 0, 0, 2, 0,
+    0, 0, 6, 0, 0, 0,
+];
+
+const ELF_SUFFIX: [u8; 936] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0,
+    23, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    11, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 87, 1, 0, 0, 0, 0, 0, 0,
+    39, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    19, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 128, 2, 0, 0, 0, 0, 0, 0,
+    168, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 6, 0, 0, 0,
+    8, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0,
+    188, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 40, 3, 0, 0, 0, 0, 0, 0,
+    112, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    41, 0, 0, 0, 0, 0, 0, 112, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 152, 3, 0, 0, 0, 0, 0, 0,
+    36, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0,
+    4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    72, 0, 0, 0, 0, 0, 0, 112, 64, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 188, 3, 0, 0, 0, 0, 0, 0,
+    144, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 11, 0, 0, 0,
+    4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    236, 0, 0, 0, 1, 0, 0, 112, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 76, 4, 0, 0, 0, 0, 0, 0,
+    32, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0,
+    4, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0,
+    8, 1, 0, 0, 11, 0, 0, 112, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 112, 4, 0, 0, 0, 0, 0, 0,
+    16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    8, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0,
+    201, 0, 0, 0, 9, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 128, 4, 0, 0, 0, 0, 0, 0,
+    16, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0,
+    8, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0,
+    124, 0, 0, 0, 1, 0, 0, 0, 66, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 144, 4, 0, 0, 0, 0, 0, 0,
+    132, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11, 0, 0, 0,
+    4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    50, 0, 0, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 128, 6, 0, 0, 0, 0, 0, 0,
+    128, 1, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 6, 0, 0, 12,
+    128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    6, 0, 0, 0, 5, 0, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    168, 0, 0, 0, 0, 0, 0, 0, 168, 0, 0, 0, 0, 0, 0, 0,
+    8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0,
+    144, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 112, 3, 0, 0, 0, 0, 0, 0,
+    112, 3, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 5, 0, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    168, 0, 0, 0, 0, 0, 0, 0, 168, 0, 0, 0, 0, 0, 0, 0,
+    8, 0, 0, 0, 0, 0, 0, 0,
+];
+
+#[total]
+fn emit_u8(b: u64)
+    requires { b < 256 }
+{
+    let _ = putchar(b as u32);
+}
+
+#[total]
+fn emit_u16(v: u64)
+    requires { v < 65536 }
+{
+    emit_u8(v % 256);
+    emit_u8((v / 256) % 256);
+}
+
+#[total]
+fn emit_u64(v: u64)
+{
+    emit_u8(v % 256);
+    emit_u8((v / 256) % 256);
+    emit_u8((v / 65536) % 256);
+    emit_u8((v / 16777216) % 256);
+    emit_u8((v / 4294967296) % 256);
+    emit_u8((v / 1099511627776) % 256);
+    emit_u8((v / 281474976710656) % 256);
+    emit_u8(v / 72057594037927936);
+}
+
+#[total]
+fn emit_insn(lo: u64, hi: u64)
+{
+    // The imported writer proves every byte, length, and untouched-byte frame.
+    let mut bytes = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let _end = ai_kernel_bytes::write_instruction(&mut bytes, 0, lo, hi);
+    emit_bytes(&bytes);
+}
+
+#[total]
+fn emit_bytes<const N: usize>(s: &[u8; N])
+{
+    let mut i: usize = 0;
+    while i < N {
+        let _ = putchar(s[i] as u32);
+        i = i + 1;
+    }
+}
+
+#[total]
+fn emit_zeros(n: u64)
+    requires { n < 4096 }
+{
+    let mut i: u64 = 0;
+    while i < n {
+        emit_u8(0);
+        i = i + 1;
+    }
+}
+
+#[total]
+fn emit_nops(n: u64)
+    requires { n < 24 }
+{
+    let nop_lo = imm_word(0x7918, 0, 0, 0);
+    let nop_hi = top_word(0x000fc0, 0);
+    let mut i: u64 = 0;
+    while i < n {
+        emit_insn(nop_lo, nop_hi);
+        i = i + 1;
+    }
+}
+
+#[total]
+fn emit_parallel_prologue()
+{
+    // R1 = c[0][0x28] ; S2R R6, SR_CTAID.X ; S2R R3, SR_TID.X ;
+    // IMAD R6, R6, c[0][0x0], R3 ; ISETP.GE.U32.AND P0, PT, R6, c[0][0x180], PT ; @P0 EXIT
+    emit_insn(const_word(0x7a02, 1, 0, 0x28),   top_word(0x000fe4, 0x0000000f00));
+    emit_insn(imm_word(0x7919, 6, 0, 0),        top_word(0x000e28, 0x0000002500));
+    emit_insn(imm_word(0x7919, 3, 0, 0),        top_word(0x000e24, 0x0000002100));
+    emit_insn(const_word(0x7a24, 6, 6, 0x00),   top_word(0x001fca, 0x00078e0203));
+    emit_insn(const_word(0x7a0c, 0, 6, 0x180),  top_word(0x000fd8, 0x0003f06070));
+    emit_insn(imm_word(0x094d, 0, 0, 0),        top_word(0x000fea, 0x0003800000));
+}
+
+#[total]
+fn emit_parallel_epilogue()
+{
+    // STG.E.SYS [R6], R9 ; EXIT ; BRA self
+    emit_insn(imm_word(0x7386, 0, 6, 9),          top_word(0x000fe2, 0x000010e900));
+    emit_insn(imm_word(0x794d, 0, 0, 0),          top_word(0x000fea, 0x0003800000));
+    emit_insn(imm_word(0x7947, 0, 0, 0xfffffff0), top_word(0x000fc0, 0x000383ffff));
+}
+
+// Exact supplied instruction semantics, including the full bounds guard.
+// Instruction buffer serialization uses the checked byte library.
+// Stdio side effects and physical execution remain independently checked.
+#[total]
+fn emit_verified_lastkv_body(
+    lo0: u64, hi0: u64,
+    lo1: u64, hi1: u64,
+    lo2: u64, hi2: u64,
+    lo3: u64, hi3: u64,
+    lo4: u64, hi4: u64,
+    lo5: u64, hi5: u64,
+    lo6: u64, hi6: u64,
+    lo7: u64, hi7: u64,
+    lo8: u64, hi8: u64,
+)
+    requires { LastKVFullSpec ((lo0, hi0) ∷ (lo1, hi1) ∷ (lo2, hi2) ∷ (lo3, hi3) ∷ (lo4, hi4) ∷ (lo5, hi5) ∷ (lo6, hi6) ∷ (lo7, hi7) ∷ (lo8, hi8) ∷ []) }
+{
+    emit_insn(lo0, hi0);
+    emit_insn(lo1, hi1);
+    emit_insn(lo2, hi2);
+    emit_insn(lo3, hi3);
+    emit_insn(lo4, hi4);
+    emit_insn(lo5, hi5);
+    emit_insn(lo6, hi6);
+    emit_insn(lo7, hi7);
+    emit_insn(lo8, hi8);
+}
+#[total]
+fn emit_lastkv_body()
+{
+    emit_verified_lastkv_body(
+        imm_word(0x7802, 7, 0, 4),        top_word(0x000fca, 0x0000000f00),
+        const_word(0x7625, 2, 6, 0x168),  top_word(0x000fc8, 0x00078e0007),
+        const_word(0x7625, 4, 6, 0x170),  top_word(0x000fc8, 0x00078e0007),
+        imm_word(0x7381, 2, 2, 0),        top_word(0x000ea8, 0x00001ee900),
+        imm_word(0x7381, 4, 4, 0),        top_word(0x000ee2, 0x00001ee900),
+        const_word(0x7625, 6, 6, 0x160),  top_word(0x000fc8, 0x00078e0007),
+        const_word(0x7a20, 9, 2, 0x178),  top_word(0x004fc8, 0x0000400000),
+        const_word(0x7a20, 4, 4, 0x17c),  top_word(0x008fc8, 0x0000400000),
+        fadd_neg_word(0x7221, 9, 9, 4, 0),top_word(0x000fc8, 0x0000000000));
+}
+
+#[total]
+fn emit_fp32_kernel_cubin(mode: u64)
+    requires { mode < 5 }
+{
+    let exit_slot = exit_slot_for_mode(mode);
+    let _tot = total_cubin_bytes();
+    let _toff = text_section_off();
+
+    // 1. ELF64 header + metadata sections (1,168 B) with proved exit_slot fields
+    emit_bytes(&HDR_PART1);
+    emit_u8(debug_frame_cfa_byte(exit_slot));
+    emit_bytes(&HDR_PART2);
+    emit_u16(exit_instr_offset(exit_slot));
+    emit_bytes(&HDR_PART3);
+
+    // 2. .nv.constant0 (388 B) + 128-byte alignment pad (108 B) -> .text @ 1,664
+    emit_zeros(nv_constant0_size() + text_pad());
+
+    // 3. .text: 24 x 128-bit Turing sm_75 parallel FP32 SASS instructions (384 B)
+    emit_parallel_prologue();
+    if mode == 0 {
+        // rgpu_axpby_f32: out[i] = a*x[i] + b*z[i]
+        emit_insn(imm_word(0x7802, 7, 0, 4),        top_word(0x000fca, 0x0000000f00));
+        emit_insn(const_word(0x7625, 2, 6, 0x168),  top_word(0x000fc8, 0x00078e0007));
+        emit_insn(const_word(0x7625, 4, 6, 0x170),  top_word(0x000fc8, 0x00078e0007));
+        emit_insn(imm_word(0x7381, 2, 2, 0),        top_word(0x000ea8, 0x00001ee900));
+        emit_insn(imm_word(0x7381, 4, 4, 0),        top_word(0x000ee2, 0x00001ee900));
+        emit_insn(const_word(0x7625, 6, 6, 0x160),  top_word(0x000fc8, 0x00078e0007));
+        emit_insn(const_word(0x7a20, 9, 2, 0x178),  top_word(0x004fc8, 0x0000400000));
+        emit_insn(const_word(0x7a23, 9, 4, 0x17c),  top_word(0x008fd0, 0x0000000009));
+    } else if mode == 1 {
+        // rgpu_mul_add_f32: out[i] = a*(x[i]*z[i] + b)
+        emit_insn(imm_word(0x7802, 7, 0, 4),        top_word(0x000fca, 0x0000000f00));
+        emit_insn(const_word(0x7625, 2, 6, 0x168),  top_word(0x000fc8, 0x00078e0007));
+        emit_insn(const_word(0x7625, 4, 6, 0x170),  top_word(0x000fc8, 0x00078e0007));
+        emit_insn(imm_word(0x7381, 2, 2, 0),        top_word(0x000ea8, 0x00001ee900));
+        emit_insn(imm_word(0x7381, 5, 4, 0),        top_word(0x000ea2, 0x00001ee900));
+        emit_insn(const_word(0x7625, 6, 6, 0x160),  top_word(0x000fc8, 0x00078e0007));
+        emit_insn(const_word(0x7623, 0, 2, 0x17c),  top_word(0x004fc8, 0x0000000005));
+        emit_insn(const_word(0x7a20, 9, 0, 0x178),  top_word(0x000fd0, 0x0000400000));
+    } else if mode == 2 {
+        // rgpu_relu_axpby_f32: out[i] = max(0, a*x[i] + b*z[i])
+        emit_insn(imm_word(0x7802, 9, 0, 4),        top_word(0x000fca, 0x0000000f00));
+        emit_insn(const_word(0x7625, 2, 6, 0x168),  top_word(0x000fc8, 0x00078e0009));
+        emit_insn(const_word(0x7625, 4, 6, 0x170),  top_word(0x000fc8, 0x00078e0009));
+        emit_insn(imm_word(0x7381, 2, 2, 0),        top_word(0x000ea8, 0x00001ee900));
+        emit_insn(imm_word(0x7381, 4, 4, 0),        top_word(0x000ee2, 0x00001ee900));
+        emit_insn(const_word(0x7a20, 7, 2, 0x178),  top_word(0x004fc8, 0x0000400000));
+        emit_insn(const_word(0x7a23, 0, 4, 0x17c),  top_word(0x008fe4, 0x0000000007));
+        emit_insn(const_word(0x7625, 6, 6, 0x160),  top_word(0x000fc6, 0x00078e0009));
+        emit_insn(imm_word(0x7209, 9, 255, 0),      top_word(0x000fd0, 0x0007800000));
+    } else if mode == 4 {
+        // The checked wrapper retains the published mode4 instruction words.
+        emit_lastkv_body();
+    } else {
+        // rgpu_sqdiff_f32: out[i] = a*(x[i] - z[i])^2 + b
+        emit_insn(imm_word(0x7802, 7, 0, 4),        top_word(0x000fca, 0x0000000f00));
+        emit_insn(const_word(0x7625, 2, 6, 0x168),  top_word(0x000fc8, 0x00078e0007));
+        emit_insn(const_word(0x7625, 4, 6, 0x170),  top_word(0x000fc8, 0x00078e0007));
+        emit_insn(imm_word(0x7381, 2, 2, 0),        top_word(0x000ea8, 0x00001ee900));
+        emit_insn(imm_word(0x7381, 5, 4, 0),        top_word(0x000ea2, 0x00001ee900));
+        emit_insn(const_word(0x7a02, 9, 0, 0x178),  top_word(0x000fe2, 0x0000000f00));
+        emit_insn(const_word(0x7625, 6, 6, 0x160),  top_word(0x000fc8, 0x00078e0007));
+        emit_insn(fadd_neg_word(0x7221, 0, 2, 5, 1), top_word(0x004fc8, 0x0000000000));
+        emit_insn(imm_word(0x7220, 0, 0, 0),        top_word(0x000fc8, 0x0000400000));
+        emit_insn(const_word(0x7623, 9, 0, 0x17c),  top_word(0x000fd0, 0x0000000009));
+    }
+    emit_parallel_epilogue();
+    emit_nops(nop_pad_count(exit_slot));
+
+    // 4. ELF64 section headers (768 B) + program headers (168 B) -> total 2,984 B
+    emit_bytes(&ELF_SUFFIX);
+}
+
+struct ReadU64 {
+    ok: bool,
+    val: u64,
+}
+
+#[total]
+fn read_le_u32_or_sentinel() -> u64
+    ensures { result ≤ 4294967296 }
+{
+    let b0 = getchar();
+    let b1 = getchar();
+    let b2 = getchar();
+    let b3 = getchar();
+    if b0 >= 256 || b1 >= 256 || b2 >= 256 || b3 >= 256 {
+        return 4294967296;
+    }
+    (b0 as u64) + (b1 as u64) * 256 + (b2 as u64) * 65536 + (b3 as u64) * 16777216
+}
+
+#[total]
+fn read_le_u64() -> ReadU64
+{
+    let lo = read_le_u32_or_sentinel();
+    let hi = read_le_u32_or_sentinel();
+    if lo >= 4294967296 || hi >= 4294967296 {
+        return ReadU64 { ok: false, val: 0 };
+    }
+    ReadU64 { ok: true, val: lo + hi * 4294967296 }
+}
+
+#[total]
+fn main() -> u8
+    ensures { result ≡ 0 ⊎ result ≡ 2 }
+{
+    let mode_raw = getchar();
+    if mode_raw >= 256 {
+        return 2;
+    }
+    let mode = mode_raw as u64;
+    if mode == 99 {
+        let ReadU64 { ok: b_ok, val: b_val } = read_le_u64();
+        let ReadU64 { ok: t_ok, val: t_val } = read_le_u64();
+        let ReadU64 { ok: n_ok, val: n_val } = read_le_u64();
+        let ReadU64 { ok: oa_ok, val: oa_val } = read_le_u64();
+        let ReadU64 { ok: xa_ok, val: xa_val } = read_le_u64();
+        let ReadU64 { ok: za_ok, val: za_val } = read_le_u64();
+        if !b_ok || !t_ok || !n_ok || !oa_ok || !xa_ok || !za_ok {
+            return 2;
+        }
+        if b_val > 65535 || t_val > 1024 || n_val > 1073741824 {
+            return 2;
+        }
+        if parallel_launch_allowed(b_val, t_val, n_val, oa_val, xa_val, za_val) {
+            return 0;
+        }
+        return 2;
+    }
+    if mode >= 5 {
+        return 2;
+    }
+    emit_fp32_kernel_cubin(mode);
+    0
+}
