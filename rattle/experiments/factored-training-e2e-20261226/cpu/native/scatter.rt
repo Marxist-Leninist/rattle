@@ -1,0 +1,43 @@
+#![targets("x86_64-linux")]
+// Token-ordered FP32 embedding-gradient accumulation.
+// Caller supplies live, initialized, adequately sized, exclusive allocations.
+// Address arithmetic and ID admission are checked before any destination write.
+// Native pointer/FP semantics and host FFI are not a proved end-to-end theorem.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn embedding_scatter(dst:*mut f32, values:*const f32, ids:*const i32, tokens:u64, vocab:u64, width:u64)->u64 {
+    if tokens==0 || vocab==0 || width==0 { return 0; }
+    if tokens>1048576 || vocab>65535 || width>65535 { return 0; }
+    let words=tokens*width;
+    let out_words=vocab*width;
+    if words>1073741824 || out_words>1073741824 { return 0; }
+    let da=dst as u64; let va=values as u64; let ia=ids as u64;
+    let db=out_words*4; let vb=words*4; let ib=tokens*4;
+    if !valid_range(da,db) || !valid_range(va,vb) || !valid_range(ia,ib) { return 0; }
+    if !separate(da,db,va,vb) || !separate(da,db,ia,ib) || !separate(va,vb,ia,ib) { return 0; }
+    // Validate every ID before mutating dst, including invalid late IDs.
+    let mut t=0u64;
+    while t<tokens {
+        let id=*((ia+t*4) as *const i32);
+        if id<0 || (id as u64)>=vocab { return 0; }
+        t=t+1;
+    }
+    // Preserve the source token order, including all duplicate IDs.
+    t=0;
+    while t<tokens {
+        let target=(*((ia+t*4) as *const i32) as u64)*width;
+        let source=t*width;
+        let mut j=0u64;
+        while j<width {
+            let dp=(da+(target+j)*4) as *mut f32;
+            let vp=(va+(source+j)*4) as *const f32;
+            *dp=*dp+*vp;
+            j=j+1;
+        }
+        t=t+1;
+    }
+    words
+}
+fn valid_range(a:u64,n:u64)->bool {
+    a>0 && a%4==0 && n>0 && n<=4294967296 && a<=281474976710656-n
+}
+fn separate(a:u64,n:u64,b:u64,m:u64)->bool { a+n<=b || b+m<=a }

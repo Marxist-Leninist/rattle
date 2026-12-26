@@ -1,0 +1,39 @@
+#![targets("x86_64-linux")]
+// Caller validates finite aligned initialized exclusive buffers and scalar domains.
+// Same order as independent C reference; whole FFI / float semantics not proved.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn factor_update(p:*mut f32,g:*const f32,m:*mut f32,r:*mut f32,c:*mut f32,s:*mut f32,rows:u64,cols:u64,lr:f32,decay:f32,b1:f32,b2:f32,c1:f32,c2:f32,eps:f32)->u64 {
+ if rows==0 || cols==0 || rows>65535 || cols>65535 {return 0;}
+ let n=rows*cols; if n>1073741824 {return 0;}
+ if !(lr>=0.0 && decay>=0.0 && b1>=0.0 && b1<1.0 && b2>=0.0 && b2<1.0 && c1>0.0 && c2>0.0 && eps>0.0) {return 0;}
+ let aa=p as u64;let bb=g as u64;let cc=m as u64;let dd=r as u64;let ee=c as u64;let ff=s as u64;
+ if !valid(aa,n*4)||!valid(bb,n*4)||!valid(cc,n*4)||!valid(dd,rows*4)||!valid(ee,cols*4)||!valid(ff,cols*4){return 0;}
+ if !sep(aa,n*4,bb,n*4)||!sep(aa,n*4,cc,n*4)||!sep(aa,n*4,dd,rows*4)||!sep(aa,n*4,ee,cols*4)||!sep(aa,n*4,ff,cols*4)||!sep(bb,n*4,cc,n*4)||!sep(bb,n*4,dd,rows*4)||!sep(bb,n*4,ee,cols*4)||!sep(bb,n*4,ff,cols*4)||!sep(cc,n*4,dd,rows*4)||!sep(cc,n*4,ee,cols*4)||!sep(cc,n*4,ff,cols*4)||!sep(dd,rows*4,ee,cols*4)||!sep(dd,rows*4,ff,cols*4)||!sep(ee,cols*4,ff,cols*4){return 0;}
+ for j in 0..cols as usize {unsafe {*s.add(j)=0.0;}}
+ let mut total=0.0f32;
+ for pair in 0..(rows/2) as usize {unsafe {
+  let i=pair*2;let base0=i*(cols as usize);let base1=base0+(cols as usize);
+  let mut acc0=0.0f32;let mut acc1=0.0f32;
+  for j in 0..cols as usize {
+   let x0=*g.add(base0+j);let x1=*g.add(base1+j);let z0=x0*x0;let z1=x1*x1;
+   acc0=acc0+z0;acc1=acc1+z1;*s.add(j)=(*s.add(j)+z0)+z1;
+  }
+  let ri0=b2*(*r.add(i))+(1.0-b2)*(acc0/(cols as f32));*r.add(i)=ri0;total=total+ri0;
+  let ri1=b2*(*r.add(i+1))+(1.0-b2)*(acc1/(cols as f32));*r.add(i+1)=ri1;total=total+ri1;
+ }}
+ if rows%2==1 {unsafe {
+  let i=(rows-1) as usize;let base=i*(cols as usize);let mut acc=0.0f32;
+  for j in 0..cols as usize {let x=*g.add(base+j);let z=x*x;acc=acc+z;*s.add(j)=*s.add(j)+z;}
+  let ri=b2*(*r.add(i))+(1.0-b2)*(acc/(cols as f32));*r.add(i)=ri;total=total+ri;
+ }}
+ for j in 0..cols as usize {unsafe {*c.add(j)=b2*(*c.add(j))+(1.0-b2)*(*s.add(j)/(rows as f32));}}
+ let avg=total/(rows as f32);let w=1.0-lr*decay;
+ for i in 0..rows as usize {unsafe {for j in 0..cols as usize {
+  let k=i*(cols as usize)+j;let x=*g.add(k);let mm=b1*(*m.add(k))+(1.0-b1)*x;
+  let vv=if avg>0.0 {((*r.add(i))/avg)*(*c.add(j))}else{0.0};
+  *m.add(k)=mm;*p.add(k)=(*p.add(k))*w-lr*(mm/c1)/((vv/c2).sqrt()+eps);
+ }}}
+ n
+}
+fn valid(a:u64,n:u64)->bool{a>0 && a<=281474976710656 && a%4==0 && n>0 && n<=4294967296}
+fn sep(a:u64,n:u64,b:u64,m:u64)->bool{a+n<=b || b+m<=a}
