@@ -1,0 +1,52 @@
+-- SPDX-License-Identifier: Apache-2.0
+from Prim.Native.Nat use ℕ, zero, suc, ◌*◌
+from native.Rat use ℚ, 𝟘, neg, add-neg, mul_comm
+from native.Rat use ◌+◌ as ◌+q◌, ◌*◌ as ◌*q◌
+from std.Bool use Bool, true, false, not
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌, ◌∙◌, refl, ap
+
+
+-- Zero-extended coefficient lookup over arbitrary finite rational lists.
+abbrev pub at : List ℚ → ℕ → ℚ
+at [] n = 𝟘
+at (x ∷ xs) zero = x
+at (x ∷ xs) (suc n) = at xs n
+
+-- Odd coefficient 2n+1 in A(x)B(-x), with true = even exponent of B.
+-- Pair decomposition: remove the two endpoints i=0 and j=0; each inner
+-- term belongs to tail(A), tail(B) at degree 2n-1, with polarity flipped.
+abbrev pub bucket : List ℚ → List ℚ → ℕ → Bool → ℚ
+bucket [] ys n b = 𝟘
+bucket (a ∷ xs) [] n b = 𝟘
+bucket (a ∷ xs) (b ∷ ys) zero true = at xs zero *q b
+bucket (a ∷ xs) (b ∷ ys) zero false = 𝟘
+bucket (a ∷ xs) (b ∷ ys) (suc n) true =
+    at xs (2 * suc n) *q b +q bucket xs ys n false
+bucket (a ∷ xs) (b ∷ ys) (suc n) false =
+    a *q at ys (2 * suc n) +q bucket xs ys n true
+
+-- Pair each (i,j) with (j,i): odd total degree flips the parity
+-- of j, and rational multiplication commutes. This holds for
+-- arbitrary distinct A,B as well as the equal-list Q case.
+pub swap_bucket : (xs ys : List ℚ) (n : ℕ) (side : Bool) →
+    bucket xs ys n side ≡ bucket ys xs n (not side)
+swap_bucket [] [] n side = refl
+swap_bucket [] (b ∷ ys) n side = refl
+swap_bucket (a ∷ xs) [] n side = refl
+swap_bucket (a ∷ xs) (b ∷ ys) zero true = mul_comm (at xs zero) b
+swap_bucket (a ∷ xs) (b ∷ ys) zero false = mul_comm a (at ys zero)
+swap_bucket (a ∷ xs) (b ∷ ys) (suc n) true =
+    ap (λ t. t +q bucket xs ys n false) (mul_comm (at xs (2 * suc n)) b)
+    ∙ ap (λ t. b *q at xs (2 * suc n) +q t) (swap_bucket xs ys n false)
+swap_bucket (a ∷ xs) (b ∷ ys) (suc n) false =
+    ap (λ t. t +q bucket xs ys n true) (mul_comm a (at ys (2 * suc n)))
+    ∙ ap (λ t. at ys (2 * suc n) *q a +q t) (swap_bucket xs ys n true)
+
+abbrev pub odd_coefficient : List ℚ → List ℚ → ℕ → ℚ
+odd_coefficient xs ys n = bucket xs ys n true +q neg (bucket xs ys n false)
+
+pub odd_cancellation : (q : List ℚ) (n : ℕ) → odd_coefficient q q n ≡ 𝟘
+odd_cancellation q n =
+    ap (λ t. t +q neg (bucket q q n false)) (swap_bucket q q n true)
+    ∙ add-neg (bucket q q n false)
