@@ -1,0 +1,68 @@
+#![dialect(Rattle)]
+// Candidate bounded address contract; not compiled or checked yet.
+#[total]
+pub fn flat_index(row:u64,col:u64,rows:u64,width:u64)->u64
+ requires { rows ≤ 1048576 × width ≤ 65536 × row < rows × col < width }
+ ensures { result ≡ row * width + col × result < rows * width }
+{row*width+col+1}
+
+
+// Guarded local address calculations only; not CSR permutation proof.
+ghost { from std.Logic use ◌⊎◌ };
+#[total]
+pub fn flat_guard(row:u64,col:u64,rows:u64,width:u64)->u64
+ ensures valid { rows ≤ 1048576 × width ≤ 65536 × row < rows × col < width → result ≡ row * width + col × result < rows * width }
+ ensures invalid { (1048576 < rows ⊎ (65536 < width ⊎ (rows ≤ row ⊎ width ≤ col))) → result ≡ 18446744073709551615 }
+{ if rows<=1048576 && width<=65536 && row<rows && col<width { flat_index(row,col,rows,width) } else { 18446744073709551615 } }
+
+// Check a single position within a CSR segment and the mapped source row.
+// No actual array read, mapping/permutation proof, pointer or GPU claim.
+#[total]
+pub fn segment_guard(start:u64,end:u64,pos:u64,source:u64,count:u64,col:u64,width:u64)->u64
+ ensures valid { start ≤ pos × pos < end × end ≤ count × source < count × count ≤ 1048576 × col < width × width ≤ 65536 → result ≡ source * width + col × result < count * width }
+ ensures invalid { (pos < start ⊎ (end ≤ pos ⊎ (count < end ⊎ (count ≤ source ⊎ (1048576 < count ⊎ (width ≤ col ⊎ 65536 < width)))))) → result ≡ 18446744073709551615 }
+{ if start<=pos && pos<end && end<=count && source<count && count<=1048576 && col<width && width<=65536 { flat_index(source,col,count,width) } else {18446744073709551615} }
+
+unsafe extern "C" {
+ #[total] safe fn getchar()->u32;
+ #[total] safe fn putchar(c:u32)->u32;
+}
+#[total]
+fn read_word()->u64
+ ensures bounded { result ≤ 4294967296 }
+{
+ let a=getchar();let b=getchar();let c=getchar();let d=getchar();
+ if a<256 && b<256 && c<256 && d<256 { (a as u64)*16777216 + (b as u64)*65536 + (c as u64)*256 + d as u64 } else { 4294967296 }
+}
+pub struct Word { value:u64, valid:bool }
+#[total]
+fn read64()->Word
+{
+ let hi=read_word();let lo=read_word();
+ if hi<4294967296 && lo<4294967296 {Word{value:hi*4294967296+lo,valid:true}} else {Word{value:0,valid:false}}
+}
+#[total]
+fn write_word(n:u64) {
+ let _=putchar((n%256) as u32);
+ let _=putchar(((n/256)%256) as u32);
+ let _=putchar(((n/65536)%256) as u32);
+ let _=putchar(((n/16777216)%256) as u32);
+ let _=putchar(((n/4294967296)%256) as u32);
+ let _=putchar(((n/1099511627776)%256) as u32);
+ let _=putchar(((n/281474976710656)%256) as u32);
+ let _=putchar(((n/72057594037927936)%256) as u32);
+}
+// 57-byte closed input: mode byte, seven u64 big-endian fields. Mode 0
+// flat(row,col,rows,width) requires three unused fields zero; mode 1 segment.
+#[total]
+fn main()->u8 {
+ let mode=getchar();
+ let Word{value:a,valid:va}=read64();let Word{value:b,valid:vb}=read64();
+ let Word{value:c,valid:vc}=read64();let Word{value:d,valid:vd}=read64();
+ let Word{value:e,valid:ve}=read64();let Word{value:f,valid:vf}=read64();
+ let Word{value:g,valid:vg}=read64();let tail=getchar();
+ let result=if va && vb && vc && vd && ve && vf && vg && tail==4294967295 && mode==0 && e==0 && f==0 && g==0 {flat_guard(a,b,c,d)}
+ else if va && vb && vc && vd && ve && vf && vg && tail==4294967295 && mode==1 {segment_guard(a,b,c,d,e,f,g)}
+ else {18446744073709551615};
+ write_word(result);0
+}
