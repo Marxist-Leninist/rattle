@@ -36,8 +36,11 @@ against the archive source. The unchanged file failed with eight
 and executed all eight assertions (f32/f64 conversion, ratio, division by zero,
 and Duration::MAX); a wrong-divisor mutation compiled but failed at runtime.
 
-The build is **unproved**. The scoped checker trial uses the community release's
-logic and proof kit, not a full theorem or verified build of this fork.
+The build is **unproved**. Separately, the scoped `--trial --only time-floats`
+check of the same modified file in the pinned community release returned 0,
+after regenerating its core contracts. A wrong f64 divisor (1e8 instead of 1e9)
+was rejected by the checker in Seconds.antt (exit 1). This is a scoped trial
+with the community proof kit, not a full theorem or verified build of this fork.
 The community binary is not an official Anthropic release and the checksum
 is an integrity check, not a security audit. No changes to the compiler or
 default branch, and no deployment.
