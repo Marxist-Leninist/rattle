@@ -1,0 +1,26 @@
+# Archived real training evidence: no invented maturity claims
+This audit applies the exact published integrated host gate from public commit 56a38817a30dfa8bc735952139f6ff04c4d746df to actual archived public training receipts. No training, native compiler, GPU or paid activity was run. All 132 actual host calls stopped before native numeric execution, returning invalid/0 for current formal eligibility and abstain/0 for final horizon; **invalid means unavailable qualification metadata, not an invalid physical experiment**. The existing native checker is not invoked using invented values. These are measured historical report values, not certified future bounds.
+
+## Pinned sources
+- [W32 K16/K32 30s benchmark and calibration](https://huggingface.co/ScAGI/rattle-diffusionblocks-fp32-stability-v2/tree/313171566dc94f6e59e7e1caffc03e43101d2f56): 30 run rows, plus 12 checkpoint × 2 context-length calibration rows.
+- [W128 K32 60s negative result](https://github.com/Marxist-Leninist/rattle/tree/c4d9b3a5b6ea6c6bf8ed5f11a600f9f19243b84c/rattle/experiments/diffusionblocks-w128-negative-20261225): all 12 raw run receipts checked against SHA-256 and byte lengths in the exact public manifest.
+- [Huginn/BPTT 25s depth study](https://github.com/Marxist-Leninist/rattle/tree/ffbd7fcf8fbcc02209b639fb0f4ad8d257c3ed78/experiments/rattle-k16-k32-k64-wallclock-breakeven-20261225): 30 runs, separate objective families.
+
+All 21 fetched source blobs matched the exact Git/HF blob identities; their byte lengths and SHA-256 are recorded in gate-audit.json.gz and receipt-extracts.json.gz. The latter is a compact projection of actual report values, preserving source location. Public reports remain the authoritative full data; no raw weights or corpus were copied.
+
+## What the historical sample actually showed
+Nominal train-only wall budget, observed mean final held-out predictive BPB (lower better):
+- W32 K16, 30s: standard16L 4.6413, detached2 4.7888, loop BPTT 4.7905, stabilized1 4.7937. K16 baseline vs stabilized CUDA workspace differs; memory not an isolated architecture comparison. Raw1 6.4846.
+- W32 K32, 30s: detached2 4.7630, stabilized1 4.8156, loop 5.3295, standard32L 5.7597. Standard has 283,712 vs 25,792 parameters. Dev-selected rollback 1pass 4.7469 differs from final comparison.
+- W128 K32, 60s: standard 4.1704, loop 4.7022, detached2 5.7793, stabilized1 6.6463. Same held-out byte offsets, three seeds. Standard 4,280,576 vs 201,472 parameters; finite four-draw diffusion probability mixture is not exact continuous marginal likelihood. Actual wall overshoots and inclusive elapsed times are retained. These are conditional nominal-budget descriptions, not formal eligible ranks or controlled cross-study scaling effects.
+
+W128 validation probes exposed an actual descriptive time reversal: loop mean 4.74817 vs standard 4.82274 near 15s; standard 4.33476 vs loop 4.58300 near 30s. Two of three paired seeds reversed; the third already favoured standard. Exact probe seconds and values are preserved, so these are not claimed matched-token/exact-wall held-out reversals. The actual existing reversal gate returned not_comparable in all three controls. The observed W32 K16→K32 ranking change and W128 result change likewise involve changed depth/width/parameter count and/or budget and cannot establish a causal scaling law.
+
+Huginn 25s AR NLL: at K16/32/64 Huginn mean 2.8152/2.9279/3.0926 vs full BPTT 2.8337/3.0161/3.2146 at matched depth. Separate DiffusionBlocks one-step MMSE predictive proxy: stabilized1 2.9042, detached2 3.0414, raw1 8.0725. Do not rank these against AR NLL by numeric similarity. Separate frozen-teacher generation perplexity is approximately 7.53–10.39 for Huginn and 206.72/146.96 for stable1/detached2. These proxy and generation metrics answer different questions. The M16 safe-temperature calibration is a same-checkpoint inference comparison, not longer-training review. No approved final-horizon interval bounds were found.
+
+## Why the stricter gate stopped
+The reports provide nominal train-only wall seconds with variable actual overshoots, not exact GPU device ticks; per-run target bytes/tokens are not equal when throughput differs. Some sources lack exact continuation and configuration identities, evaluation window hashes or complete predeclared readiness/maturity floors. No exact final horizon plus estimator and independent review registry is supplied. The adapter preserves only explicitly present fields, omits unavailable fields and supplies no invented plan or interval. It records each actual gate response and missing fields. A native sentinel that throws on any invocation verified zero calls; not an emulated native checker. Such abstention is the intended safety decision and does not erase useful measured descriptions.
+
+Reproduce locally without hardware:
+`gzip -dc receipt-extracts.json.gz > receipt-extracts.json; node audit.mjs`
+Exact imported host modules are preserved and hash checked. Output gate-audit.json and pair-decisions.json contains all 132 decisions and three observed reversal checks; compressed originals plus raw SHA-256 in RECEIPT.json. No new scientific claims about model intelligence or future performance.
