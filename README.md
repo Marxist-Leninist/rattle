@@ -47,6 +47,10 @@ The following **separate experimental branches** are not automatically merged in
 
 ### Latest additions (26 December 2026)
 
+- [Proof/build/runtime evidence taxonomy](https://github.com/Marxist-Leninist/rattle/commit/8a9ca5eb62e1f98fa98d2175792ef3ce345f12e5): independently disassembled constant-return witnesses and checkable dynamic examples; 45 malformed runtime-metadata controls refused. Literal-only exit-42 smoke results are build/constant-evaluation evidence, not actual parameterized runtime tests. No inference about uninspected binaries; structural gate is not proof of attestation.
+- [Generic finite-list parity reconstruction](https://github.com/Marxist-Leninist/rattle/commit/078f48960b704d6f9c22ab405616555a8da59ad9): six checked mathematical declarations, 51,762 independent projection tests, two false proof controls rejected. Bounded selector source checked; compiled smoke constant-folded, not dynamic runtime.
+- [Deterministic tensor gather bounds](https://github.com/Marxist-Leninist/rattle/commit/4897a4ab8121629362eb3e28755838fe5dca21c3): five checked local mixed-radix contracts and five false controls rejected. Compiled smoke constant-folded; full native FP32 gather not yet qualified.
+
 - [Direct LastKV sm75 native and physical qualification](https://github.com/Marxist-Leninist/rattle/commit/5a890caebb7e65960f82897106b99a54f7bdcecf): corrected one-byte FADD scheduling defect caught on physical hardware. 222,839 bit-exact weighted-mix values; 180 normalized two-page attention cases, max absolute error 2.6414e-7. Actual component theorem, typing and verdict passed; microbenchmark only, not whole LLM or GPU proof.
 - [SwiGLU rational backward bounds](https://github.com/Marxist-Leninist/rattle/commit/936ecd91f0925c6abc207bdaee4e816777da2bd8): 11 bounded native functions, 65,537 exact Q16 oracle checks, three rejected proof mutants. Not an FP32/SFU or physical GPU backward proof.
 - [Bostan–Mori parity-index proof and exact references](https://github.com/Marxist-Leninist/rattle/commit/4c46d6fd536641a5cf090d09a5571aa58e1b21d6): all-u64 index split proved, six native witnesses and two rejected mutants, 6,660 independent exact rational/modular queries. Not a general generating-function theorem.
@@ -80,6 +84,8 @@ The following **separate experimental branches** are not automatically merged in
 - Evaluate performance with fixed workloads, matched hardware and quality, independent oracles, negative controls, and reproducible receipts. Preserve failures and distinguish speed from proof.
 
 **Status vocabulary:** *checked* means precisely identified theorem/typing/verdict evidence; *tested* means empirical/reference or physical execution evidence; *staged* means a candidate awaiting qualification. None of these automatically establishes full compiler, kernel or device correctness.
+
+**Evidence distinction (26 December audit):** A checked theorem and MIR/native verdict are genuine source/model/build evidence; literal smoke tests may be optimized into a constant return. Independent disassembly confirms this for the x86 integer/flags ELF and bounded finite-moments ELF, read-batch, gather, Q16 SwiGLU backward, and Bostan parity/list witnesses. They must not be counted as dynamic function execution. Actual external-input shared-library tests and physical kernel results remain separate. See the [evidence-level policy](https://github.com/Marxist-Leninist/rattle/commit/8a9ca5eb62e1f98fa98d2175792ef3ce345f12e5). Uninspected witnesses are not asserted to be either folded or dynamic.
 
 ## Experiment branch catalog
 
