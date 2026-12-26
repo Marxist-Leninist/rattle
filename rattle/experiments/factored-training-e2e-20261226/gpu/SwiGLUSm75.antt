@@ -1,0 +1,109 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Fused gated SiLU (SwiGLU) as a direct sm_75 SASS program.
+-- Exact instruction-level composition under the existing parametric SfuSpec.
+-- This does not claim a real-exponential error bound for physical MUFU.EX2.
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ, zero, suc
+use native.Bool as NB
+use RattleFloats.Ieee as F
+from RattleFloats.Ieee use Float, binary32
+from std.Bool use true, false
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, ◌≡◌
+from Rattle.rattle_gpu_full_isa_elf.specs.GpuSfuAndDotContracts use SfuSpec
+from Rattle.rattle_gpu_full_isa_elf.specs.SassFullIsaV2 use
+    sm75_imm_word, sm75_const_word, sm75_top_word,
+    append_insns, prog_epilogue_ctrl, full_prog_ctrl, init_machine_1d,
+    run_sm75_full, thm-prologue-inbounds, ltb-true-of-lt, run-cond-true, trans,
+    Sm75Machine, step_sm75_full, cond-true, run-sm75-add, thm-prologue-oob-safe
+
+-- ABI: (out*, x*, gate*, a:f32, b:f32, n:u32).
+-- a=-log2(e), b=1 gives gate * SiLU(x), rounded after each FP32 op.
+-- One thread writes one output. The inherited prologue rejects tid >= n.
+-- Conservative explicit scoreboard waits protect both loads and both MUFU ops.
+abbrev pub body_swiglu : List (ℕ × ℕ)
+body_swiglu =
+    (sm75_imm_word 30722 7 0 4, sm75_top_word 4079 3840)
+  ∷ (sm75_const_word 30245 2 6 360, sm75_top_word 4079 126746631)
+  ∷ (sm75_const_word 30245 4 6 368, sm75_top_word 4079 126746631)
+  ∷ (sm75_imm_word 29569 2 2 0, sm75_top_word 3752 2025728)
+  ∷ (sm75_imm_word 29569 4 4 0, sm75_top_word 3810 2025728)
+  ∷ (sm75_const_word 30245 6 6 352, sm75_top_word 262127 126746631)
+  ∷ (sm75_const_word 31264 0 2 376, sm75_top_word 262127 4194304)
+  ∷ (sm75_imm_word 29448 0 0 0, sm75_top_word 261668 2048)
+  ∷ (sm75_const_word 30241 0 0 380, sm75_top_word 262127 65536)
+  ∷ (sm75_imm_word 29448 9 0 0, sm75_top_word 261666 4096)
+  ∷ (sm75_imm_word 29216 8 2 4, sm75_top_word 36808 4194304)
+  ∷ (sm75_imm_word 29216 9 8 9, sm75_top_word 8144 4194304)
+  ∷ []
+
+abbrev pub swiglu_fp32 : SfuSpec → Float → Float → Float → Float → Float
+swiglu_fp32 sfu x gate a b =
+    F.mul binary32 (F.mul binary32 x gate)
+      (sfu.rcp (F.add binary32 (sfu.ex2 (F.mul binary32 x a)) b))
+
+pub thm-swiglu-full : (sfu : SfuSpec) → (ctaid ntid tidx n : ℕ)
+    → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌<◌ (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n
+    → let tid = N.◌+◌ (N.◌*◌ ctaid ntid) tidx in
+      let stf = run_sm75_full sfu (full_prog_ctrl 262127 body_swiglu) 20
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ true) × (stf.oob_fault ≡ false)
+      × (stf.out_idx ≡ tid) × (stf.out_mem ≡ swiglu_fp32 sfu (mx tid) (mz tid) a b)
+thm-swiglu-full sfu ctaid ntid tidx n mx mz a b hlt =
+    let prog = full_prog_ctrl 262127 body_swiglu in
+    let ht = ltb-true-of-lt _ _ hlt in
+    let p1 = ap (run_sm75_full sfu prog 14)
+      (thm-prologue-inbounds sfu (append_insns body_swiglu (prog_epilogue_ctrl 262127))
+        ctaid ntid tidx n 0 n n mx mz a b hlt) in
+    let p2 = run-cond-true sfu prog 10 (NB.ltb (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n) _ _ ht in
+    let p3 = run-cond-true sfu prog 9 (NB.ltb (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n) _ _ ht in
+    let p4 = run-cond-true sfu prog 1 (NB.ltb (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n) _ _ ht in
+    let pf = trans p1 (trans p2 (trans p3 p4)) in
+    (ap (λ s. s.halted) pf, ap (λ s. s.mem_written) pf, ap (λ s. s.oob_fault) pf,
+     ap (λ s. s.out_idx) pf, ap (λ s. s.out_mem) pf)
+
+pub run-halted-swiglu : (sfu : SfuSpec) → (prog : List (ℕ × ℕ))
+    → (k : ℕ) → (st : Sm75Machine) → st.halted ≡ true
+    → run_sm75_full sfu prog k st ≡ st
+run-halted-swiglu sfu prog zero st h = refl
+run-halted-swiglu sfu prog (suc k) st h =
+    let hs : step_sm75_full sfu prog st ≡ st = cond-true st.halted st _ h in
+    trans (ap (run_sm75_full sfu prog k) hs) (run-halted-swiglu sfu prog k st h)
+
+pub thm-swiglu-oob : (sfu : SfuSpec) → (bd : List (ℕ × ℕ))
+    → (ctaid ntid tidx n : ℕ) → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌≤◌ n (N.◌+◌ (N.◌*◌ ctaid ntid) tidx)
+    → let stf = run_sm75_full sfu (full_prog_ctrl 262127 bd) 20
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ false) × (stf.oob_fault ≡ false)
+thm-swiglu-oob sfu bd ctaid ntid tidx n mx mz a b hge =
+    let prog = full_prog_ctrl 262127 bd in
+    let st0 = init_machine_1d ctaid ntid tidx n mx mz a b in
+    let st6 = run_sm75_full sfu prog 6 st0 in
+    let (hh, hw, ho) = thm-prologue-oob-safe sfu (append_insns bd (prog_epilogue_ctrl 262127))
+      ctaid ntid tidx n 0 n n mx mz a b hge in
+    let pf = trans (run-sm75-add sfu prog 6 14 st0) (run-halted-swiglu sfu prog 14 st6 hh) in
+    (trans (ap (λ s. s.halted) pf) hh,
+     trans (ap (λ s. s.mem_written) pf) hw,
+     trans (ap (λ s. s.oob_fault) pf) ho)
+
+pub record SwiGLUFullSpec (bd : List (ℕ × ℕ)) : Type 0 where
+  pub proof : (sfu : SfuSpec) → (ctaid ntid tidx n : ℕ)
+    → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌<◌ (N.◌+◌ (N.◌*◌ ctaid ntid) tidx) n
+    → let tid = N.◌+◌ (N.◌*◌ ctaid ntid) tidx in
+      let stf = run_sm75_full sfu (full_prog_ctrl 262127 bd) 20
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ true) × (stf.oob_fault ≡ false)
+      × (stf.out_idx ≡ tid) × (stf.out_mem ≡ swiglu_fp32 sfu (mx tid) (mz tid) a b)
+  pub oob : (sfu : SfuSpec) → (ctaid ntid tidx n : ℕ)
+    → (mx mz : ℕ → Float) → (a b : Float)
+    → N.◌≤◌ n (N.◌+◌ (N.◌*◌ ctaid ntid) tidx)
+    → let stf = run_sm75_full sfu (full_prog_ctrl 262127 bd) 20
+                  (init_machine_1d ctaid ntid tidx n mx mz a b) in
+      (stf.halted ≡ true) × (stf.mem_written ≡ false) × (stf.oob_fault ≡ false)
+
+pub swiglu-full-witness : SwiGLUFullSpec body_swiglu
+swiglu-full-witness = record { proof = thm-swiglu-full; oob = λ sfu. thm-swiglu-oob sfu body_swiglu }

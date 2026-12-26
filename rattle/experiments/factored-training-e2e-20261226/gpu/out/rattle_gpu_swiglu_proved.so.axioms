@@ -1,0 +1,99 @@
+this verdict is conditional: the program's MIR keeps `main`'s contract if these axioms hold
+
+proved C-ABI exports (unconditional safe Rattle bodies; foreign caller must uphold C ABI & pointer/slice validity)
+
+export rattle_gpu_full_isa_elf::rattle_emit_sm75_cubin_v3, as symbol `rattle_emit_sm75_cubin_v3`
+    // Its type is `fn(u64, &'0 mut [u8; 2984]) -> u64`.
+    // A clause can assume more than it reads. See "With foreign code" in docs/THREAT_MODEL.md.
+    #[unsafe(no_mangle)]
+    #[total]
+    pub extern "C" fn rattle_emit_sm75_cubin_v3(mode: u64, out: &mut [u8; 2984]) -> u64
+        ensures { (mode < 13 → result ≡ 2984) × (13 ≤ mode → result ≡ 0) }
+    {
+        if mode >= 13 { return 0; }
+        emit_sm75_cubin_v3_checked(mode, out) as u64
+    }
+
+export rattle_gpu_full_isa_elf::rattle_cubin_digest_u64, as symbol `rattle_cubin_digest_u64`
+    // Its type is `fn(&'0 [u8; 2984]) -> u64`.
+    #[unsafe(no_mangle)]
+    #[total]
+    pub extern "C" fn rattle_cubin_digest_u64(buf: &[u8; 2984]) -> u64 {
+        cubin_digest_u64(buf)
+    }
+
+export rattle_gpu_full_isa_elf::rattle_self_test_all_13_cubins, as symbol `rattle_self_test_all_13_cubins`
+    // Its type is `fn() -> u64`.
+    #[unsafe(no_mangle)]
+    #[total]
+    pub extern "C" fn rattle_self_test_all_13_cubins() -> u64 {
+        self_test_all_13_cubins()
+    }
+
+export rattle_gpu_full_isa_elf::rattle_cpu_matvec_loop_f32, as symbol `rattle_cpu_matvec_loop_f32`
+    // Its type is `fn(usize, usize, &'0 [f32; 65536], &'1 [f32; 1024], f32, &'2 mut [f32; 1024]) -> i64`.
+    #[unsafe(no_mangle)]
+    #[total]
+    pub extern "C" fn rattle_cpu_matvec_loop_f32(
+        m: usize, k: usize,
+        a_mat: &[f32; 65536],
+        x_vec: &[f32; 1024],
+        bias: f32,
+        out: &mut [f32; 1024],
+    ) -> i64 {
+        cpu_matvec_loop_f32_checked(m, k, a_mat, x_vec, bias, out)
+    }
+
+export rattle_gpu_full_isa_elf::rattle_launch_matvec_allowed, as symbol `rattle_launch_matvec_allowed`
+    // Its type is `fn(u64, u64, u64, u64, u64, u64, u64) -> i64`.
+    #[unsafe(no_mangle)]
+    #[total]
+    pub extern "C" fn rattle_launch_matvec_allowed(
+        blocks: u64, threads: u64, m: u64, k: u64, out_addr: u64, a_addr: u64, x_addr: u64,
+    ) -> i64 {
+        if blocks > 65535 || threads > 1024 || m > 65536 || k > 1024 { return 0; }
+        if launch_matvec_allowed(blocks, threads, m, k, out_addr, a_addr, x_addr) { 1 } else { 0 }
+    }
+
+export rattle_gpu_full_isa_elf::rattle_parallel_launch_allowed, as symbol `rattle_parallel_launch_allowed`
+    // Its type is `fn(u64, u64, u64, u64, u64, u64) -> i64`.
+    #[unsafe(no_mangle)]
+    #[total]
+    pub extern "C" fn rattle_parallel_launch_allowed(
+        blocks: u64, threads: u64, n: u64, out_addr: u64, x_addr: u64, z_addr: u64,
+    ) -> i64 {
+        if blocks > 65535 || threads > 1024 || n > 1073741824 { return 0; }
+        let byte_span = n * 4;
+        let max_base = 18446744073709551615 - byte_span;
+        if blocks > 0 && threads >= 32 && threads % 32 == 0 && n > 0 && n <= blocks * threads
+            && out_addr > 0 && out_addr % 4 == 0 && out_addr <= max_base
+            && x_addr > 0 && x_addr % 4 == 0 && x_addr <= max_base
+            && z_addr > 0 && z_addr % 4 == 0 && z_addr <= max_base
+        { 1 } else { 0 }
+    }
+
+export rattle_gpu_full_isa_elf::rattle_emit_sm75_swiglu_cubin, as symbol `rattle_emit_sm75_swiglu_cubin`
+    // Its type is `fn(&'0 mut [u8; 2984]) -> u64`.
+    // A clause can assume more than it reads. See "With foreign code" in docs/THREAT_MODEL.md.
+    #[unsafe(no_mangle)]
+    #[inline(never)]
+    #[total]
+    pub extern "C" fn rattle_emit_sm75_swiglu_cubin(out: &mut [u8; 2984]) -> u64
+        ensures { result ≡ 2984 }
+    {
+        let _hdr_ok = verify_elf64_sm75_hdr();
+        let p1 = put_bytes(out, 0, &HDR_PART1);
+        let p2 = put_u8(out, p1, debug_frame_cfa_byte(19));
+        let p3 = put_bytes(out, p2, &HDR_PART2);
+        let p4 = put_u16(out, p3, exit_instr_offset(19));
+        let p5 = put_bytes(out, p4, &HDR_PART3);
+        let p6 = put_zeros(out, p5, (nv_constant0_size() + text_pad()) as usize);
+        let p7 = put_parallel_prologue(out, p6);
+        let p8 = put_swiglu(out, p7);
+        let p9 = put_parallel_epilogue_ctrl(out, p8, 0x03ffef);
+        let p10 = put_nops(out, p9, 3);
+        put_bytes(out, p10, &ELF_SUFFIX) as u64
+    }
+
+Each also says that what it gives is valid at its type, and that it doesn't exit unless it is unconfined.
+No theorem covers the executable. It also trusts the backend, the link, libc and all other code in the image.
