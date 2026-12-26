@@ -1,0 +1,21 @@
+# Evidence levels: proof, build, and actual runtime are different claims
+
+A successful Rattle theorem and MIR typing result (with named deliberately false controls rejected) is genuine evidence for the stated source/model contracts. An executable verdict is an additional build/check result subject to the printed axioms and trusted backend, link, OS/hardware boundaries. Neither by itself demonstrates that a particular parameterized function ran on external inputs. A literal-only main may be constant-folded even when O3 is unavailable. Exit code 42 then shows the completed executable and a compile-time evaluated witness, not a dynamic arithmetic test.
+
+| Level | What is actually established |
+|---|---|
+| T — checked theorem | Stated contract proved in the checked logical model; exact source/toolchain and reject controls identify scope. |
+| V — native verdict | Executable produced by the scoped verdict, with explicit assumptions and toolchain limits. |
+| C — constant witness | Exact native main decoded as a constant return. Do not count calls or runtime arithmetic cases for eliminated code. |
+| U — uninspected witness | Exact artifact unavailable or not inspected. Literal witness and native RC are recorded, but dynamic execution is not asserted or inferred. |
+| D — dynamic native observation | Actual runtime input, independently observed output and input-dependent machine-code/dispatch evidence exist. This is not a universal theorem or proof of the foreign ABI/OS. |
+| H — physical device observation | Exact loaded kernel identity, observed device outputs and independently compared finite cases. Not all bit patterns, timing schedules or full-device semantics. |
+| R — reference evidence | Independent software oracle, emulation or host numerical test; not native Rattle execution unless accompanied by D/H evidence. |
+
+## Exact audit, 26 December 2026
+
+Compiled artifacts with the native `main` actually inspected: safe-read admission, gather integer bounds, SwiGLU rational backward bounds, and Bostan parity have identical six-byte main code `b8 2a 00 00 00 c3` (`mov eax,42; ret`). The recovered closure smoke has three bytes `33 c0 c3` (`xor eax,eax; ret`). The success codes are valid native build/smoke outcomes; no runtime parameterized arithmetic was demonstrated by those mains. See the JSON for exact hashes and symbols. Training evidence, mixed-scalar ABI planner and Schur witnesses have retained published hashes and source/contract receipts, but their exact current executable bytes were unavailable to this audit. Do not label them actually folded, or claim their literal witnesses established dynamic arithmetic. The original 84 C-to-assembly ABI cases remain a separate dynamic observation of C caller register/stack bits, not Rattle adapter correctness.
+
+Contrasting actual runtime examples: the corrected LastKV host emitter's exact native main contains a `getchar` adapter call followed by runtime mode branches. The emitted cubin's exact identity, 222,839 GPU arithmetic outputs, 180 page-mix fixtures and six old-stall physical mismatches are independently recorded. The two foreign stdio axioms, backend/link and hardware timing assumptions remain. The older serial broadcast DSO has actual parameterized forward/backward symbols and scalar FP32 add/multiply machine instructions; its prior 204-case ctypes/PyTorch reference run tested actual DSO outputs. These are separate from the newer local gather bounds and SwiGLU backward model-only proof/witness. Physical SwiGLU forward or host GPU-emulator results do not imply physically qualified backward.
+
+The host metadata gate `runtime_evidence_gate.py` is an independent **consistency filter**, not a theorem or attestation verifier. It refuses a runtime claim unless hashes, external inputs, observable outputs, an independent oracle, dynamic dispatch evidence, artifact-byte verification, actual covered cases and matching case counts are present and nonconflicting. Its receipt inputs must be verified outside the gate. A dishonest or mistaken caller can supply fabricated metadata; an accepted row merely satisfies the structural evidence policy. Missing evidence is not evidence of failure or successful folding. Do not use this gate to grant tool access, prove semantic independence, or authorize execution.
