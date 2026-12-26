@@ -1,0 +1,160 @@
+#![dialect(Rattle)]
+// Exact bounded representation in terms of distance from midpoint and a square.
+#[total]
+pub fn midpoint_distance(q:u64) -> u64
+ requires { q ≤ 65536 }
+ ensures range { result ≤ 32768 }
+ ensures exact { (q ≤ 32768 × result ≡ 32768 - q) ⊎ (32768 ≤ q × result ≡ q - 32768) }
+{ if q <= 32768 { 32768 - q } else { q - 32768 } }
+#[total]
+pub fn square_distance(d:u64) -> u64
+ requires { d ≤ 32768 }
+ ensures range { result ≤ 1073741824 }
+ ensures exact { result ≡ d * d }
+{ d * d }
+#[total]
+pub fn complement_square(d:u64) -> u64
+ requires { d ≤ 32768 }
+ ensures quarter { result ≤ 1073741824 }
+ ensures exact { result + d * d ≡ 1073741824 }
+{ 1073741824 - square_distance(d) }
+#[total]
+pub fn sigmoid_prime_from_midpoint(q:u64) -> u64
+ requires { q ≤ 65536 }
+ ensures quarter { result ≤ 1073741824 }
+{ complement_square(midpoint_distance(q)) }
+#[total]
+pub fn x_scaled_prime(x:u64,p:u64) -> u64
+ requires { x ≤ 20 × p ≤ 1073741824 }
+ ensures bound { result ≤ 21474836480 }
+ ensures exact { result ≡ x * p }
+{ x * p }
+#[total]
+pub fn sum_terms(q:u64,xp:u64) -> u64
+ requires { q ≤ 65536 × xp ≤ 21474836480 }
+ ensures bound { result ≤ 25769803776 }
+ ensures exact { result ≡ q * 65536 + xp }
+{ q * 65536 + xp }
+#[total]
+pub fn multiply_ug(u:u64,g:u64) -> u64
+ requires { u ≤ 16 × g ≤ 16 }
+ ensures bound { result ≤ 256 }
+ ensures exact { result ≡ u * g }
+{ u * g }
+#[total]
+pub fn scale_sum(ug:u64,s:u64) -> u64
+ requires { ug ≤ 256 × s ≤ 25769803776 }
+ ensures bound { result ≤ 6597069766656 }
+ ensures exact { result ≡ ug * s }
+{ ug * s }
+#[total]
+pub fn dx_bound_from_fraction(q:u64,x:u64,g:u64,u:u64,p:u64) -> u64
+ requires { q ≤ 65536 × x ≤ 20 × g ≤ 16 × u ≤ 16 × p ≤ 1073741824 }
+ ensures numerator { result ≡ (u * g) * (q * 65536 + x * p) }
+ ensures bound { result ≤ 6597069766656 }
+{ scale_sum(multiply_ug(u,g),sum_terms(q,x_scaled_prime(x,p))) }
+#[total]
+pub fn dx_bound_midpoint(q:u64,x:u64,g:u64,u:u64) -> u64
+ requires { q ≤ 65536 × x ≤ 20 × g ≤ 16 × u ≤ 16 }
+ ensures bound { result ≤ 6597069766656 }
+{ dx_bound_from_fraction(q,x,g,u,sigmoid_prime_from_midpoint(q)) }
+#[total]
+pub fn dgate_magnitude(q:u64,xabs:u64,uabs:u64) -> u64
+ requires { q ≤ 65536 × xabs ≤ 20 × uabs ≤ 16 }
+ ensures exact { result ≡ uabs * xabs * q }
+ ensures bound { result ≤ 20971520 }
+{ uabs * xabs }
+
+// Canonical unsigned signed-magnitude wire encoding: 2*|n| + sign; zero is 0.
+#[total]
+pub fn encode_signed(m:u64,neg:bool)->u64
+ requires { m ≤ 6597069766656 }
+ ensures { result ≤ 13194139533313 }
+ ensures { m ≡ 0 → result ≡ 0 }
+ ensures { 0 < m × neg ≡ true → result ≡ 2 * m + 1 }
+ ensures { neg ≡ false → result ≡ 2 * m }
+{ if m==0 {0} else if neg {2*m+1} else {2*m} }
+#[total]
+pub fn signed_delta(a:u64,b:u64)->u64
+ requires { a ≤ 4294967296 × b ≤ 21474836480 }
+ ensures { result ≤ 21474836480 }
+ ensures { b ≤ a → result ≡ a - b }
+ ensures { a < b → result ≡ b - a }
+{if a>=b {a-b} else {b-a}}
+#[total]
+pub fn xor_sign(a:bool,b:bool)->bool
+ ensures { a ≡ b → result ≡ false }
+ ensures { a ≡ true × b ≡ false → result ≡ true }
+ ensures { a ≡ false × b ≡ true → result ≡ true }
+{ a!=b }
+#[total]
+pub fn dx_sign(a:u64,b:u64,xneg:bool,gneg:bool,uneg:bool)->bool
+ ensures { xneg ≡ true × a < b × gneg ≡ uneg → result ≡ true }
+ ensures { xneg ≡ true × a < b × gneg ≡ true × uneg ≡ false → result ≡ false }
+ ensures { xneg ≡ true × a < b × gneg ≡ false × uneg ≡ true → result ≡ false }
+ ensures { xneg ≡ false × gneg ≡ uneg → result ≡ false }
+ ensures { b ≤ a × gneg ≡ uneg → result ≡ false }
+ ensures { xneg ≡ false × gneg ≡ true × uneg ≡ false → result ≡ true }
+ ensures { xneg ≡ false × gneg ≡ false × uneg ≡ true → result ≡ true }
+ ensures { b ≤ a × gneg ≡ true × uneg ≡ false → result ≡ true }
+ ensures { b ≤ a × gneg ≡ false × uneg ≡ true → result ≡ true }
+{if xneg && a<b {gneg==uneg}else{xor_sign(gneg,uneg)}}
+#[total]
+pub fn signed_dx(q:u64,x:u64,g:u64,u:u64,xneg:bool,gneg:bool,uneg:bool)->u64
+ requires { q ≤ 65536 × x ≤ 20 × g ≤ 16 × u ≤ 16 }
+ ensures { result ≤ 13194139533313 }
+{let p=sigmoid_prime_from_midpoint(q);let a=q*65536;let b=x_scaled_prime(x,p);
+ let m=if xneg {signed_delta(a,b)}else{sum_terms(q,b)};
+ let neg=dx_sign(a,b,xneg,gneg,uneg);
+ encode_signed(scale_sum(multiply_ug(u,g),m),neg)}
+#[total]
+pub fn signed_dgate(q:u64,x:u64,u:u64,xneg:bool,uneg:bool)->u64
+ requires { q ≤ 65536 × x ≤ 20 × u ≤ 16 }
+ ensures { result ≤ 13194139533313 }
+{encode_signed(dgate_magnitude(q,x,u),xor_sign(xneg,uneg))}
+#[total]
+pub fn guarded(op:u64,q:u64,x:u64,g:u64,u:u64,flags:u64)->u64
+ ensures { result ≤ 13194139533313 ⊎ result ≡ 18446744073709551615 }
+ ensures { 3 < op → result ≡ 18446744073709551615 }
+ ensures { 65536 < q → result ≡ 18446744073709551615 }
+ ensures { 20 < x → result ≡ 18446744073709551615 }
+ ensures { 16 < g → result ≡ 18446744073709551615 }
+ ensures { 16 < u → result ≡ 18446744073709551615 }
+ ensures { 7 < flags → result ≡ 18446744073709551615 }
+{if q>65536 || x>20 || g>16 || u>16 || flags>7 {return 18446744073709551615;}
+ let xn=flags%2==1;let gn=(flags/2)%2==1;let un=flags/4==1;
+ if op==0 {dx_bound_midpoint(q,x,g,u)} else if op==1 {signed_dx(q,x,g,u,xn,gn,un)} else if op==2 {signed_dgate(q,x,u,xn,un)} else if op==3 {sigmoid_prime_from_midpoint(q)} else {18446744073709551615}}
+unsafe extern "C" { #[total] safe fn getchar()->u32; #[total] safe fn putchar(c:u32)->u32; }
+#[total]
+fn read_word()->u64
+ ensures { result ≤ 4294967296 }
+{let a=getchar() as u64;let b=getchar() as u64;let c=getchar() as u64;let d=getchar() as u64;
+ if a<256 && b<256 && c<256 && d<256 { a*16777216+b*65536+c*256+d } else {4294967296}}
+#[total]
+fn combine(h:u64,l:u64)->u64
+ requires { h < 4294967296 × l < 4294967296 }
+ ensures { result ≡ h * 4294967296 + l }
+{h * 4294967296 + l}
+fn emit(n:u64)->u8 {let _x0=putchar(((n/1)%256) as u32);
+let _x1=putchar(((n/256)%256) as u32);
+let _x2=putchar(((n/65536)%256) as u32);
+let _x3=putchar(((n/16777216)%256) as u32);
+let _x4=putchar(((n/4294967296)%256) as u32);
+let _x5=putchar(((n/1099511627776)%256) as u32);
+let _x6=putchar(((n/281474976710656)%256) as u32);
+let _x7=putchar(((n/72057594037927936)%256) as u32); 0}
+fn main()->u8 {
+ let op=getchar() as u64;
+ let h0=read_word();let l0=read_word();
+let h1=read_word();let l1=read_word();
+let h2=read_word();let l2=read_word();
+let h3=read_word();let l3=read_word();
+let h4=read_word();let l4=read_word();
+ if h0>=4294967296 || l0>=4294967296 || h1>=4294967296 || l1>=4294967296 || h2>=4294967296 || l2>=4294967296 || h3>=4294967296 || l3>=4294967296 || h4>=4294967296 || l4>=4294967296 {return emit(18446744073709551615);}
+ let a0=combine(h0,l0);
+let a1=combine(h1,l1);
+let a2=combine(h2,l2);
+let a3=combine(h3,l3);
+let a4=combine(h4,l4);
+ emit(guarded(op,a0,a1,a2,a3,a4))
+}
