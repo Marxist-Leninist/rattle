@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Executable Pure-Rattle Native Library (`-O3 --no-fallback`, ZERO `--unproved`, ZERO axioms)
+//! linking:
+//!   1. Exact 64-bit modular ALU & x86-64 EFLAGS (CF, OF, ZF, SF) semantics (`BitVec64AluSemantics.antt`)
+//!   2. Turing `sm_75` 24-bit scoreboard, barrier, and cross-pipe stall hazard verifier (`Sm75PipelineHazards.antt`)
+//!   3. Polymorphic OrderedField optimization & information-theory certificates (`ConvexAndOptim.antt`)
+
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+
+ghost { use Prim.Native.Nat as N };
+ghost { from Rattle.rattle_math_and_isa.specs.BitVec64AluSemantics use add64, sub64, add64_flags_spec, sub64_flags_spec };
+ghost { from Rattle.rattle_math_and_isa.specs.Sm75PipelineHazards use p_op, p_rd, p_rs1, p_rs2, p_rs3, p_stall, p_wr_bar, p_wait_mask };
+
+// =============================================================================
+// 1. Formally Linked x86-64 64-Bit Modular ALU + EFLAGS (CF, OF, ZF, SF)
+// =============================================================================
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_x86_add64_flags(a: u64, b: u64, out_res: &mut u64) -> u64
+    ensures exact_sum { out_res.new ≡ add64 a b }
+    ensures exact_flags { result ≡ add64_flags_spec a b }
+{
+    let rem = 18446744073709551615 - b;
+    let res: u64 = if a > rem { (a - rem) - 1 } else { a + b };
+    *out_res = res;
+    let cf: u64 = if a > rem { 1 } else { 0 };
+    let sa: u64 = a / 9223372036854775808;
+    let sb: u64 = b / 9223372036854775808;
+    let sr: u64 = res / 9223372036854775808;
+    let of: u64 = if sa == sb && sr != sa { 1 } else { 0 };
+    let zf: u64 = if res == 0 { 1 } else { 0 };
+    let sf: u64 = sr;
+    cf + of * 2 + zf * 4 + sf * 8
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_x86_sub64_flags(a: u64, b: u64, out_res: &mut u64) -> u64
+    ensures exact_diff { out_res.new ≡ sub64 a b }
+    ensures exact_flags { result ≡ sub64_flags_spec a b }
+{
+    let res: u64 = if a < b { (18446744073709551615 - b) + a + 1 } else { a - b };
+    *out_res = res;
+    let cf: u64 = if a < b { 1 } else { 0 };
+    let sa: u64 = a / 9223372036854775808;
+    let sb: u64 = b / 9223372036854775808;
+    let sr: u64 = res / 9223372036854775808;
+    let of: u64 = if sa != sb && sr != sa { 1 } else { 0 };
+    let zf: u64 = if res == 0 { 1 } else { 0 };
+    let sf: u64 = sr;
+    cf + of * 2 + zf * 4 + sf * 8
+}
+
+// =============================================================================
+// 2. Formally Linked Turing sm_75 128-Bit Control Word Decoders & Live ELF Cubin
+//    Scoreboard / Pipeline-Latency / Barrier Hazard Verifier
+// =============================================================================
+
+#[total]
+pub fn sm75_stall(hi: u64) -> u64
+    ensures exact { result ≡ p_stall hi }
+{ ((hi / 1099511627776) / 2) % 16 }
+
+#[total]
+pub fn sm75_wr_bar(hi: u64) -> u64
+    ensures exact { result ≡ p_wr_bar hi }
+{ ((hi / 1099511627776) / 64) % 8 }
+
+#[total]
+pub fn sm75_wait_mask(hi: u64) -> u64
+    ensures exact { result ≡ p_wait_mask hi }
+{ ((hi / 1099511627776) / 4096) % 64 }
+
+#[total]
+pub fn sm75_op(lo: u64) -> u64
+    ensures exact { result ≡ p_op lo }
+{ lo % 65536 }
+
+#[total]
+pub fn sm75_rd(lo: u64) -> u64
+    ensures exact { result ≡ p_rd lo }
+{ (lo / 65536) % 256 }
+
+#[total]
+pub fn sm75_rs1(lo: u64) -> u64
+    ensures exact { result ≡ p_rs1 lo }
+{ (lo / 16777216) % 256 }
+
+#[total]
+pub fn sm75_rs2(lo: u64) -> u64
+    ensures exact { result ≡ p_rs2 lo }
+{ (lo / 4294967296) % 256 }
+
+#[total]
+pub fn sm75_rs3(hi: u64) -> u64
+    ensures exact { result ≡ p_rs3 hi }
+{ (hi % 1099511627776) % 256 }
+
+#[total]
+fn read_le_u64(buf: &[u8; 2984], off: usize) -> u64
+    requires { off + 8 ≤ 2984 }
+{
+    let b0 = buf[off] as u64;
+    let b1 = buf[off + 1] as u64;
+    let b2 = buf[off + 2] as u64;
+    let b3 = buf[off + 3] as u64;
+    let b4 = buf[off + 4] as u64;
+    let b5 = buf[off + 5] as u64;
+    let b6 = buf[off + 6] as u64;
+    let b7 = buf[off + 7] as u64;
+    b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+        + b4 * 4294967296 + b5 * 1099511627776
+        + b6 * 281474976710656 + b7 * 72057594037927936
+}
+
+#[total]
+fn bit_for_bar(b: u64) -> u64
+    requires { b < 6 }
+    ensures pos { 0 < result }
+{
+    if b == 0 { 1 }
+    else if b == 1 { 2 }
+    else if b == 2 { 4 }
+    else if b == 3 { 8 }
+    else if b == 4 { 16 }
+    else { 32 }
+}
+
+#[total]
+fn reg_needs_wait(r: u64, reg_bar: &[u64; 32], bar_busy: &[u64; 6]) -> bool {
+    if r == 255 || r >= 32 { return false; }
+    let b = reg_bar[r as usize];
+    if b < 6 { bar_busy[b as usize] != 0 } else { false }
+}
+
+#[total]
+fn reg_not_ready(r: u64, clk: u64, ready_tbl: &[u64; 32], reg_bar: &[u64; 32], bar_busy: &[u64; 6]) -> bool {
+    if r == 255 || r >= 32 { return false; }
+    if clk < ready_tbl[r as usize] { return true; }
+    reg_needs_wait(r, reg_bar, bar_busy)
+}
+
+/// Inspects a raw 2,984-byte Turing sm_75 ELF `.cubin` (`.text` slots 0..23 at bytes 1664..2048):
+///   - Verifies ELF64 magic + EF_CUDA_SM75 header bytes & slot 5 `@P0 EXIT` bounds guard (`0x094d`)
+///   - Simulates Turing sm_75 scoreboard barriers (0..5) and fixed cross-pipe stall latencies
+///     (4c ALU->ALU, 5c FADD->FMNMX, 6c ALU->MUFU, 8c IMAD.WIDE/ALU->LDG/STG) across body slots 6..EXIT
+///   - Returns `0` iff ZERO hazards are found, or `code * 100 + slot` on the first hazard!
+///     Codes: 1=bad ELF magic, 2=missing @P0 EXIT guard at slot 5, 3=RAW/stall/barrier hazard,
+///            4=variable-latency LDG/MUFU without valid wr_bar<6, 5=missing EXIT before end of .text.
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_verify_sm75_cubin_hazards(buf: &[u8; 2984]) -> u64 {
+    if buf[0] != 127 || buf[1] != 69 || buf[2] != 76 || buf[3] != 70 { return 100; }
+    // Verify slot 5 (byte offset 1664 + 80 = 1744) is `@P0 EXIT` (opcode 0x094d = 2381)
+    let guard_lo = read_le_u64(buf, 1744);
+    if sm75_op(guard_lo) != 2381 { return 205; }
+
+    let mut ready_alu: [u64; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut ready_fmnmx: [u64; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut ready_sfu: [u64; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut ready_mem: [u64; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut reg_bar: [u64; 32] = [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7];
+    let mut bar_busy: [u64; 6] = [0, 0, 0, 0, 0, 0];
+    let mut clk: u64 = 16;
+
+    let mut slot: usize = 6;
+    while slot < 24 {
+        let off = 1664 + slot * 16;
+        let lo = read_le_u64(buf, off);
+        let hi = read_le_u64(buf, off + 8);
+        let op = sm75_op(lo);
+        let rd = sm75_rd(lo);
+        let rs1 = sm75_rs1(lo);
+        let rs2 = sm75_rs2(lo);
+        let rs3 = sm75_rs3(hi);
+        let sc = sm75_stall(hi);
+        let wb = sm75_wr_bar(hi);
+        let wm = sm75_wait_mask(hi);
+
+        // Apply wait_mask clears BEFORE source checks
+        let mut bi: usize = 0;
+        while bi < 6 {
+            let bit = bit_for_bar(bi as u64);
+            if (wm / bit) % 2 == 1 {
+                bar_busy[bi] = 0;
+            }
+            bi += 1;
+        }
+
+        // Unconditional EXIT (0x794d = 31053): kernel cleanly finished with 0 hazards!
+        if op == 31053 {
+            return 0;
+        }
+
+        if op == 30722 || op == 31234 {
+            // MOV imm / MOV cbank
+            if rd < 32 {
+                let rdu = rd as usize;
+                ready_alu[rdu] = clk + 4;
+                ready_fmnmx[rdu] = clk + 5;
+                ready_sfu[rdu] = clk + 6;
+                ready_mem[rdu] = clk + 8;
+                reg_bar[rdu] = 7;
+            }
+        } else if op == 30245 {
+            // IMAD.WIDE cbank: reads rs1, rs3; writes 64-bit pair (rd, rd+1)
+            if reg_not_ready(rs1, clk, &ready_alu, &reg_bar, &bar_busy)
+                || reg_not_ready(rs3, clk, &ready_alu, &reg_bar, &bar_busy)
+            {
+                return 300 + (slot as u64);
+            }
+            if rd < 31 {
+                let r0 = rd as usize;
+                let r1 = r0 + 1;
+                ready_alu[r0] = clk + 4;   ready_alu[r1] = clk + 4;
+                ready_fmnmx[r0] = clk + 5; ready_fmnmx[r1] = clk + 5;
+                ready_sfu[r0] = clk + 6;   ready_sfu[r1] = clk + 6;
+                ready_mem[r0] = clk + 8;   ready_mem[r1] = clk + 8;
+                reg_bar[r0] = 7;           reg_bar[r1] = 7;
+            }
+        } else if op == 29569 {
+            // LDG.E.SYS: reads 64-bit addr pair (rs1, rs1+1) needing 8c MEM readiness; writes rd via wr_bar
+            if reg_not_ready(rs1, clk, &ready_mem, &reg_bar, &bar_busy)
+                || (rs1 < 31 && reg_not_ready(rs1 + 1, clk, &ready_mem, &reg_bar, &bar_busy))
+            {
+                return 300 + (slot as u64);
+            }
+            if wb >= 6 { return 400 + (slot as u64); }
+            if rd < 32 {
+                let rdu = rd as usize;
+                ready_alu[rdu] = clk;
+                ready_fmnmx[rdu] = clk;
+                ready_sfu[rdu] = clk;
+                ready_mem[rdu] = clk;
+                reg_bar[rdu] = wb;
+            }
+            bar_busy[wb as usize] = 1;
+        } else if op == 29574 {
+            // STG.E.SYS: reads (rs1, rs1+1) and rs2 with 8c MEM readiness
+            if reg_not_ready(rs1, clk, &ready_mem, &reg_bar, &bar_busy)
+                || (rs1 < 31 && reg_not_ready(rs1 + 1, clk, &ready_mem, &reg_bar, &bar_busy))
+                || reg_not_ready(rs2, clk, &ready_mem, &reg_bar, &bar_busy)
+            {
+                return 300 + (slot as u64);
+            }
+        } else if op == 29216 || op == 29217 {
+            // FMUL reg / FADD reg
+            if reg_not_ready(rs1, clk, &ready_alu, &reg_bar, &bar_busy)
+                || reg_not_ready(rs2, clk, &ready_alu, &reg_bar, &bar_busy)
+            {
+                return 300 + (slot as u64);
+            }
+            if rd < 32 {
+                let rdu = rd as usize;
+                ready_alu[rdu] = clk + 4;
+                ready_fmnmx[rdu] = clk + 5;
+                ready_sfu[rdu] = clk + 6;
+                ready_mem[rdu] = clk + 8;
+                reg_bar[rdu] = 7;
+            }
+        } else if op == 31264 || op == 30241 {
+            // FMUL cbank / FADD cbank
+            if reg_not_ready(rs1, clk, &ready_alu, &reg_bar, &bar_busy) {
+                return 300 + (slot as u64);
+            }
+            if rd < 32 {
+                let rdu = rd as usize;
+                ready_alu[rdu] = clk + 4;
+                ready_fmnmx[rdu] = clk + 5;
+                ready_sfu[rdu] = clk + 6;
+                ready_mem[rdu] = clk + 8;
+                reg_bar[rdu] = 7;
+            }
+        } else if op == 29219 {
+            // FFMA reg
+            if reg_not_ready(rs1, clk, &ready_alu, &reg_bar, &bar_busy)
+                || reg_not_ready(rs2, clk, &ready_alu, &reg_bar, &bar_busy)
+                || reg_not_ready(rs3, clk, &ready_alu, &reg_bar, &bar_busy)
+            {
+                return 300 + (slot as u64);
+            }
+            if rd < 32 {
+                let rdu = rd as usize;
+                ready_alu[rdu] = clk + 4;
+                ready_fmnmx[rdu] = clk + 5;
+                ready_sfu[rdu] = clk + 6;
+                ready_mem[rdu] = clk + 8;
+                reg_bar[rdu] = 7;
+            }
+        } else if op == 31267 || op == 30243 {
+            // FFMA cbank-mul / cbank-add
+            if reg_not_ready(rs1, clk, &ready_alu, &reg_bar, &bar_busy)
+                || reg_not_ready(rs3, clk, &ready_alu, &reg_bar, &bar_busy)
+            {
+                return 300 + (slot as u64);
+            }
+            if rd < 32 {
+                let rdu = rd as usize;
+                ready_alu[rdu] = clk + 4;
+                ready_fmnmx[rdu] = clk + 5;
+                ready_sfu[rdu] = clk + 6;
+                ready_mem[rdu] = clk + 8;
+                reg_bar[rdu] = 7;
+            }
+        } else if op == 29193 {
+            // FMNMX reg (checks 5c FADD->FMNMX readiness!)
+            if reg_not_ready(rs1, clk, &ready_fmnmx, &reg_bar, &bar_busy)
+                || reg_not_ready(rs2, clk, &ready_fmnmx, &reg_bar, &bar_busy)
+            {
+                return 300 + (slot as u64);
+            }
+            if rd < 32 {
+                let rdu = rd as usize;
+                ready_alu[rdu] = clk + 4;
+                ready_fmnmx[rdu] = clk + 4;
+                ready_sfu[rdu] = clk + 6;
+                ready_mem[rdu] = clk + 8;
+                reg_bar[rdu] = 7;
+            }
+        } else if op == 30729 || op == 31241 {
+            // FMNMX imm / cbank
+            if reg_not_ready(rs1, clk, &ready_fmnmx, &reg_bar, &bar_busy) {
+                return 300 + (slot as u64);
+            }
+            if rd < 32 {
+                let rdu = rd as usize;
+                ready_alu[rdu] = clk + 4;
+                ready_fmnmx[rdu] = clk + 4;
+                ready_sfu[rdu] = clk + 6;
+                ready_mem[rdu] = clk + 8;
+                reg_bar[rdu] = 7;
+            }
+        } else if op == 29448 {
+            // MUFU SFU: reads rs2 with 6c SFU readiness; writes rd via wr_bar
+            if reg_not_ready(rs2, clk, &ready_sfu, &reg_bar, &bar_busy) {
+                return 300 + (slot as u64);
+            }
+            if wb >= 6 { return 400 + (slot as u64); }
+            if rd < 32 {
+                let rdu = rd as usize;
+                ready_alu[rdu] = clk;
+                ready_fmnmx[rdu] = clk;
+                ready_sfu[rdu] = clk;
+                ready_mem[rdu] = clk;
+                reg_bar[rdu] = wb;
+            }
+            bar_busy[wb as usize] = 1;
+        }
+
+        let adv = if sc == 0 { 1 } else { sc };
+        clk += adv;
+        slot += 1;
+    }
+    524
+}
+
+// =============================================================================
+// 3. Exact Rational Fixed-Point L-Smooth Descent Certificate Checker
+//    Verifies 0 <= lr, smooth_l * lr <= scale, and fx_next <= fx - (lr * g2) / (2 * scale)
+//    using exact overflow-free integer cross-multiplication.
+// =============================================================================
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_gd_descent_certificate_ok(
+    fx: i64, fx_next: i64, g_norm2: u64, lr: u64, smooth_l: u64, scale: u64,
+) -> u64 {
+    if scale == 0 || scale > 1000000000 { return 0; }
+    if lr > 1000000000 || smooth_l > 1000000000 || g_norm2 > 1000000000 { return 0; }
+    if fx < -1000000000 || fx > 1000000000 || fx_next < -1000000000 || fx_next > 1000000000 { return 0; }
+    if smooth_l * lr > scale { return 0; }
+    if fx_next > fx { return 0; }
+    let drop_u = (fx - fx_next) as u64;
+    let lhs = drop_u * (2 * scale);
+    let rhs = lr * g_norm2;
+    if lhs >= rhs { 1 } else { 0 }
+}
+
+#[total]
+pub fn main() {
+    let mut sum_out: u64 = 0;
+    let _f1 = rattle_x86_add64_flags(9223372036854775807, 1, &mut sum_out);
+    let _f2 = rattle_x86_sub64_flags(0, 1, &mut sum_out);
+    let _ok = rattle_gd_descent_certificate_ok(1000, 900, 100, 10, 1, 100);
+}
+

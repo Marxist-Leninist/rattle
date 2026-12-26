@@ -1,0 +1,478 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Executable Machine Semantics for Turing sm_75 Hardware Scoreboard, Dependency
+-- Barriers (bar 0..5), and Cross-Pipe Stall Latencies.
+--
+-- Closes the exact verification gap uncovered on physical GTX 1650 silicon:
+--   * Decodes the 24-bit Turing sm_75 control word (`stall`, `wr_bar`, `wait_mask`)
+--   * Tracks per-register fixed-latency ready cycles for:
+--       - ALU->ALU (4 cycles), MOV->ALU (4 cycles)
+--       - FADD->FMNMX cross-pipe (5 cycles)
+--       - ALU->MUFU/SFU (6 cycles)
+--       - ALU->STG / IMAD.WIDE->LDG (8 cycles)
+--   * Tracks 64-bit register pairs (R2:R3, R4:R5, R6:R7) for IMAD.WIDE / LDG / STG
+--   * Tracks variable-latency LDG & MUFU write barriers (0..5) and verifies every
+--     consumer waits on the required barrier bit before reading the register.
+--
+-- Proves ALL 5 new direct sm_75 AI kernels hazard-free AND formally proves that
+-- BOTH real GTX 1650 silicon bugs (IMAD.WIDE->LDG stall=4, FADD->FMNMX stall=4)
+-- plus missing LDG/MUFU barrier waits are caught (`hazard ≡ true`). ZERO axioms.
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ, zero, suc
+use native.Bool as NB
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- =============================================================================
+-- 1. Turing sm_75 128-Bit Instruction & 24-Bit Control Word Bitfield Decoders
+-- =============================================================================
+
+abbrev pub sm75_imm : ℕ → ℕ → ℕ → ℕ → ℕ
+sm75_imm op rd rs imm =
+    N.◌+◌ (N.◌+◌ (N.◌+◌ op (N.◌*◌ rd 65536)) (N.◌*◌ rs 16777216)) (N.◌*◌ imm 4294967296)
+
+abbrev pub sm75_cb : ℕ → ℕ → ℕ → ℕ → ℕ
+sm75_cb op rd rs c_bytes =
+    N.◌+◌ (N.◌+◌ (N.◌+◌ op (N.◌*◌ rd 65536)) (N.◌*◌ rs 16777216))
+      (N.◌*◌ (N.◌/◌ c_bytes 4) 1099511627776)
+
+abbrev pub sm75_fadd_neg : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+sm75_fadd_neg op rd rs rs2 neg_rs2 =
+    N.◌+◌ (N.◌+◌ (N.◌+◌ (N.◌+◌ op (N.◌*◌ rd 65536)) (N.◌*◌ rs 16777216))
+      (N.◌*◌ rs2 4294967296)) (N.◌*◌ neg_rs2 9223372036854775808)
+
+abbrev pub sm75_hi : ℕ → ℕ → ℕ
+sm75_hi control body = N.◌+◌ (N.◌*◌ control 1099511627776) body
+
+abbrev pub p_op : ℕ → ℕ
+p_op lo = N.◌%◌ lo 65536
+
+abbrev pub p_rd : ℕ → ℕ
+p_rd lo = N.◌%◌ (N.◌/◌ lo 65536) 256
+
+abbrev pub p_rs1 : ℕ → ℕ
+p_rs1 lo = N.◌%◌ (N.◌/◌ lo 16777216) 256
+
+abbrev pub p_rs2 : ℕ → ℕ
+p_rs2 lo = N.◌%◌ (N.◌/◌ lo 4294967296) 256
+
+abbrev pub p_rs3 : ℕ → ℕ
+p_rs3 hi = N.◌%◌ (N.◌%◌ hi 1099511627776) 256
+
+abbrev pub p_ctrl : ℕ → ℕ
+p_ctrl hi = N.◌/◌ hi 1099511627776
+
+-- Turing sm_75 24-bit control word layout (verified bit-for-bit against nvcc/nvdisasm):
+--   bits [1..4]   = stall count (0..15)
+--   bit  [5]      = yield flag
+--   bits [6..8]   = write barrier (0..5, 7=none)
+--   bits [9..11]  = read barrier  (0..5, 7=none)
+--   bits [12..17] = wait barrier mask (6 bits, bit b waits on barrier b)
+abbrev pub p_stall : ℕ → ℕ
+p_stall hi = N.◌%◌ (N.◌/◌ (p_ctrl hi) 2) 16
+
+abbrev pub p_wr_bar : ℕ → ℕ
+p_wr_bar hi = N.◌%◌ (N.◌/◌ (p_ctrl hi) 64) 8
+
+abbrev pub p_wait_mask : ℕ → ℕ
+p_wait_mask hi = N.◌%◌ (N.◌/◌ (p_ctrl hi) 4096) 64
+
+abbrev pub pow2_bar : ℕ → ℕ
+pow2_bar b =
+    cond (NB.eqb b 0) 1
+      (cond (NB.eqb b 1) 2
+        (cond (NB.eqb b 2) 4
+          (cond (NB.eqb b 3) 8
+            (cond (NB.eqb b 4) 16 32))))
+
+abbrev pub mask_has_bar : ℕ → ℕ → Bool
+mask_has_bar mask b = NB.eqb (N.◌%◌ (N.◌/◌ mask (pow2_bar b)) 2) 1
+
+abbrev pub bor : Bool → Bool → Bool
+bor a b = cond a true b
+
+-- =============================================================================
+-- 2. Turing sm_75 Warp Pipeline & Scoreboard State Machine
+-- =============================================================================
+
+pub record PipeState : Type 0 where
+  pub clk          : ℕ
+  pub ready_alu    : ℕ → ℕ    -- cycle when reg r is ready for standard FP32 ALU
+  pub ready_fmnmx  : ℕ → ℕ    -- cycle when reg r is ready for FMNMX (FADD->FMNMX = 5c!)
+  pub ready_sfu    : ℕ → ℕ    -- cycle when reg r is ready for MUFU SFU (ALU->SFU = 6c!)
+  pub ready_mem    : ℕ → ℕ    -- cycle when reg r is ready for LDG/STG (IMAD.WIDE/ALU->MEM = 8c!)
+  pub reg_bar      : ℕ → ℕ    -- 0..5 if reg r is protected by variable-latency barrier, else 7
+  pub bar_busy     : ℕ → Bool -- true iff barrier b in 0..5 has an unwaited LDG/MUFU in flight
+  pub hazard       : Bool
+
+abbrev pub init_pipe : PipeState
+init_pipe = record {
+  clk = 16;
+  ready_alu = λ _. 0;
+  ready_fmnmx = λ _. 0;
+  ready_sfu = λ _. 0;
+  ready_mem = λ _. 0;
+  reg_bar = λ _. 7;
+  bar_busy = λ _. false;
+  hazard = false
+}
+
+abbrev pub upd_n : (ℕ → ℕ) → ℕ → ℕ → (ℕ → ℕ)
+upd_n f k v i = cond (NB.eqb i k) v (f i)
+
+abbrev pub upd_b : (ℕ → Bool) → ℕ → Bool → (ℕ → Bool)
+upd_b f k v i = cond (NB.eqb i k) v (f i)
+
+-- Clear every barrier selected by `wait_mask` BEFORE checking source readiness.
+abbrev pub apply_waits : PipeState → ℕ → PipeState
+apply_waits st mask = record {
+  clk = st.clk;
+  ready_alu = st.ready_alu;
+  ready_fmnmx = st.ready_fmnmx;
+  ready_sfu = st.ready_sfu;
+  ready_mem = st.ready_mem;
+  reg_bar = st.reg_bar;
+  bar_busy = λ b. cond (mask_has_bar mask b) false (st.bar_busy b);
+  hazard = st.hazard
+}
+
+-- Register readiness checks (RZ = 255 is hardwired zero and always ready!).
+abbrev pub reg_bar_hazard : PipeState → ℕ → Bool
+reg_bar_hazard st r =
+    cond (NB.eqb r 255) false (
+      let b = st.reg_bar r in
+      cond (NB.ltb b 6) (st.bar_busy b) false
+    )
+
+abbrev pub check_reg_alu : PipeState → ℕ → Bool
+check_reg_alu st r =
+    cond (NB.eqb r 255) false
+      (bor (NB.ltb st.clk (st.ready_alu r)) (reg_bar_hazard st r))
+
+abbrev pub check_reg_fmnmx : PipeState → ℕ → Bool
+check_reg_fmnmx st r =
+    cond (NB.eqb r 255) false
+      (bor (NB.ltb st.clk (st.ready_fmnmx r)) (reg_bar_hazard st r))
+
+abbrev pub check_reg_sfu : PipeState → ℕ → Bool
+check_reg_sfu st r =
+    cond (NB.eqb r 255) false
+      (bor (NB.ltb st.clk (st.ready_sfu r)) (reg_bar_hazard st r))
+
+abbrev pub check_reg_mem : PipeState → ℕ → Bool
+check_reg_mem st r =
+    cond (NB.eqb r 255) false
+      (bor (NB.ltb st.clk (st.ready_mem r)) (reg_bar_hazard st r))
+
+abbrev pub step_clk : ℕ → ℕ → ℕ
+step_clk clk st_cnt = N.◌+◌ clk (cond (NB.eqb st_cnt 0) 1 st_cnt)
+
+abbrev pub write_fixed_reg : PipeState → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool → PipeState
+write_fixed_reg st rd lat_alu lat_fmnmx lat_sfu lat_mem st_cnt hz =
+    let c = st.clk in
+    record {
+      clk = step_clk c st_cnt;
+      ready_alu = upd_n st.ready_alu rd (N.◌+◌ c lat_alu);
+      ready_fmnmx = upd_n st.ready_fmnmx rd (N.◌+◌ c lat_fmnmx);
+      ready_sfu = upd_n st.ready_sfu rd (N.◌+◌ c lat_sfu);
+      ready_mem = upd_n st.ready_mem rd (N.◌+◌ c lat_mem);
+      reg_bar = upd_n st.reg_bar rd 7;
+      bar_busy = st.bar_busy;
+      hazard = bor st.hazard hz
+    }
+
+abbrev pub write_wide_pair : PipeState → ℕ → ℕ → Bool → PipeState
+write_wide_pair st rd st_cnt hz =
+    let c = st.clk in
+    let rd1 = N.◌+◌ rd 1 in
+    record {
+      clk = step_clk c st_cnt;
+      ready_alu = upd_n (upd_n st.ready_alu rd (N.◌+◌ c 4)) rd1 (N.◌+◌ c 4);
+      ready_fmnmx = upd_n (upd_n st.ready_fmnmx rd (N.◌+◌ c 5)) rd1 (N.◌+◌ c 5);
+      ready_sfu = upd_n (upd_n st.ready_sfu rd (N.◌+◌ c 6)) rd1 (N.◌+◌ c 6);
+      ready_mem = upd_n (upd_n st.ready_mem rd (N.◌+◌ c 8)) rd1 (N.◌+◌ c 8);
+      reg_bar = upd_n (upd_n st.reg_bar rd 7) rd1 7;
+      bar_busy = st.bar_busy;
+      hazard = bor st.hazard hz
+    }
+
+abbrev pub write_var_reg : PipeState → ℕ → ℕ → ℕ → Bool → PipeState
+write_var_reg st rd wr_bar st_cnt hz =
+    let c = st.clk in
+    let bad_bar = cond (NB.ltb wr_bar 6) false true in
+    record {
+      clk = step_clk c st_cnt;
+      ready_alu = upd_n st.ready_alu rd c;
+      ready_fmnmx = upd_n st.ready_fmnmx rd c;
+      ready_sfu = upd_n st.ready_sfu rd c;
+      ready_mem = upd_n st.ready_mem rd c;
+      reg_bar = upd_n st.reg_bar rd wr_bar;
+      bar_busy = cond (NB.ltb wr_bar 6) (upd_b st.bar_busy wr_bar true) st.bar_busy;
+      hazard = bor st.hazard (bor hz bad_bar)
+    }
+
+abbrev pub step_pipe_insn : (ℕ × ℕ) → PipeState → PipeState
+step_pipe_insn (lo, hi) st0 =
+    let st = apply_waits st0 (p_wait_mask hi) in
+    let op = p_op lo in
+    let rd = p_rd lo in
+    let rs1 = p_rs1 lo in
+    let rs2 = p_rs2 lo in
+    let rs3 = p_rs3 hi in
+    let sc = p_stall hi in
+    let wb = p_wr_bar hi in
+    -- MOV imm (0x7802 = 30722) or MOV cbank (0x7a02 = 31234): 4c ALU / 5c FMNMX / 6c SFU / 8c MEM
+    cond (bor (NB.eqb op 30722) (NB.eqb op 31234)) (
+      write_fixed_reg st rd 4 5 6 8 sc false
+    ) (
+    -- IMAD.WIDE cbank (0x7625 = 30245): reads rs1, rs3; writes 64-bit pair (rd, rd+1) ready in 8c for LDG/STG!
+    cond (NB.eqb op 30245) (
+      let hz = bor (check_reg_alu st rs1) (check_reg_alu st rs3) in
+      write_wide_pair st rd sc hz
+    ) (
+    -- LDG.E.SYS (0x7381 = 29569): reads 64-bit addr pair (rs1, rs1+1) needing 8c MEM readiness; writes rd via wr_bar
+    cond (NB.eqb op 29569) (
+      let hz = bor (check_reg_mem st rs1) (check_reg_mem st (N.◌+◌ rs1 1)) in
+      write_var_reg st rd wb sc hz
+    ) (
+    -- STG.E.SYS (0x7386 = 29574): reads 64-bit addr pair (rs1, rs1+1) AND value rs2 needing 8c MEM readiness
+    cond (NB.eqb op 29574) (
+      let hz = bor (bor (check_reg_mem st rs1) (check_reg_mem st (N.◌+◌ rs1 1))) (check_reg_mem st rs2) in
+      record {
+        clk = step_clk st.clk sc;
+        ready_alu = st.ready_alu; ready_fmnmx = st.ready_fmnmx;
+        ready_sfu = st.ready_sfu; ready_mem = st.ready_mem;
+        reg_bar = st.reg_bar; bar_busy = st.bar_busy;
+        hazard = bor st.hazard hz
+      }
+    ) (
+    -- FMUL reg (0x7220 = 29216): reads rs1, rs2 (ALU)
+    cond (NB.eqb op 29216) (
+      let hz = bor (check_reg_alu st rs1) (check_reg_alu st rs2) in
+      write_fixed_reg st rd 4 5 6 8 sc hz
+    ) (
+    -- FMUL cbank (0x7a20 = 31264): reads rs1 (ALU)
+    cond (NB.eqb op 31264) (
+      let hz = check_reg_alu st rs1 in
+      write_fixed_reg st rd 4 5 6 8 sc hz
+    ) (
+    -- FADD reg (0x7221 = 29217): reads rs1, rs2 (ALU); writes rd (5c to FMNMX!)
+    cond (NB.eqb op 29217) (
+      let hz = bor (check_reg_alu st rs1) (check_reg_alu st rs2) in
+      write_fixed_reg st rd 4 5 6 8 sc hz
+    ) (
+    -- FADD cbank (0x7621 = 30241): reads rs1 (ALU); writes rd (5c to FMNMX!)
+    cond (NB.eqb op 30241) (
+      let hz = check_reg_alu st rs1 in
+      write_fixed_reg st rd 4 5 6 8 sc hz
+    ) (
+    -- FFMA reg (0x7223 = 29219): reads rs1, rs2, rs3 (ALU)
+    cond (NB.eqb op 29219) (
+      let hz = bor (bor (check_reg_alu st rs1) (check_reg_alu st rs2)) (check_reg_alu st rs3) in
+      write_fixed_reg st rd 4 5 6 8 sc hz
+    ) (
+    -- FFMA cbank-mul (0x7a23 = 31267) or cbank-add (0x7623 = 30243): reads rs1, rs3 (ALU)
+    cond (bor (NB.eqb op 31267) (NB.eqb op 30243)) (
+      let hz = bor (check_reg_alu st rs1) (check_reg_alu st rs3) in
+      write_fixed_reg st rd 4 5 6 8 sc hz
+    ) (
+    -- FMNMX reg (0x7209 = 29193): reads rs1, rs2 with FMNMX cross-pipe readiness (5c from FADD!)
+    cond (NB.eqb op 29193) (
+      let hz = bor (check_reg_fmnmx st rs1) (check_reg_fmnmx st rs2) in
+      write_fixed_reg st rd 4 4 6 8 sc hz
+    ) (
+    -- FMNMX imm (0x7809 = 30729) or cbank (0x7a09 = 31241): reads rs1 with FMNMX readiness
+    cond (bor (NB.eqb op 30729) (NB.eqb op 31241)) (
+      let hz = check_reg_fmnmx st rs1 in
+      write_fixed_reg st rd 4 4 6 8 sc hz
+    ) (
+    -- MUFU SFU (0x7308 = 29448): reads rs2 with 6c SFU readiness; writes rd via wr_bar
+    cond (NB.eqb op 29448) (
+      let hz = check_reg_sfu st rs2 in
+      write_var_reg st rd wb sc hz
+    ) (
+    -- EXIT / NOP / BRA: advance clock only
+      record {
+        clk = step_clk st.clk sc;
+        ready_alu = st.ready_alu; ready_fmnmx = st.ready_fmnmx;
+        ready_sfu = st.ready_sfu; ready_mem = st.ready_mem;
+        reg_bar = st.reg_bar; bar_busy = st.bar_busy;
+        hazard = st.hazard
+      }
+    )))))))))))))
+
+abbrev pub run_pipe : List (ℕ × ℕ) → PipeState → PipeState
+run_pipe [] st = st
+run_pipe (i ∷ rest) st = run_pipe rest (step_pipe_insn i st)
+
+-- =============================================================================
+-- 3. Exact Verified Schedules of All 5 New Direct sm_75 AI Kernels (+ STG Epilogue)
+-- =============================================================================
+
+abbrev pub stg_epilogue_insn : ℕ × ℕ
+stg_epilogue_insn = (sm75_imm 29574 0 6 9, sm75_hi 4066 1108224)
+
+abbrev pub prog_gelu_tanh_fixed : List (ℕ × ℕ)
+prog_gelu_tanh_fixed =
+    (sm75_imm 30722 7 0 4,            sm75_hi 4042 3840)
+  ∷ (sm75_cb 30245 2 6 360,           sm75_hi 4048 126746631)
+  ∷ (sm75_imm 29569 2 2 0,            sm75_hi 3752 2025728)
+  ∷ (sm75_cb 30245 6 6 352,           sm75_hi 4040 126746631)
+  ∷ (sm75_cb 31234 4 0 376,           sm75_hi 4042 3840)
+  ∷ (sm75_imm 30729 8 255 1065353216, sm75_hi 4040 125829120)
+  ∷ (sm75_imm 29216 0 2 2,            sm75_hi 20424 4194304)
+  ∷ (sm75_cb 31267 0 0 380,           sm75_hi 4040 4)
+  ∷ (sm75_imm 29216 0 2 0,            sm75_hi 4044 4194304)
+  ∷ (sm75_imm 29448 0 0 0,            sm75_hi 3620 2048)
+  ∷ (sm75_imm 29217 0 0 8,            sm75_hi 8140 0)
+  ∷ (sm75_imm 29448 9 0 0,            sm75_hi 3620 4096)
+  ∷ (sm75_imm 29216 9 2 9,            sm75_hi 8144 4194304)
+  ∷ stg_epilogue_insn ∷ []
+
+abbrev pub prog_silu_bwd_fixed : List (ℕ × ℕ)
+prog_silu_bwd_fixed =
+    (sm75_imm 30722 7 0 4,      sm75_hi 4042 3840)
+  ∷ (sm75_cb 30245 2 6 360,     sm75_hi 4040 126746631)
+  ∷ (sm75_cb 30245 4 6 368,     sm75_hi 4040 126746631)
+  ∷ (sm75_imm 29569 2 2 0,      sm75_hi 3752 2025728)
+  ∷ (sm75_imm 29569 4 4 0,      sm75_hi 3810 2025728)
+  ∷ (sm75_cb 30245 6 6 352,     sm75_hi 4040 126746631)
+  ∷ (sm75_cb 31264 0 2 376,     sm75_hi 20428 4194304)
+  ∷ (sm75_imm 29448 0 0 0,      sm75_hi 3620 2048)
+  ∷ (sm75_cb 30241 0 0 380,     sm75_hi 8140 0)
+  ∷ (sm75_imm 29448 8 0 0,      sm75_hi 3620 4096)
+  ∷ (sm75_cb 30241 0 8 380,     sm75_hi 8136 256)
+  ∷ (sm75_imm 29216 2 2 8,      sm75_hi 4040 4194304)
+  ∷ (sm75_imm 29219 0 2 0,      sm75_hi 4040 8)
+  ∷ (sm75_imm 29216 9 4 0,      sm75_hi 36816 4194304)
+  ∷ stg_epilogue_insn ∷ []
+
+abbrev pub prog_softcap_tanh_fixed : List (ℕ × ℕ)
+prog_softcap_tanh_fixed =
+    (sm75_imm 30722 7 0 4,            sm75_hi 4042 3840)
+  ∷ (sm75_cb 30245 2 6 360,           sm75_hi 4048 126746631)
+  ∷ (sm75_imm 29569 2 2 0,            sm75_hi 3752 2025728)
+  ∷ (sm75_cb 30245 6 6 352,           sm75_hi 4040 126746631)
+  ∷ (sm75_imm 30729 8 255 1065353216, sm75_hi 4040 125829120)
+  ∷ (sm75_cb 31264 0 2 376,           sm75_hi 20428 4194304)
+  ∷ (sm75_imm 29448 0 0 0,            sm75_hi 3620 2048)
+  ∷ (sm75_imm 29217 0 0 8,            sm75_hi 8140 0)
+  ∷ (sm75_imm 29448 0 0 0,            sm75_hi 3620 4096)
+  ∷ (sm75_imm 29217 0 0 0,            sm75_hi 8136 0)
+  ∷ (sm75_fadd_neg 29217 0 0 8 1,     sm75_hi 4040 0)
+  ∷ (sm75_cb 31264 9 0 380,           sm75_hi 4048 4194304)
+  ∷ stg_epilogue_insn ∷ []
+
+abbrev pub prog_softplus_fixed : List (ℕ × ℕ)
+prog_softplus_fixed =
+    (sm75_imm 30722 7 0 4,            sm75_hi 4042 3840)
+  ∷ (sm75_cb 30245 2 6 360,           sm75_hi 4048 126746631)
+  ∷ (sm75_imm 29569 2 2 0,            sm75_hi 3752 2025728)
+  ∷ (sm75_cb 30245 6 6 352,           sm75_hi 4040 126746631)
+  ∷ (sm75_imm 30729 8 255 1065353216, sm75_hi 4040 125829120)
+  ∷ (sm75_fadd_neg 29217 0 255 2 1,   sm75_hi 20428 0)
+  ∷ (sm75_imm 29193 4 2 0,            sm75_hi 4040 125829120)
+  ∷ (sm75_imm 29193 5 255 2,          sm75_hi 4040 125829120)
+  ∷ (sm75_cb 31264 0 4 376,           sm75_hi 4044 4194304)
+  ∷ (sm75_imm 29448 0 0 0,            sm75_hi 3620 2048)
+  ∷ (sm75_imm 29217 0 0 8,            sm75_hi 8140 0)
+  ∷ (sm75_imm 29448 0 0 0,            sm75_hi 3620 3072)
+  ∷ (sm75_cb 31267 9 0 380,           sm75_hi 8144 5)
+  ∷ stg_epilogue_insn ∷ []
+
+abbrev pub prog_kl_div_fixed : List (ℕ × ℕ)
+prog_kl_div_fixed =
+    (sm75_imm 30722 7 0 4,        sm75_hi 4042 3840)
+  ∷ (sm75_cb 30245 2 6 360,       sm75_hi 4040 126746631)
+  ∷ (sm75_cb 30245 4 6 368,       sm75_hi 4040 126746631)
+  ∷ (sm75_imm 29569 2 2 0,        sm75_hi 3752 2025728)
+  ∷ (sm75_imm 29569 4 4 0,        sm75_hi 3810 2025728)
+  ∷ (sm75_cb 30245 6 6 352,       sm75_hi 4040 126746631)
+  ∷ (sm75_cb 30241 0 2 380,       sm75_hi 20428 0)
+  ∷ (sm75_imm 29448 0 0 0,        sm75_hi 3620 3072)
+  ∷ (sm75_cb 30241 8 4 380,       sm75_hi 36812 0)
+  ∷ (sm75_imm 29448 8 0 8,        sm75_hi 3684 3072)
+  ∷ (sm75_fadd_neg 29217 0 0 8 1, sm75_hi 16328 0)
+  ∷ (sm75_imm 29216 0 2 0,        sm75_hi 4040 4194304)
+  ∷ (sm75_cb 31264 9 0 376,       sm75_hi 4048 4194304)
+  ∷ stg_epilogue_insn ∷ []
+
+-- Real GTX 1650 Bug #1: IMAD.WIDE -> LDG with stall=4 (4040 = 0x000fc8) instead of 8!
+abbrev pub prog_gelu_buggy_imad_stall4 : List (ℕ × ℕ)
+prog_gelu_buggy_imad_stall4 =
+    (sm75_imm 30722 7 0 4,            sm75_hi 4042 3840)
+  ∷ (sm75_cb 30245 2 6 360,           sm75_hi 4040 126746631)
+  ∷ (sm75_imm 29569 2 2 0,            sm75_hi 3752 2025728)
+  ∷ []
+
+-- Real GTX 1650 Bug #2: FADD -> FMNMX with stall=4 (20424 = 0x004fc8) instead of >=5!
+abbrev pub prog_softplus_buggy_fadd_stall4 : List (ℕ × ℕ)
+prog_softplus_buggy_fadd_stall4 =
+    (sm75_imm 30722 7 0 4,            sm75_hi 4042 3840)
+  ∷ (sm75_cb 30245 2 6 360,           sm75_hi 4048 126746631)
+  ∷ (sm75_imm 29569 2 2 0,            sm75_hi 3752 2025728)
+  ∷ (sm75_cb 30245 6 6 352,           sm75_hi 4040 126746631)
+  ∷ (sm75_imm 30729 8 255 1065353216, sm75_hi 4040 125829120)
+  ∷ (sm75_fadd_neg 29217 0 255 2 1,   sm75_hi 20424 0)
+  ∷ (sm75_imm 29193 4 2 0,            sm75_hi 4040 125829120)
+  ∷ []
+
+-- Real Bug #3: Missing LDG barrier 3 wait on consumer in kl_div!
+abbrev pub prog_kl_buggy_missing_bar3 : List (ℕ × ℕ)
+prog_kl_buggy_missing_bar3 =
+    (sm75_imm 30722 7 0 4,        sm75_hi 4042 3840)
+  ∷ (sm75_cb 30245 2 6 360,       sm75_hi 4040 126746631)
+  ∷ (sm75_cb 30245 4 6 368,       sm75_hi 4040 126746631)
+  ∷ (sm75_imm 29569 2 2 0,        sm75_hi 3752 2025728)
+  ∷ (sm75_imm 29569 4 4 0,        sm75_hi 3810 2025728)
+  ∷ (sm75_cb 30245 6 6 352,       sm75_hi 4040 126746631)
+  ∷ (sm75_cb 30241 0 2 380,       sm75_hi 20428 0)
+  ∷ (sm75_imm 29448 0 0 0,        sm75_hi 3620 3072)
+  ∷ (sm75_cb 30241 8 4 380,       sm75_hi 4044 0)
+  ∷ []
+
+-- Real Bug #4: Missing MUFU barrier 0 wait on consumer after MUFU.EX2!
+abbrev pub prog_silu_buggy_missing_bar0 : List (ℕ × ℕ)
+prog_silu_buggy_missing_bar0 =
+    (sm75_imm 30722 7 0 4,      sm75_hi 4042 3840)
+  ∷ (sm75_cb 30245 2 6 360,     sm75_hi 4040 126746631)
+  ∷ (sm75_cb 30245 4 6 368,     sm75_hi 4040 126746631)
+  ∷ (sm75_imm 29569 2 2 0,      sm75_hi 3752 2025728)
+  ∷ (sm75_imm 29569 4 4 0,      sm75_hi 3810 2025728)
+  ∷ (sm75_cb 30245 6 6 352,     sm75_hi 4040 126746631)
+  ∷ (sm75_cb 31264 0 2 376,     sm75_hi 20428 4194304)
+  ∷ (sm75_imm 29448 0 0 0,      sm75_hi 3620 2048)
+  ∷ (sm75_cb 30241 0 0 380,     sm75_hi 4044 0)
+  ∷ []
+
+-- =============================================================================
+-- 4. Machine-Checked Theorems: 5/5 Fixed Schedules SAFE, 4/4 Real Bugs CAUGHT!
+-- =============================================================================
+
+pub thm-gelu-tanh-pipeline-safe : (run_pipe prog_gelu_tanh_fixed init_pipe).hazard ≡ false
+thm-gelu-tanh-pipeline-safe = refl
+
+pub thm-silu-bwd-pipeline-safe : (run_pipe prog_silu_bwd_fixed init_pipe).hazard ≡ false
+thm-silu-bwd-pipeline-safe = refl
+
+pub thm-softcap-tanh-pipeline-safe : (run_pipe prog_softcap_tanh_fixed init_pipe).hazard ≡ false
+thm-softcap-tanh-pipeline-safe = refl
+
+pub thm-softplus-pipeline-safe : (run_pipe prog_softplus_fixed init_pipe).hazard ≡ false
+thm-softplus-pipeline-safe = refl
+
+pub thm-kl-div-pipeline-safe : (run_pipe prog_kl_div_fixed init_pipe).hazard ≡ false
+thm-kl-div-pipeline-safe = refl
+
+pub thm-catches-gtx1650-imad-ldg-bug : (run_pipe prog_gelu_buggy_imad_stall4 init_pipe).hazard ≡ true
+thm-catches-gtx1650-imad-ldg-bug = refl
+
+pub thm-catches-gtx1650-fadd-fmnmx-bug : (run_pipe prog_softplus_buggy_fadd_stall4 init_pipe).hazard ≡ true
+thm-catches-gtx1650-fadd-fmnmx-bug = refl
+
+pub thm-catches-missing-ldg-bar3-bug : (run_pipe prog_kl_buggy_missing_bar3 init_pipe).hazard ≡ true
+thm-catches-missing-ldg-bar3-bug = refl
+
+pub thm-catches-missing-mufu-bar0-bug : (run_pipe prog_silu_buggy_missing_bar0 init_pipe).hazard ≡ true
+thm-catches-missing-mufu-bar0-bug = refl

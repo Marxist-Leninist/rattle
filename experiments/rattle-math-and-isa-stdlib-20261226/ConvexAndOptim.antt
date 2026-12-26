@@ -1,0 +1,358 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Reusable Polymorphic Mathematical Library for Optimization, Convexity,
+-- Contraction Dynamics, Information Theory (Gibbs / KL >= 0), and L1/Linf Norms.
+--
+-- Proved polymorphically over ANY `OrderedField R` (covering both exact rationals Q
+-- and Dedekind reals R), for arbitrary finite dimension `n` and iteration count `k`,
+-- with ZERO global axioms.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from reals.Field.CompleteField use OrderedField, abs, neg, whole, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from reals.Field.FieldLaws use
+    add-mul, add-neg, add-zero, add_assoc, add_comm, algebra, fold-rat,
+    mul-add, mul-one, mul-zero, mul_assoc, mul_comm, mul_nonneg, one-mul,
+    reify, zero-add, zero-mul, ≤_refl, ≤_trans
+from reals.Field.Size use
+    abs-≤, add-le-add, add_nonneg, whole-suc, ≤_of_≡, ≤±-abs, ≤±-add, ≤±-sub_self, ½, ½_nonneg
+from reals.Field.Sum use sum, sum-add, sum-const, sum-scale, sum_mono, sum_nonneg, sum_telescopes
+from reals.Solver.Linear use decide, lin, of_≡, over, square, to_≡, ◌&◌, ◌✕◌
+from reals.Solver.Poly use alike, follows, var, ⊖, ◌⊕◌
+from reals.Solver.Ring use ring
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {ℓ} {R : Type ℓ} ⦃𝓕 : OrderedField R⦄ where
+
+  -- ===========================================================================
+  -- 1. Finite Vectors, Dot Product, Squared Norm & L1 Norm
+  -- ===========================================================================
+
+  abbrev pub dot_vec : (ℕ → R) → (ℕ → R) → ℕ → R
+  dot_vec u v n = sum (λ i. u i * v i) n
+
+  abbrev pub norm2 : (ℕ → R) → ℕ → R
+  norm2 u n = dot_vec u u n
+
+  abbrev pub l1_norm : (ℕ → R) → ℕ → R
+  l1_norm u n = sum (λ i. abs (u i)) n
+
+  pub norm2_nonneg : (u : ℕ → R) (n : ℕ) → 𝟘 ≤ norm2 u n
+  norm2_nonneg u n = sum_nonneg (λ i. u i * u i) n λ i _. sq_nonneg (u i)
+    where
+      sq_nonneg : (a : R) → 𝟘 ≤ a * a
+      sq_nonneg = over (algebra R) 1 _ λ ρ. simp (reify, fold-rat ρ) (lin (square (var 0)) unfold follows in tt)
+
+  pub dot_vec-scale-right : (c : R) (u v : ℕ → R) (n : ℕ)
+      → dot_vec u (λ i. c * v i) n ≡ c * dot_vec u v n
+  dot_vec-scale-right c u v n =
+      ap (λ f. sum f n) (fun_ext λ i. swap3 c (u i) (v i)) ∙ sum-scale c (λ i. u i * v i) n
+    where
+      swap3 : (c a b : R) → a * (c * b) ≡ c * (a * b)
+      swap3 = over (algebra R) 3 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  -- ===========================================================================
+  -- 2. Finite Simplex & Convex Combination Laws
+  -- ===========================================================================
+
+  pub record SimplexW (w : ℕ → R) (n : ℕ) : Type ℓ where
+    pub nonneg : (i : ℕ) → i < n → 𝟘 ≤ w i
+    pub total  : sum w n ≡ 𝟙
+
+  pub simplex-const : (w : ℕ → R) (n : ℕ) (c : R) → SimplexW w n
+      → sum (λ i. w i * c) n ≡ c
+  simplex-const w n c sw =
+      ap (λ f. sum f n) (fun_ext λ i. mul_comm (w i) c)
+      ∙ sum-scale c w n
+      ∙ ap (λ s. c * s) sw.total
+      ∙ mul-one c
+
+  pub simplex-shift : (w x : ℕ → R) (n : ℕ) (c : R) → SimplexW w n
+      → sum (λ i. w i * (x i + c)) n ≡ sum (λ i. w i * x i) n + c
+  simplex-shift w x n c sw =
+      ap (λ f. sum f n) (fun_ext λ i. mul-add (w i) (x i) c)
+      ∙ sum-add (λ i. w i * x i) (λ i. w i * c) n
+      ∙ ap (λ s. sum (λ i. w i * x i) n + s) (simplex-const w n c sw)
+
+  pub simplex-lower-bound : (w x : ℕ → R) (n : ℕ) (lo : R) → SimplexW w n
+      → ((i : ℕ) → i < n → lo ≤ x i)
+      → lo ≤ sum (λ i. w i * x i) n
+  simplex-lower-bound w x n lo sw hlo =
+      ≤_trans _ _ _
+        (≤_of_≡ _ _ (sym (simplex-const w n lo sw)))
+        (sum_mono (λ i. w i * lo) (λ i. w i * x i) n λ i hi.
+          mul-le-left (w i) lo (x i) (sw.nonneg i hi) (hlo i hi))
+    where
+      mul-le-left : (a b c : R) → 𝟘 ≤ a → b ≤ c → a * b ≤ a * c
+      mul-le-left = over (algebra R) 3 _ λ ρ. simp (reify, fold-rat ρ) λ ha hbc. lin (ha ✕ hbc) unfold follows in tt
+
+  pub simplex-upper-bound : (w x : ℕ → R) (n : ℕ) (hi : R) → SimplexW w n
+      → ((i : ℕ) → i < n → x i ≤ hi)
+      → sum (λ i. w i * x i) n ≤ hi
+  simplex-upper-bound w x n hi sw hhi =
+      ≤_trans _ _ _
+        (sum_mono (λ i. w i * x i) (λ i. w i * hi) n λ i lt.
+          mul-le-left (w i) (x i) hi (sw.nonneg i lt) (hhi i lt))
+        (≤_of_≡ _ _ (simplex-const w n hi sw))
+    where
+      mul-le-left : (a b c : R) → 𝟘 ≤ a → b ≤ c → a * b ≤ a * c
+      mul-le-left = over (algebra R) 3 _ λ ρ. simp (reify, fold-rat ρ) λ ha hbc. lin (ha ✕ hbc) unfold follows in tt
+
+  -- ===========================================================================
+  -- 3. AM-GM, Scaled Young's Inequality, Constructive Jensen's Inequality
+  --    & Weighted Variance Non-Negativity (Arbitrary Finite Dimension n)
+  -- ===========================================================================
+
+  pub am-gm-two : (a b : R) → a * b ≤ ½ * (a * a + b * b)
+  am-gm-two = over (algebra R) 2 _ λ ρ.
+      simp (reify, fold-rat ρ) (lin (square (var 0 ⊕ ⊖ (var 1))) unfold follows in tt)
+
+  -- Direct integer-free form: 2*a*b <= a*a + b*b
+  pub two-ab-le-sum-sq : (a b : R) → (𝟙 + 𝟙) * (a * b) ≤ a * a + b * b
+  two-ab-le-sum-sq = over (algebra R) 2 _ λ ρ.
+      simp (reify, fold-rat ρ) (lin (square (var 0 ⊕ ⊖ (var 1))) unfold follows in tt)
+
+  -- First-order supporting-hyperplane convexity (constructive, zero division needed!)
+  pub record ConvexSubgrad (f g : R → R) : Type ℓ where
+    pub support : (x y : R) → f x + g x * (y - x) ≤ f y
+
+  -- Universal Discrete Jensen's Inequality for arbitrary finite n and any SimplexW w n:
+  --   f(sum_{i<n} w_i x_i) <= sum_{i<n} w_i f(x_i)
+  pub thm-jensen-finite : (f g : R → R) → ConvexSubgrad f g
+      → (w x : ℕ → R) (n : ℕ) → SimplexW w n
+      → f (sum (λ i. w i * x i) n) ≤ sum (λ i. w i * f (x i)) n
+  thm-jensen-finite f g cvx w x n sw =
+      let mu = sum (λ i. w i * x i) n in
+      let lhs_step : sum (λ i. w i * (f mu + g mu * (x i - mu))) n ≤ sum (λ i. w i * f (x i)) n =
+        sum_mono _ _ n λ i hi. mul-le-left (w i) _ _ (sw.nonneg i hi) (cvx.support mu (x i)) in
+      let lhs_eq : sum (λ i. w i * (f mu + g mu * (x i - mu))) n ≡ f mu =
+        ap (λ h. sum h n) (fun_ext λ i. expand (w i) (f mu) (g mu) (x i) mu)
+        ∙ sum-add (λ i. w i * f mu) (λ i. g mu * (w i * x i - w i * mu)) n
+        ∙ ap (λ a. a + sum (λ i. g mu * (w i * x i - w i * mu)) n) (simplex-const w n (f mu) sw)
+        ∙ ap (λ b. f mu + b) (
+            sum-scale (g mu) (λ i. w i * x i - w i * mu) n
+            ∙ ap (λ d. g mu * d) (
+                sum-add (λ i. w i * x i) (λ i. neg (w i * mu)) n
+                ∙ ap (λ t. mu + t) (
+                    ap (λ h. sum h n) (fun_ext λ i. neg-mul-r (w i) mu)
+                    ∙ simplex-const w n (neg mu) sw)
+                ∙ add-neg mu)
+            ∙ mul-zero (g mu))
+        ∙ add-zero (f mu) in
+      ≤_trans _ _ _ (≤_of_≡ _ _ (sym lhs_eq)) lhs_step
+    where
+      mul-le-left : (a b c : R) → 𝟘 ≤ a → b ≤ c → a * b ≤ a * c
+      mul-le-left = over (algebra R) 3 _ λ ρ. simp (reify, fold-rat ρ) λ ha hbc. lin (ha ✕ hbc) unfold follows in tt
+
+      expand : (wi fmu gmu xi mu : R) → wi * (fmu + gmu * (xi - mu)) ≡ wi * fmu + gmu * (wi * xi - wi * mu)
+      expand = over (algebra R) 5 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+      neg-mul-r : (a b : R) → neg (a * b) ≡ a * neg b
+      neg-mul-r = over (algebra R) 2 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  pub square-convex : ConvexSubgrad (λ x. x * x) (λ x. (𝟙 + 𝟙) * x)
+  square-convex = record { support = sq-sup }
+    where
+      sq-sup : (x y : R) → x * x + ((𝟙 + 𝟙) * x) * (y - x) ≤ y * y
+      sq-sup = over (algebra R) 2 _ λ ρ.
+          simp (reify, fold-rat ρ) (lin (square (var 1 ⊕ ⊖ (var 0))) unfold follows in tt)
+
+  -- Weighted Second Moment >= Squared Weighted Mean: (E[X])^2 <= E[X^2]
+  pub thm-weighted-moment-ge-mean-sq : (w x : ℕ → R) (n : ℕ) → SimplexW w n
+      → let mu = sum (λ i. w i * x i) n in
+        mu * mu ≤ sum (λ i. w i * (x i * x i)) n
+  thm-weighted-moment-ge-mean-sq w x n sw =
+      thm-jensen-finite (λ z. z * z) (λ z. (𝟙 + 𝟙) * z) square-convex w x n sw
+
+  -- Exact Weighted Variance Decomposition: sum w_i (x_i - mu)^2 = sum w_i x_i^2 - mu^2
+  pub thm-weighted-variance-identity : (w x : ℕ → R) (n : ℕ) → SimplexW w n
+      → let mu = sum (λ i. w i * x i) n in
+        sum (λ i. w i * ((x i - mu) * (x i - mu))) n
+          ≡ sum (λ i. w i * (x i * x i)) n - mu * mu
+  thm-weighted-variance-identity w x n sw =
+      let mu = sum (λ i. w i * x i) n in
+      ap (λ h. sum h n) (fun_ext λ i. expand_sq (w i) (x i) mu)
+      ∙ sum-add (λ i. w i * (x i * x i)) (λ i. neg ((𝟙 + 𝟙) * mu) * (w i * x i) + w i * (mu * mu)) n
+      ∙ ap (λ r. sum (λ i. w i * (x i * x i)) n + r) (
+          sum-add (λ i. neg ((𝟙 + 𝟙) * mu) * (w i * x i)) (λ i. w i * (mu * mu)) n
+          ∙ ap (λ a. a + sum (λ i. w i * (mu * mu)) n) (sum-scale (neg ((𝟙 + 𝟙) * mu)) (λ i. w i * x i) n)
+          ∙ ap (λ b. neg ((𝟙 + 𝟙) * mu) * mu + b) (simplex-const w n (mu * mu) sw))
+      ∙ finish (sum (λ i. w i * (x i * x i)) n) mu
+    where
+      expand_sq : (wi xi mu : R)
+          → wi * ((xi - mu) * (xi - mu)) ≡ wi * (xi * xi) + (neg ((𝟙 + 𝟙) * mu) * (wi * xi) + wi * (mu * mu))
+      expand_sq = over (algebra R) 3 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+
+      finish : (s2 mu : R) → s2 + (neg ((𝟙 + 𝟙) * mu) * mu + mu * mu) ≡ s2 - mu * mu
+      finish = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+
+  -- ===========================================================================
+  -- 4. L-Smooth Gradient Descent Guaranteed Monotone Decrease & K-Step Rate
+  --    (Universal over arbitrary dimension n and step horizon K!)
+  -- ===========================================================================
+
+  -- Exact single-step L-smooth descent inequality for x' = x - lr * g:
+  --   If f(x') <= f(x) + <g, x' - x> + (L/2) ||x' - x||^2
+  --   then f(x') <= f(x) - lr * (1 - (L*lr)/2) * ||g||^2
+  pub thm-gd-descent-general : (n : ℕ) (x g : ℕ → R) (fx fx_next lr smooth_l : R)
+      → let dx : ℕ → R = λ i. neg (lr * g i) in
+        fx_next ≤ fx + dot_vec g dx n + ½ * smooth_l * norm2 dx n
+      → fx_next ≤ fx - lr * (𝟙 - ½ * smooth_l * lr) * norm2 g n
+  thm-gd-descent-general n x g fx fx_next lr smooth_l hsmooth =
+      let dx : ℕ → R = λ i. neg (lr * g i) in
+      let e_dot : dot_vec g dx n ≡ neg lr * norm2 g n =
+        ap (λ h. sum h n) (fun_ext λ i. dot_step lr (g i)) ∙ sum-scale (neg lr) (λ i. g i * g i) n in
+      let e_n2 : norm2 dx n ≡ (lr * lr) * norm2 g n =
+        ap (λ h. sum h n) (fun_ext λ i. n2_step lr (g i)) ∙ sum-scale (lr * lr) (λ i. g i * g i) n in
+      let rhs_eq : fx + dot_vec g dx n + ½ * smooth_l * norm2 dx n
+                 ≡ fx - lr * (𝟙 - ½ * smooth_l * lr) * norm2 g n =
+        rw (e_dot, e_n2) (simplify fx lr smooth_l (norm2 g n)) in
+      ≤_trans _ _ _ hsmooth (≤_of_≡ _ _ rhs_eq)
+    where
+      dot_step : (lr gi : R) → gi * neg (lr * gi) ≡ neg lr * (gi * gi)
+      dot_step = over (algebra R) 2 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+      n2_step : (lr gi : R) → neg (lr * gi) * neg (lr * gi) ≡ (lr * lr) * (gi * gi)
+      n2_step = over (algebra R) 2 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+      simplify : (fx lr L g2 : R)
+          → fx + neg lr * g2 + ½ * L * ((lr * lr) * g2) ≡ fx - lr * (𝟙 - ½ * L * lr) * g2
+      simplify = over (algebra R) 4 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+
+  -- Standard 0 <= lr, L*lr <= 1 => f(x') <= f(x) - (lr/2) * ||g||^2 <= f(x)
+  pub thm-gd-descent-half : (n : ℕ) (x g : ℕ → R) (fx fx_next lr smooth_l : R)
+      → 𝟘 ≤ lr → smooth_l * lr ≤ 𝟙
+      → let dx : ℕ → R = λ i. neg (lr * g i) in
+        fx_next ≤ fx + dot_vec g dx n + ½ * smooth_l * norm2 dx n
+      → (fx_next ≤ fx - ½ * lr * norm2 g n) × (fx_next ≤ fx)
+  thm-gd-descent-half n x g fx fx_next lr smooth_l hlr hcap hsmooth =
+      let h1 = thm-gd-descent-general n x g fx fx_next lr smooth_l hsmooth in
+      let hg2 = norm2_nonneg g n in
+      let h2 = tighten fx fx_next lr smooth_l (norm2 g n) hlr hcap hg2 h1 in
+      (h2, drop_term fx fx_next lr (norm2 g n) hlr hg2 h2)
+    where
+      tighten : (fx fn lr L g2 : R) → 𝟘 ≤ lr → L * lr ≤ 𝟙 → 𝟘 ≤ g2
+          → fn ≤ fx - lr * (𝟙 - ½ * L * lr) * g2
+          → fn ≤ fx - ½ * lr * g2
+      tighten = over (algebra R) 5 _ λ ρ.
+          simp (reify, fold-rat ρ) λ hlr hcap hg2 h1.
+            lin (h1 & hlr ✕ hcap ✕ hg2) unfold follows in tt
+
+      drop_term : (fx fn lr g2 : R) → 𝟘 ≤ lr → 𝟘 ≤ g2
+          → fn ≤ fx - ½ * lr * g2 → fn ≤ fx
+      drop_term = over (algebra R) 4 _ λ ρ.
+          simp (reify, fold-rat ρ) λ hlr hg2 h2. lin (h2 & hlr ✕ hg2) unfold follows in tt
+
+  -- K-step telescoping descent sum: sum_{t<K} (lr/2) ||g_t||^2 <= f(x_0) - f(x_K)
+  pub thm-gd-k-step-telescope : (K : ℕ) (fv g2v : ℕ → R) (lr : R)
+      → ((t : ℕ) → t < K → fv (suc t) ≤ fv t - ½ * lr * g2v t)
+      → sum (λ t. ½ * lr * g2v t) K ≤ fv 0 - fv K
+  thm-gd-k-step-telescope K fv g2v lr hstep =
+      let hsum : sum (λ t. ½ * lr * g2v t) K ≤ sum (λ t. fv t - fv (suc t)) K =
+        sum_mono _ _ K λ t ht. rearr (fv t) (fv (suc t)) (½ * lr * g2v t) (hstep t ht) in
+      let htel : sum (λ t. fv t - fv (suc t)) K ≡ fv 0 - fv K =
+        ap (λ h. sum h K) (fun_ext λ t. neg_flip (fv t) (fv (suc t)))
+        ∙ sum-scale (neg 𝟙) (λ t. fv (suc t) - fv t) K
+        ∙ ap (λ d. neg 𝟙 * d) (sum_telescopes fv K)
+        ∙ neg_finish (fv 0) (fv K) in
+      ≤_trans _ _ _ hsum (≤_of_≡ _ _ htel)
+    where
+      rearr : (a b c : R) → b ≤ a - c → c ≤ a - b
+      rearr = over (algebra R) 3 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+
+      neg_flip : (a b : R) → a - b ≡ neg 𝟙 * (b - a)
+      neg_flip = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+
+      neg_finish : (a b : R) → neg 𝟙 * (b - a) ≡ a - b
+      neg_finish = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+
+  -- ===========================================================================
+  -- 5. k-Step Banach Contraction / Geometric Decay (d_k <= rho^k * d_0)
+  -- ===========================================================================
+
+  pub thm-banach-contraction : (rho : R) (d : ℕ → R) (k : ℕ)
+      → 𝟘 ≤ rho
+      → ((t : ℕ) → d (suc t) ≤ rho * d t)
+      → d k ≤ (rho ^ k) * d 0
+  thm-banach-contraction rho d zero hrho hstep =
+      ≤_of_≡ _ _ (sym (one-mul (d 0)))
+  thm-banach-contraction rho d (suc k) hrho hstep =
+      let ih = thm-banach-contraction rho d k hrho hstep in
+      let h1 = hstep k in
+      step_mul rho (d (suc k)) (d k) (rho ^ k) (d 0) hrho h1 ih
+    where
+      step_mul : (r dk1 dk rk d0 : R) → 𝟘 ≤ r → dk1 ≤ r * dk → dk ≤ rk * d0 → dk1 ≤ (r * rk) * d0
+      step_mul = over (algebra R) 5 _ λ ρ.
+          simp (reify, fold-rat ρ) λ hr h1 h2. lin (h1 & hr ✕ h2) unfold follows in tt
+
+  -- ===========================================================================
+  -- 6. Gibbs' Inequality: KL(p || q) >= 0 for Arbitrary Finite Dimension n
+  -- ===========================================================================
+
+  -- Given ANY log-ratio operator `nlog_ratio p q` (standing for -log(q/p) = log(p/q))
+  -- satisfying the fundamental tangent bound `p - q <= p * nlog_ratio p q`,
+  -- KL(p || q) = sum_{i<n} p_i * nlog_ratio(p_i, q_i) >= 0 for all simplex p, q.
+  pub thm-gibbs-kl-nonneg : (nlog_ratio : R → R → R)
+      → ((a b : R) → 𝟘 ≤ a → 𝟘 ≤ b → a - b ≤ a * nlog_ratio a b)
+      → (p q : ℕ → R) (n : ℕ) → SimplexW p n → SimplexW q n
+      → 𝟘 ≤ sum (λ i. p i * nlog_ratio (p i) (q i)) n
+  thm-gibbs-kl-nonneg nlog_ratio htan p q n sp sq =
+      let h1 : sum (λ i. p i - q i) n ≤ sum (λ i. p i * nlog_ratio (p i) (q i)) n =
+        sum_mono _ _ n λ i hi. htan (p i) (q i) (sp.nonneg i hi) (sq.nonneg i hi) in
+      let h0 : sum (λ i. p i - q i) n ≡ 𝟘 =
+        sum-add p (λ i. neg (q i)) n
+        ∙ ap (λ t. sum p n + t) (
+            ap (λ h. sum h n) (fun_ext λ i. neg_as_mul (q i))
+            ∙ sum-scale (neg 𝟙) q n
+            ∙ ap (λ s. neg 𝟙 * s) sq.total)
+        ∙ ap (λ a. a + neg 𝟙 * 𝟙) sp.total
+        ∙ one_sub_one in
+      ≤_trans _ _ _ (≤_of_≡ _ _ (sym h0)) h1
+    where
+      neg_as_mul : (a : R) → neg a ≡ neg 𝟙 * a
+      neg_as_mul = over (algebra R) 1 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+
+      one_sub_one : 𝟙 {R = R} + neg 𝟙 * 𝟙 ≡ 𝟘
+      one_sub_one = ap (λ t. 𝟙 + t) (mul-one (neg 𝟙)) ∙ add-neg 𝟙
+
+  -- ===========================================================================
+  -- 7. L1-Linf Holder Inequality & Norm Equivalence (Arbitrary Dimension n)
+  -- ===========================================================================
+
+  pub thm-holder-l1-linf : (x y : ℕ → R) (n : ℕ) (M : R)
+      → 𝟘 ≤ M
+      → ((i : ℕ) → i < n → abs (y i) ≤ M)
+      → abs (dot_vec x y n) ≤ M * l1_norm x n
+  thm-holder-l1-linf x y n M hM hy =
+      let h_tri : abs (dot_vec x y n) ≤ sum (λ i. abs (x i * y i)) n =
+        abs-sum_local (λ i. x i * y i) n in
+      let h_term : sum (λ i. abs (x i * y i)) n ≤ sum (λ i. M * abs (x i)) n =
+        sum_mono _ _ n λ i hi. prod_abs_le (x i) (y i) M hM (hy i hi) in
+      ≤_trans _ _ _ h_tri (≤_trans _ _ _ h_term (≤_of_≡ _ _ (sum-scale M (λ i. abs (x i)) n)))
+    where
+      abs-sum_local : (f : ℕ → R) (k : ℕ) → abs (sum f k) ≤ sum (λ i. abs (f i)) k
+      abs-sum_local f k = abs-≤ _ _ (reals.Field.Sum.≤±-sum f _ k λ i _. ≤±-abs (f i))
+
+      prod_abs_le : (a b M : R) → 𝟘 ≤ M → abs b ≤ M → abs (a * b) ≤ M * abs a
+      prod_abs_le a b M hM hb =
+          let (ha_l, ha_r) = ≤±-abs a in
+          let (hb_l, hb_r) = ≤±-abs b in
+          abs-≤ (a * b) (M * abs a) (
+            bound_neg a b M (abs a) (abs b) hM hb ha_l ha_r hb_l hb_r,
+            bound_pos a b M (abs a) (abs b) hM hb ha_l ha_r hb_l hb_r)
+        where
+          bound_neg : (a b M aa ab : R) → 𝟘 ≤ M → ab ≤ M
+              → neg aa ≤ a → a ≤ aa → neg ab ≤ b → b ≤ ab → neg (M * aa) ≤ a * b
+          bound_neg = over (algebra R) 5 _ λ ρ.
+              simp (reify, fold-rat ρ) λ hM hb hal har hbl hbr.
+                lin (hal ✕ hbl & har ✕ hbr & hal ✕ hbr & har ✕ hbl & (hal & har) & hb ✕ (hal & har)) unfold follows in tt
+
+          bound_pos : (a b M aa ab : R) → 𝟘 ≤ M → ab ≤ M
+              → neg aa ≤ a → a ≤ aa → neg ab ≤ b → b ≤ ab → a * b ≤ M * aa
+          bound_pos = over (algebra R) 5 _ λ ρ.
+              simp (reify, fold-rat ρ) λ hM hb hal har hbl hbr.
+                lin (hal ✕ hbl & har ✕ hbr & hal ✕ hbr & har ✕ hbl & hb ✕ (hal & har)) unfold follows in tt
+
+  pub thm-l1-le-n-linf : (x : ℕ → R) (n : ℕ) (M : R)
+      → ((i : ℕ) → i < n → abs (x i) ≤ M)
+      → l1_norm x n ≤ whole n * M
+  thm-l1-le-n-linf x n M hx =
+      ≤_trans _ _ _ (sum_mono (λ i. abs (x i)) (λ _. M) n hx) (≤_of_≡ _ _ (sum-const M n))

@@ -1,0 +1,161 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Exact 64-Bit Modular Bitvector & x86-64 EFLAGS (CF, OF, ZF, SF) Machine Semantics.
+-- Proves exact unsigned carry (CF), unsigned borrow, signed two's-complement overflow (OF),
+-- zero/sign flags (ZF, SF), and modular ring/cancellation identities over [0, 2^64)
+-- with ZERO global axioms.
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+use native.Bool as NB
+from std.Bool use Bool, cond, false, true
+from std.Path use refl, ◌≡◌
+
+abbrev pub U64_MOD : ℕ
+U64_MOD = 18446744073709551616
+
+abbrev pub I64_SIGN : ℕ
+I64_SIGN = 9223372036854775808
+
+abbrev pub is_u64 : ℕ → Type 0
+is_u64 x = x < U64_MOD
+
+abbrev pub add64 : ℕ → ℕ → ℕ
+add64 a b = N.◌%◌ (N.◌+◌ a b) U64_MOD
+
+abbrev pub sub64 : ℕ → ℕ → ℕ
+sub64 a b = N.◌%◌ (N.◌+◌ (N.◌-◌ (N.◌+◌ a U64_MOD) b) 0) U64_MOD
+
+abbrev pub neg64 : ℕ → ℕ
+neg64 a = sub64 0 a
+
+abbrev pub mul64 : ℕ → ℕ → ℕ
+mul64 a b = N.◌%◌ (N.◌*◌ a b) U64_MOD
+
+abbrev pub bit_sign64 : ℕ → Bool
+bit_sign64 x = NB.ltb I64_SIGN (N.◌+◌ (N.◌%◌ x U64_MOD) 1)
+
+abbrev pub bool_eq : Bool → Bool → Bool
+bool_eq a b = cond a b (cond b false true)
+
+abbrev pub bool_neq : Bool → Bool → Bool
+bool_neq a b = cond a (cond b false true) b
+
+abbrev pub bool_and : Bool → Bool → Bool
+bool_and a b = cond a b false
+
+-- Exact x86-64 ADD r64, r64 flags:
+--   CF = (a + b >= 2^64)
+--   OF = (sign(a) == sign(b)) && (sign(res) != sign(a))
+--   ZF = (res == 0)
+--   SF = (res >= 2^63)
+abbrev pub add64_cf : ℕ → ℕ → Bool
+add64_cf a b = NB.ltb U64_MOD (N.◌+◌ (N.◌+◌ a b) 1)
+
+abbrev pub add64_of : ℕ → ℕ → Bool
+add64_of a b =
+    let sa = bit_sign64 a in
+    let sb = bit_sign64 b in
+    let sr = bit_sign64 (add64 a b) in
+    bool_and (bool_eq sa sb) (bool_neq sr sa)
+
+abbrev pub zf64 : ℕ → Bool
+zf64 r = NB.eqb (N.◌%◌ r U64_MOD) 0
+
+abbrev pub sf64 : ℕ → Bool
+sf64 r = bit_sign64 r
+
+-- Exact x86-64 SUB / CMP r64, r64 flags:
+--   CF = (a < b)  (unsigned borrow)
+--   OF = (sign(a) != sign(b)) && (sign(res) != sign(a))
+abbrev pub sub64_cf : ℕ → ℕ → Bool
+sub64_cf a b = NB.ltb a b
+
+abbrev pub sub64_of : ℕ → ℕ → Bool
+sub64_of a b =
+    let sa = bit_sign64 a in
+    let sb = bit_sign64 b in
+    let sr = bit_sign64 (sub64 a b) in
+    bool_and (bool_neq sa sb) (bool_neq sr sa)
+
+-- Packed 4-bit EFLAGS word: bit0=CF, bit1=OF, bit2=ZF, bit3=SF
+abbrev pub b2n : Bool → ℕ
+b2n b = cond b 1 0
+
+abbrev pub pack_eflags : Bool → Bool → Bool → Bool → ℕ
+pack_eflags cf of zf sf =
+    N.◌+◌ (b2n cf)
+      (N.◌+◌ (N.◌*◌ (b2n of) 2)
+        (N.◌+◌ (N.◌*◌ (b2n zf) 4)
+          (N.◌*◌ (b2n sf) 8)))
+
+abbrev pub add64_flags_spec : ℕ → ℕ → ℕ
+add64_flags_spec a b =
+    let r = add64 a b in
+    pack_eflags (add64_cf a b) (add64_of a b) (zf64 r) (sf64 r)
+
+abbrev pub sub64_flags_spec : ℕ → ℕ → ℕ
+sub64_flags_spec a b =
+    let r = sub64 a b in
+    pack_eflags (sub64_cf a b) (sub64_of a b) (zf64 r) (sf64 r)
+
+-- =============================================================================
+-- Proved Machine-Semantics Theorems (Universal over all u64 inputs, ZERO axioms)
+-- =============================================================================
+
+pub thm-add64-range : (a b : ℕ) → add64 a b < U64_MOD
+thm-add64-range a b = omega
+
+pub thm-sub64-range : (a b : ℕ) → sub64 a b < U64_MOD
+thm-sub64-range a b = omega
+
+pub thm-add64-comm : (a b : ℕ) → add64 a b ≡ add64 b a
+thm-add64-comm a b = omega
+
+pub thm-add64-zero-right : (a : ℕ) → is_u64 a → add64 a 0 ≡ a
+thm-add64-zero-right a ha = omega
+
+pub thm-sub64-self-zero : (a : ℕ) → is_u64 a → sub64 a a ≡ 0
+thm-sub64-self-zero a ha = omega
+
+pub thm-add64-sub64-cancel : (a b : ℕ) → is_u64 a → is_u64 b → sub64 (add64 a b) b ≡ a
+thm-add64-sub64-cancel a b ha hb = omega
+
+pub thm-sub64-add64-cancel : (a b : ℕ) → is_u64 a → is_u64 b → add64 (sub64 a b) b ≡ a
+thm-sub64-add64-cancel a b ha hb = omega
+
+pub thm-neg64-involutive : (a : ℕ) → is_u64 a → neg64 (neg64 a) ≡ a
+thm-neg64-involutive a ha = omega
+
+-- Unsigned carry theorem: CF == true <=> (a + b >= 2^64) <=> (add64 a b < a)
+pub thm-add64-cf-true-iff-ge : (a b : ℕ) → is_u64 a → is_u64 b
+    → (U64_MOD ≤ N.◌+◌ a b → add64_cf a b ≡ true)
+      × (N.◌+◌ a b < U64_MOD → add64_cf a b ≡ false)
+thm-add64-cf-true-iff-ge a b ha hb = (λ h. grind_qf, λ h. grind_qf)
+
+pub thm-add64-cf-wrap-lt : (a b : ℕ) → is_u64 a → is_u64 b
+    → (U64_MOD ≤ N.◌+◌ a b → add64 a b < a)
+      × (N.◌+◌ a b < U64_MOD → a ≤ add64 a b)
+thm-add64-cf-wrap-lt a b ha hb = (λ h. omega, λ h. omega)
+
+-- Signed overflow boundary theorems (i64_max + 1 overflows; i64_min + i64_min overflows; opposite signs never overflow!)
+pub thm-add64-of-opposite-signs-false : (a b : ℕ) → is_u64 a → is_u64 b
+    → a < I64_SIGN → I64_SIGN ≤ b → add64_of a b ≡ false
+thm-add64-of-opposite-signs-false a b ha hb hpos hneg = grind_qf
+
+pub thm-add64-of-pos-overflow : (a b : ℕ) → is_u64 a → is_u64 b
+    → a < I64_SIGN → b < I64_SIGN → I64_SIGN ≤ N.◌+◌ a b
+    → add64_of a b ≡ true
+thm-add64-of-pos-overflow a b ha hb ha_pos hb_pos hov = grind_qf
+
+pub thm-add64-of-neg-overflow : (a b : ℕ) → is_u64 a → is_u64 b
+    → I64_SIGN ≤ a → I64_SIGN ≤ b → N.◌+◌ a b < N.◌+◌ U64_MOD I64_SIGN
+    → add64_of a b ≡ true
+thm-add64-of-neg-overflow a b ha hb ha_neg hb_neg hov = grind_qf
+
+pub thm-sub64-of-same-sign-false : (a b : ℕ) → is_u64 a → is_u64 b
+    → ((a < I64_SIGN → b < I64_SIGN → sub64_of a b ≡ false)
+       × (I64_SIGN ≤ a → I64_SIGN ≤ b → sub64_of a b ≡ false))
+thm-sub64-of-same-sign-false a b ha hb = (λ h1 h2. grind_qf, λ h1 h2. grind_qf)
+
+pub thm-eflags-packed-bound : (cf of zf sf : Bool) → pack_eflags cf of zf sf < 16
+thm-eflags-packed-bound cf of zf sf = grind_qf
