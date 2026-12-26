@@ -9,6 +9,8 @@
 
 ## Included on main
 
+**On this experiment branch** · [Native C and Python bindings](rattle/experiments/finite-moments-gram/native-ffi/README.md) passed all 17,828 original pairs. [Compiled arithmetic checks](rattle/experiments/finite-moments-gram/translation-check/README.md) cover the 14 x86-64 arithmetic bodies and 14 altered versions.
+
 - [Optional Linux child-process library](rattle/library/child_process/README.md): spawning trusted executables and monitoring exits, selected contracts/adapter checks.
 - [Proof coverage and composition ledger](rattle/library/child_process/verification/COMPOSITION.md): what is checked, trusted, or still open.
 - [Solana compiler boundary and offline checks](docs/solana-rattlec-evaluation.md): toolchain boundaries and scoped regressions, not a verified target.

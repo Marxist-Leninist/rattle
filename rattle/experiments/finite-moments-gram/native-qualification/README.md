@@ -1,3 +1,5 @@
+> **Follow-up**  The [native binding and full replay](../native-ffi/README.md) and [compiled arithmetic checks](../translation-check/README.md) are now available. The original qualification record follows.
+
 # Native qualification: finite moments/Gram primitives
 This directory is the checked follow-up to the earlier source-only experiment. The only source change is the supported no-std main return ABI (`i32` to `u8`). Actual theorem, typing/MIR and native verdict passed with the recovered minimal checked host bundle. The static PIE executable exited 42, checked 17 explicit Boolean comparisons across 14 bounded public functions, and emitted no axioms sidecar. All three deliberately false source variants failed theorem elaboration at their expected mathematical return obligations, no theorem emitted. Original and corrected source hashes, exact toolchain/artifact hashes and negative diagnostics in receipt.json; public receipt strips only scratch directory prefixes from diagnostic text, original log SHA retained. No binaries are included.
  
