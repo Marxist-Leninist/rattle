@@ -1,0 +1,22 @@
+#![targets("x86_64-linux")]
+// Order-preserving row scatter-add: dst[idx[i], :] += src[i, :] for i = 0..n, in that order.
+// Same element order as numpy.add.at on a 2-D float32 target with a 1-D index, so results are bit-identical.
+// Every index is checked before the first write. Caller passes aligned, initialized, exclusive buffers.
+// Whole FFI / float semantics not proved.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scatter_add_rows(dst:*mut f32,src:*const f32,idx:*const u32,n:u64,rows:u64,cols:u64)->u64 {
+ if n==0 || rows==0 || cols==0 || rows>65535 || cols>65535 || n>16777216 {return 0;}
+ let a=dst as u64;let b=src as u64;let c=idx as u64;
+ if !valid(a,rows*cols*4)||!valid(b,n*cols*4)||!valid(c,n*4) {return 0;}
+ if !sep(a,rows*cols*4,b,n*cols*4)||!sep(a,rows*cols*4,c,n*4)||!sep(b,n*cols*4,c,n*4) {return 0;}
+ let mut bad=0u64;
+ for i in 0..n as usize {unsafe {if (*idx.add(i) as u64)>=rows {bad=bad+1;}}}
+ if bad>0 {return 0;}
+ for i in 0..n as usize {unsafe {
+  let d=(*idx.add(i) as usize)*(cols as usize);let s=i*(cols as usize);
+  for j in 0..cols as usize {*dst.add(d+j)=*dst.add(d+j)+*src.add(s+j);}
+ }}
+ n*cols
+}
+fn valid(a:u64,n:u64)->bool{a>0 && a<=281474976710656 && a%4==0 && n>0 && n<=4294967296}
+fn sep(a:u64,n:u64,b:u64,m:u64)->bool{a+n<=b || b+m<=a}
