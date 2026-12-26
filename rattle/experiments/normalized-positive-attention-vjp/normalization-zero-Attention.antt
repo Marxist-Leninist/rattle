@@ -1,0 +1,191 @@
+-- SPDX-License-Identifier: Apache-2.0
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌, ◌∙◌, ap, sym, refl, subst
+from native.Rat use ℚ, 𝟘, 𝟙, ◌+◌, ◌*◌, neg, inv, ◌<◌, ◌≤◌, add-zero, add-neg, add_comm, add_assoc, mul_assoc, mul_comm, mul-add, mul-zero, mul-one, zero-mul, ind₂, ind₃, ℚ_set, sound, computes, ≤_refl, add_mono, total, <_of_<_of_≤, mul-inv_of_pos, inv-pos, mul-pos
+
+abbrev pub sum : List ℚ → ℚ
+sum [] = 𝟘
+sum (x ∷ xs) = x + sum xs
+
+abbrev pub scale : ℚ → List ℚ → List ℚ
+scale k [] = []
+scale k (x ∷ xs) = (k * x) ∷ scale k xs
+
+pub sum_scale : (k : ℚ) (xs : List ℚ) → sum (scale k xs) ≡ k * sum xs
+sum_scale k [] = sym (mul-zero k)
+sum_scale k (x ∷ xs) =
+  ap (λ t. k * x + t) (sum_scale k xs) ∙ sym (mul-add k x (sum xs))
+
+abbrev pub Nonnegative : List ℚ → Type 0
+Nonnegative [] = Unit {0}
+Nonnegative (x ∷ xs) = 𝟘 ≤ x × Nonnegative xs
+
+abbrev pub Positive : List ℚ → Type 0
+Positive [] = Unit {0}
+Positive (x ∷ xs) = 𝟘 < x × Positive xs
+
+pub add_nonnegative : (x y : ℚ) → 𝟘 ≤ x → 𝟘 ≤ y → 𝟘 ≤ x + y
+add_nonnegative x y hx hy =
+  let h = add_mono 𝟘 x y hx in
+  native.Rat.≤_trans 𝟘 y (x + y) hy (subst (λ t. t ≤ x + y) (add_comm 𝟘 y ∙ add-zero y) h)
+
+pub positive_nonnegative : (xs : List ℚ) → Positive xs → Nonnegative xs
+positive_nonnegative [] h = tt
+positive_nonnegative (x ∷ xs) h = (total x 𝟘 h.0, positive_nonnegative xs h.1)
+
+pub sum_nonnegative : (xs : List ℚ) → Nonnegative xs → 𝟘 ≤ sum xs
+sum_nonnegative [] h = ≤_refl 𝟘
+sum_nonnegative (x ∷ xs) h = add_nonnegative x (sum xs) h.0 (sum_nonnegative xs h.1)
+
+pub denominator_positive : (x : ℚ) (xs : List ℚ) → Positive (x ∷ xs) → 𝟘 < sum (x ∷ xs)
+denominator_positive x xs h =
+  <_of_<_of_≤ 𝟘 x (x + sum xs) h.0
+    (subst (λ t. t ≤ x + sum xs) (add_comm 𝟘 x ∙ add-zero x)
+      (subst (λ t. 𝟘 + x ≤ t) (add_comm (sum xs) x)
+        (add_mono 𝟘 (sum xs) x (sum_nonnegative xs (positive_nonnegative xs h.1)))))
+
+abbrev pub normalize : List ℚ → List ℚ
+normalize xs = scale (inv (sum xs)) xs
+
+pub normalize_sum : (x : ℚ) (xs : List ℚ) → Positive (x ∷ xs) → sum (normalize (x ∷ xs)) ≡ 𝟘
+normalize_sum x xs h =
+  sum_scale (inv (sum (x ∷ xs))) (x ∷ xs)
+  ∙ mul_comm (inv (sum (x ∷ xs))) (sum (x ∷ xs))
+  ∙ mul-inv_of_pos (sum (x ∷ xs)) (denominator_positive x xs h)
+
+-- Each observation is already paired with one log-weight tangent / upstream gradient.
+abbrev pub Row : Type 0
+Row = ℚ × ℚ
+abbrev pub weights : List Row → List ℚ
+weights [] = []
+weights ((w,d) ∷ xs) = w ∷ weights xs
+
+abbrev pub weighted : List Row → ℚ
+weighted [] = 𝟘
+weighted ((w,d) ∷ xs) = w * d + weighted xs
+
+abbrev pub centered : ℚ → List Row → List ℚ
+centered c [] = []
+centered c ((w,d) ∷ xs) = (w * (d + neg c)) ∷ centered c xs
+
+pub algebra_center : (w d c : ℚ) → w * (d + neg c) ≡ w * d + neg (c * w)
+unfolding computes
+algebra_center = ind₃ (λ w d c. ℚ_set _ _) λ w d c. sound omega
+
+pub algebra_sum : (a b c : ℚ) → (a + neg b) + c ≡ (a + c) + neg b
+unfolding computes
+algebra_sum = ind₃ (λ a b c. ℚ_set _ _) λ a b c. sound omega
+
+pub neg_dist : (a b : ℚ) → neg (a + b) ≡ neg a + neg b
+unfolding computes
+neg_dist = ind₂ (λ a b. ℚ_set _ _) λ a b. sound omega
+
+pub neg_zero : neg 𝟘 ≡ 𝟘
+unfolding computes
+neg_zero = sound omega
+
+pub center_sum : (c : ℚ) (xs : List Row) → sum (centered c xs) ≡ weighted xs + neg (c * sum (weights xs))
+center_sum c [] =
+  sym (ap (λ t. 𝟘 + neg t) (mul-zero c) ∙
+    (native.Rat.add_comm 𝟘 (neg 𝟘) ∙ add-zero (neg 𝟘)) ∙ neg_zero)
+center_sum c ((w,d) ∷ xs) =
+  ap (λ t. w * (d + neg c) + t) (center_sum c xs)
+  ∙ ap (λ t. t + (weighted xs + neg (c * sum (weights xs)))) (algebra_center w d c)
+  ∙ sym (add_assoc (w * d + neg (c * w)) (weighted xs) (neg (c * sum (weights xs))))
+  ∙ ap (λ t. t + neg (c * sum (weights xs))) (algebra_sum (w * d) (c * w) (weighted xs))
+  ∙ add_assoc (w * d + weighted xs) (neg (c * w)) (neg (c * sum (weights xs)))
+  ∙ ap (λ t. w * d + weighted xs + t) (sym (neg_dist (c * w) (c * sum (weights xs))) ∙ ap neg (sym (mul-add c w (sum (weights xs)))))
+
+abbrev pub vjp : List Row → List ℚ
+vjp xs = centered (weighted xs) xs
+
+pub vjp_zero : (xs : List Row) → sum (weights xs) ≡ 𝟙 → sum (vjp xs) ≡ 𝟘
+vjp_zero xs h =
+  center_sum (weighted xs) xs
+  ∙ ap (λ t. weighted xs + neg ((weighted xs) * t)) h
+  ∙ ap (λ t. weighted xs + neg t) (mul-one (weighted xs))
+  ∙ add-neg (weighted xs)
+
+abbrev pub rescale_rows : ℚ → List Row → List Row
+rescale_rows k [] = []
+rescale_rows k ((w,d) ∷ xs) = ((k * w,d) ∷ rescale_rows k xs)
+
+pub weights_rescale : (k : ℚ) (xs : List Row) → weights (rescale_rows k xs) ≡ scale k (weights xs)
+weights_rescale k [] = refl
+weights_rescale k ((w,d) ∷ xs) = ap (λ t. (k * w) ∷ t) (weights_rescale k xs)
+
+pub weighted_rescale : (k : ℚ) (xs : List Row) → weighted (rescale_rows k xs) ≡ k * weighted xs
+weighted_rescale k [] = sym (mul-zero k)
+weighted_rescale k ((w,d) ∷ xs) =
+  ap (λ t. (k * w) * d + t) (weighted_rescale k xs)
+  ∙ ap (λ t. t + k * weighted xs) (mul_assoc k w d)
+  ∙ sym (mul-add k (w * d) (weighted xs))
+
+abbrev pub normalized_rows : List Row → List Row
+normalized_rows xs = rescale_rows (inv (sum (weights xs))) xs
+
+pub row_normalization : (r : Row) (xs : List Row) → Positive (weights (r ∷ xs)) → sum (weights (normalized_rows (r ∷ xs))) ≡ 𝟙
+row_normalization (w,d) xs h =
+  ap sum (weights_rescale (inv (sum (weights ((w,d) ∷ xs)))) ((w,d) ∷ xs))
+  ∙ normalize_sum w (weights xs) h
+
+pub normalized_vjp_zero : (r : Row) (xs : List Row) → Positive (weights (r ∷ xs)) → sum (vjp (normalized_rows (r ∷ xs))) ≡ 𝟘
+normalized_vjp_zero r xs h = vjp_zero (normalized_rows (r ∷ xs)) (row_normalization r xs h)
+
+abbrev pub shift_rows : ℚ → List Row → List Row
+shift_rows k [] = []
+shift_rows k ((w,d) ∷ xs) = ((w,d + k) ∷ shift_rows k xs)
+
+pub shift_weights : (k : ℚ) (xs : List Row) → weights (shift_rows k xs) ≡ weights xs
+shift_weights k [] = refl
+shift_weights k ((w,d) ∷ xs) = ap (λ t. w ∷ t) (shift_weights k xs)
+
+pub shuffle4 : (a b c d : ℚ) → (a + b) + (c + d) ≡ (a + c) + (b + d)
+shuffle4 a b c d =
+  add_assoc a b (c + d) ∙ ap (λ t. a + t) (sym (add_assoc b c d) ∙ ap (λ t. t + d) (add_comm b c) ∙ add_assoc c b d)
+  ∙ sym (add_assoc a c (b + d))
+
+pub shift_weighted : (k : ℚ) (xs : List Row) → weighted (shift_rows k xs) ≡ weighted xs + k * sum (weights xs)
+shift_weighted k [] = sym (ap (λ t. 𝟘 + t) (mul-zero k) ∙ add-zero 𝟘)
+shift_weighted k ((w,d) ∷ xs) =
+  ap (λ t. w * (d + k) + t) (shift_weighted k xs)
+  ∙ ap (λ t. t + (weighted xs + k * sum (weights xs))) (mul-add w d k)
+  ∙ shuffle4 (w * d) (w * k) (weighted xs) (k * sum (weights xs))
+  ∙ ap (λ t. w * d + weighted xs + t) (ap (λ t. t + k * sum (weights xs)) (mul_comm w k) ∙ sym (mul-add k w (sum (weights xs))))
+
+pub center_shift_algebra : (d c k : ℚ) → (d + k) + neg (c + k) ≡ d + neg c
+unfolding computes
+center_shift_algebra = ind₃ (λ d c k. ℚ_set _ _) λ d c k. sound omega
+
+pub shift_centered : (c k : ℚ) (xs : List Row) → centered (c + k) (shift_rows k xs) ≡ centered c xs
+shift_centered c k [] = refl
+shift_centered c k ((w,d) ∷ xs) =
+  ap (λ t. (w * ((d + k) + neg (c + k))) ∷ t) (shift_centered c k xs)
+  ∙ ap (λ t. (w * t) ∷ centered c xs) (center_shift_algebra d c k)
+
+pub gauge_invariant : (k : ℚ) (xs : List Row) → sum (weights xs) ≡ 𝟙 → vjp (shift_rows k xs) ≡ vjp xs
+gauge_invariant k xs h =
+  ap (λ t. centered t (shift_rows k xs))
+    (shift_weighted k xs ∙ ap (λ t. weighted xs + k * t) h ∙ ap (λ t. weighted xs + t) (mul-one k))
+  ∙ shift_centered (weighted xs) k xs
+
+-- Centered normalized weights equal the two explicitly expanded terms of the quotient derivative.
+abbrev pub quotient_terms : ℚ → ℚ → List Row → List ℚ
+quotient_terms k m [] = []
+quotient_terms k m ((w,d) ∷ xs) = ((k * w) * d + neg (((k * w) * k) * m)) ∷ quotient_terms k m xs
+
+pub quotient_row : (a k m d : ℚ) → a * (d + neg (k * m)) ≡ a * d + neg ((a * k) * m)
+quotient_row a k m d =
+  algebra_center a d (k * m) ∙ ap (λ t. a * d + neg t)
+    (mul_comm (k * m) a ∙ sym (mul_assoc a k m))
+
+pub quotient_expand : (k m : ℚ) (xs : List Row) → centered (k * m) (rescale_rows k xs) ≡ quotient_terms k m xs
+quotient_expand k m [] = refl
+quotient_expand k m ((w,d) ∷ xs) =
+  ap (λ t. ((k * w) * (d + neg (k * m))) ∷ t) (quotient_expand k m xs)
+  ∙ ap (λ t. t ∷ quotient_terms k m xs) (quotient_row (k * w) k m d)
+
+pub normalized_formula : (xs : List Row) → vjp (normalized_rows xs) ≡ quotient_terms (inv (sum (weights xs))) (weighted xs) xs
+normalized_formula xs =
+  ap (λ t. centered t (normalized_rows xs)) (weighted_rescale (inv (sum (weights xs))) xs)
+  ∙ quotient_expand (inv (sum (weights xs))) (weighted xs) xs
