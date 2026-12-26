@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Exact bounded finite moment / Gram certificate primitives.
+//! All products fit u64 under declared contracts. Inputs are shifted
+//! non-negative observations; signed translation is handled by caller.
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+ghost { from std.Logic use ◌⊎◌ };
+
+#[total]
+pub fn append_count(n: u64) -> u64
+    requires { n ≤ 63 }
+    ensures { result ≡ n + 1 }
+{ n + 1 }
+
+#[total]
+pub fn append_sum(s: u64, x: u64) -> u64
+    requires { s ≤ 32256 × x ≤ 512 }
+    ensures { result ≡ s + x }
+{ s + x }
+
+#[total]
+pub fn append_square_sum(q: u64, x: u64) -> u64
+    requires { q ≤ 16515072 × x ≤ 512 }
+    ensures { result ≡ q + x * x }
+{ q + x * x }
+
+#[total]
+pub fn append_product_sum(p: u64, x: u64, y: u64) -> u64
+    requires { p ≤ 16515072 × x ≤ 512 × y ≤ 512 }
+    ensures { result ≡ p + x * y }
+{ p + x * y }
+
+#[total]
+pub fn merge_count(a: u64, b: u64) -> u64
+    requires { a + b ≤ 64 }
+    ensures { result ≡ a + b }
+{ a + b }
+
+#[total]
+pub fn merge_sum(a: u64, b: u64) -> u64
+    requires { a + b ≤ 32768 }
+    ensures { result ≡ a + b }
+{ a + b }
+
+#[total]
+pub fn merge_square_sum(a: u64, b: u64) -> u64
+    requires { a + b ≤ 16777216 }
+    ensures { result ≡ a + b }
+{ a + b }
+
+#[total]
+pub fn scatter_nonnegative(n: u64, s: u64, q: u64) -> u64
+    requires { n ≤ 64 × s ≤ 32768 × q ≤ 16777216 }
+    ensures {
+        (result ≡ 1 × s * s ≤ n * q)
+        ⊎ (result ≡ 0 × n * q + 1 ≤ s * s)
+    }
+{ if s * s <= n * q { 1 } else { 0 } }
+
+#[total]
+pub fn scatter_numerator(n: u64, s: u64, q: u64) -> u64
+    requires { n ≤ 64 × s ≤ 32768 × q ≤ 16777216 × s * s ≤ n * q }
+    ensures { result ≡ n * q - s * s }
+{ n * q - s * s }
+
+#[total]
+pub fn population_denominator(n: u64) -> u64
+    requires { 1 ≤ n × n ≤ 64 }
+    ensures { result ≡ n * n × 1 ≤ result }
+{ n * n }
+
+#[total]
+pub fn sample_denominator(n: u64) -> u64
+    requires { 2 ≤ n × n ≤ 64 }
+    ensures { result ≡ n * (n - 1) × 1 ≤ result }
+{ n * (n - 1) }
+
+#[total]
+pub fn covariance_magnitude(n: u64, sx: u64, sy: u64, prod: u64) -> u64
+    requires { n ≤ 64 × sx ≤ 32768 × sy ≤ 32768 × prod ≤ 16777216 }
+    ensures {
+        (sx * sy ≤ n * prod × result ≡ n * prod - sx * sy)
+        ⊎ (n * prod + 1 ≤ sx * sy × result ≡ sx * sy - n * prod)
+    }
+{
+    let l: u64 = n * prod;
+    let r: u64 = sx * sy;
+    if l >= r { l - r } else { r - l }
+}
+
+#[total]
+pub fn covariance_sign(n: u64, sx: u64, sy: u64, prod: u64) -> u64
+    requires { n ≤ 64 × sx ≤ 32768 × sy ≤ 32768 × prod ≤ 16777216 }
+    ensures {
+        (result ≡ 0 × n * prod ≡ sx * sy)
+        ⊎ ((result ≡ 1 × sx * sy + 1 ≤ n * prod)
+        ⊎ (result ≡ 2 × n * prod + 1 ≤ sx * sy))
+    }
+{
+    let l: u64 = n * prod;
+    let r: u64 = sx * sy;
+    if l == r { 0 } else if l > r { 1 } else { 2 }
+}
+
+#[total]
+pub fn gram_psd_gate(dx: u64, dy: u64, c: u64) -> u64
+    requires { dx ≤ 1073741824 × dy ≤ 1073741824 × c ≤ 1073741824 }
+    ensures {
+        (result ≡ 1 × c * c ≤ dx * dy)
+        ⊎ (result ≡ 0 × dx * dy + 1 ≤ c * c)
+    }
+{ if c * c <= dx * dy { 1 } else { 0 } }
+
+#[total]
+fn main() -> u8 {
+    // x=[1,2,3], y=[5,3,1] : scatter x=6, y=24, cov=-12.
+    if append_count(2) == 3 && append_sum(3,3) == 6
+       && append_square_sum(5,3) == 14 && append_product_sum(11,3,1) == 14
+       && merge_count(1,2) == 3 && merge_sum(1,5) == 6 && merge_square_sum(1,13) == 14
+       && scatter_nonnegative(3,6,14) == 1 && scatter_nonnegative(3,7,14) == 0
+       && scatter_numerator(3,6,14) == 6 && scatter_numerator(3,9,35) == 24
+       && population_denominator(3) == 9 && sample_denominator(3) == 6
+       && covariance_magnitude(3,6,9,14) == 12 && covariance_sign(3,6,9,14) == 2
+       && gram_psd_gate(6,24,12) == 1 && gram_psd_gate(6,24,13) == 0
+    { 42 } else { 1 }
+}
+

@@ -1,0 +1,82 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Bridge to the existing arbitrary-finite-list moments library, not a new
+-- proof of its Cauchy/variance theorems.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from native.List use length, take, get_or, get_elem?, get_elem?-eq-get_or, lengths
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl, ap, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.prefix_moments.specs.Moments use dot, mass, total, one, weighted_mean_square
+
+abbrev pub value : ℕ → ℕ
+value x = x
+
+abbrev pub prefix_total : List ℕ → ℕ → ℕ
+prefix_total xs n = total one value (take n xs)
+
+abbrev pub prefix_square : List ℕ → ℕ → ℕ
+prefix_square xs n = dot one value value (take n xs)
+
+abbrev pub bounded_prefix : ℕ → List ℕ → ℕ → Type 0
+bounded_prefix limit xs n = (i : ℕ) → i < n → get_or xs i 0 ≤ limit
+
+abbrev pub admissible : List ℕ → ℕ → Type 0
+admissible xs n = n ≤ 64 × bounded_prefix 512 xs n
+
+pub bounded_zero : (limit : ℕ) (xs : List ℕ) → bounded_prefix limit xs 0
+bounded_zero limit xs = λ i hi. absurd omega
+
+pub read_value : (xs : List ℕ) (i x : ℕ) → i < length xs →
+    get_elem? xs i ≡ some x → get_or xs i 0 ≡ x
+read_value xs i x room found = grind (get_elem?-eq-get_or xs 0 room)
+
+pub prefix_total_zero : (xs : List ℕ) → prefix_total xs 0 ≡ 0
+unfolding dot
+prefix_total_zero xs = refl
+
+pub prefix_square_zero : (xs : List ℕ) → prefix_square xs 0 ≡ 0
+unfolding dot
+prefix_square_zero xs = refl
+
+pub prefix_total_suc : (xs : List ℕ) (n : ℕ) → n < length xs →
+    prefix_total xs (suc n) ≡ prefix_total xs n + get_or xs n 0
+unfolding dot
+prefix_total_suc [] n room = absurd omega
+prefix_total_suc (x ∷ xs) zero room = omega
+prefix_total_suc (x ∷ xs) (suc n) room = omega (prefix_total_suc xs n omega)
+
+pub prefix_square_suc : (xs : List ℕ) (n : ℕ) → n < length xs →
+    prefix_square xs (suc n) ≡ prefix_square xs n + get_or xs n 0 * get_or xs n 0
+unfolding dot
+prefix_square_suc [] n room = absurd omega
+prefix_square_suc (x ∷ xs) zero room = omega
+prefix_square_suc (x ∷ xs) (suc n) room = omega (prefix_square_suc xs n omega)
+
+pub prefix_total_next : (xs : List ℕ) (n : ℕ) → n < length xs →
+    prefix_total xs (n + 1) ≡ prefix_total xs n + get_or xs n 0
+prefix_total_next xs n room = grind (prefix_total_suc xs n room)
+
+pub prefix_square_next : (xs : List ℕ) (n : ℕ) → n < length xs →
+    prefix_square xs (n + 1) ≡ prefix_square xs n + get_or xs n 0 * get_or xs n 0
+prefix_square_next xs n room = grind (prefix_square_suc xs n room)
+
+pub prefix_length : (xs : List ℕ) (n : ℕ) → n ≤ length xs → length (take n xs) ≡ n
+prefix_length xs zero room = refl
+prefix_length [] (suc n) room = absurd omega
+prefix_length (x ∷ xs) (suc n) room = ap suc (prefix_length xs n omega)
+
+pub mass_length : (xs : List ℕ) → mass one xs ≡ length xs
+unfolding dot
+mass_length [] = refl
+mass_length (x ∷ xs) = omega (mass_length xs)
+
+pub prefix_gram : (xs : List ℕ) (n : ℕ) → n ≤ length xs →
+    prefix_total xs n * prefix_total xs n ≤ n * prefix_square xs n
+prefix_gram xs n room = grind (weighted_mean_square one value (take n xs), mass_length (take n xs), prefix_length xs n room)
+
+pub bounded_next : (limit : ℕ) (xs : List ℕ) (n : ℕ) → bounded_prefix limit xs n →
+    get_or xs n 0 ≤ limit → bounded_prefix limit xs (n + 1)
+bounded_next limit xs n before current = λ j hj.
+    let cases : (j < n) ⊎ (j ≡ n) = omega in
+    elim cases [ inl previous ↦ before j previous | inr same ↦ rw same current ]
