@@ -1,0 +1,613 @@
+-- SPDX-License-Identifier: Apache-2.0
+from Prim.Native.Nat use ℕ, zero, suc, ◌*◌
+from native.Rat use ℚ, 𝟘, neg, add-neg, mul_comm
+from native.Rat use ◌+◌ as ◌+q◌, ◌*◌ as ◌*q◌
+from std.Bool use Bool, true, false, not
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌, ◌∙◌, refl, ap
+
+from Prim.Native.Nat use ◌+◌
+from native.Nat use mul-suc
+from native.Rat use add_assoc, add_comm, add-zero, zero-mul, mul-zero, ind₂, ℚ_set, sound, computes, 𝟙, inv, mul-inv, mul-one, mul_assoc, mul-add
+from std.Path use sym
+
+
+-- Zero-extended coefficient lookup over arbitrary finite rational lists.
+abbrev pub at : List ℚ → ℕ → ℚ
+at [] n = 𝟘
+at (x ∷ xs) zero = x
+at (x ∷ xs) (suc n) = at xs n
+
+-- Odd coefficient 2n+1 in A(x)B(-x), with true = even exponent of B.
+-- Pair decomposition: remove the two endpoints i=0 and j=0; each inner
+-- term belongs to tail(A), tail(B) at degree 2n-1, with polarity flipped.
+abbrev pub bucket : List ℚ → List ℚ → ℕ → Bool → ℚ
+bucket [] ys n b = 𝟘
+bucket (a ∷ xs) [] n b = 𝟘
+bucket (a ∷ xs) (b ∷ ys) zero true = at xs zero *q b
+bucket (a ∷ xs) (b ∷ ys) zero false = a *q at ys zero
+bucket (a ∷ xs) (b ∷ ys) (suc n) true =
+    at xs (2 * suc n) *q b +q bucket xs ys n false
+bucket (a ∷ xs) (b ∷ ys) (suc n) false =
+    a *q at ys (2 * suc n) +q bucket xs ys n true
+
+-- Pair each (i,j) with (j,i): odd total degree flips the parity
+-- of j, and rational multiplication commutes. This holds for
+-- arbitrary distinct A,B as well as the equal-list Q case.
+pub swap_bucket : (xs ys : List ℚ) (n : ℕ) (side : Bool) →
+    bucket xs ys n side ≡ bucket ys xs n (not side)
+swap_bucket [] [] n side = refl
+swap_bucket [] (b ∷ ys) n side = refl
+swap_bucket (a ∷ xs) [] n side = refl
+swap_bucket (a ∷ xs) (b ∷ ys) zero true = mul_comm (at xs zero) b
+swap_bucket (a ∷ xs) (b ∷ ys) zero false = mul_comm a (at ys zero)
+swap_bucket (a ∷ xs) (b ∷ ys) (suc n) true =
+    ap (λ t. t +q bucket xs ys n false) (mul_comm (at xs (2 * suc n)) b)
+    ∙ ap (λ t. b *q at xs (2 * suc n) +q t) (swap_bucket xs ys n false)
+swap_bucket (a ∷ xs) (b ∷ ys) (suc n) false =
+    ap (λ t. t +q bucket xs ys n true) (mul_comm a (at ys (2 * suc n)))
+    ∙ ap (λ t. at ys (2 * suc n) *q a +q t) (swap_bucket xs ys n true)
+
+abbrev pub odd_coefficient : List ℚ → List ℚ → ℕ → ℚ
+odd_coefficient xs ys n = bucket xs ys n true +q neg (bucket xs ys n false)
+
+pub odd_cancellation : (q : List ℚ) (n : ℕ) → odd_coefficient q q n ≡ 𝟘
+odd_cancellation q n =
+    ap (λ t. t +q neg (bucket q q n false)) (swap_bucket q q n true)
+    ∙ add-neg (bucket q q n false)
+
+-- Direct finite Cauchy enumeration bridge; prior source above is unchanged.
+
+-- idx(n,a) is a+2n, written structurally.
+abbrev pub idx : ℕ → ℕ → ℕ
+idx zero a = a
+idx (suc n) a = suc (suc (idx n a))
+
+pub idx_closed : (n a : ℕ) → idx n a ≡ 2 * n + a
+idx_closed zero a = grind_qf
+idx_closed (suc n) a = grind_qf (idx_closed n a, mul-suc 2 n)
+
+pub idx_zero : (n : ℕ) → idx n zero ≡ 2 * n
+idx_zero n = grind_qf (idx_closed n zero)
+
+pub idx_shift : (n a : ℕ) → idx n (suc a) ≡ suc (idx n a)
+idx_shift zero a = refl
+idx_shift (suc n) a = ap (λ t. suc (suc t)) (idx_shift n a)
+
+pub idx_shift2 : (n a : ℕ) → idx n (suc (suc a)) ≡ idx (suc n) a
+idx_shift2 n a = idx_shift n (suc a) ∙ ap suc (idx_shift n a)
+
+-- Enumerates n+1 terms, j=b,b+2,...,b+2n; i=a+2n,a+2(n-1),...,a.
+-- Consequently each term i+j=a+b+2n, with no repeated index.
+abbrev pub indexed_sum : List ℚ → List ℚ → ℕ → ℕ → ℕ → ℚ
+indexed_sum xs ys zero a b = at xs a *q at ys b
+indexed_sum xs ys (suc n) a b =
+    at xs (idx (suc n) a) *q at ys b +q indexed_sum xs ys n a (suc (suc b))
+
+pub indexed_nil_left : (ys : List ℚ) (n a b : ℕ) → indexed_sum [] ys n a b ≡ 𝟘
+indexed_nil_left ys zero a b = zero-mul (at ys b)
+indexed_nil_left ys (suc n) a b =
+    ap (λ t. t +q indexed_sum [] ys n a (suc (suc b))) (zero-mul (at ys b))
+    ∙ ap (λ t. 𝟘 +q t) (indexed_nil_left ys n a (suc (suc b)))
+    ∙ add-zero 𝟘
+
+pub indexed_nil_right : (xs : List ℚ) (n a b : ℕ) → indexed_sum xs [] n a b ≡ 𝟘
+indexed_nil_right xs zero a b = mul-zero (at xs a)
+indexed_nil_right xs (suc n) a b =
+    ap (λ t. t +q indexed_sum xs [] n a (suc (suc b))) (mul-zero (at xs (idx (suc n) a)))
+    ∙ ap (λ t. 𝟘 +q t) (indexed_nil_right xs n a (suc (suc b)))
+    ∙ add-zero 𝟘
+
+-- Dropping the head of each input corresponds to subtracting one from both
+-- exponents, for an arbitrary number of conventional indexed terms.
+pub indexed_shift : (x y : ℚ) (xs ys : List ℚ) (n a b : ℕ) →
+    indexed_sum (x ∷ xs) (y ∷ ys) n (suc a) (suc b) ≡ indexed_sum xs ys n a b
+indexed_shift x y xs ys zero a b = refl
+indexed_shift x y xs ys (suc n) a b =
+    ap (λ t. t *q at ys b +q indexed_sum (x ∷ xs) (y ∷ ys) n (suc a) (suc (suc (suc b))))
+       (ap (at (x ∷ xs)) (idx_shift (suc n) a))
+    ∙ ap (λ t. at xs (idx (suc n) a) *q at ys b +q t)
+         (indexed_shift x y xs ys n a (suc (suc b)))
+
+-- Isolate the last term while preserving the original first-to-last
+-- enumeration. This is the needed regrouping when the odd-j bucket
+-- removes its high-j endpoint.
+pub indexed_snoc : (xs ys : List ℚ) (n a b : ℕ) →
+    indexed_sum xs ys (suc n) a b ≡
+    indexed_sum xs ys n (suc (suc a)) b +q at xs a *q at ys (idx (suc n) b)
+indexed_snoc xs ys zero a b = refl
+indexed_snoc xs ys (suc n) a b =
+    ap (λ t. at xs (idx (suc (suc n)) a) *q at ys b +q t)
+       (indexed_snoc xs ys n a (suc (suc b)))
+    ∙ ap (λ t. t *q at ys b +q (indexed_sum xs ys n (suc (suc a)) (suc (suc b)) +q at xs a *q at ys (idx (suc n) (suc (suc b)))))
+         (ap (at xs) (sym (idx_shift2 (suc n) a)))
+    ∙ sym (add_assoc (at xs (idx (suc n) (suc (suc a))) *q at ys b)
+          (indexed_sum xs ys n (suc (suc a)) (suc (suc b)))
+          (at xs a *q at ys (idx (suc n) (suc (suc b)))))
+    ∙ ap (λ t. indexed_sum xs ys (suc n) (suc (suc a)) b +q at xs a *q t)
+         (ap (at ys) (idx_shift2 (suc n) b))
+
+pub odd_at : (x : ℚ) (xs : List ℚ) (n : ℕ) →
+    at (x ∷ xs) (idx n 1) ≡ at xs (2 * n)
+odd_at x xs n =
+    ap (at (x ∷ xs)) (idx_shift n zero) ∙ ap (at xs) (idx_zero n)
+
+-- For k=2n+1, true: j=0,2,...,2n; false: j=1,3,...,2n+1.
+-- The corresponding i=k-j in both cases is explicitly generated.
+abbrev pub direct_bucket : List ℚ → List ℚ → ℕ → Bool → ℚ
+direct_bucket xs ys n true = indexed_sum xs ys n 1 0
+direct_bucket xs ys n false = indexed_sum xs ys n 0 1
+
+pub direct_bridge : (xs ys : List ℚ) (n : ℕ) (side : Bool) →
+    direct_bucket xs ys n side ≡ bucket xs ys n side
+direct_bridge [] ys n true = indexed_nil_left ys n 1 0
+direct_bridge [] ys n false = indexed_nil_left ys n 0 1
+direct_bridge (a ∷ xs) [] n true = indexed_nil_right (a ∷ xs) n 1 0
+direct_bridge (a ∷ xs) [] n false = indexed_nil_right (a ∷ xs) n 0 1
+direct_bridge (a ∷ xs) (b ∷ ys) zero true = refl
+direct_bridge (a ∷ xs) (b ∷ ys) zero false = refl
+direct_bridge (a ∷ xs) (b ∷ ys) (suc n) true =
+    ap (λ t. t *q b +q indexed_sum (a ∷ xs) (b ∷ ys) n 1 2) (odd_at a xs (suc n))
+    ∙ ap (λ t. at xs (2 * suc n) *q b +q t)
+         (indexed_shift a b xs ys n zero 1 ∙ direct_bridge xs ys n false)
+direct_bridge (a ∷ xs) (b ∷ ys) (suc n) false =
+    indexed_snoc (a ∷ xs) (b ∷ ys) n 0 1
+    ∙ ap (λ t. t +q a *q at (b ∷ ys) (idx (suc n) 1))
+         (indexed_shift a b xs ys n 1 zero ∙ direct_bridge xs ys n true)
+    ∙ ap (λ t. bucket xs ys n true +q a *q t) (odd_at b ys (suc n))
+    ∙ add_comm (bucket xs ys n true) (a *q at ys (2 * suc n))
+
+abbrev pub direct_odd_coefficient : List ℚ → List ℚ → ℕ → ℚ
+direct_odd_coefficient xs ys n = direct_bucket xs ys n true +q neg (direct_bucket xs ys n false)
+
+pub complete_bridge : (xs ys : List ℚ) (n : ℕ) →
+    direct_odd_coefficient xs ys n ≡ odd_coefficient xs ys n
+complete_bridge xs ys n =
+    ap (λ t. t +q neg (direct_bucket xs ys n false)) (direct_bridge xs ys n true)
+    ∙ ap (λ t. bucket xs ys n true +q neg t) (direct_bridge xs ys n false)
+
+pub direct_odd_cancellation : (q : List ℚ) (n : ℕ) →
+    direct_odd_coefficient q q n ≡ 𝟘
+direct_odd_cancellation q n = complete_bridge q q n ∙ odd_cancellation q n
+
+-- Single ordinary alternating Cauchy sum, term-by-term j increasing by 1.
+abbrev pub signed_term : ℚ → Bool → ℚ
+signed_term x true = x
+signed_term x false = neg x
+
+abbrev pub alternating_sum : List ℚ → List ℚ → ℕ → ℕ → Bool → ℚ
+alternating_sum xs ys zero j side = signed_term (at xs zero *q at ys j) side
+alternating_sum xs ys (suc k) j side =
+    signed_term (at xs (suc k) *q at ys j) side +q alternating_sum xs ys k (suc j) (not side)
+
+-- Pair adjacent terms of the ordinary sum at odd total degree; preserve
+-- order and toggle sign twice before the induction tail.
+abbrev pub paired_sum : List ℚ → List ℚ → ℕ → ℕ → ℚ
+paired_sum xs ys zero j = at xs 1 *q at ys j +q neg (at xs 0 *q at ys (suc j))
+paired_sum xs ys (suc n) j =
+    (at xs (idx (suc n) 1) *q at ys j +q neg (at xs (idx (suc n) 0) *q at ys (suc j)))
+    +q paired_sum xs ys n (suc (suc j))
+
+pub alternating_to_pairs : (xs ys : List ℚ) (n j : ℕ) →
+    alternating_sum xs ys (suc (idx n zero)) j true ≡ paired_sum xs ys n j
+alternating_to_pairs xs ys zero j = refl
+alternating_to_pairs xs ys (suc n) j =
+    ap (λ t. at xs (suc (idx (suc n) zero)) *q at ys j +q
+       (neg (at xs (idx (suc n) zero) *q at ys (suc j)) +q t))
+       (alternating_to_pairs xs ys n (suc (suc j)))
+    ∙ sym (add_assoc (at xs (suc (idx (suc n) zero)) *q at ys j)
+        (neg (at xs (idx (suc n) zero) *q at ys (suc j)))
+        (paired_sum xs ys n (suc (suc j))))
+    ∙ ap (λ t. (t *q at ys j +q neg (at xs (idx (suc n) zero) *q at ys (suc j))) +q
+        paired_sum xs ys n (suc (suc j)))
+        (ap (at xs) (sym (idx_shift (suc n) zero)))
+
+-- Exact rational law, checked by the same quotient induction style as
+-- the library's native.Rat field laws, not a new assumption.
+pub neg_sum : (a b : ℚ) → neg (a +q b) ≡ neg a +q neg b
+unfolding computes
+neg_sum = ind₂ (λ x y. ℚ_set _ _) λ a b. sound omega
+
+pub reorder_four : (a b c d : ℚ) →
+    (a +q b) +q (c +q d) ≡ (a +q c) +q (b +q d)
+reorder_four a b c d =
+    add_assoc a b (c +q d)
+    ∙ ap (λ t. a +q t) (sym (add_assoc b c d)
+      ∙ ap (λ t. t +q d) (add_comm b c) ∙ add_assoc c b d)
+    ∙ sym (add_assoc a c (b +q d))
+
+pub paired_to_buckets : (xs ys : List ℚ) (n j : ℕ) →
+    paired_sum xs ys n j ≡ indexed_sum xs ys n 1 j +q neg (indexed_sum xs ys n 0 (suc j))
+paired_to_buckets xs ys zero j = refl
+paired_to_buckets xs ys (suc n) j =
+    ap (λ t. (at xs (idx (suc n) 1) *q at ys j +q
+      neg (at xs (idx (suc n) 0) *q at ys (suc j))) +q t)
+      (paired_to_buckets xs ys n (suc (suc j)))
+    ∙ reorder_four (at xs (idx (suc n) 1) *q at ys j)
+      (neg (at xs (idx (suc n) 0) *q at ys (suc j)))
+      (indexed_sum xs ys n 1 (suc (suc j)))
+      (neg (indexed_sum xs ys n 0 (suc (suc (suc j)))))
+    ∙ ap (λ t. indexed_sum xs ys (suc n) 1 j +q t)
+      (sym (neg_sum (at xs (idx (suc n) 0) *q at ys (suc j))
+        (indexed_sum xs ys n 0 (suc (suc (suc j))))))
+
+pub ordinary_odd_bridge : (xs ys : List ℚ) (n : ℕ) →
+    alternating_sum xs ys (suc (2 * n)) zero true ≡ odd_coefficient xs ys n
+ordinary_odd_bridge xs ys n =
+    ap (λ k. alternating_sum xs ys (suc k) zero true) (sym (idx_zero n))
+    ∙ alternating_to_pairs xs ys n zero
+    ∙ paired_to_buckets xs ys n zero
+    ∙ complete_bridge xs ys n
+
+pub ordinary_odd_cancellation : (q : List ℚ) (n : ℕ) →
+    alternating_sum q q (suc (2 * n)) zero true ≡ 𝟘
+ordinary_odd_cancellation q n = ordinary_odd_bridge q q n ∙ odd_cancellation q n
+
+-- Coefficient functions model arbitrary formal rational series; every product
+-- coefficient is a finite conventional Cauchy sum (the right sequence shifts).
+abbrev pub Series : Type 0
+Series = ℕ → ℚ
+
+abbrev pub shift : Series → Series
+shift F n = F (suc n)
+
+abbrev pub project : Series → ℕ → Series
+project F p n = F (idx n p)
+
+abbrev pub prod : Series → Series → ℕ → ℚ
+prod F D zero = F zero *q D zero
+prod F D (suc n) = F (suc n) *q D zero +q prod F (shift D) n
+
+abbrev pub EvenSupport : Series → Type 0
+EvenSupport D = (j : ℕ) → D (suc (idx j zero)) ≡ 𝟘
+
+pub shift_even : (D : Series) → EvenSupport D → EvenSupport (shift (shift D))
+shift_even D h j = h (suc j)
+
+pub zero_add_q : (x : ℚ) → 𝟘 +q x ≡ x
+zero_add_q x = add_comm 𝟘 x ∙ add-zero x
+
+-- Peel j=0 and j=1. The latter vanishes, so the residual convolution
+-- has both offsets shifted by two; no coefficient is discarded except zero.
+pub peel_even : (F D : Series) (n p : ℕ) → EvenSupport D →
+    prod F D (idx (suc n) p) ≡
+    F (idx (suc n) p) *q D zero +q prod F (shift (shift D)) (idx n p)
+peel_even F D n p h =
+    ap (λ t. F (idx (suc n) p) *q D zero +q
+       (F (suc (idx n p)) *q t +q prod F (shift (shift D)) (idx n p))) (h zero)
+    ∙ ap (λ t. F (idx (suc n) p) *q D zero +q
+       (t +q prod F (shift (shift D)) (idx n p))) (mul-zero (F (suc (idx n p))))
+    ∙ ap (λ t. F (idx (suc n) p) *q D zero +q t)
+         (zero_add_q (prod F (shift (shift D)) (idx n p)))
+
+pub decimate_even : (F D : Series) → EvenSupport D → (n : ℕ) →
+    prod F D (idx n zero) ≡ prod (project F zero) (project D zero) n
+decimate_even F D h zero = refl
+decimate_even F D h (suc n) =
+    peel_even F D n zero h
+    ∙ ap (λ t. F (idx (suc n) zero) *q D zero +q t)
+       (decimate_even F (shift (shift D)) (shift_even D h) n)
+
+pub decimate_odd : (F D : Series) → EvenSupport D → (n : ℕ) →
+    prod F D (idx n 1) ≡ prod (project F 1) (project D zero) n
+decimate_odd F D h zero =
+    ap (λ t. F 1 *q D zero +q F zero *q t) (h zero)
+    ∙ ap (λ t. F 1 *q D zero +q t) (mul-zero (F zero))
+    ∙ add-zero (F 1 *q D zero)
+decimate_odd F D h (suc n) =
+    peel_even F D n 1 h
+    ∙ ap (λ t. F (idx (suc n) 1) *q D zero +q t)
+       (decimate_odd F (shift (shift D)) (shift_even D h) n)
+
+-- Q(x)Q(-x) coefficients and P(x)Q(-x) coefficients in the exact
+-- conventional alternating enumeration already proved above.
+abbrev pub signed_product : List ℚ → List ℚ → Series
+signed_product p q k = alternating_sum p q k zero true
+
+abbrev pub denominator : List ℚ → Series
+denominator q = signed_product q q
+
+pub denominator_even : (q : List ℚ) → EvenSupport (denominator q)
+denominator_even q n =
+    ap (λ k. denominator q (suc k)) (idx_zero n)
+    ∙ ordinary_odd_cancellation q n
+
+-- Cancellation by a nonzero rational denominator constant.
+pub mul_cancel_right_q : (a b d : ℚ) → ¬ (d ≡ 𝟘) → a *q d ≡ b *q d → a ≡ b
+mul_cancel_right_q a b d nz e =
+    sym (mul-one a) ∙ ap (λ t. a *q t) (sym (mul-inv d nz))
+    ∙ sym (mul_assoc a d (inv d)) ∙ ap (λ t. t *q inv d) e
+    ∙ mul_assoc b d (inv d) ∙ ap (λ t. b *q t) (mul-inv d nz) ∙ mul-one b
+
+pub add_cancel_right_q : (a b d : ℚ) → a +q d ≡ b +q d → a ≡ b
+add_cancel_right_q a b d e =
+    sym (add-zero a) ∙ ap (λ t. a +q t) (sym (add-neg d))
+    ∙ sym (add_assoc a d (neg d)) ∙ ap (λ t. t +q neg d) e
+    ∙ add_assoc b d (neg d) ∙ ap (λ t. b +q t) (add-neg d) ∙ add-zero b
+
+pub denominator_unit : (q : List ℚ) → ¬ (at q zero ≡ 𝟘) →
+    ¬ (project (denominator q) zero zero ≡ 𝟘)
+denominator_unit q nz e =
+    nz (mul_cancel_right_q (at q zero) 𝟘 (at q zero) nz (e ∙ sym (zero-mul (at q zero))))
+
+-- Equality on a finite prefix, recursively including all smaller indices.
+abbrev pub Agree : Series → Series → ℕ → Type 0
+Agree F G zero = F zero ≡ G zero
+Agree F G (suc n) = (F (suc n) ≡ G (suc n)) × Agree F G n
+
+pub prod_agree : (F G D : Series) (n : ℕ) → Agree F G n → prod F D n ≡ prod G D n
+prod_agree F G D zero h = ap (λ t. t *q D zero) h
+prod_agree F G D (suc n) (h,tail) =
+    ap (λ t. t *q D zero +q prod F (shift D) n) h
+    ∙ ap (λ t. G (suc n) *q D zero +q t) (prod_agree F G (shift D) n tail)
+
+abbrev pub product_series : Series → Series → Series
+product_series F D n = prod F D n
+
+pub unique_prefix : (F G D : Series) (n : ℕ) → ¬ (D zero ≡ 𝟘) →
+    Agree (product_series F D) (product_series G D) n → Agree F G n
+unique_prefix F G D zero nz h = mul_cancel_right_q (F zero) (G zero) (D zero) nz h
+unique_prefix F G D (suc n) nz (h,tail) =
+    let ih = unique_prefix F G D n nz tail in
+    (mul_cancel_right_q (F (suc n)) (G (suc n)) (D zero) nz
+      (add_cancel_right_q (F (suc n) *q D zero) (G (suc n) *q D zero) (prod G (shift D) n)
+        (sym (ap (λ t. F (suc n) *q D zero +q t) (prod_agree F G (shift D) n ih)) ∙ h)),ih)
+
+-- One exact coefficient after multiplying by Q(-x), under the product identity.
+-- The next separate associativity step will establish that identity from FQ=P.
+pub extract_even_given_product : (F : Series) (p q : List ℚ) (n : ℕ) →
+    prod F (denominator q) (idx n zero) ≡ signed_product p q (idx n zero) →
+    prod (project F zero) (project (denominator q) zero) n ≡ project (signed_product p q) zero n
+extract_even_given_product F p q n h = sym (decimate_even F (denominator q) (denominator_even q) n) ∙ h
+
+pub extract_odd_given_product : (F : Series) (p q : List ℚ) (n : ℕ) →
+    prod F (denominator q) (idx n 1) ≡ signed_product p q (idx n 1) →
+    prod (project F 1) (project (denominator q) zero) n ≡ project (signed_product p q) 1 n
+extract_odd_given_product F p q n h = sym (decimate_odd F (denominator q) (denominator_even q) n) ∙ h
+
+-- Linearity and coefficientwise associativity of the finite Cauchy sum.
+pub mul_add_right_q : (a b c : ℚ) → (a +q b) *q c ≡ a *q c +q b *q c
+mul_add_right_q a b c =
+    mul_comm (a +q b) c ∙ mul-add c a b
+    ∙ ap (λ t. t +q c *q b) (mul_comm c a)
+    ∙ ap (λ t. a *q c +q t) (mul_comm c b)
+
+abbrev pub add_series : Series → Series → Series
+add_series G H k = G k +q H k
+abbrev pub scale_series : Series → ℚ → Series
+scale_series G c k = G k *q c
+
+pub prod_add_right : (F G H : Series) (n : ℕ) →
+    prod F (add_series G H) n ≡ prod F G n +q prod F H n
+prod_add_right F G H zero = mul-add (F zero) (G zero) (H zero)
+prod_add_right F G H (suc n) =
+    ap (λ t. t +q prod F (add_series (shift G) (shift H)) n) (mul-add (F (suc n)) (G zero) (H zero))
+    ∙ ap (λ t. (F (suc n) *q G zero +q F (suc n) *q H zero) +q t)
+      (prod_add_right F (shift G) (shift H) n)
+    ∙ reorder_four (F (suc n) *q G zero) (F (suc n) *q H zero)
+      (prod F (shift G) n) (prod F (shift H) n)
+
+pub prod_scale_right : (F G : Series) (c : ℚ) (n : ℕ) →
+    prod F (scale_series G c) n ≡ prod F G n *q c
+prod_scale_right F G c zero = sym (mul_assoc (F zero) (G zero) c)
+prod_scale_right F G c (suc n) =
+    ap (λ t. t +q prod F (scale_series (shift G) c) n) (sym (mul_assoc (F (suc n)) (G zero) c))
+    ∙ ap (λ t. (F (suc n) *q G zero) *q c +q t) (prod_scale_right F (shift G) c n)
+    ∙ sym (mul_add_right_q (F (suc n) *q G zero) (prod F (shift G) n) c)
+
+pub prod_assoc : (F G H : Series) (n : ℕ) →
+    prod (product_series F G) H n ≡ prod F (product_series G G) n
+prod_assoc F G H zero = mul_assoc (F zero) (G zero) (H zero)
+prod_assoc F G H (suc n) =
+    ap (λ t. t +q prod (product_series F G) (shift H) n)
+      (mul_add_right_q (F (suc n) *q G zero) (prod F (shift G) n) (H zero))
+    ∙ ap (λ t. (t +q prod F (shift G) n *q H zero) +q prod (product_series F G) (shift H) n)
+      (mul_assoc (F (suc n)) (G zero) (H zero))
+    ∙ ap (λ t. (F (suc n) *q (G zero *q H zero) +q prod F (shift G) n *q H zero) +q t)
+      (prod_assoc F G (shift H) n)
+    ∙ add_assoc (F (suc n) *q (G zero *q H zero)) (prod F (shift G) n *q H zero) (prod F (product_series G (shift H)) n)
+    ∙ ap (λ t. F (suc n) *q (G zero *q H zero) +q
+          (t +q prod F (product_series G (shift H)) n))
+      (sym (prod_scale_right F (shift G) (H zero) n))
+    ∙ ap (λ t. F (suc n) *q (G zero *q H zero) +q t)
+      (sym (prod_add_right F (scale_series (shift G) (H zero)) (product_series G (shift H)) n))
+
+pub prod_right_ext : (F D E : Series) (n : ℕ) →
+    ((k : ℕ) → D k ≡ E k) → prod F D n ≡ prod F E n
+prod_right_ext F D E zero h = ap (λ t. F zero *q t) (h zero)
+prod_right_ext F D E (suc n) h =
+    ap (λ t. F (suc n) *q t +q prod F (shift D) n) (h zero)
+    ∙ ap (λ t. F (suc n) *q E zero +q t)
+      (prod_right_ext F (shift D) (shift E) n (λ k. h (suc k)))
+
+-- Encode the actual sign-flipped polynomial as a coefficient function, not
+-- an abstract multiplication premise. The offset shifts definitionally.
+abbrev pub offset : ℕ → ℕ → ℕ
+offset j zero = j
+offset j (suc n) = offset (suc j) n
+abbrev pub flip_at : ℕ → Bool → Bool
+flip_at zero side = side
+flip_at (suc n) side = flip_at n (not side)
+
+abbrev pub signed_tail : List ℚ → ℕ → Bool → Series
+signed_tail q j side n = signed_term (at q (offset j n)) (flip_at n side)
+
+abbrev pub qminus : List ℚ → Series
+qminus q = signed_tail q zero true
+
+pub mul_neg_q : (a b : ℚ) → a *q neg b ≡ neg (a *q b)
+unfolding computes
+mul_neg_q = ind₂ (λ x y. ℚ_set _ _) λ a b. sound omega
+
+pub sign_mul : (a b : ℚ) (side : Bool) → a *q signed_term b side ≡ signed_term (a *q b) side
+sign_mul a b true = refl
+sign_mul a b false = mul_neg_q a b
+
+pub product_signed_list : (p q : List ℚ) (k j : ℕ) (side : Bool) →
+    prod (at p) (signed_tail q j side) k ≡ alternating_sum p q k j side
+product_signed_list p q zero j side = sign_mul (at p zero) (at q j) side
+product_signed_list p q (suc k) j side =
+    ap (λ t. t +q prod (at p) (signed_tail q (suc j) (not side)) k) (sign_mul (at p (suc k)) (at q j) side)
+    ∙ ap (λ t. signed_term (at p (suc k) *q at q j) side +q t)
+      (product_signed_list p q k (suc j) (not side))
+
+-- Derive F (QQ−) = P Q− from known FQ=P coefficients through this
+-- finite degree. No omitted association or infinite sum interchange.
+pub multiplied_identity : (F : Series) (p q : List ℚ) (k : ℕ) →
+    Agree (product_series F (at q)) (at p) k →
+    prod F (denominator q) k ≡ signed_product p q k
+multiplied_identity F p q k h =
+    prod_right_ext F (denominator q) (product_series (at q) (qminus q)) k
+      (λ j. sym (product_signed_list q q j zero true))
+    ∙ sym (prod_assoc F (at q) (qminus q) k)
+    ∙ prod_agree (product_series F (at q)) (at p) (qminus q) k h
+    ∙ product_signed_list p q k zero true
+
+pub bostan_even_step : (F : Series) (p q : List ℚ) (n : ℕ) →
+    Agree (product_series F (at q)) (at p) (idx n zero) →
+    prod (project F zero) (project (denominator q) zero) n ≡ project (signed_product p q) zero n
+bostan_even_step F p q n h =
+    extract_even_given_product F p q n (multiplied_identity F p q (idx n zero) h)
+
+pub bostan_odd_step : (F : Series) (p q : List ℚ) (n : ℕ) →
+    Agree (product_series F (at q)) (at p) (idx n 1) →
+    prod (project F 1) (project (denominator q) zero) n ≡ project (signed_product p q) 1 n
+bostan_odd_step F p q n h =
+    extract_odd_given_product F p q n (multiplied_identity F p q (idx n 1) h)
+
+pub bostan_even_prefix : (F : Series) (p q : List ℚ) (n : ℕ) →
+    Agree (product_series F (at q)) (at p) (idx n zero) →
+    Agree (product_series (project F zero) (project (denominator q) zero)) (project (signed_product p q) zero) n
+bostan_even_prefix F p q zero h = bostan_even_step F p q zero h
+bostan_even_prefix F p q (suc n) h =
+    (bostan_even_step F p q (suc n) h,bostan_even_prefix F p q n h.1.1)
+
+pub bostan_odd_prefix : (F : Series) (p q : List ℚ) (n : ℕ) →
+    Agree (product_series F (at q)) (at p) (idx n 1) →
+    Agree (product_series (project F 1) (project (denominator q) zero)) (project (signed_product p q) 1) n
+bostan_odd_prefix F p q zero h = bostan_odd_step F p q zero h
+bostan_odd_prefix F p q (suc n) h =
+    (bostan_odd_step F p q (suc n) h,bostan_odd_prefix F p q n h.1.1)
+
+pub agree_sym : (F G : Series) (n : ℕ) → Agree F G n → Agree G F n
+agree_sym F G zero h = sym h
+agree_sym F G (suc n) (h,tail) = (sym h,agree_sym F G n tail)
+
+pub agree_trans : (F G H : Series) (n : ℕ) → Agree F G n → Agree G H n → Agree F H n
+agree_trans F G H zero h k = h ∙ k
+agree_trans F G H (suc n) (h,ht) (k,kt) = (h ∙ k,agree_trans F G H n ht kt)
+
+pub agree_head : (F G : Series) (n : ℕ) → Agree F G n → F n ≡ G n
+agree_head F G zero h = h
+agree_head F G (suc n) (h,tail) = h
+
+-- One true Bostan–Mori halving coefficient identity, for any F,G
+-- satisfying their original/reduced finite-prefix equations and Q0≠0.
+pub bostan_even_coefficient : (F G : Series) (p q : List ℚ) (n : ℕ) →
+    ¬ (at q zero ≡ 𝟘) →
+    Agree (product_series F (at q)) (at p) (idx n zero) →
+    Agree (product_series G (project (denominator q) zero)) (project (signed_product p q) zero) n →
+    F (idx n zero) ≡ G n
+bostan_even_coefficient F G p q n nz h hg =
+    agree_head (project F zero) G n
+      (unique_prefix (project F zero) G (project (denominator q) zero) n (denominator_unit q nz)
+        (agree_trans (product_series (project F zero) (project (denominator q) zero))
+          (project (signed_product p q) zero) (product_series G (project (denominator q) zero)) n
+          (bostan_even_prefix F p q n h)
+          (agree_sym (product_series G (project (denominator q) zero)) (project (signed_product p q) zero) n hg)))
+
+pub bostan_odd_coefficient : (F G : Series) (p q : List ℚ) (n : ℕ) →
+    ¬ (at q zero ≡ 𝟘) →
+    Agree (product_series F (at q)) (at p) (idx n 1) →
+    Agree (product_series G (project (denominator q) zero)) (project (signed_product p q) 1) n →
+    F (idx n 1) ≡ G n
+bostan_odd_coefficient F G p q n nz h hg =
+    agree_head (project F 1) G n
+      (unique_prefix (project F 1) G (project (denominator q) zero) n (denominator_unit q nz)
+        (agree_trans (product_series (project F 1) (project (denominator q) zero))
+          (project (signed_product p q) 1) (product_series G (project (denominator q) zero)) n
+          (bostan_odd_prefix F p q n h)
+          (agree_sym (product_series G (project (denominator q) zero)) (project (signed_product p q) 1) n hg)))
+
+-- Existence of a solution on any finite prefix when the constant is a unit.
+-- Updating one coefficient is represented as a total coefficient function,
+-- not raw unbounded memory or a claim of a native rational implementation.
+abbrev pub set_series : Series → ℕ → ℚ → Series
+set_series F zero v zero = v
+set_series F zero v (suc k) = F (suc k)
+set_series F (suc n) v zero = F zero
+set_series F (suc n) v (suc k) = set_series (shift F) n v k
+
+pub set_at : (F : Series) (n : ℕ) (v : ℚ) → set_series F n v n ≡ v
+set_at F zero v = refl
+set_at F (suc n) v = set_at (shift F) n v
+
+pub agree_prepend : (F G : Series) (n : ℕ) → F zero ≡ G zero →
+    Agree (shift F) (shift G) n → Agree F G (suc n)
+agree_prepend F G zero h t = (t,h)
+agree_prepend F G (suc n) h (t,tail) =
+    (t,agree_prepend F G n h tail)
+
+pub set_preserve : (F : Series) (n : ℕ) (v : ℚ) → Agree (set_series F (suc n) v) F n
+set_preserve F zero v = refl
+set_preserve F (suc n) v =
+    agree_prepend (set_series F (suc (suc n)) v) F n refl (set_preserve (shift F) n v)
+
+pub prod_prefix_agree : (F G D : Series) (n : ℕ) → Agree F G n →
+    Agree (product_series F D) (product_series G D) n
+prod_prefix_agree F G D zero h = prod_agree F G D zero h
+prod_prefix_agree F G D (suc n) h =
+    (prod_agree F G D (suc n) h,prod_prefix_agree F G D n h.1)
+
+pub solve_mul : (target d : ℚ) → ¬ (d ≡ 𝟘) → (target *q inv d) *q d ≡ target
+solve_mul target d nz =
+    mul_assoc target (inv d) d
+    ∙ ap (λ t. target *q t) (mul_comm (inv d) d ∙ mul-inv d nz)
+    ∙ mul-one target
+
+pub solve_sum : (target residual d : ℚ) → ¬ (d ≡ 𝟘) →
+    ((target +q neg residual) *q inv d) *q d +q residual ≡ target
+solve_sum target residual d nz =
+    ap (λ t. t +q residual) (solve_mul (target +q neg residual) d nz)
+    ∙ add_assoc target (neg residual) residual
+    ∙ ap (λ t. target +q t) (add_comm (neg residual) residual ∙ add-neg residual)
+    ∙ add-zero target
+
+pub solution_exists : (N D : Series) (n : ℕ) → ¬ (D zero ≡ 𝟘) →
+    (F : Series) × Agree (product_series F D) N n
+solution_exists N D zero nz =
+    (λ k. N zero *q inv (D zero),solve_mul (N zero) (D zero) nz)
+solution_exists N D (suc n) nz =
+    let past = solution_exists N D n nz in
+    let F : Series = past.0 in
+    let v = (N (suc n) +q neg (prod F (shift D) n)) *q inv (D zero) in
+    let G : Series = set_series F (suc n) v in
+    let keep = set_preserve F n v in
+    (G,(ap (λ t. t *q D zero +q prod G (shift D) n) (set_at F (suc n) v)
+      ∙ ap (λ t. v *q D zero +q t) (prod_agree G F (shift D) n keep)
+      ∙ solve_sum (N (suc n)) (prod F (shift D) n) (D zero) nz,
+      agree_trans (product_series G D) (product_series F D) N n
+        (prod_prefix_agree G F D n keep) past.1))
+
+-- For arbitrary finite P,Q with Q0≠0, both required solutions exist on
+-- the finite prefixes of the selected coefficient, and the coefficient
+-- is identical. This closes the algebraic one-step extraction statement.
+pub existent_even_step : (p q : List ℚ) (n : ℕ) → ¬ (at q zero ≡ 𝟘) →
+    (F G : Series) ×
+    Agree (product_series F (at q)) (at p) (idx n zero) ×
+    Agree (product_series G (project (denominator q) zero)) (project (signed_product p q) zero) n ×
+    (F (idx n zero) ≡ G n)
+existent_even_step p q n nz =
+    let orig = solution_exists (at p) (at q) (idx n zero) nz in
+    let red = solution_exists (project (signed_product p q) zero) (project (denominator q) zero) n (denominator_unit q nz) in
+    (orig.0,red.0,orig.1,red.1,bostan_even_coefficient orig.0 red.0 p q n nz orig.1 red.1)
+
+pub existent_odd_step : (p q : List ℚ) (n : ℕ) → ¬ (at q zero ≡ 𝟘) →
+    (F G : Series) ×
+    Agree (product_series F (at q)) (at p) (idx n 1) ×
+    Agree (product_series G (project (denominator q) zero)) (project (signed_product p q) 1) n ×
+    (F (idx n 1) ≡ G n)
+existent_odd_step p q n nz =
+    let orig = solution_exists (at p) (at q) (idx n 1) nz in
+    let red = solution_exists (project (signed_product p q) 1) (project (denominator q) zero) n (denominator_unit q nz) in
+    (orig.0,red.0,orig.1,red.1,bostan_odd_coefficient orig.0 red.0 p q n nz orig.1 red.1)
