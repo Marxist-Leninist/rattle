@@ -1,0 +1,329 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A constructive two-column Gram theorem. All denominators are explicit.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from moments use
+    cauchy_schwarz, distance2, distance2_expand, dot, dot_append, dot_comm, error2, error2_expand,
+    mass, one, spread, total, variance
+from native.Decide use dec_le
+from native.Nat use le_of_mul-le-mul_left, mul-le-mul_left, sub-add_cancel
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌≡◌
+
+abbrev pub Row : Type 0
+Row = ℕ × ℕ
+
+abbrev pub x : Row → ℕ
+x t = t.0
+
+abbrev pub y : Row → ℕ
+y t = t.1
+
+unfoldable pub copies : ℕ → Row → List Row
+copies zero t = []
+copies (suc n) t = t ∷ copies n t
+
+pub copies_dot : (n : ℕ) (t : Row) (f g : Row → ℕ) → dot one f g (copies n t) ≡ n * f t * g t
+unfolding copies dot
+copies_dot zero t f g = omega
+copies_dot (suc n) t f g = omega (copies_dot n t f g)
+
+abbrev pub rows : (s a b d : ℕ) → List Row
+rows s a b d = copies s (a, b) ++ copies (s * d) (0, 1)
+
+pub block_dot : (s a b d : ℕ) (f g : Row → ℕ)
+    → dot one f g (rows s a b d) ≡ s * f (a, b) * g (a, b) + s * d * f (0, 1) * g (0, 1)
+block_dot s a b d f g = omega (dot_append one f g (copies s (a, b)) (copies (s * d) (0, 1)),
+    copies_dot s (a, b) f g, copies_dot (s * d) (0, 1) f g)
+
+pub positive_product : (a b : ℕ) → 0 < a → 0 < b → 0 < a * b
+positive_product a b h k = omega (mul-le-mul_left a k)
+
+abbrev pub Realization : (a b c q : ℕ) → Type 0
+Realization a b c q =
+    (s : ℕ) × (ts : List Row) × (0 < s)
+    × (q * dot one x x ts ≡ a * s * s)
+    × (q * dot one x y ts ≡ b * s * s)
+    × (q * dot one y y ts ≡ c * s * s)
+
+pub realize_positive : (a b c q d : ℕ) → 0 < a → 0 < q → d + b * b ≡ a * c → Realization a b c q
+realize_positive a b c q d ha hq hd =
+    let s = a * q in
+    (s, rows s a b d, positive_product a q ha hq, omega (ap (λ t. q * t) (block_dot s a b d x x)),
+      omega (ap (λ t. q * t) (block_dot s a b d x y)),
+      omega (ap (λ t. q * t) (block_dot s a b d y y), ap (λ t. q * s * t) hd))
+
+pub realize : (a b c q : ℕ) → 0 < q → b * b ≤ a * c → Realization a b c q
+realize zero zero c q hq h = (q, copies (c * q) (0, 1), hq,
+    omega (ap (λ t. q * t) (copies_dot (c * q) (0, 1) x x)),
+    omega (ap (λ t. q * t) (copies_dot (c * q) (0, 1) x y)),
+    omega (ap (λ t. q * t) (copies_dot (c * q) (0, 1) y y)))
+realize zero (suc b) c q hq h = absurd omega
+realize (suc a) b c q hq h =
+    realize_positive (suc a) b c q (suc a * c - b * b) omega hq (sub-add_cancel h)
+
+-- Necessity does not assume that the rows were produced by realize.
+pub determinant : (a b c q : ℕ) → Realization a b c q → b * b ≤ a * c
+determinant a b c q (s, ts, hs, hxx, hxy, hyy) =
+    let s2 = s * s in
+    let h2 = positive_product s s hs hs in
+    let cauchy = mul-le-mul_left (q * q) (cauchy_schwarz one x y ts) in
+    let middle : (q * dot one x y ts) * (q * dot one x y ts)
+        ≤ (q * dot one x x ts) * (q * dot one y y ts) =
+      omega in
+    let scaled = rw (hxx, hxy, hyy) at middle in
+    le_of_mul-le-mul_left {k = s2 * s2} omega (positive_product s2 s2 h2 h2)
+
+-- Signed cross term as a difference of two nonnegative natural numbers.
+abbrev pub cross : {A : Type 0} → (A → ℕ) → (A → ℕ) → (A → ℕ) → (A → ℕ) → (A → ℕ) → List A → ℕ
+cross w f g h k ts = dot w f h ts + dot w g k ts
+
+abbrev pub norm2 : {A : Type 0} → (A → ℕ) → (A → ℕ) → (A → ℕ) → List A → ℕ
+norm2 w f g ts = error2 w f g 1 1 ts
+
+-- Nonnegative squared residual of (a-b)(f-g) - c(h-k).
+pub residual : {A : Type 0} (w f g h k : A → ℕ) (a b c : ℕ) (ts : List A)
+    → norm2 w (λ t. a * f t + b * g t + c * k t) (λ t. a * g t + b * f t + c * h t) ts
+        + 2 * a * b * norm2 w f g ts
+        + 2 * c * (a * cross w f g h k ts + b * cross w f g k h ts)
+      ≡ (a * a + b * b) * norm2 w f g ts
+        + c * c * norm2 w h k ts
+        + 2 * c * (a * cross w f g k h ts + b * cross w f g h k ts)
+unfolding error2 dot
+residual w f g h k a b c [] = omega
+residual w f g h k a b c (t ∷ ts) =
+    let u = a * f t + b * g t + c * k t in
+    let v = a * g t + b * f t + c * h t in
+    omega (residual w f g h k a b c ts, ap (λ z. w t * z) (distance2_expand (1 * u) (1 * v)),
+      ap (λ z. w t * (a * a + b * b) * z) (distance2_expand (1 * f t) (1 * g t)),
+      ap (λ z. w t * (2 * a * b) * z) (distance2_expand (1 * f t) (1 * g t)),
+      ap (λ z. w t * c * c * z) (distance2_expand (1 * h t) (1 * k t)))
+
+discriminant : (d e z : ℕ) → ((l c : ℕ) → 2 * l * c * z ≤ l * l * z * d + c * c * e) → z ≤ d * e
+discriminant zero e zero h = omega
+discriminant zero e (suc z) h = absurd (omega (h (e + 1) 1))
+discriminant (suc d) e z h = le_of_mul-le-mul_left {k = suc d} (omega (h 1 (suc d))) omega
+
+pub signed_cauchy : {A : Type 0} (w f g h k : A → ℕ) (ts : List A)
+    → distance2 (cross w f g h k ts) (cross w f g k h ts) ≤ norm2 w f g ts * norm2 w h k ts
+signed_cauchy w f g h k ts =
+    let p = cross w f g h k ts in
+    let r = cross w f g k h ts in
+    let d = norm2 w f g ts in
+    let e = norm2 w h k ts in
+    discriminant d e (distance2 p r) λ l c. omega (residual w f g h k (l * p) (l * r) c ts,
+      ap (λ z. 2 * l * c * z) (distance2_expand p r),
+      ap (λ z. d * l * l * z) (distance2_expand p r))
+
+-- Centering expresses the Rattle covariance formula on arbitrary finite lists.
+pub balance : (p r a b s : ℕ) → p + s * b ≡ r + s * a → distance2 p r ≡ s * s * distance2 a b
+balance p r a b s h = omega (distance2_expand p r, ap (λ z. s * s * z) (distance2_expand a b),
+    ap (λ z. p * z) h, ap (λ z. r * z) h, ap (λ z. s * b * z) h, ap (λ z. s * a * z) h)
+
+scaled_dot : {A : Type 0} (w f g : A → ℕ) (a b : ℕ) (ts : List A)
+    → dot w (λ t. a * f t) (λ t. b * g t) ts ≡ a * b * dot w f g ts
+unfolding dot
+scaled_dot w f g a b [] = omega
+scaled_dot w f g a b (t ∷ ts) = omega (scaled_dot w f g a b ts)
+
+center_norm : {A : Type 0} (w f : A → ℕ) (ts : List A)
+    → norm2 w (λ t. mass w ts * f t) (λ t. total w f ts * one t) ts ≡ mass w ts * spread w f ts
+center_norm w f ts =
+    let a = mass w ts in
+    let b = total w f ts in
+    omega (error2_expand w (λ t. a * f t) (λ t. b * one t) 1 1 ts, scaled_dot w f one a b ts,
+      scaled_dot w f f a a ts, scaled_dot w one one b b ts, ap (λ z. a * z) (variance w f ts))
+
+pub covariance_gram : {A : Type 0} (w f g : A → ℕ) (ts : List A)
+    → 0 < mass w ts
+    → distance2 (mass w ts * dot w f g ts) (total w f ts * total w g ts)
+      ≤ spread w f ts * spread w g ts
+covariance_gram {A} w f g ts positive =
+    let n = mass w ts in
+    let s = total w f ts in
+    let t = total w g ts in
+    let u = λ (i : A). n * f i in
+    let v = λ (i : A). s * one i in
+    let r = λ (i : A). n * g i in
+    let z = λ (i : A). t * one i in
+    let p = cross w u v r z ts in
+    let q = cross w u v z r ts in
+    let cancel = balance p q (n * dot w f g ts) (s * t) n (
+      omega (scaled_dot w f g n n ts, scaled_dot w one one s t ts, scaled_dot w f one n t ts,
+        scaled_dot w one g s n ts, ap (λ a. s * n * a) (dot_comm w one g ts))) in
+    let raw = signed_cauchy w u v r z ts in
+    let scaled = rw (cancel, center_norm w f ts, center_norm w g ts) at raw in
+    le_of_mul-le-mul_left {k = n * n} omega (positive_product n n positive positive)
+
+-- The six additive fields maintained by the executable, modelled without overflow.
+abbrev pub Stats : Type 0
+Stats = ℕ × ℕ × ℕ × ℕ × ℕ × ℕ
+
+abbrev pub add_row : Row → Stats → Stats
+add_row t s = (s.0 + 1, s.1 + x t, s.2 + y t, s.3 + x t * x t, s.4 + x t * y t, s.5 + y t * y t)
+
+unfoldable pub collect : List Row → Stats
+collect [] = (0, 0, 0, 0, 0, 0)
+collect (t ∷ ts) = add_row t (collect ts)
+
+abbrev pub sums : List Row → Stats
+sums ts =
+    (mass one ts, total one x ts, total one y ts, dot one x x ts, dot one x y ts, dot one y y ts)
+
+pub provenance : (ts : List Row) → collect ts ≡ sums ts
+unfolding collect dot
+provenance [] = refl
+provenance (t ∷ ts) = rw (provenance ts) λ i. (p i, q i, r i, s i, u i, v i)
+  where
+    p : mass one ts + 1 ≡ mass one (t ∷ ts)
+    p = omega
+
+    q : total one x ts + x t ≡ total one x (t ∷ ts)
+    q = omega
+
+    r : total one y ts + y t ≡ total one y (t ∷ ts)
+    r = omega
+
+    s : dot one x x ts + x t * x t ≡ dot one x x (t ∷ ts)
+    s = omega
+
+    u : dot one x y ts + x t * y t ≡ dot one x y (t ∷ ts)
+    u = omega
+
+    v : dot one y y ts + y t * y t ≡ dot one y y (t ∷ ts)
+    v = omega
+
+abbrev pub ValidGram : Stats → Type 0
+ValidGram s =
+    (s.1 * s.1 ≤ s.0 * s.3)
+    × (s.2 * s.2 ≤ s.0 * s.5)
+    × (distance2 (s.0 * s.4) (s.1 * s.2) ≤ (s.0 * s.3 - s.1 * s.1) * (s.0 * s.5 - s.2 * s.2))
+
+pub collected_gram : (ts : List Row) → ValidGram (collect ts)
+unfolding dot distance2
+collected_gram [] = unfold collect in (omega, omega, omega)
+collected_gram (t ∷ rest) =
+    rw (provenance (t ∷ rest))
+      let ts = t ∷ rest in
+        let ax = variance one x ts in
+        let ay = variance one y ts in
+        let sx : spread one x ts ≡ mass one ts * dot one x x ts - total one x ts * total one x ts =
+          omega in
+        let sy : spread one y ts ≡ mass one ts * dot one y y ts - total one y ts * total one y ts =
+          omega in
+        (omega, omega, rw (sx, sy) at (covariance_gram one x y ts omega))
+
+-- A necessary integer/nonnegative-data check missing from the determinant alone.
+pub sumsq_bound :
+    {A : Type 0} (f : A → ℕ) (ts : List A) → dot one f f ts ≤ total one f ts * total one f ts
+unfolding dot
+sumsq_bound f [] = omega
+sumsq_bound f (t ∷ ts) = omega (sumsq_bound f ts)
+
+-- Universal caller bounds parameterised by the observation ceiling.
+unfoldable pub Within : ℕ → List Row → Type 0
+Within m [] = 0 ≤ m
+Within m (t ∷ ts) = (x t ≤ m) × (y t ≤ m) × Within m ts
+
+abbrev pub Bounds : ℕ → Stats → Type 0
+Bounds m s =
+    (s.1 ≤ s.0 * m)
+    × (s.2 ≤ s.0 * m)
+    × (s.3 ≤ s.0 * m * m)
+    × (s.4 ≤ s.0 * m * m)
+    × (s.5 ≤ s.0 * m * m)
+
+prod_bound : (a b m : ℕ) → a ≤ m → b ≤ m → a * b ≤ m * m
+prod_bound a b m h k = omega (mul-le-mul_left a k, mul-le-mul_left m h)
+
+pub stats_bounds : (m : ℕ) (ts : List Row) → Within m ts → Bounds m (collect ts)
+unfolding Within collect
+stats_bounds m [] ok = (omega, omega, omega, omega, omega)
+stats_bounds m (t ∷ ts) (h, k, ok) =
+    let ih = stats_bounds m ts ok in
+    (omega ih.0, omega ih.1, omega (ih.2, prod_bound (x t) (x t) m h h),
+      omega (ih.3, prod_bound (x t) (y t) m h k), omega (ih.4, prod_bound (y t) (y t) m k k))
+
+pub prefix_bounds : (ts : List Row)
+    → Within 512 ts
+    → (collect ts).0 ≤ 63
+    → ((collect ts).1 ≤ 32256)
+      × ((collect ts).2 ≤ 32256)
+      × ((collect ts).3 ≤ 16515072)
+      × ((collect ts).4 ≤ 16515072)
+      × ((collect ts).5 ≤ 16515072)
+prefix_bounds ts ok h =
+    let b = stats_bounds 512 ts ok in (omega b.0, omega b.1, omega b.2, omega b.3, omega b.4)
+
+pub final_bounds : (ts : List Row)
+    → Within 512 ts
+    → (collect ts).0 ≤ 64
+    → ((collect ts).1 ≤ 32768)
+      × ((collect ts).2 ≤ 32768)
+      × ((collect ts).3 ≤ 16777216)
+      × ((collect ts).4 ≤ 16777216)
+      × ((collect ts).5 ≤ 16777216)
+final_bounds ts ok h =
+    let b = stats_bounds 512 ts ok in (omega b.0, omega b.1, omega b.2, omega b.3, omega b.4)
+
+-- Signed rational entries are differences of numerators over one positive q.
+abbrev pub nilcol : Row → ℕ
+nilcol t = 0
+
+zero_dot : (f : Row → ℕ) (ts : List Row) → dot one f nilcol ts ≡ 0
+unfolding dot
+zero_dot f [] = refl
+zero_dot f (t ∷ ts) = omega (zero_dot f ts)
+
+with_zero : (f : Row → ℕ) (ts : List Row) → norm2 one f nilcol ts ≡ dot one f f ts
+with_zero f ts = omega (error2_expand one f nilcol 1 1 ts, zero_dot f ts, zero_dot nilcol ts)
+
+from_zero : (f : Row → ℕ) (ts : List Row) → norm2 one nilcol f ts ≡ dot one f f ts
+from_zero f ts =
+    omega (error2_expand one nilcol f 1 1 ts, zero_dot f ts, zero_dot nilcol ts,
+      dot_comm one f nilcol ts)
+
+abbrev pub Signed : (a p r c q : ℕ) → Type 0
+Signed a p r c q =
+    (s : ℕ) × (ts : List Row) × (u : Row → ℕ) × (v : Row → ℕ) × (0 < s)
+    × (q * dot one x x ts ≡ a * s * s)
+    × (q * dot one x u ts + r * s * s ≡ q * dot one x v ts + p * s * s)
+    × (q * norm2 one u v ts ≡ c * s * s)
+
+pub realize_signed : (a p r c q : ℕ) → 0 < q → distance2 p r ≤ a * c → Signed a p r c q
+unfolding distance2
+realize_signed a p r c q hq bound =
+    let b = (p - r) + (r - p) in
+    let cert = realize a b c q hq bound in
+    let s = cert.0 in
+    let ts = cert.1 in
+    let z = ap (λ t. q * t) (zero_dot x ts) in
+    elim (dec_le r p) [
+      | yes h ↦ (s, ts, y, nilcol, cert.2, cert.3,
+          omega (cert.4, ap (λ t. t * s * s) (show_pos p r h)), rw (with_zero y ts) cert.5)
+      | no h ↦ (s, ts, nilcol, y, cert.2, cert.3,
+          omega (cert.4, ap (λ t. t * s * s) (show_neg p r omega)), rw (from_zero y ts) cert.5)
+    ]
+  where
+    show_pos : (l m : ℕ) → m ≤ l → (l - m) + (m - l) + m ≡ l
+    show_pos l m h = omega
+
+    show_neg : (l m : ℕ) → l ≤ m → (l - m) + (m - l) + l ≡ m
+    show_neg l m h = omega
+
+pub signed_determinant : (a p r c q : ℕ) → Signed a p r c q → distance2 p r ≤ a * c
+signed_determinant a p r c q (s, ts, u, v, hs, ha, hb, hc) =
+    let e = signed_cauchy one x nilcol u v ts in
+    let zu = zero_dot u ts in
+    let zv = zero_dot v ts in
+    let pos = cross one x nilcol u v ts in
+    let neg = cross one x nilcol v u ts in
+    let move = balance (q * pos) (q * neg) p r (s * s) (
+      omega (ap (λ t. q * t) (dot_comm one u nilcol ts), ap (λ t. q * t) zu,
+        ap (λ t. q * t) (dot_comm one v nilcol ts), ap (λ t. q * t) zv)) in
+    let scaled = balance (q * pos) (q * neg) pos neg q omega in
+    let b = mul-le-mul_left (q * q) e in
+    let h : (s * s) * (s * s) * distance2 p r ≤ (q * dot one x x ts) * (q * norm2 one u v ts) =
+      omega (ap (λ t. q * q * norm2 one u v ts * t) (with_zero x ts)) in
+    let reduced = rw (ha, hc) at h in
+    let yes2 = positive_product s s hs hs in
+    le_of_mul-le-mul_left {k = (s * s) * (s * s)} omega (positive_product (s * s) (s * s) yes2 yes2)

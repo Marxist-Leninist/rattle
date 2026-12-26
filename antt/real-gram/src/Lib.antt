@@ -1,0 +1,331 @@
+-- SPDX-License-Identifier: Apache-2.0
+from Prim.Native.Nat use suc, zero, ℕ
+from reals.Analysis.Sqrt use sqrt, sqrt-mul-sqrt_of_nonneg, sqrt_nonneg
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_archimedean, ℝ_complete, ℝ_field
+from reals.Field.Approximation use CauchyApproximation, IsLimit, approximation_limit
+from reals.Field.CompleteField use OrderedField, abs, inv, rat, 𝟘, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤±◌, ◌≤◌
+from reals.Field.FieldLaws use
+    add-mul, add-neg, add-zero, add_comm, algebra, fold-rat, mul-inv, mul-one, mul-pos, mul-zero,
+    mul_assoc, mul_comm, mul_nonneg, not-≤_of_<, rat-add, rat-pos, rat_mono, reify, zero-add,
+    zero-mul, ≤_antisymm, ≤_of_<, ≤_of_not-lt, ≤_refl
+from reals.Field.Size use
+    square_nonneg, ≡_stable, ≤_of_small, ≤_of_sub_nonpos, ≤±-sub_comm, ≤±-zero, ≤±_cancel,
+    ≤±_nonneg, ≤±_of_abs-≤, ≤±_self, ≤±_stable
+from reals.Field.Stable use by_cases, obtain, ×_stable
+from reals.Field.Strict use add-lt-add_of_<_of_≤
+from reals.Field.Sum use sum, sum-add, sum-scale, sum_nonneg
+use reals.Rational.Rat as Q
+from reals.Rational.Rat use ℚ, ◌*◌ as ◌*ℚ◌, ◌+◌ as ◌+ℚ◌, ◌//◌, ◌<◌ as ◌<ℚ◌, ◌≤◌ as ◌≤ℚ◌
+from reals.Rational.RatFacts use half-pos
+from reals.Rational.RatLaws use total, ℚ_algebra, ≤_dec
+from reals.Solver.Linear use lin, of_≡, over, ◌&◌, ◌✕◌
+use reals.Solver.Order
+from reals.Solver.Poly use alike, follows
+use reals.Solver.RatSolve
+from reals.Solver.Ring use ring
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A vector of length n is the restriction to i < n. Coordinates outside the
+-- prefix do not occur in any of the sums. Repeated values are allowed.
+mod _ {ℓ} {R : Type ℓ} ⦃𝓕 : OrderedField R⦄ where
+  abbrev pub dot : (ℕ → R) → (ℕ → R) → ℕ → R
+  dot f g n = sum (λ i. f i * g i) n
+
+  pub dot-sym : (f g : ℕ → R) (n : ℕ) → dot f g n ≡ dot g f n
+  dot-sym f g n = ap (λ s. sum s n) (fun_ext λ i. mul_comm (f i) (g i))
+
+  pub dot-add : (f g h : ℕ → R) (n : ℕ) → dot (λ i. f i + g i) h n ≡ dot f h n + dot g h n
+  dot-add f g h n = ap (λ s. sum s n) (fun_ext λ i. add-mul (f i) (g i) (h i)) ∙ sum-add _ _ n
+
+  pub dot-scale : (c : R) (f g : ℕ → R) (n : ℕ) → dot (λ i. c * f i) g n ≡ c * dot f g n
+  dot-scale c f g n = ap (λ s. sum s n) (fun_ext λ i. mul_assoc c (f i) (g i)) ∙ sum-scale _ _ n
+
+  abbrev pub gram : (ℕ → R) → (ℕ → R) → ℕ → R
+  gram f g n = dot f f n * dot g g n - dot f g n * dot f g n
+
+  pub dot-self_nonneg : (f : ℕ → R) (n : ℕ) → 𝟘 ≤ dot f f n
+  dot-self_nonneg f n = sum_nonneg _ n λ i _. square_nonneg (f i)
+
+  -- Each pair i < j contributes the square of exactly one minor.
+  abbrev pub minor : (ℕ → R) → (ℕ → R) → ℕ → ℕ → R
+  minor f g j i = g j * f i - f j * g i
+
+  abbrev pub minors : (ℕ → R) → (ℕ → R) → ℕ → R
+  minors f g n = sum (λ j. dot (minor f g j) (minor f g j) j) n
+
+  pub minors_nonneg : (f g : ℕ → R) (n : ℕ) → 𝟘 ≤ minors f g n
+  minors_nonneg f g n = sum_nonneg _ n λ j _. dot-self_nonneg (minor f g j) j
+
+  -- Expand the next row of squared minors using only earlier moments.
+  abbrev row : R → R → R → R → R → R
+  row a b x y z = b * b * x + a * a * z - (a * b + a * b) * y
+
+  row-step : (a b x y z u v : R)
+      → row a b x y z + (b * u - a * v) * (b * u - a * v)
+        ≡ row a b (x + u * u) (y + u * v) (z + v * v)
+  row-step = over (algebra R) 7 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  row-sum : (f g : ℕ → R) (j n : ℕ)
+      → dot (minor f g j) (minor f g j) n ≡ row (f j) (g j) (dot f f n) (dot f g n) (dot g g n)
+  unfolding sum
+  row-sum f g j zero = rw (mul-zero, mul-zero, mul-zero, add-zero, add-neg) refl
+  row-sum f g j (suc n) = rw (row-sum f g j n) (row-step _ _ _ _ _ _ _)
+
+  gram-step : (a b x y z : R)
+      → (x + a * a) * (z + b * b) - (y + a * b) * (y + a * b) ≡ x * z - y * y + row a b x y z
+  gram-step = over (algebra R) 5 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  pub lagrange : (f g : ℕ → R) (n : ℕ) → gram f g n ≡ minors f g n
+  unfolding sum
+  lagrange f g zero = add-neg _
+  lagrange f g (suc n) =
+      gram-step (f n) (g n) (dot f f n) (dot f g n) (dot g g n)
+      ∙ rw (lagrange f g n, row-sum f g n n) refl
+
+  pub gram_nonneg : (f g : ℕ → R) (n : ℕ) → 𝟘 ≤ gram f g n
+  gram_nonneg f g n = rw (lagrange f g n) (minors_nonneg f g n)
+
+  pub cauchy-schwarz-squared : (f g : ℕ → R) (n : ℕ) → dot f g n * dot f g n ≤ dot f f n * dot g g n
+  cauchy-schwarz-squared f g n = go _ _ (gram_nonneg f g n)
+    where
+      go : (x y : R) → 𝟘 ≤ y - x → x ≤ y
+      go = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+
+abbrev pub norm : (ℕ → ℝ) → ℕ → ℝ
+norm f n = sqrt (dot f f n)
+
+pub norm-square : (f : ℕ → ℝ) (n : ℕ) → norm f n * norm f n ≡ dot f f n
+norm-square f n = sqrt-mul-sqrt_of_nonneg _ (dot-self_nonneg f n)
+
+pub cauchy-schwarz : (f g : ℕ → ℝ) (n : ℕ) → abs (dot f g n) ≤ norm f n * norm g n
+cauchy-schwarz f g n =
+    Order.≤_of_squares (algebra ℝ) _ _ (mul_nonneg _ _ (sqrt_nonneg _) (sqrt_nonneg _)) (
+      rw (Order.abs-square (algebra ℝ) (dot f g n), regroup (norm f n) (norm g n), norm-square f n,
+          norm-square g n)
+        (cauchy-schwarz-squared f g n))
+  where
+    regroup : (x y : ℝ) → x * y * (x * y) ≡ x * x * (y * y)
+    regroup = over (algebra ℝ) 2 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+-- Continuous division at the origin under a quadratic bound.
+abbrev Bounded : ℝ → ℝ → ℝ → Type 1
+Bounded t x q = (q * t ≡ x) × (q ≤± t)
+
+times-inverse : (t x : ℝ) (h : 𝟘 < t) → (x * inv t (inr h)) * t ≡ x
+times-inverse t x h = rw (mul_assoc, mul_comm (inv t (inr h)) t, mul-inv, mul-one)
+
+possible : (t x : ℝ) → 𝟘 ≤ t → x ≤± t * t → ¬ ¬ ((q : ℝ) × Bounded t x q)
+possible t x h k denied =
+    let n : ¬ (𝟘 < t) = λ p.
+      let q = x * inv t (inr p) in
+      denied (q, (times-inverse t x p,
+        ≤±_cancel t q t (not-≤_of_< _ _ p) (rw (times-inverse t x p) k))) in
+    let e = ≤_antisymm t 𝟘 (≤_of_not-lt t 𝟘 n) h in
+    let f = ≤±-zero x (subst (λ z. x ≤± z) (ap (λ z. t * z) e ∙ mul-zero t) k) in
+    denied (𝟘, (zero-mul t ∙ sym f, rw e (≤±_self 𝟘 (≤_refl 𝟘))))
+
+mod _ (t x : ℝ) (h : 𝟘 ≤ t) where
+  raised : (d : ℚ) → Q.𝟘 <ℚ d → 𝟘 < t + rat d
+  raised d p =
+      subst (λ z. z < t + rat d) (zero-add 𝟘)
+        (subst (λ z. 𝟘 + 𝟘 < z) (add_comm (rat d) t)
+          (add-lt-add_of_<_of_≤ _ _ _ _ (rat-pos ℝ d p) h))
+
+  regular-by : (d : ℚ) → (d ≤ℚ Q.𝟘) ⊎ (Q.𝟘 <ℚ d) → ℝ
+  regular-by d (inl _) = 𝟘
+  regular-by d (inr p) = x * inv (t + rat d) (inr (raised d p))
+
+  abbrev regular : ℚ → ℝ
+  regular d = regular-by d (≤_dec d Q.𝟘)
+
+  exact : (d : ℚ) → Q.𝟘 <ℚ d → regular d * (t + rat d) ≡ x
+  unfolding regular-by
+  exact d p = go (≤_dec d Q.𝟘)
+    where
+      go : (k : (d ≤ℚ Q.𝟘) ⊎ (Q.𝟘 <ℚ d)) → regular-by d k * (t + rat d) ≡ x
+      go (inl n) = absurd (p n)
+      go (inr r) = times-inverse _ _ (raised d r)
+
+  near : (q : ℝ) → Bounded t x q → (d : ℚ) → Q.𝟘 <ℚ d → regular d - q ≤± rat d
+  near q b d p =
+      ≤±_cancel (t + rat d) _ _ (not-≤_of_< _ _ (raised d p))
+        (go t q (regular d) (rat d) b.1 (≤_of_< _ _ (rat-pos ℝ d p)) (exact d p ∙ sym b.0))
+    where
+      go : (t q a d : ℝ) → q ≤± t → 𝟘 ≤ d → a * (t + d) ≡ q * t → (a - q) * (t + d) ≤± d * (t + d)
+      go = over (algebra ℝ) 4 _ λ ρ.
+          simp (reify, fold-rat ρ)
+            λ k l e. (lin (of_≡ e & l ✕ k.1 & l ✕ l) unfold follows in tt,
+              lin (of_≡ e & l ✕ k.0 & l ✕ l) unfold follows in tt)
+
+  family : x ≤± t * t → CauchyApproximation regular
+  family k d e p r =
+      obtain (≤±_stable _ _) (possible t x h k)
+        λ (q, b). rw (rat-add d e) (glue _ _ q _ _ (near q b d p) (near q b e r))
+    where
+      glue : (u v q d e : ℝ) → u - q ≤± d → v - q ≤± e → u - v ≤± d + e
+      glue = over (algebra ℝ) 5 _ λ ρ.
+          simp reify
+            λ f g. (lin (f.0 & g.1) unfold follows in tt, lin (f.1 & g.0) unfold follows in tt)
+
+  abbrev quarter : ℚ → ℚ
+  quarter e = 1 // 2 *ℚ (1 // 2 *ℚ e)
+
+  agree : (l q : ℝ) → IsLimit regular l → Bounded t x q → l ≡ q
+  agree l q a b =
+      ≤_antisymm l q (≤_of_sub_nonpos _ _ (≤_of_small _ λ e p. (both e p).1))
+        (≤_of_sub_nonpos _ _ (≤_of_small _ λ e p. (≤±-sub_comm l q _ (both e p)).1))
+    where
+      small : (e : ℚ) → Q.𝟘 ≤ℚ e → quarter e +ℚ (quarter e +ℚ quarter e) ≤ℚ e
+      small =
+          over ℚ_algebra 1 _
+            λ ρ. simp (RatSolve.reify, RatSolve.fold-// ρ) λ h. lin h unfold follows in tt
+
+      bound : (m l q d f e : ℝ) → m - q ≤± d → m - l ≤± f → d + f ≤ e → l - q ≤± e
+      bound = over (algebra ℝ) 6 _ λ ρ. simp reify λ r s u.
+          (lin (r.0 & s.1 & u) unfold follows in tt, lin (r.1 & s.0 & u) unfold follows in tt)
+
+      both : (e : ℚ) → Q.𝟘 <ℚ e → l - q ≤± rat e
+      both e p =
+          let d = quarter e in
+          let r = half-pos _ (half-pos e p) in
+          bound (regular d) l q _ _ _ (near q b d r) (a d d r r)
+            (rw (← rat-add d (d +ℚ d)) (rat_mono ℝ _ _ (small e (total e _ p))))
+
+-- A *witness*, even at t = 0. There is no assumption deciding equality of two reals.
+pub bounded-division : (t x : ℝ) → 𝟘 ≤ t → x ≤± t * t → (q : ℝ) × (q * t ≡ x) × (q ≤± t)
+bounded-division t x h k =
+    let (l, a) = approximation_limit _ (family t x h k) in
+    let b : Bounded t x l =
+      obtain (×_stable (≡_stable _ _) (≤±_stable _ _)) (possible t x h k)
+        λ (q, c). rw (agree t x h l q a c) c in
+    (l, b.0, b.1)
+
+-- The two-by-two symmetric positive semidefinite square root.
+diag-bound : (x z d : ℝ) → 𝟘 ≤ x → 𝟘 ≤ z → 𝟘 ≤ d → (x ≤± x + z + d + d) × (x + d ≤± x + z + d + d)
+diag-bound = over (algebra ℝ) 3 _ λ ρ.
+    simp (reify, fold-rat ρ)
+      λ x z d. ((lin (x & z & d) unfold follows in tt, lin (z & d) unfold follows in tt),
+        (lin (x & z & d) unfold follows in tt, lin (z & d) unfold follows in tt))
+
+cross-bound : (x y z d : ℝ) → 𝟘 ≤ x → 𝟘 ≤ z → 𝟘 ≤ d → 𝟘 ≤ x * z - y * y → y ≤± x + z + d + d
+cross-bound x y z d h k r g = ≤±_of_abs-≤ _ _ (
+    Order.≤_of_squares (algebra ℝ) _ _ (nonneg x z d h k r)
+      (rw (Order.abs-square (algebra ℝ) y) (squared x y z d h k r g)))
+  where
+    nonneg : (x z d : ℝ) → 𝟘 ≤ x → 𝟘 ≤ z → 𝟘 ≤ d → 𝟘 ≤ x + z + d + d
+    nonneg =
+        over (algebra ℝ) 3 _
+          λ ρ. simp (reify, fold-rat ρ) λ x z d. lin (x & z & d) unfold follows in tt
+
+    squared : (x y z d : ℝ)
+        → 𝟘 ≤ x
+        → 𝟘 ≤ z
+        → 𝟘 ≤ d
+        → 𝟘 ≤ x * z - y * y
+        → y * y ≤ (x + z + d + d) * (x + z + d + d)
+    squared = over (algebra ℝ) 4 _ λ ρ.
+        simp (reify, fold-rat ρ)
+          λ x z d g. lin (g & x ✕ x & x ✕ z & z ✕ z & x ✕ d & z ✕ d & d ✕ d) unfold follows in tt
+
+unscale : (t a b c d u : ℝ)
+    → 𝟘 ≤ t
+    → a ≤± t
+    → b ≤± t
+    → u ≤± t * t
+    → (a * t) * (c * t) + (b * t) * (d * t) ≡ u * (t * t)
+    → a * c + b * d ≡ u
+unscale t a b c d u h i j k e =
+    by_cases (𝟘 < t) (≡_stable _ _) (λ p. cancel _ _ _ (mul-pos t t p p) (regroup t a b c d ∙ e))
+      λ n.
+        let f = ≤_antisymm _ _ (≤_of_not-lt t 𝟘 n) h in
+        let m = ≤±-zero a (rw (← f) i) in
+        let l = ≤±-zero b (rw (← f) j) in
+        let r = ≤±-zero u (subst (λ z. u ≤± z) (ap (λ z. t * z) f ∙ mul-zero t) k) in
+        rw (m, l, zero-mul, zero-mul, add-zero) (sym r)
+  where
+    regroup : (t a b c d : ℝ) → (a * c + b * d) * (t * t) ≡ (a * t) * (c * t) + (b * t) * (d * t)
+    regroup = over (algebra ℝ) 5 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+    cancel : (x y z : ℝ) → 𝟘 < z → x * z ≡ y * z → x ≡ y
+    cancel x y z p r =
+        sym (mul-one x)
+        ∙ ap (λ w. x * w) (sym (mul-inv z (inr p)))
+        ∙ sym (mul_assoc _ _ _)
+        ∙ ap (λ w. w * inv z (inr p)) r
+        ∙ mul_assoc _ _ _
+        ∙ ap (λ w. y * w) (mul-inv z (inr p))
+        ∙ mul-one y
+
+diagonal : (x y z d : ℝ) → d * d ≡ x * z - y * y → (x + d) * (x + d) + y * y ≡ x * (x + z + d + d)
+diagonal x y z d e = step x y d ∙ rw e (finish x y z d)
+  where
+    step : (x y d : ℝ) → (x + d) * (x + d) + y * y ≡ x * x + x * d + x * d + d * d + y * y
+    step = over (algebra ℝ) 3 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+    finish : (x y z d : ℝ) → x * x + x * d + x * d + (x * z - y * y) + y * y ≡ x * (x + z + d + d)
+    finish = over (algebra ℝ) 4 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+off-diagonal : (x y z d : ℝ) → (x + d) * y + y * (z + d) ≡ y * (x + z + d + d)
+off-diagonal = over (algebra ℝ) 4 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+pub gram-factor : (x y z : ℝ)
+    → 𝟘 ≤ x
+    → 𝟘 ≤ z
+    → 𝟘 ≤ x * z - y * y
+    → (a : ℝ) × (b : ℝ) × (c : ℝ) × (a * a + b * b ≡ x) × (a * b + b * c ≡ y) × (b * b + c * c ≡ z)
+gram-factor x y z h k g =
+    let d = sqrt (x * z - y * y) in
+    let r = sqrt_nonneg (x * z - y * y) in
+    let e = sqrt-mul-sqrt_of_nonneg _ g in
+    let v = x + z + d + d in
+    let t = sqrt v in
+    let p = sqrt_nonneg v in
+    let i = diag-bound x z d h k r in
+    let j : (z ≤± v) × (z + d ≤± v) = rw (add_comm x z) (diag-bound z x d k h r) in
+    let m = cross-bound x y z d h k r g in
+    let s = sqrt-mul-sqrt_of_nonneg v (≤±_nonneg _ _ m) in
+    let (a, at, ha) = bounded-division t (x + d) p (rw s i.1) in
+    let (b, bt, hb) = bounded-division t y p (rw s m) in
+    let (c, ct, hc) = bounded-division t (z + d) p (rw s j.1) in
+    (a, b, c, unscale t a b a b x p ha hb (rw s i.0) (rw (at, bt, s) (diagonal x y z d e)),
+      unscale t a b b c y p ha hb (rw s m) (rw (at, bt, ct, s) (off-diagonal x y z d)),
+      unscale t b c b c z p hb hc (rw s j.0)
+        (rw (bt, ct, s, add_comm (y * y), add_comm x z) (diagonal z y x d (rw (mul_comm z x) e))))
+
+-- Two coordinates, padded by zeros to any longer dimension.
+unfoldable pub pair : ℝ → ℝ → ℕ → ℝ
+pair a b zero = a
+pair a b (suc zero) = b
+pair a b (suc (suc _)) = 𝟘
+
+pub dot-pair : (a b c d : ℝ) (n : ℕ) → dot (pair a b) (pair c d) (suc (suc n)) ≡ a * c + b * d
+unfolding pair sum
+dot-pair a b c d zero = rw zero-add refl
+dot-pair a b c d (suc n) = rw (mul-zero, add-zero) (dot-pair a b c d n)
+
+abbrev pub Moments : (ℕ → ℝ) → (ℕ → ℝ) → ℕ → ℝ → ℝ → ℝ → Type 1
+Moments f g n x y z = (dot f f n ≡ x) × (dot f g n ≡ y) × (dot g g n ≡ z)
+
+pub realize : (x y z : ℝ)
+    → 𝟘 ≤ x
+    → 𝟘 ≤ z
+    → 𝟘 ≤ x * z - y * y
+    → (f : ℕ → ℝ) × (g : ℕ → ℝ) × ((n : ℕ) → Moments f g (suc (suc n)) x y z)
+realize x y z h k r =
+    let (a, b, c, i, j, l) = gram-factor x y z h k r in
+    (pair a b, pair b c,
+      λ n. (dot-pair _ _ _ _ n ∙ i, dot-pair _ _ _ _ n ∙ j, dot-pair _ _ _ _ n ∙ l))
+
+abbrev pub PSD : ℝ → ℝ → ℝ → Type 0
+PSD x y z = (𝟘 ≤ x) × (𝟘 ≤ z) × (𝟘 ≤ x * z - y * y)
+
+pub necessary : (f g : ℕ → ℝ) (n : ℕ) (x y z : ℝ) → Moments f g n x y z → PSD x y z
+necessary f g n x y z m =
+    rw (← m.0, ← m.1, ← m.2) (dot-self_nonneg f n, dot-self_nonneg g n, gram_nonneg f g n)
+
+pub realizable-iff :
+    (n : ℕ) (x y z : ℝ) → ((f : ℕ → ℝ) × (g : ℕ → ℝ) × Moments f g (suc (suc n)) x y z) ↔ PSD x y z
+realizable-iff n x y z = (λ (f, g, m). necessary f g _ x y z m,
+    λ p. let (f, g, k) = realize x y z p.0 p.1 p.2 in (f, g, k n))

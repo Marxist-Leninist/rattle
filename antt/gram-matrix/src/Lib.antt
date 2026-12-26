@@ -1,0 +1,234 @@
+-- SPDX-License-Identifier: Apache-2.0
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from realgram use cauchy-schwarz-squared, dot, dot-add, dot-scale, dot-self_nonneg, dot-sym
+from reals.Field.CompleteField use OrderedField, 𝟘, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from reals.Field.FieldLaws use
+    add-zero, algebra, fold-rat, mul-zero, mul_assoc, mul_comm, mul_nonneg, reify
+from reals.Field.Size use square_nonneg
+from reals.Field.Sum use sum, sum-add, sum-scale, sum_nonneg
+from reals.Solver.Linear use lin, over
+from reals.Solver.Poly use alike, follows
+from reals.Solver.Ring use ring
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {ℓ} {R : Type ℓ} ⦃𝓕 : OrderedField R⦄ where
+  -- Every range starts at zero. No positivity assumption on either dimension.
+  pub sum-vanishes : (f : ℕ → R) (n : ℕ) → ((i : ℕ) → i < n → f i ≡ 𝟘) → sum f n ≡ 𝟘
+  unfolding sum
+  sum-vanishes f zero h = refl
+  sum-vanishes f (suc n) h = rw (h n omega, add-zero) (sum-vanishes f n λ i k. h i omega)
+
+  pub sum-swap :
+      (f : ℕ → ℕ → R) (m n : ℕ) → sum (λ i. sum (f i) n) m ≡ sum (λ j. sum (λ i. f i j) m) n
+  unfolding sum
+  sum-swap f zero n = sym (sum-vanishes _ n λ i _. refl)
+  sum-swap f (suc m) n = rw (sum-swap f m n) (sym (sum-add (λ j. sum (λ i. f i j) m) (f m) n))
+
+  abbrev pub transpose : (ℕ → ℕ → R) → ℕ → ℕ → R
+  transpose X j i = X i j
+
+  abbrev pub matvec : (ℕ → ℕ → R) → (ℕ → R) → ℕ → ℕ → R
+  matvec X u n i = dot (X i) u n
+
+  abbrev pub matmul : (ℕ → ℕ → R) → (ℕ → ℕ → R) → ℕ → ℕ → ℕ → R
+  matmul X Y n i j = dot (transpose Y j) (X i) n
+
+  pub matvec-add : (X : ℕ → ℕ → R) (u v : ℕ → R) (n : ℕ)
+      → matvec X (λ j. u j + v j) n ≡ λ i. matvec X u n i + matvec X v n i
+  matvec-add X u v n =
+      fun_ext
+        λ i. dot-sym _ _ n ∙ dot-add u v (X i) n ∙ rw (dot-sym u (X i) n, dot-sym v (X i) n) refl
+
+  pub matvec-scale : (X : ℕ → ℕ → R) (u : ℕ → R) (n : ℕ) (c : R)
+      → matvec X (λ j. c * u j) n ≡ λ i. c * matvec X u n i
+  matvec-scale X u n c =
+      fun_ext λ i. dot-sym _ _ n ∙ dot-scale c u (X i) n ∙ ap (λ w. c * w) (dot-sym u (X i) n)
+
+  -- Moving a matrix across an inner product exchanges the two finite sums.
+  pub adjoint : (X : ℕ → ℕ → R) (u v : ℕ → R) (m n : ℕ)
+      → dot (matvec X u n) v m ≡ dot u (matvec (transpose X) v m) n
+  adjoint X u v m n =
+      dot-sym _ _ m
+      ∙ ap (λ s. sum s m) (fun_ext λ i. sym (sum-scale (v i) (λ j. X i j * u j) n))
+      ∙ sum-swap (λ i j. v i * (X i j * u j)) m n
+      ∙ ap (λ s. sum s n)
+          (fun_ext λ j.
+            ap (λ s. sum s m) (fun_ext λ i. exchange (v i) (X i j) (u j))
+            ∙ sum-scale (u j) (λ i. X i j * v i) m)
+    where
+      exchange : (a b c : R) → a * (b * c) ≡ c * (b * a)
+      exchange = over (algebra R) 3 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  pub matvec-mul : (X Y : ℕ → ℕ → R) (u : ℕ → R) (m n : ℕ)
+      → matvec (matmul X Y m) u n ≡ matvec X (matvec Y u n) m
+  matvec-mul X Y u m n = fun_ext λ i. adjoint (transpose Y) (X i) u n m
+
+  pub transpose-mul :
+      (X Y : ℕ → ℕ → R) (n : ℕ) → transpose (matmul X Y n) ≡ matmul (transpose Y) (transpose X) n
+  transpose-mul X Y n = fun_ext λ i. fun_ext λ j. dot-sym (transpose Y i) (X j) n
+
+  pub matmul-assoc :
+      (X Y Z : ℕ → ℕ → R) (m n : ℕ) → matmul (matmul X Y m) Z n ≡ matmul X (matmul Y Z n) m
+  matmul-assoc X Y Z m n = fun_ext λ i. fun_ext λ j.
+      dot-sym _ _ n
+      ∙ adjoint (transpose Y) (X i) (transpose Z j) n m
+      ∙ dot-sym _ _ m
+      ∙ ap (λ g. dot g (X i) m) (fun_ext λ k. dot-sym (Y k) (transpose Z j) n)
+
+  abbrev pub gram-matrix : (ℕ → ℕ → R) → ℕ → ℕ → ℕ → R
+  gram-matrix X m = matmul (transpose X) X m
+
+  abbrev pub form : (ℕ → ℕ → R) → (ℕ → R) → (ℕ → R) → ℕ → R
+  form G u v n = dot u (matvec G v n) n
+
+  abbrev pub Symmetric : (ℕ → ℕ → R) → ℕ → Type ℓ
+  Symmetric G n = (i j : ℕ) → i < n → j < n → G i j ≡ G j i
+
+  abbrev pub PSD : (ℕ → ℕ → R) → ℕ → Type ℓ
+  PSD G n = Symmetric G n × ((u : ℕ → R) → 𝟘 ≤ form G u u n)
+
+  pub gram-form : (X : ℕ → ℕ → R) (u v : ℕ → R) (m n : ℕ)
+      → form (gram-matrix X m) u v n ≡ dot (matvec X u n) (matvec X v n) m
+  gram-form X u v m n =
+      ap (λ w. dot u w n) (matvec-mul (transpose X) X v m n) ∙ sym (adjoint X u (matvec X v n) m n)
+
+  pub gram-psd : (X : ℕ → ℕ → R) (m n : ℕ) → PSD (gram-matrix X m) n
+  gram-psd X m n = (λ i j _ _. dot-sym (transpose X j) (transpose X i) m,
+      λ u. rw (gram-form X u u m n) (dot-self_nonneg _ _))
+
+  pub gram-cauchy : (X : ℕ → ℕ → R) (u v : ℕ → R) (m n : ℕ)
+      → form (gram-matrix X m) u v n * form (gram-matrix X m) u v n
+        ≤ form (gram-matrix X m) u u n * form (gram-matrix X m) v v n
+  gram-cauchy X u v m n =
+      rw (gram-form X u v m n, gram-form X u u m n, gram-form X v v m n)
+        (cauchy-schwarz-squared _ _ _)
+
+  -- Row weights can be signed in the identities. The order results need only
+  -- nonnegativity on the observed prefix.
+  abbrev pub row-scale : (ℕ → R) → (ℕ → ℕ → R) → ℕ → ℕ → R
+  row-scale w X i j = w i * X i j
+
+  abbrev pub weighted-gram : (ℕ → ℕ → R) → (ℕ → R) → ℕ → ℕ → ℕ → R
+  weighted-gram X w m = matmul (transpose X) (row-scale w X) m
+
+  abbrev pub weighted-dot : (ℕ → R) → (ℕ → R) → (ℕ → R) → ℕ → R
+  weighted-dot w u v m = dot u (λ i. w i * v i) m
+
+  pub weighted-form : (X : ℕ → ℕ → R) (w u v : ℕ → R) (m n : ℕ)
+      → form (weighted-gram X w m) u v n ≡ weighted-dot w (matvec X u n) (matvec X v n) m
+  weighted-form X w u v m n =
+      ap (λ s. dot u s n) (matvec-mul (transpose X) (row-scale w X) v m n)
+      ∙ sym (adjoint X u (matvec (row-scale w X) v n) m n)
+      ∙ ap (λ s. dot (matvec X u n) s m) (fun_ext λ i. dot-scale (w i) (X i) v n)
+
+  pub weighted-psd : (X : ℕ → ℕ → R) (w : ℕ → R) (m n : ℕ)
+      → ((i : ℕ) → i < m → 𝟘 ≤ w i)
+      → PSD (weighted-gram X w m) n
+  weighted-psd X w m n h = (λ i j _ _. ap (λ s. sum s m) (fun_ext λ k. flip (w k) (X k j) (X k i)),
+      λ u.
+        rw (weighted-form X w u u m n)
+          (sum_nonneg _ m λ i l. positive (w i) (matvec X u n i) (h i l)))
+    where
+      flip : (w u v : R) → w * u * v ≡ w * v * u
+      flip = over (algebra R) 3 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+      positive : (w u : R) → 𝟘 ≤ w → 𝟘 ≤ u * (w * u)
+      positive w u h = rw (mul_comm u (w * u), mul_assoc w u u) (mul_nonneg _ _ h (square_nonneg u))
+
+  -- Weighted least squares, including rank-deficient designs and zero weights.
+  abbrev pub residual : (ℕ → ℕ → R) → (ℕ → R) → (ℕ → R) → ℕ → ℕ → R
+  residual X y b n i = matvec X b n i - y i
+
+  abbrev pub loss : (ℕ → ℕ → R) → (ℕ → R) → (ℕ → R) → (ℕ → R) → ℕ → ℕ → R
+  loss X w y b m n = weighted-dot w (residual X y b n) (residual X y b n) m
+
+  abbrev pub Normal : (ℕ → ℕ → R) → (ℕ → R) → (ℕ → R) → (ℕ → R) → ℕ → ℕ → Type ℓ
+  Normal X w y b m n =
+      (j : ℕ) → j < n → matvec (transpose X) (λ i. w i * residual X y b n i) m j ≡ 𝟘
+
+  pub normal-orthogonal : (X : ℕ → ℕ → R) (w y b d : ℕ → R) (m n : ℕ)
+      → Normal X w y b m n
+      → weighted-dot w (matvec X d n) (residual X y b n) m ≡ 𝟘
+  normal-orthogonal X w y b d m n h =
+      adjoint X d (λ i. w i * residual X y b n i) m n ∙ sum-vanishes _ n λ j k. rw (h j k, mul-zero)
+
+  pub weighted-pythagoras : (w r s : ℕ → R) (m : ℕ)
+      → weighted-dot w s r m ≡ 𝟘
+      → weighted-dot w (λ i. r i + s i) (λ i. r i + s i) m
+        ≡ weighted-dot w r r m + weighted-dot w s s m
+  weighted-pythagoras w r s m h =
+      let f : ℕ → R = λ i. r i * (w i * r i) in
+      let g : ℕ → R = λ i. s i * (w i * s i) in
+      let k : ℕ → R = λ i. s i * (w i * r i) in
+      ap (λ u. sum u m) (fun_ext λ i. expand (w i) (r i) (s i))
+      ∙ sum-add (λ i. f i + g i) (λ i. k i + k i) m
+      ∙ rw (sum-add f g m, sum-add k k m, h, add-zero, add-zero) refl
+    where
+      expand : (w r s : R)
+          → (r + s) * (w * (r + s)) ≡ r * (w * r) + s * (w * s) + (s * (w * r) + s * (w * r))
+      expand = over (algebra R) 3 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  pub loss-gap : (X : ℕ → ℕ → R) (w y b d : ℕ → R) (m n : ℕ)
+      → Normal X w y b m n
+      → loss X w y (λ j. b j + d j) m n ≡ loss X w y b m n + form (weighted-gram X w m) d d n
+  loss-gap X w y b d m n h =
+      let e =
+        ap (λ f i. f i - y i) (matvec-add X b d n)
+        ∙ fun_ext λ i. shift (matvec X b n i) (matvec X d n i) (y i) in
+      ap (λ f. weighted-dot w f f m) e
+      ∙ weighted-pythagoras w (residual X y b n) (matvec X d n) m
+          (normal-orthogonal X w y b d m n h)
+      ∙ ap (λ z. loss X w y b m n + z) (sym (weighted-form X w d d m n))
+    where
+      shift : (x d y : R) → x + d - y ≡ x - y + d
+      shift = over (algebra R) 3 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  pub least-squares : (X : ℕ → ℕ → R) (w y b a : ℕ → R) (m n : ℕ)
+      → ((i : ℕ) → i < m → 𝟘 ≤ w i)
+      → Normal X w y b m n
+      → loss X w y b m n ≤ loss X w y a m n
+  least-squares X w y b a m n k h =
+      let d : ℕ → R = λ j. a j - b j in
+      let e : (λ j. b j + d j) ≡ a = fun_ext λ j. back (a j) (b j) in
+      rw (← e, loss-gap X w y b d m n h) (more _ _ ((weighted-psd X w m n k).1 d))
+    where
+      back : (a b : R) → b + (a - b) ≡ a
+      back = over (algebra R) 2 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+      more : (x y : R) → 𝟘 ≤ y → x ≤ x + y
+      more = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+
+  -- A finite hypothesis suffices, even when entries outside the matrix differ.
+  pub sum-congr : (f g : ℕ → R) (n : ℕ) → ((i : ℕ) → i < n → f i ≡ g i) → sum f n ≡ sum g n
+  unfolding sum
+  sum-congr f g zero h = refl
+  sum-congr f g (suc n) h = rw (h n omega, sum-congr f g n λ i k. h i omega) refl
+
+  pub form-sym : (G : ℕ → ℕ → R) (u v : ℕ → R) (n : ℕ) → Symmetric G n → form G u v n ≡ form G v u n
+  form-sym G u v n h =
+      dot-sym _ _ n
+      ∙ adjoint G v u n n
+      ∙ sum-congr _ _ n
+          λ i k. ap (λ z. v i * z) (sum-congr _ _ n λ j l. ap (λ z. z * u j) (h j i l k))
+
+  abbrev pub congruence : (ℕ → ℕ → R) → (ℕ → ℕ → R) → ℕ → ℕ → ℕ → R
+  congruence G X m = matmul (transpose X) (matmul G X m) m
+
+  pub congruence-entry : (G X : ℕ → ℕ → R) (m i j : ℕ)
+      → congruence G X m i j ≡ form G (transpose X i) (transpose X j) m
+  congruence-entry G X m i j =
+      dot-sym _ _ m
+      ∙ ap (λ v. dot (transpose X i) v m) (fun_ext λ k. dot-sym (transpose X j) (G k) m)
+
+  pub congruence-form : (G X : ℕ → ℕ → R) (u v : ℕ → R) (m n : ℕ)
+      → form (congruence G X m) u v n ≡ form G (matvec X u n) (matvec X v n) m
+  congruence-form G X u v m n =
+      ap (λ f. dot u f n) (matvec-mul (transpose X) (matmul G X m) v m n)
+      ∙ sym (adjoint X u (matvec (matmul G X m) v n) m n)
+      ∙ ap (λ f. dot (matvec X u n) f m) (matvec-mul G X v m n)
+
+  pub congruence-psd : (G X : ℕ → ℕ → R) (m n : ℕ) → PSD G m → PSD (congruence G X m) n
+  congruence-psd G X m n p =
+      (λ i j _ _.
+          congruence-entry G X m i j ∙ form-sym G _ _ m p.0 ∙ sym (congruence-entry G X m j i),
+        λ u. rw (congruence-form G X u u m n) (p.1 _))
