@@ -1,0 +1,157 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Weighted finite-sample identities using exact native natural numbers.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from native.Decide use dec_le
+from native.Nat use sub-add_cancel
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌≡◌
+
+unfoldable pub distance2 : ℕ → ℕ → ℕ
+distance2 a b = ((a - b) + (b - a)) * ((a - b) + (b - a))
+
+ordered : (a d : ℕ) → distance2 a (d + a) + 2 * a * (d + a) ≡ a * a + (d + a) * (d + a)
+unfolding distance2
+ordered a d = let p : a - (d + a) + ((d + a) - a) ≡ d = omega in rw p omega
+
+ordered_le : (a b : ℕ) → a ≤ b → distance2 a b + 2 * a * b ≡ a * a + b * b
+ordered_le a b h = rw (← sub-add_cancel h) (ordered a (b - a))
+
+pub distance2_expand : (a b : ℕ) → distance2 a b + 2 * a * b ≡ a * a + b * b
+unfolding distance2
+distance2_expand a b = elim (dec_le a b) [
+  | yes h ↦ ordered_le a b h
+  | no h ↦ omega (ordered_le b a omega)
+]
+
+pub young : (a b : ℕ) → 2 * a * b ≤ a * a + b * b
+young a b = omega (distance2_expand a b)
+
+unfoldable pub dot : {A : Type 0} → (A → ℕ) → (A → ℕ) → (A → ℕ) → List A → ℕ
+dot w f g [] = 0
+dot w f g (x ∷ xs) = w x * f x * g x + dot w f g xs
+
+pub dot_append : {A : Type 0} (w f g : A → ℕ) (xs ys : List A)
+    → dot w f g (xs ++ ys) ≡ dot w f g xs + dot w f g ys
+unfolding dot
+dot_append w f g [] ys = omega
+dot_append w f g (x ∷ xs) ys = omega (dot_append w f g xs ys)
+
+pub dot_comm : {A : Type 0} (w f g : A → ℕ) (xs : List A) → dot w f g xs ≡ dot w g f xs
+unfolding dot
+dot_comm w f g [] = refl
+dot_comm w f g (x ∷ xs) = omega (dot_comm w f g xs)
+
+unfoldable pub error2 : {A : Type 0} → (A → ℕ) → (A → ℕ) → (A → ℕ) → ℕ → ℕ → List A → ℕ
+error2 w f g a b [] = 0
+error2 w f g a b (x ∷ xs) = w x * distance2 (a * f x) (b * g x) + error2 w f g a b xs
+
+pub error2_expand : {A : Type 0} (w f g : A → ℕ) (a b : ℕ) (xs : List A)
+    → error2 w f g a b xs + 2 * a * b * dot w f g xs ≡ a * a * dot w f f xs + b * b * dot w g g xs
+unfolding error2 dot
+error2_expand w f g a b [] = omega
+error2_expand w f g a b (x ∷ xs) =
+    omega (error2_expand w f g a b xs, ap (λ t. w x * t) (distance2_expand (a * f x) (b * g x)))
+
+unfoldable pub minors2 : {A : Type 0} → (A → ℕ) → (A → ℕ) → (A → ℕ) → List A → ℕ
+minors2 w f g [] = 0
+minors2 w f g (x ∷ xs) = w x * error2 w f g (g x) (f x) xs + minors2 w f g xs
+
+pub lagrange : {A : Type 0} (w f g : A → ℕ) (xs : List A)
+    → minors2 w f g xs + dot w f g xs * dot w f g xs ≡ dot w f f xs * dot w g g xs
+unfolding minors2 dot
+lagrange w f g [] = refl
+lagrange w f g (x ∷ xs) =
+    omega (lagrange w f g xs, ap (λ t. w x * t) (error2_expand w f g (g x) (f x) xs))
+
+pub cauchy_schwarz : {A : Type 0} (w f g : A → ℕ) (xs : List A)
+    → dot w f g xs * dot w f g xs ≤ dot w f f xs * dot w g g xs
+cauchy_schwarz w f g xs = omega (lagrange w f g xs)
+
+pub dot_add : {A : Type 0} (w f g h : A → ℕ) (xs : List A)
+    → dot w (λ x. f x + g x) h xs ≡ dot w f h xs + dot w g h xs
+unfolding dot
+dot_add w f g h [] = refl
+dot_add w f g h (x ∷ xs) = omega (dot_add w f g h xs)
+
+pub dot_scale : {A : Type 0} (w f g : A → ℕ) (a : ℕ) (xs : List A)
+    → dot w (λ x. a * f x) g xs ≡ a * dot w f g xs
+unfolding dot
+dot_scale w f g a [] = omega
+dot_scale w f g a (x ∷ xs) = omega (dot_scale w f g a xs)
+
+abbrev pub one : {A : Type 0} → A → ℕ
+one x = 1
+
+abbrev pub mass : {A : Type 0} → (A → ℕ) → List A → ℕ
+mass w xs = dot w one one xs
+
+abbrev pub total : {A : Type 0} → (A → ℕ) → (A → ℕ) → List A → ℕ
+total w f xs = dot w f one xs
+
+abbrev pub spread : {A : Type 0} → (A → ℕ) → (A → ℕ) → List A → ℕ
+spread w f xs = minors2 w f one xs
+
+-- Exact variance numerator, including the zero-mass case.
+pub variance : {A : Type 0} (w f : A → ℕ) (xs : List A)
+    → spread w f xs + total w f xs * total w f xs ≡ mass w xs * dot w f f xs
+variance w f xs = omega (lagrange w f one xs)
+
+pub weighted_mean_square : {A : Type 0} (w f : A → ℕ) (xs : List A)
+    → total w f xs * total w f xs ≤ mass w xs * dot w f f xs
+weighted_mean_square w f xs = omega (variance w f xs)
+
+-- Scale the mean by mass to avoid division or rounding.
+pub centered : {A : Type 0} (w f : A → ℕ) (xs : List A)
+    → error2 w f one (mass w xs) (total w f xs) xs ≡ mass w xs * spread w f xs
+centered w f xs =
+    omega (error2_expand w f one (mass w xs) (total w f xs) xs,
+      ap (λ t. mass w xs * t) (variance w f xs))
+
+-- Variance of two batches with unequal total weights, cross multiplied.
+pub merge_variance : {A : Type 0} (w f : A → ℕ) (xs ys : List A)
+    → mass w xs * mass w ys * spread w f (xs ++ ys)
+      ≡ (mass w xs + mass w ys) * (mass w ys * spread w f xs + mass w xs * spread w f ys)
+        + distance2 (mass w ys * total w f xs) (mass w xs * total w f ys)
+merge_variance w f xs ys =
+    let a = mass w xs in
+    let b = mass w ys in
+    let combined = ap (λ t. a * b * t) (variance w f (xs ++ ys)) in
+    let expanded =
+      rw (dot_append w f one xs ys, dot_append w one one xs ys, dot_append w f f xs ys) at
+        combined in
+    omega (expanded, ap (λ t. (a + b) * b * t) (variance w f xs),
+      ap (λ t. (a + b) * a * t) (variance w f ys),
+      distance2_expand (b * total w f xs) (a * total w f ys))
+
+-- A streaming merge rule with no division, valid for empty batches too.
+pub merge_spread : {A : Type 0} (w f : A → ℕ) (xs ys : List A)
+    → spread w f (xs ++ ys) + 2 * total w f xs * total w f ys
+      ≡ spread w f xs + spread w f ys + mass w xs * dot w f f ys + mass w ys * dot w f f xs
+merge_spread w f xs ys =
+    let combined = variance w f (xs ++ ys) in
+    let expanded =
+      rw (dot_append w f one xs ys, dot_append w one one xs ys, dot_append w f f xs ys) at
+        combined in
+    omega (expanded, variance w f xs, variance w f ys)
+
+-- Weighted one-feature regression through the origin.
+-- A candidate coefficient a/b is tested without dividing by b or assuming b is positive.
+pub residual_decomposition : {A : Type 0} (w f g : A → ℕ) (a b : ℕ) (xs : List A)
+    → dot w f f xs * error2 w f g a b xs
+      ≡ b * b * minors2 w f g xs + distance2 (a * dot w f f xs) (b * dot w f g xs)
+residual_decomposition w f g a b xs =
+    omega (ap (λ t. dot w f f xs * t) (error2_expand w f g a b xs),
+      ap (λ t. b * b * t) (lagrange w f g xs),
+      distance2_expand (a * dot w f f xs) (b * dot w f g xs))
+
+-- Fix the denominator D = dot(w,f,f). The best numerator is N = dot(w,f,g).
+pub fit_gap : {A : Type 0} (w f g : A → ℕ) (a : ℕ) (xs : List A)
+    → error2 w f g a (dot w f f xs) xs
+      ≡ error2 w f g (dot w f g xs) (dot w f f xs) xs + dot w f f xs * distance2 a (dot w f g xs)
+fit_gap w f g a xs = omega (error2_expand w f g a (dot w f f xs) xs,
+    error2_expand w f g (dot w f g xs) (dot w f f xs) xs,
+    ap (λ t. dot w f f xs * t) (distance2_expand a (dot w f g xs)))
+
+pub least_squares : {A : Type 0} (w f g : A → ℕ) (a : ℕ) (xs : List A)
+    → error2 w f g (dot w f g xs) (dot w f f xs) xs ≤ error2 w f g a (dot w f f xs) xs
+least_squares w f g a xs = omega (fit_gap w f g a xs)

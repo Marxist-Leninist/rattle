@@ -9,6 +9,14 @@
 
 ## Included on main
 
+| New work | What you can use | Checked scope |
+| --- | --- | --- |
+| [Weighted finite moments](antt/finite-moments/README.md) | Import weighted dot products, Cauchy–Schwarz, variance merging and least-squares results. [See a worked fit](antt/finite-moments/example/src/Lib.antt). | AnTT checked 17 public theorems over natural numbers for arbitrary finite lists. |
+| [GPU thread and memory model](experiments/sm75-lane-memory/README.md) | Check which threads read or write, including the last partial block of a Turing launch. | Five Rattle contracts and four AnTT lemmas cover the abstract model. Native tests passed 363,768 comparisons. |
+| [FP32 Huber arithmetic](experiments/sm75-huber-oracle/README.md) | Replay the emitted subtraction and clamps on a CPU and combine them with the Rattle memory model. | All 453,709 reference comparisons matched bit for bit. The combined test covers 51 grids. |
+
+These modules are opt-in. The numerical checks use the [Huber kernel from our GPU branch](https://github.com/Marxist-Leninist/rattle/tree/c2a8efcc64ccfcf13ff7ef9b922edff8a0cd19d2/experiments/rattle-sm75-huber-gradient-20261226). A proof covering the whole GPU execution remains open.
+
 - [Optional Linux child-process library](rattle/library/child_process/README.md): spawning trusted executables and monitoring exits, selected contracts/adapter checks.
 - [Proof coverage and composition ledger](rattle/library/child_process/verification/COMPOSITION.md): what is checked, trusted, or still open.
 - [Solana compiler boundary and offline checks](docs/solana-rattlec-evaluation.md): toolchain boundaries and scoped regressions, not a verified target.
