@@ -47,6 +47,8 @@ The following **separate experimental branches** are not automatically merged in
 
 ### Latest additions (26 December 2026)
 
+- [Independent recheck of x86, finite moments and SwiGLU](https://github.com/Marxist-Leninist/rattle/tree/0ec144bc760e52ae67352ee0846894dcf8a9d0b4/experiments/independent-recheck-20261226): 218 source/report files documenting reproduced proofs, independent runtime witnesses and limitations. Guarded moments library: 1,664,156 combined function/vector checks with zero mismatches. x86 hardware oracle: 46.3M real instructions, 200 forms; independently caught a wrong AF rule that the local contract allowed. SwiGLU re-emission and semantic checks reproduced, but GPU timings are re-read and instruction scheduling is not formally proved. No general compiler/kernel/FP proof.
+
 - [Flat training layout dynamic qualification](https://github.com/Marxist-Leninist/rattle/commit/fa1b23db06079b55e6740dad2ec1565affd3d36f): 1,345 external-input native cases, 798 distinct outputs, zero mismatches, four false mutants rejected. Actual runtime dispatch inspected; two stdio axioms. Not a whole BLAS/graph proof or new speed claim.
 
 - [Proof/build/runtime evidence taxonomy](https://github.com/Marxist-Leninist/rattle/commit/8a9ca5eb62e1f98fa98d2175792ef3ce345f12e5): independently disassembled constant-return witnesses and checkable dynamic examples; 45 malformed runtime-metadata controls refused. Literal-only exit-42 smoke results are build/constant-evaluation evidence, not actual parameterized runtime tests. No inference about uninspected binaries; structural gate is not proof of attestation.
