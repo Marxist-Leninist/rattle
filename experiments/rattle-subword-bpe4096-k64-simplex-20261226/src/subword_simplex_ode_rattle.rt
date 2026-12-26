@@ -1,0 +1,205 @@
+#![dialect(Rattle)]
+
+// Formally Proved, Foreign-Caller-Safe (ZERO unchecked `requires` on `extern "C"` exports!)
+// Subword BPE-4096 K=32 / K=64 Simplex-Projected Target-Free DiffusionBlocks Contracts:
+//   1. subword_can_attend_2t           : Appendix E.4 2T causal / zero noisy-crosstalk mask
+//   2. subword_simplex_euler_norm_milli: d=192 V=4096 Simplex convex-hull ODE norm ball (R=13857)
+//   3. subword_bpb_denominator_ok      : Lossless BPE round-trip + strictly identical eval byte denominator
+//   4. subword_target_free_pass2_ok    : Zero-y0, zero-c_skip Pass-2 + bounded refinement gate |g| <= 1.0
+//   5. subword_active_z_nontrivial_ok  : Anti-bypass ODE state utilization check (z_sens >= min_z_sens)
+//   6. subword_multistep_drift_ok      : K=64 ODE vs 1-step drift guard (supports negative & small drift)
+//   7. subword_karras_step_ok          : Monotonic decreasing Karras sigma contraction check
+//   8. subword_judge_multistep_win     : Fail-closed subword multi-step wall-clock + GenBPB + anti-rep judge
+
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn subword_can_attend_2t(t_len: u64, q: u64, k: u64) -> u64
+    ensures binary { result ≤ 1 }
+    ensures reject_zero_t { t_len ≡ 0 → result ≡ 0 }
+    ensures reject_q_oob { t_len + t_len ≤ q → result ≡ 0 }
+    ensures reject_k_oob { t_len + t_len ≤ k → result ≡ 0 }
+    ensures clean_no_future { q < t_len × q < k → result ≡ 0 }
+    ensures noisy_no_future_clean { t_len ≤ q × q < t_len + t_len × k < t_len × q < t_len + k → result ≡ 0 }
+    ensures noisy_no_crosstalk_lo { t_len ≤ q × t_len ≤ k × k < q → result ≡ 0 }
+    ensures noisy_no_crosstalk_hi { t_len ≤ q × q < k → result ≡ 0 }
+    ensures noisy_self_allowed { 1 ≤ t_len × t_len ≤ 1000000 × t_len ≤ q × q < t_len + t_len × k ≡ q → result ≡ 1 }
+{
+    if t_len == 0 || t_len > 1000000 { return 0; }
+    let two_t = t_len + t_len;
+    if q >= two_t || k >= two_t { return 0; }
+    if q < t_len {
+        if k <= q { 1 } else { 0 }
+    } else {
+        let q_rel = q - t_len;
+        if k <= q_rel || k == q { 1 } else { 0 }
+    }
+}
+
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn subword_simplex_euler_norm_milli(
+    z_norm_m: u64,
+    yhat_norm_m: u64,
+    ratio_m: u64,
+) -> u64
+    ensures bounded_in_d192_ball { result ≤ 13857 }
+    ensures reject_bad_ratio { 1000 < ratio_m → result ≡ 0 }
+    ensures reject_z_escape { 13857 < z_norm_m → result ≡ 0 }
+    ensures reject_yhat_escape { 13857 < yhat_norm_m → result ≡ 0 }
+    ensures endpoint_zero_ratio { z_norm_m ≤ 13857 × yhat_norm_m ≤ 13857 × ratio_m ≡ 0 → result ≡ yhat_norm_m }
+{
+    if ratio_m > 1000 || z_norm_m > 13857 || yhat_norm_m > 13857 {
+        0
+    } else {
+        let inv = 1000 - ratio_m;
+        (ratio_m * z_norm_m + inv * yhat_norm_m) / 1000
+    }
+}
+
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn subword_bpb_denominator_ok(
+    roundtrip_ok: u64,
+    train_only_tok: u64,
+    eval_tokens: u64,
+    bytes_cand: u64,
+    bytes_base: u64,
+) -> u64
+    ensures binary { result ≤ 1 }
+    ensures reject_lossy { roundtrip_ok ≡ 0 → result ≡ 0 }
+    ensures reject_leaked_tok { train_only_tok ≡ 0 → result ≡ 0 }
+    ensures reject_zero_tokens { eval_tokens ≡ 0 → result ≡ 0 }
+    ensures reject_bytes_lt_tokens { bytes_cand < eval_tokens → result ≡ 0 }
+    ensures reject_subset_mismatch_lo { bytes_cand < bytes_base → result ≡ 0 }
+    ensures reject_subset_mismatch_hi { bytes_base < bytes_cand → result ≡ 0 }
+{
+    if roundtrip_ok != 1 || train_only_tok != 1 { return 0; }
+    if eval_tokens == 0 || bytes_cand < eval_tokens { return 0; }
+    if bytes_cand != bytes_base { return 0; }
+    1
+}
+
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn subword_target_free_pass2_ok(
+    y0_in_pass2: u64,
+    detached_z1: u64,
+    mask_2t_ok: u64,
+    c_skip_zero: u64,
+    gate_abs_milli: u64,
+) -> u64
+    ensures binary { result ≤ 1 }
+    ensures reject_y0_leak { 1 ≤ y0_in_pass2 → result ≡ 0 }
+    ensures reject_un_detached { detached_z1 ≡ 0 → result ≡ 0 }
+    ensures reject_bad_mask { mask_2t_ok ≡ 0 → result ≡ 0 }
+    ensures reject_c_skip { c_skip_zero ≡ 0 → result ≡ 0 }
+    ensures reject_gate_overflow { 1000 < gate_abs_milli → result ≡ 0 }
+{
+    if y0_in_pass2 != 0 { return 0; }
+    if detached_z1 != 1 || mask_2t_ok != 1 || c_skip_zero != 1 { return 0; }
+    if gate_abs_milli > 1000 { return 0; }
+    1
+}
+
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn subword_active_z_nontrivial_ok(
+    z_sens_milli: u64,
+    min_z_sens_milli: u64,
+) -> u64
+    ensures binary { result ≤ 1 }
+    ensures reject_zero_thresh { min_z_sens_milli ≡ 0 → result ≡ 0 }
+    ensures reject_static_bypass { z_sens_milli < min_z_sens_milli → result ≡ 0 }
+{
+    if min_z_sens_milli == 0 || z_sens_milli < min_z_sens_milli { return 0; }
+    1
+}
+
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn subword_multistep_drift_ok(
+    bpb_1step_m: u64,
+    bpb_k64_m: u64,
+    max_drift_m: u64,
+) -> u64
+    ensures binary { result ≤ 1 }
+    ensures reject_zero_1step { bpb_1step_m ≡ 0 → result ≡ 0 }
+    ensures reject_zero_k64 { bpb_k64_m ≡ 0 → result ≡ 0 }
+    ensures reject_large_drift { bpb_1step_m ≤ 1000000 × max_drift_m ≤ 1000000 × bpb_1step_m + max_drift_m < bpb_k64_m → result ≡ 0 }
+{
+    if bpb_1step_m == 0 || bpb_1step_m > 1000000 || bpb_k64_m == 0 || max_drift_m > 1000000 {
+        return 0;
+    }
+    if bpb_k64_m <= bpb_1step_m + max_drift_m { 1 } else { 0 }
+}
+
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn subword_karras_step_ok(
+    sigma_min_m: u64,
+    sigma_cur_m: u64,
+    sigma_nxt_m: u64,
+    sigma_max_m: u64,
+) -> u64
+    ensures binary { result ≤ 1 }
+    ensures reject_zero_min { sigma_min_m ≡ 0 → result ≡ 0 }
+    ensures reject_inverted_range { sigma_max_m < sigma_min_m → result ≡ 0 }
+    ensures reject_cur_above_max { sigma_max_m < sigma_cur_m → result ≡ 0 }
+    ensures reject_non_decreasing { sigma_cur_m < sigma_nxt_m → result ≡ 0 }
+{
+    if sigma_min_m == 0 || sigma_min_m > sigma_max_m { return 0; }
+    if sigma_cur_m < sigma_min_m || sigma_cur_m > sigma_max_m { return 0; }
+    if sigma_nxt_m > sigma_cur_m { return 0; }
+    if sigma_nxt_m != 0 && sigma_nxt_m < sigma_min_m { return 0; }
+    1
+}
+
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn subword_judge_multistep_win(
+    same_metric_and_bytes: u64,
+    t_cand_ms: u64,
+    t_base_ms: u64,
+    k64_bpb_m: u64,
+    base_bpb_m: u64,
+    gen_bpb_m: u64,
+    max_gen_bpb_m: u64,
+    repeat4_m: u64,
+    max_repeat4_m: u64,
+    z_sens_m: u64,
+    min_z_sens_m: u64,
+) -> u64
+    ensures binary { result ≤ 1 }
+    ensures reject_conflation_or_subset { same_metric_and_bytes ≡ 0 → result ≡ 0 }
+    ensures reject_slower_wall { t_base_ms ≤ t_cand_ms → result ≡ 0 }
+    ensures reject_worse_k64_bpb { base_bpb_m < k64_bpb_m → result ≡ 0 }
+    ensures reject_bad_gen_bpb { max_gen_bpb_m < gen_bpb_m → result ≡ 0 }
+    ensures reject_rep_collapse { max_repeat4_m < repeat4_m → result ≡ 0 }
+    ensures reject_z_bypass { z_sens_m < min_z_sens_m → result ≡ 0 }
+{
+    if same_metric_and_bytes != 1 { return 0; }
+    if t_cand_ms == 0 || t_cand_ms >= t_base_ms { return 0; }
+    if k64_bpb_m == 0 || k64_bpb_m > base_bpb_m { return 0; }
+    if gen_bpb_m == 0 || gen_bpb_m > max_gen_bpb_m { return 0; }
+    if repeat4_m > max_repeat4_m { return 0; }
+    if min_z_sens_m == 0 || z_sens_m < min_z_sens_m { return 0; }
+    1
+}
+
+#[total]
+pub fn main() -> u8 {
+    let ok1 = subword_can_attend_2t(96, 96 + 5, 5);
+    let blk1 = subword_can_attend_2t(96, 96 + 5, 96 + 4);
+    let n1 = subword_simplex_euler_norm_milli(13857, 13857, 500);
+    let b1 = subword_bpb_denominator_ok(1, 1, 12288, 42000, 42000);
+    let p2 = subword_target_free_pass2_ok(0, 1, 1, 1, 800);
+    let z1 = subword_active_z_nontrivial_ok(1200, 100);
+    let d1 = subword_multistep_drift_ok(2100, 2080, 150);
+    let k1 = subword_karras_step_ok(20, 16000, 14000, 16000);
+    let w1 = subword_judge_multistep_win(1, 8000, 15000, 2100, 2200, 2400, 3500, 20, 200, 1200, 100);
+    if ok1 == 1 && blk1 == 0 && n1 <= 13857 && b1 == 1 && p2 == 1 && z1 == 1 && d1 == 1 && k1 == 1 && w1 == 1 {
+        0
+    } else {
+        1
+    }
+}
