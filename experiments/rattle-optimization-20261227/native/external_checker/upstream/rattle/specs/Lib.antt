@@ -1,0 +1,51 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌-◌, ◌%◌, ◌≤◌, ◌<◌
+from std.List use List
+from native.List use get_or
+from std.Path use ◌≡◌
+from std.Logic use ◌⊎◌
+
+-- the byte at o and the little-endian values of the bytes of a list (the cubin buffer), as SPEC 0 defines
+-- u8, u16, u32, u64 (a byte past the end of the list is 0)
+abbrev pub byte : List ℕ → ℕ → ℕ
+byte l o = get_or l o 0
+
+abbrev pub le16 : List ℕ → ℕ → ℕ
+le16 l off = get_or l off 0 + get_or l (off + 1) 0 * 256
+
+abbrev pub le32 : List ℕ → ℕ → ℕ
+le32 l off = le16 l off + le16 l (off + 2) * 65536
+
+abbrev pub le64 : List ℕ → ℕ → ℕ
+le64 l off = le32 l off + le32 l (off + 4) * 4294967296
+
+-- SPEC 4: section header i is the 64 bytes at e_shoff + 64 i; shdr_in says that they lie in the buffer
+abbrev pub shdr : List ℕ → ℕ → ℕ
+shdr l i = le64 l 40 + i * 64
+
+abbrev pub shdr_in : List ℕ → ℕ → Type 0
+shdr_in l i = (le64 l 40 ≤ 65536) × ((i ≤ 256) × (shdr l i + 64 ≤ 65536))
+
+-- SPEC 3: the ELF header checks 101 ... 121, for a file of n bytes
+abbrev pub h102 : List ℕ → Type 0
+h102 l = (byte l 0 ≡ 127) × ((byte l 1 ≡ 69) × ((byte l 2 ≡ 76) × (byte l 3 ≡ 70)))
+
+abbrev pub h106 : List ℕ → Type 0
+h106 l = ((byte l 7 ≡ 51) × (byte l 8 ≡ 7)) ⊎ ((byte l 7 ≡ 65) × (byte l 8 ≡ 8))
+
+abbrev pub h107 : List ℕ → Type 0
+h107 l = (byte l 9 ≡ 0) × ((byte l 10 ≡ 0) × ((byte l 11 ≡ 0) × ((byte l 12 ≡ 0) × ((byte l 13 ≡ 0) × ((byte l 14 ≡ 0) × (byte l 15 ≡ 0))))))
+
+abbrev pub h110 : List ℕ → Type 0
+h110 l = ((byte l 8 ≡ 7) × ((le32 l 20 ≡ 124) ⊎ ((le32 l 20 ≡ 128) ⊎ (le32 l 20 ≡ 129)))) ⊎ ((byte l 8 ≡ 8) × (le32 l 20 ≡ 1))
+
+abbrev pub h112 : List ℕ → Type 0
+h112 l = ((byte l 8 ≡ 7) × (le32 l 48 ≡ 4916555)) ⊎ ((byte l 8 ≡ 8) × (le32 l 48 ≡ 100682500))
+
+abbrev pub h116_118 : List ℕ → Type 0
+h116_118 l = ((2 ≤ le16 l 60) × (le16 l 60 ≤ 256)) × (((3 ≤ le16 l 56) × (le16 l 56 ≤ 4)) × ((1 ≤ le16 l 62) × (le16 l 62 < le16 l 60)))
+
+abbrev pub h119_121 : List ℕ → ℕ → Type 0
+h119_121 l n = ((64 ≤ le64 l 40) × ((le64 l 40 % 8 ≡ 0) × ((le64 l 40 ≤ n) × (le16 l 60 * 64 ≤ n - le64 l 40)))) × ((le64 l 32 ≡ le64 l 40 + le16 l 60 * 64) × (n ≡ le64 l 32 + le16 l 56 * 56))
+
+abbrev pub header_ok : List ℕ → ℕ → Type 0
+header_ok l n = (64 ≤ n) × (h102 l × ((byte l 4 ≡ 2) × ((byte l 5 ≡ 1) × ((byte l 6 ≡ 1) × (h106 l × (h107 l × ((le16 l 16 ≡ 2) × ((le16 l 18 ≡ 190) × (h110 l × ((le64 l 24 ≡ 0) × (h112 l × ((le16 l 52 ≡ 64) × ((le16 l 54 ≡ 56) × ((le16 l 58 ≡ 64) × (h116_118 l × (h119_121 l n))))))))))))))))

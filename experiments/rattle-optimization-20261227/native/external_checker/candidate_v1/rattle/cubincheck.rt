@@ -1,0 +1,6141 @@
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+
+ghost { from native.List use get_or };
+
+// cubincheck: a proved checker of NVIDIA sm_75 cubins (ELF64, EM_CUDA = 190) as specified by
+// tcb/spec/SPEC.md version 1 (2026-12-27). Written from SPEC.md only.
+//
+// Exports (C ABI). buf points to a caller-owned array of exactly 65536 bytes holding the file in its first
+// min(len, 65536) bytes and zeros after them; len is the true length of the file in bytes.
+//
+//   int64_t cubin_check(const uint8_t buf[65536], int64_t len)
+//       The SPEC code of the first failing check in SPEC evaluation order (section 1); 0 = accept.
+//       len > 65536 gives 1; len < 64 gives 101 (a negative len, outside SPEC's domain, also gives 101).
+//
+//   int64_t cubin_fact(const uint8_t buf[65536], int64_t len, int64_t which)
+//       SPEC section 11. which = 65536 * k + i: kernel k = 0, 1, ... in increasing .text section index,
+//       fact index i < 65536.
+//         which = 65535        the check code, cubin_check(buf, len)
+//         any other which      0 if the check code is not 0, if which < 0 or if k >= n_kernels
+//         i = 0  n_kernels             1  section_index         2  name_len              3  regcount
+//             4  max_reg_used          5  n_instructions        6  n_exit                7  n_bar_ids_used
+//             8  barrier_count         9  param_size            10 shared_size           11 frame_size
+//             12 n_cbank_reads         13 n_forms (124)         14 n_params              15 min_stack_size
+//             16 reqntid_x             17 reqntid_y             18 reqntid_z             19 abi
+//             20 cuda_api_version      21 n_internal_functions  22 text_size
+//         lists (count at the scalar index; element e at base + e for e < count, 0 beyond):
+//             4096 + e   EXIT_INSTR_OFFSETS element e (list order)
+//             8192 + e   distinct BAR ids used, ascending
+//             12288 + e  byte offset of the e-th distinct (offset, width) constant-bank-0 read,
+//                        ordered by offset, then width
+//             16384 + e  access width of that read
+//             20480 + f  number of instruction words of form f (f < 124)
+//             24576 + e  byte e of the kernel name K (e < name_len and e < 4096)
+//             28672 + e  offset of the parameter with ordinal e
+//             32768 + e  size of the parameter with ordinal e
+//         every other i gives 0. Every value is in [0, 2^32).
+//
+// How the code is organised. Every reader is total: a read outside the 65536-byte array gives 0, and
+// every header or table field that is used as an offset or a count is first saturated to a small bound
+// (clampv), so that all arithmetic is proved free of overflow with local facts. SPEC's evaluation order
+// guarantees that, whenever a later check runs, the earlier checks have established that these values
+// are within the bounds (for example e_shoff <= L <= 65536 after 119), so the saturation never changes a
+// value on any path that SPEC evaluates. What is proved, and what is only tested, is listed in
+// BUILD_REPORT.md.
+
+// ===================================================================================== reads
+
+// the byte at off (0 outside the buffer)
+#[total]
+fn rd8(buf: &[u8; 65536], off: u64) -> u64
+    ensures range { result < 256 }
+    ensures value { off < 65536 → result ≡ get_or buf.now off 0 }
+{
+    if off < 65536 {
+        let o: usize = off as usize;
+        buf[o] as u64
+    } else {
+        0
+    }
+}
+
+// little-endian u16 at off
+#[total]
+fn rd16(buf: &[u8; 65536], off: u64) -> u64
+    ensures range { result < 65536 }
+    ensures value { off + 2 ≤ 65536 → result ≡ specs.le16 buf.now off }
+{
+    if off >= 65536 {
+        return 0;
+    }
+    let b0: u64 = rd8(buf, off);
+    let b1: u64 = rd8(buf, off + 1);
+    b0 + b1 * 256
+}
+
+// little-endian u32 at off
+#[total]
+fn rd32(buf: &[u8; 65536], off: u64) -> u64
+    ensures range { result < 4294967296 }
+    ensures value { off + 4 ≤ 65536 → result ≡ specs.le32 buf.now off }
+{
+    if off >= 65536 {
+        return 0;
+    }
+    let h0: u64 = rd16(buf, off);
+    let h1: u64 = rd16(buf, off + 2);
+    h0 + h1 * 65536
+}
+
+// little-endian u64 at off
+#[total]
+fn rd64(buf: &[u8; 65536], off: u64) -> u64
+    ensures value { off + 8 ≤ 65536 → result ≡ specs.le64 buf.now off }
+{
+    if off >= 65536 {
+        return 0;
+    }
+    let w0: u64 = rd32(buf, off);
+    let w1: u64 = rd32(buf, off + 4);
+    w0 + w1 * 4294967296
+}
+
+// ===================================================================================== arithmetic
+
+// min(x, c)
+#[total]
+fn clampv(x: u64, c: u64) -> u64
+    ensures le { result ≤ c }
+    ensures below { result ≤ x }
+    ensures exact { x ≤ c → result ≡ x }
+{
+    if x > c {
+        c
+    } else {
+        x
+    }
+}
+
+// [off, off + size) lies inside [0, len), evaluated without overflow (SPEC 0)
+#[total]
+fn fits(off: u64, size: u64, len: u64) -> u64
+    ensures bit { result ≤ 1 }
+    ensures inside { result ≡ 1 → off + size ≤ len }
+    ensures outside { result ≡ 0 → len < off + size }
+{
+    if off > len {
+        return 0;
+    }
+    if size > len - off {
+        return 0;
+    }
+    1
+}
+
+// the alignments that SPEC 204 allows: powers of two 1, 4, 8, 16, 128
+#[total]
+fn align_ok(a: u64) -> u64
+    ensures bit { result ≤ 1 }
+    ensures pow2 { result ≡ 1 → (a ≡ 1) ⊎ ((a ≡ 4) ⊎ ((a ≡ 8) ⊎ ((a ≡ 16) ⊎ (a ≡ 128)))) }
+{
+    if a == 1 {
+        return 1;
+    }
+    if a == 4 {
+        return 1;
+    }
+    if a == 8 {
+        return 1;
+    }
+    if a == 16 {
+        return 1;
+    }
+    if a == 128 {
+        return 1;
+    }
+    0
+}
+
+// alignup(x, a) = a * ceil(x / a) (SPEC 0) for the allowed alignments
+#[total]
+fn alignup(x: u64, a: u64) -> u64
+    requires small { x ≤ 1048576 }
+    requires pow2 { (a ≡ 1) ⊎ ((a ≡ 4) ⊎ ((a ≡ 8) ⊎ ((a ≡ 16) ⊎ (a ≡ 128)))) }
+    ensures def { result ≡ ((x + (a - 1)) / a) * a }
+    ensures upper { result ≤ x + 127 }
+    ensures lower { x ≤ result }
+{
+    if a == 1 {
+        return x;
+    }
+    if a == 4 {
+        return ((x + 3) / 4) * 4;
+    }
+    if a == 8 {
+        return ((x + 7) / 8) * 8;
+    }
+    if a == 16 {
+        return ((x + 15) / 16) * 16;
+    }
+    ((x + 127) / 128) * 128
+}
+
+// ===================================================================================== ELF header fields
+
+// e_shoff (saturated at 65536; exact once 119 has passed)
+#[total]
+fn hd_shoff(buf: &[u8; 65536]) -> u64
+    ensures le { result ≤ 65536 }
+    ensures value { specs.le64 buf.now 40 ≤ 65536 → result ≡ specs.le64 buf.now 40 }
+{
+    clampv(rd64(buf, 40), 65536)
+}
+
+// e_shnum (saturated at 256; exact once 116 has passed)
+#[total]
+fn hd_shnum(buf: &[u8; 65536]) -> u64
+    ensures le { result ≤ 256 }
+    ensures value { specs.le16 buf.now 60 ≤ 256 → result ≡ specs.le16 buf.now 60 }
+{
+    clampv(rd16(buf, 60), 256)
+}
+
+// e_shstrndx (saturated at 256; exact once 118 has passed)
+#[total]
+fn hd_shstrndx(buf: &[u8; 65536]) -> u64
+    ensures le { result ≤ 256 }
+    ensures value { specs.le16 buf.now 62 ≤ 256 → result ≡ specs.le16 buf.now 62 }
+{
+    clampv(rd16(buf, 62), 256)
+}
+
+// e_phoff (saturated at 65536; exact once 120 has passed)
+#[total]
+fn hd_phoff(buf: &[u8; 65536]) -> u64
+    ensures le { result ≤ 65536 }
+    ensures value { specs.le64 buf.now 32 ≤ 65536 → result ≡ specs.le64 buf.now 32 }
+{
+    clampv(rd64(buf, 32), 65536)
+}
+
+// e_phnum (saturated at 4; exact once 117 has passed)
+#[total]
+fn hd_phnum(buf: &[u8; 65536]) -> u64
+    ensures le { result ≤ 4 }
+    ensures value { specs.le16 buf.now 56 ≤ 4 → result ≡ specs.le16 buf.now 56 }
+{
+    clampv(rd16(buf, 56), 4)
+}
+
+// abi = B[8]
+#[total]
+fn hd_abi(buf: &[u8; 65536]) -> u64
+    ensures le { result < 256 }
+    ensures value { result ≡ get_or buf.now 8 0 }
+{
+    rd8(buf, 8)
+}
+
+// ===================================================================================== section headers
+
+// file offset of section header i (SPEC 4: e_shoff + 64 i)
+#[total]
+fn sh_at(buf: &[u8; 65536], i: u64) -> u64
+    ensures le { result ≤ 81920 }
+    ensures value { (specs.le64 buf.now 40 ≤ 65536) × (i ≤ 256) → result ≡ specs.shdr buf.now i }
+{
+    let base: u64 = hd_shoff(buf);
+    let ic: u64 = clampv(i, 256);
+    base + ic * 64
+}
+
+// field at +0 of section header i (SPEC 4)
+#[total]
+fn sh_name(buf: &[u8; 65536], i: u64) -> u64
+    ensures range { result < 4294967296 }
+    ensures value { specs.shdr_in buf.now i → result ≡ specs.le32 buf.now (specs.shdr buf.now i) }
+{
+    let h: u64 = sh_at(buf, i);
+    rd32(buf, h)
+}
+
+// field at +4 of section header i (SPEC 4)
+#[total]
+fn sh_type(buf: &[u8; 65536], i: u64) -> u64
+    ensures range { result < 4294967296 }
+    ensures value { specs.shdr_in buf.now i → result ≡ specs.le32 buf.now (specs.shdr buf.now i + 4) }
+{
+    let h: u64 = sh_at(buf, i);
+    rd32(buf, h + 4)
+}
+
+// field at +8 of section header i (SPEC 4)
+#[total]
+fn sh_flags(buf: &[u8; 65536], i: u64) -> u64
+    ensures value { specs.shdr_in buf.now i → result ≡ specs.le64 buf.now (specs.shdr buf.now i + 8) }
+{
+    let h: u64 = sh_at(buf, i);
+    rd64(buf, h + 8)
+}
+
+// field at +16 of section header i (SPEC 4)
+#[total]
+fn sh_addr(buf: &[u8; 65536], i: u64) -> u64
+    ensures value { specs.shdr_in buf.now i → result ≡ specs.le64 buf.now (specs.shdr buf.now i + 16) }
+{
+    let h: u64 = sh_at(buf, i);
+    rd64(buf, h + 16)
+}
+
+// field at +24 of section header i (SPEC 4)
+#[total]
+fn sh_off_raw(buf: &[u8; 65536], i: u64) -> u64
+    ensures value { specs.shdr_in buf.now i → result ≡ specs.le64 buf.now (specs.shdr buf.now i + 24) }
+{
+    let h: u64 = sh_at(buf, i);
+    rd64(buf, h + 24)
+}
+
+// field at +32 of section header i (SPEC 4)
+#[total]
+fn sh_size_raw(buf: &[u8; 65536], i: u64) -> u64
+    ensures value { specs.shdr_in buf.now i → result ≡ specs.le64 buf.now (specs.shdr buf.now i + 32) }
+{
+    let h: u64 = sh_at(buf, i);
+    rd64(buf, h + 32)
+}
+
+// field at +40 of section header i (SPEC 4)
+#[total]
+fn sh_link(buf: &[u8; 65536], i: u64) -> u64
+    ensures range { result < 4294967296 }
+    ensures value { specs.shdr_in buf.now i → result ≡ specs.le32 buf.now (specs.shdr buf.now i + 40) }
+{
+    let h: u64 = sh_at(buf, i);
+    rd32(buf, h + 40)
+}
+
+// field at +44 of section header i (SPEC 4)
+#[total]
+fn sh_info(buf: &[u8; 65536], i: u64) -> u64
+    ensures range { result < 4294967296 }
+    ensures value { specs.shdr_in buf.now i → result ≡ specs.le32 buf.now (specs.shdr buf.now i + 44) }
+{
+    let h: u64 = sh_at(buf, i);
+    rd32(buf, h + 44)
+}
+
+// field at +48 of section header i (SPEC 4)
+#[total]
+fn sh_align(buf: &[u8; 65536], i: u64) -> u64
+    ensures value { specs.shdr_in buf.now i → result ≡ specs.le64 buf.now (specs.shdr buf.now i + 48) }
+{
+    let h: u64 = sh_at(buf, i);
+    rd64(buf, h + 48)
+}
+
+// field at +56 of section header i (SPEC 4)
+#[total]
+fn sh_entsize(buf: &[u8; 65536], i: u64) -> u64
+    ensures value { specs.shdr_in buf.now i → result ≡ specs.le64 buf.now (specs.shdr buf.now i + 56) }
+{
+    let h: u64 = sh_at(buf, i);
+    rd64(buf, h + 56)
+}
+
+// sh_offset saturated at 65536 (exact once 206 has passed for the section)
+#[total]
+fn sec_off(buf: &[u8; 65536], i: u64) -> u64
+    ensures le { result ≤ 65536 }
+    ensures value { specs.shdr_in buf.now i → specs.le64 buf.now (specs.shdr buf.now i + 24) ≤ 65536 → result ≡ specs.le64 buf.now (specs.shdr buf.now i + 24) }
+{
+    clampv(sh_off_raw(buf, i), 65536)
+}
+
+// sh_size saturated at 65537 (exact once 206 has passed for a section that is not NOBITS)
+#[total]
+fn sec_size(buf: &[u8; 65536], i: u64) -> u64
+    ensures le { result ≤ 65537 }
+    ensures value { specs.shdr_in buf.now i → specs.le64 buf.now (specs.shdr buf.now i + 32) ≤ 65537 → result ≡ specs.le64 buf.now (specs.shdr buf.now i + 32) }
+{
+    clampv(sh_size_raw(buf, i), 65537)
+}
+
+// end_i of SPEC 4: sh_offset + (sh_size unless NOBITS)
+#[total]
+fn sec_end(buf: &[u8; 65536], i: u64) -> u64
+    ensures le { result ≤ 131073 }
+{
+    let o: u64 = sec_off(buf, i);
+    if sh_type(buf, i) == 8 {
+        o
+    } else {
+        o + sec_size(buf, i)
+    }
+}
+
+// SHF_ALLOC (flag bit 1)
+#[total]
+fn is_alloc(buf: &[u8; 65536], i: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if (sh_flags(buf, i) / 2) % 2 == 1 {
+        1
+    } else {
+        0
+    }
+}
+
+// ===================================================================================== strings and roles
+
+// file offset of name_i (SPEC 302)
+#[total]
+fn name_at(buf: &[u8; 65536], i: u64) -> u64
+    ensures le { result ≤ 131072 }
+{
+    let shs: u64 = hd_shstrndx(buf);
+    let base: u64 = sec_off(buf, shs);
+    let nm: u64 = clampv(sh_name(buf, i), 65536);
+    base + nm
+}
+
+// 1 if the zero-terminated strings at a and b are byte-equal
+#[total]
+fn str_eq(buf: &[u8; 65536], a: u64, b: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let ac: u64 = clampv(a, 131072);
+    let bc: u64 = clampv(b, 131072);
+    let mut k: u64 = 0;
+    'cmp: while k < 65536 {
+        let x: u64 = rd8(buf, ac + k);
+        let y: u64 = rd8(buf, bc + k);
+        if x != y {
+            return 0;
+        }
+        if x == 0 {
+            return 1;
+        }
+        k = k + 1;
+    }
+    0
+}
+
+// length of the zero-terminated string at a
+#[total]
+fn str_len(buf: &[u8; 65536], a: u64) -> u64
+    ensures le { result ≤ 65536 }
+{
+    let ac: u64 = clampv(a, 131072);
+    let mut k: u64 = 0;
+    'sl: while k < 65536 {
+        if rd8(buf, ac + k) == 0 {
+            return k;
+        }
+        k = k + 1;
+    }
+    65536
+}
+
+// the string at a is a kernel name K: at least one byte, every byte in 0x21 ... 0x7e
+#[total]
+fn kname_ok(buf: &[u8; 65536], a: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let ac: u64 = clampv(a, 131072);
+    let mut k: u64 = 0;
+    'kn: while k < 65536 {
+        let c: u64 = rd8(buf, ac + k);
+        if c == 0 {
+            if k == 0 {
+                return 0;
+            }
+            return 1;
+        }
+        if c < 33 {
+            return 0;
+        }
+        if c > 126 {
+            return 0;
+        }
+        k = k + 1;
+    }
+    0
+}
+
+// SPEC 5 roles of the name at o: 1 .shstrtab 2 .strtab 3 .symtab 4 .debug_frame 5 .rel.debug_frame
+// 6 .nv.info 7 .nv.callgraph 8 .nv.rel.action 9 .nv.constant3 10 .note.nv.tkinfo 11 .note.nv.cuinfo
+// 12 .text.K 13 .nv.info.K 14 .nv.constant0.K 15 .nv.constant2.K 16 .nv.shared.K; 0 = no role
+#[total]
+fn role_at(buf: &[u8; 65536], o: u64) -> u64
+    ensures le { result ≤ 16 }
+{
+    if o > 131072 {
+        return 0;
+    }
+    if lit_shstrtab(buf, o) == 1 {
+        return 1;
+    }
+    if lit_strtab(buf, o) == 1 {
+        return 2;
+    }
+    if lit_symtab(buf, o) == 1 {
+        return 3;
+    }
+    if lit_debug_frame(buf, o) == 1 {
+        return 4;
+    }
+    if lit_rel_debug_frame(buf, o) == 1 {
+        return 5;
+    }
+    if lit_nv_info(buf, o) == 1 {
+        return 6;
+    }
+    if lit_nv_callgraph(buf, o) == 1 {
+        return 7;
+    }
+    if lit_nv_rel_action(buf, o) == 1 {
+        return 8;
+    }
+    if lit_nv_constant3(buf, o) == 1 {
+        return 9;
+    }
+    if lit_note_nv_tkinfo(buf, o) == 1 {
+        return 10;
+    }
+    if lit_note_nv_cuinfo(buf, o) == 1 {
+        return 11;
+    }
+    if pre_text(buf, o) == 1 {
+        if kname_ok(buf, o + 6) == 1 {
+            return 12;
+        }
+        return 0;
+    }
+    if pre_nv_info(buf, o) == 1 {
+        if kname_ok(buf, o + 9) == 1 {
+            return 13;
+        }
+        return 0;
+    }
+    if pre_nv_constant0(buf, o) == 1 {
+        if kname_ok(buf, o + 14) == 1 {
+            return 14;
+        }
+        return 0;
+    }
+    if pre_nv_constant2(buf, o) == 1 {
+        if kname_ok(buf, o + 14) == 1 {
+            return 15;
+        }
+        return 0;
+    }
+    if pre_nv_shared(buf, o) == 1 {
+        if kname_ok(buf, o + 11) == 1 {
+            return 16;
+        }
+        return 0;
+    }
+    0
+}
+
+#[total]
+fn role_of(buf: &[u8; 65536], i: u64) -> u64
+    ensures le { result ≤ 16 }
+{
+    role_at(buf, name_at(buf, i))
+}
+
+// length of the prefix of a prefix role
+#[total]
+fn plen(r: u64) -> u64
+    ensures le { result ≤ 14 }
+{
+    if r == 12 {
+        return 6;
+    }
+    if r == 13 {
+        return 9;
+    }
+    if r == 14 {
+        return 14;
+    }
+    if r == 15 {
+        return 14;
+    }
+    if r == 16 {
+        return 11;
+    }
+    0
+}
+
+// idx(n): the first section in 1 ... shnum-1 with role r; 0 if none
+#[total]
+fn find_role(buf: &[u8; 65536], r: u64) -> u64
+    ensures lt { result < 256 }
+{
+    let shnum: u64 = hd_shnum(buf);
+    let mut i: u64 = 1;
+    'fr: while i < shnum {
+        if role_of(buf, i) == r {
+            return i;
+        }
+        i = i + 1;
+    }
+    0
+}
+
+// the section with prefix role r whose K equals the K of .text section t; 0 if none
+#[total]
+fn companion(buf: &[u8; 65536], t: u64, r: u64) -> u64
+    ensures lt { result < 256 }
+{
+    let shnum: u64 = hd_shnum(buf);
+    let kt: u64 = name_at(buf, t) + 6;
+    let pl: u64 = plen(r);
+    let mut j: u64 = 1;
+    'cp: while j < shnum {
+        if role_of(buf, j) == r {
+            if str_eq(buf, name_at(buf, j) + pl, kt) == 1 {
+                return j;
+            }
+        }
+        j = j + 1;
+    }
+    0
+}
+
+// T(K) of SPEC 5 for section i with prefix role r: the index of .text.K; 0 if none
+#[total]
+fn text_of(buf: &[u8; 65536], i: u64, r: u64) -> u64
+    ensures lt { result < 256 }
+{
+    let shnum: u64 = hd_shnum(buf);
+    let ki: u64 = name_at(buf, i) + plen(r);
+    let mut j: u64 = 1;
+    'tx: while j < shnum {
+        if role_of(buf, j) == 12 {
+            if str_eq(buf, name_at(buf, j) + 6, ki) == 1 {
+                return j;
+            }
+        }
+        j = j + 1;
+    }
+    0
+}
+
+// number of .text. sections
+#[total]
+fn n_kernels(buf: &[u8; 65536]) -> u64
+    ensures le { result ≤ 256 }
+{
+    let shnum: u64 = hd_shnum(buf);
+    let mut i: u64 = 1;
+    let mut cnt: u64 = 0;
+    'nk: while i < shnum {
+        if role_of(buf, i) == 12 {
+            cnt = cnt + 1;
+        }
+        i = i + 1;
+    }
+    cnt
+}
+
+// section index of kernel k (k = 0, 1, ... in increasing section index); 0 if none
+#[total]
+fn kernel_sec(buf: &[u8; 65536], k: u64) -> u64
+    ensures lt { result < 256 }
+{
+    let shnum: u64 = hd_shnum(buf);
+    let mut i: u64 = 1;
+    let mut cnt: u64 = 0;
+    'ks: while i < shnum {
+        if role_of(buf, i) == 12 {
+            if cnt == k {
+                return i;
+            }
+            cnt = cnt + 1;
+        }
+        i = i + 1;
+    }
+    0
+}
+
+// 1 if every byte in [a, b) is 0
+#[total]
+fn zero_range(buf: &[u8; 65536], a: u64, b: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let bc: u64 = clampv(b, 131073);
+    let mut p: u64 = a;
+    'zr: while p < bc {
+        if rd8(buf, p) != 0 {
+            return 0;
+        }
+        p = p + 1;
+    }
+    1
+}
+
+// ===================================================================================== symbols
+
+// file offset of symbol k of a symbol table at so (SPEC table 5.2: off(.symtab) + 24 k)
+#[total]
+fn sy_base(so: u64, k: u64) -> u64
+    ensures le { result ≤ 163840 }
+    ensures value { (so ≤ 65536) × (k ≤ 4096) → result ≡ so + k * 24 }
+{
+    clampv(so, 65536) + clampv(k, 4096) * 24
+}
+
+// field at +0 of symbol k (SPEC table 5.2)
+#[total]
+fn sy_name(buf: &[u8; 65536], so: u64, k: u64) -> u64
+    ensures range { result < 4294967296 }
+    ensures value { (so ≤ 65536) × ((k ≤ 4096) × (so + k * 24 + 24 ≤ 65536)) → result ≡ specs.le32 buf.now (so + k * 24) }
+{
+    rd32(buf, sy_base(so, k))
+}
+
+// field at +4 of symbol k (SPEC table 5.2)
+#[total]
+fn sy_info(buf: &[u8; 65536], so: u64, k: u64) -> u64
+    ensures range { result < 256 }
+    ensures value { (so ≤ 65536) × ((k ≤ 4096) × (so + k * 24 + 24 ≤ 65536)) → result ≡ specs.byte buf.now (so + k * 24 + 4) }
+{
+    rd8(buf, sy_base(so, k) + 4)
+}
+
+// field at +5 of symbol k (SPEC table 5.2)
+#[total]
+fn sy_other(buf: &[u8; 65536], so: u64, k: u64) -> u64
+    ensures range { result < 256 }
+    ensures value { (so ≤ 65536) × ((k ≤ 4096) × (so + k * 24 + 24 ≤ 65536)) → result ≡ specs.byte buf.now (so + k * 24 + 5) }
+{
+    rd8(buf, sy_base(so, k) + 5)
+}
+
+// field at +6 of symbol k (SPEC table 5.2)
+#[total]
+fn sy_shndx(buf: &[u8; 65536], so: u64, k: u64) -> u64
+    ensures range { result < 65536 }
+    ensures value { (so ≤ 65536) × ((k ≤ 4096) × (so + k * 24 + 24 ≤ 65536)) → result ≡ specs.le16 buf.now (so + k * 24 + 6) }
+{
+    rd16(buf, sy_base(so, k) + 6)
+}
+
+// field at +8 of symbol k (SPEC table 5.2)
+#[total]
+fn sy_value(buf: &[u8; 65536], so: u64, k: u64) -> u64
+    ensures value { (so ≤ 65536) × ((k ≤ 4096) × (so + k * 24 + 24 ≤ 65536)) → result ≡ specs.le64 buf.now (so + k * 24 + 8) }
+{
+    rd64(buf, sy_base(so, k) + 8)
+}
+
+// field at +16 of symbol k (SPEC table 5.2)
+#[total]
+fn sy_size(buf: &[u8; 65536], so: u64, k: u64) -> u64
+    ensures value { (so ≤ 65536) × ((k ≤ 4096) × (so + k * 24 + 24 ≤ 65536)) → result ≡ specs.le64 buf.now (so + k * 24 + 16) }
+{
+    rd64(buf, sy_base(so, k) + 16)
+}
+
+// type FUNC
+#[total]
+fn is_func(buf: &[u8; 65536], so: u64, k: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if sy_info(buf, so, k) % 16 == 2 {
+        1
+    } else {
+        0
+    }
+}
+
+// FUNC with st_other = 0x10 (kernel entry)
+#[total]
+fn is_entry(buf: &[u8; 65536], so: u64, k: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if is_func(buf, so, k) == 1 {
+        if sy_other(buf, so, k) == 16 {
+            return 1;
+        }
+    }
+    0
+}
+
+// FUNC with st_other = 0 (internal function)
+#[total]
+fn is_internal(buf: &[u8; 65536], so: u64, k: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if is_func(buf, so, k) == 1 {
+        if sy_other(buf, so, k) == 0 {
+            return 1;
+        }
+    }
+    0
+}
+
+#[total]
+fn symtab_off(buf: &[u8; 65536]) -> u64
+    ensures le { result ≤ 65536 }
+{
+    sec_off(buf, find_role(buf, 3))
+}
+
+// nsym = size(.symtab) / 24 (saturated at 4096, exact after 310)
+#[total]
+fn symtab_n(buf: &[u8; 65536]) -> u64
+    ensures le { result ≤ 4096 }
+{
+    clampv(sec_size(buf, find_role(buf, 3)) / 24, 4096)
+}
+
+// the first SECTION symbol in 1 ... nsym-1 whose st_shndx is c; 0 if none
+#[total]
+fn section_sym(buf: &[u8; 65536], so: u64, nsym: u64, c: u64) -> u64
+    ensures lt { result < 4096 }
+{
+    let ns: u64 = clampv(nsym, 4096);
+    let mut k: u64 = 1;
+    'ss: while k < ns {
+        if sy_info(buf, so, k) % 16 == 3 {
+            if sy_shndx(buf, so, k) == c {
+                return k;
+            }
+        }
+        k = k + 1;
+    }
+    0
+}
+
+// number of entry FUNC symbols in 1 ... nsym-1 whose st_shndx is t
+#[total]
+fn count_entries(buf: &[u8; 65536], so: u64, nsym: u64, t: u64) -> u64
+    ensures le { result ≤ 4096 }
+{
+    let ns: u64 = clampv(nsym, 4096);
+    let mut k: u64 = 1;
+    let mut cnt: u64 = 0;
+    'ce: while k < ns {
+        if is_entry(buf, so, k) == 1 {
+            if sy_shndx(buf, so, k) == t {
+                cnt = cnt + 1;
+            }
+        }
+        k = k + 1;
+    }
+    cnt
+}
+
+// 1 if an internal FUNC symbol of section t has st_value = v
+#[total]
+fn internal_at(buf: &[u8; 65536], so: u64, nsym: u64, t: u64, v: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let ns: u64 = clampv(nsym, 4096);
+    let mut m: u64 = 1;
+    'ia: while m < ns {
+        if is_internal(buf, so, m) == 1 {
+            if sy_shndx(buf, so, m) == t {
+                if sy_value(buf, so, m) == v {
+                    return 1;
+                }
+            }
+        }
+        m = m + 1;
+    }
+    0
+}
+
+// 1 if offset off lies in [st_value, st_value + st_size) of an internal FUNC symbol of section t
+#[total]
+fn inside_internal(buf: &[u8; 65536], so: u64, nsym: u64, t: u64, off: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let ns: u64 = clampv(nsym, 4096);
+    let mut m: u64 = 1;
+    'ii: while m < ns {
+        if is_internal(buf, so, m) == 1 {
+            if sy_shndx(buf, so, m) == t {
+                let v: u64 = sy_value(buf, so, m);
+                if off >= v {
+                    if off - v < sy_size(buf, so, m) {
+                        return 1;
+                    }
+                }
+            }
+        }
+        m = m + 1;
+    }
+    0
+}
+
+// number of internal FUNC symbols of section t
+#[total]
+fn n_internal(buf: &[u8; 65536], t: u64) -> u64
+    ensures le { result ≤ 4096 }
+{
+    let so: u64 = symtab_off(buf);
+    let ns: u64 = symtab_n(buf);
+    let mut m: u64 = 1;
+    let mut cnt: u64 = 0;
+    'ni: while m < ns {
+        if is_internal(buf, so, m) == 1 {
+            if sy_shndx(buf, so, m) == t {
+                cnt = cnt + 1;
+            }
+        }
+        m = m + 1;
+    }
+    cnt
+}
+
+// ===================================================================================== .nv.info records
+
+// format byte of the record at position p of an info section at o (SPEC 7)
+#[total]
+fn rec_fmt(buf: &[u8; 65536], o: u64, p: u64) -> u64
+    ensures range { result < 256 }
+    ensures value { (o ≤ 65536) × ((p ≤ 65536) × (o + p + 4 ≤ 65536)) → result ≡ specs.byte buf.now (o + p) }
+{
+    rd8(buf, clampv(o, 65536) + clampv(p, 65536))
+}
+
+// attribute byte of the record at position p of an info section at o (SPEC 7)
+#[total]
+fn rec_attr(buf: &[u8; 65536], o: u64, p: u64) -> u64
+    ensures range { result < 256 }
+    ensures value { (o ≤ 65536) × ((p ≤ 65536) × (o + p + 4 ≤ 65536)) → result ≡ specs.byte buf.now (o + p + 1) }
+{
+    rd8(buf, clampv(o, 65536) + clampv(p, 65536) + 1)
+}
+
+// SVAL payload size, or HVAL value of the record at position p of an info section at o (SPEC 7)
+#[total]
+fn rec_h(buf: &[u8; 65536], o: u64, p: u64) -> u64
+    ensures range { result < 65536 }
+    ensures value { (o ≤ 65536) × ((p ≤ 65536) × (o + p + 4 ≤ 65536)) → result ≡ specs.le16 buf.now (o + p + 2) }
+{
+    rd16(buf, clampv(o, 65536) + clampv(p, 65536) + 2)
+}
+
+// BVAL value of the record at position p of an info section at o (SPEC 7)
+#[total]
+fn rec_b(buf: &[u8; 65536], o: u64, p: u64) -> u64
+    ensures range { result < 256 }
+    ensures value { (o ≤ 65536) × ((p ≤ 65536) × (o + p + 4 ≤ 65536)) → result ≡ specs.byte buf.now (o + p + 2) }
+{
+    rd8(buf, clampv(o, 65536) + clampv(p, 65536) + 2)
+}
+
+// SVAL payload word w (u32 at o + p + 4 + 4 w)
+#[total]
+fn rec_u32(buf: &[u8; 65536], o: u64, p: u64, w: u64) -> u64
+    ensures range { result < 4294967296 }
+    ensures value { (o ≤ 65536) × ((p ≤ 65536) × ((w ≤ 16384) × (o + p + 4 + w * 4 + 4 ≤ 65536))) → result ≡ specs.le32 buf.now (o + p + 4 + w * 4) }
+{
+    rd32(buf, clampv(o, 65536) + clampv(p, 65536) + 4 + clampv(w, 16384) * 4)
+}
+
+// total size of the record: 4 + n for SVAL, else 4
+#[total]
+fn rec_size(buf: &[u8; 65536], o: u64, p: u64) -> u64
+    ensures ge { 4 ≤ result }
+    ensures le { result ≤ 65539 }
+{
+    if rec_fmt(buf, o, p) == 4 {
+        4 + rec_h(buf, o, p)
+    } else {
+        4
+    }
+}
+
+// position + 1 of the first record with attribute a; 0 if none
+#[total]
+fn find_attr(buf: &[u8; 65536], o: u64, n: u64, a: u64) -> u64
+    ensures le { result ≤ 65536 }
+{
+    let nc: u64 = clampv(n, 65536);
+    let mut p: u64 = 0;
+    'fa: while p < nc {
+        if rec_attr(buf, o, p) == a {
+            return p + 1;
+        }
+        p = p + rec_size(buf, o, p);
+    }
+    0
+}
+
+// number of records with attribute a
+#[total]
+fn count_attr(buf: &[u8; 65536], o: u64, n: u64, a: u64) -> u64
+    ensures le { result ≤ 65536 }
+{
+    let nc: u64 = clampv(n, 65536);
+    let mut p: u64 = 0;
+    let mut cnt: u64 = 0;
+    'ca: while p < nc {
+        if rec_attr(buf, o, p) == a {
+            cnt = cnt + 1;
+        }
+        p = p + rec_size(buf, o, p);
+    }
+    clampv(cnt, 65536)
+}
+
+#[total]
+fn ginfo_off(buf: &[u8; 65536]) -> u64
+    ensures le { result ≤ 65536 }
+{
+    sec_off(buf, find_role(buf, 6))
+}
+
+#[total]
+fn ginfo_n(buf: &[u8; 65536]) -> u64
+    ensures le { result ≤ 65536 }
+{
+    clampv(sec_size(buf, find_role(buf, 6)), 65536)
+}
+
+// value of the first global record with attribute a and symbol s; 0 if none
+#[total]
+fn grec_value(buf: &[u8; 65536], a: u64, s: u64) -> u64
+    ensures range { result < 4294967296 }
+{
+    let og: u64 = ginfo_off(buf);
+    let ng: u64 = ginfo_n(buf);
+    let mut p: u64 = 0;
+    'gv: while p < ng {
+        if rec_attr(buf, og, p) == a {
+            if rec_u32(buf, og, p, 0) == s {
+                return rec_u32(buf, og, p, 1);
+            }
+        }
+        p = p + rec_size(buf, og, p);
+    }
+    0
+}
+
+// 1 if a global record with attribute a and symbol s exists
+#[total]
+fn has_grec(buf: &[u8; 65536], a: u64, s: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let og: u64 = ginfo_off(buf);
+    let ng: u64 = ginfo_n(buf);
+    let mut p: u64 = 0;
+    'hg: while p < ng {
+        if rec_attr(buf, og, p) == a {
+            if rec_u32(buf, og, p, 0) == s {
+                return 1;
+            }
+        }
+        p = p + rec_size(buf, og, p);
+    }
+    0
+}
+
+// position + 1 of the KPARAM_INFO record with ordinal q; 0 if none
+#[total]
+fn kp_find(buf: &[u8; 65536], o: u64, n: u64, q: u64) -> u64
+    ensures le { result ≤ 65536 }
+{
+    let nc: u64 = clampv(n, 65536);
+    let mut p: u64 = 0;
+    'kf: while p < nc {
+        if rec_attr(buf, o, p) == 23 {
+            if rec_u32(buf, o, p, 1) % 65536 == q {
+                return p + 1;
+            }
+        }
+        p = p + rec_size(buf, o, p);
+    }
+    0
+}
+
+// ===================================================================================== instruction fields (SPEC 10.1)
+
+// low 64 bits of instruction word w of a .text section at tof: lo = u64(tof + 16 w)
+#[total]
+fn wlo(buf: &[u8; 65536], tof: u64, w: u64) -> u64
+    ensures value { (tof ≤ 65536) × ((w ≤ 4096) × (tof + w * 16 + 16 ≤ 65536)) → result ≡ specs.le64 buf.now (tof + w * 16) }
+{
+    rd64(buf, clampv(tof, 65536) + clampv(w, 4096) * 16)
+}
+
+// high 64 bits: hi = u64(tof + 16 w + 8)
+#[total]
+fn whi(buf: &[u8; 65536], tof: u64, w: u64) -> u64
+    ensures value { (tof ≤ 65536) × ((w ≤ 4096) × (tof + w * 16 + 16 ≤ 65536)) → result ≡ specs.le64 buf.now (tof + w * 16 + 8) }
+{
+    rd64(buf, clampv(tof, 65536) + clampv(w, 4096) * 16 + 8)
+}
+
+// value of GPR field s: bits(16,8) Rd, bits(24,8) Ra, bits(32,8) Rb, bits(64,8) Rc (SPEC 10.2)
+#[total]
+fn gpr_val(lo: u64, hi: u64, s: u64) -> u64
+    ensures range { result < 256 }
+    ensures rd { s ≡ 0 → result ≡ (lo / 65536) % 256 }
+    ensures ra { s ≡ 1 → result ≡ (lo / 16777216) % 256 }
+    ensures rb { s ≡ 2 → result ≡ (lo / 4294967296) % 256 }
+    ensures rc { 3 ≤ s → result ≡ hi % 256 }
+{
+    if s == 0 {
+        return (lo / 65536) % 256;
+    }
+    if s == 1 {
+        return (lo / 16777216) % 256;
+    }
+    if s == 2 {
+        return (lo / 4294967296) % 256;
+    }
+    hi % 256
+}
+
+// SPEC 10.1 bits(p, n) = floor(w / 2^p) mod 2^n for the fields with fixed positions
+// op12 = bits(0, 12)
+#[total]
+fn f_op12(lo: u64) -> u64
+    ensures range { result < 4096 }
+    ensures def { result ≡ lo % 4096 }
+{
+    lo % 4096
+}
+
+// base = bits(0, 9)
+#[total]
+fn f_base(lo: u64) -> u64
+    ensures range { result < 512 }
+    ensures def { result ≡ lo % 512 }
+{
+    lo % 512
+}
+
+// guard G = bits(12, 4)
+#[total]
+fn f_guard(lo: u64) -> u64
+    ensures range { result < 16 }
+    ensures def { result ≡ (lo / 4096) % 16 }
+{
+    (lo / 4096) % 16
+}
+
+// Ra = bits(24, 8)
+#[total]
+fn f_ra(lo: u64) -> u64
+    ensures range { result < 256 }
+    ensures def { result ≡ (lo / 16777216) % 256 }
+{
+    (lo / 16777216) % 256
+}
+
+// Coff = bits(40, 14), the cbank word offset
+#[total]
+fn f_coff(lo: u64) -> u64
+    ensures range { result < 16384 }
+    ensures def { result ≡ (lo / 1099511627776) % 16384 }
+{
+    (lo / 1099511627776) % 16384
+}
+
+// Cbank = bits(54, 5)
+#[total]
+fn f_cbank(lo: u64) -> u64
+    ensures range { result < 32 }
+    ensures def { result ≡ (lo / 18014398509481984) % 32 }
+{
+    (lo / 18014398509481984) % 32
+}
+
+// Bar = bits(54, 4)
+#[total]
+fn f_bar(lo: u64) -> u64
+    ensures range { result < 16 }
+    ensures def { result ≡ (lo / 18014398509481984) % 16 }
+{
+    (lo / 18014398509481984) % 16
+}
+
+// Moff = bits(40, 24)
+#[total]
+fn f_moff(lo: u64) -> u64
+    ensures range { result < 16777216 }
+    ensures def { result ≡ (lo / 1099511627776) % 16777216 }
+{
+    (lo / 1099511627776) % 16777216
+}
+
+// bits(126, 2) = bits 62..63 of hi
+#[total]
+fn f_top2(hi: u64) -> u64
+    ensures range { result < 4 }
+    ensures def { result ≡ (hi / 4611686018427387904) % 4 }
+{
+    (hi / 4611686018427387904) % 4
+}
+
+// branch offset field T = bits(34, 48): bits 34..63 of lo and bits 0..17 of hi
+#[total]
+fn f_t(lo: u64, hi: u64) -> u64
+    ensures range { result < 281474976710656 }
+    ensures def { result ≡ (lo / 17179869184) % 1073741824 + (hi % 262144) * 1073741824 }
+{
+    (lo / 17179869184) % 1073741824 + (hi % 262144) * 1073741824
+}
+
+// ===================================================================================== generated
+// Generated by gen/gen_tables.py from tcb/spec/SPEC.md (sha256 ff448355aa4beadedb1ca748dabae16f3b01da178e21a444fada2e99c4eeda70)
+// sections 5 (role names), 10.2 (layouts, FREE fields), 10.3 (124 forms) and 10.4 (register widths).
+// Do not edit by hand: change the generator or SPEC.md and regenerate.
+
+// GPR_W[4 * f + s]: width of GPR field s (0 Rd, 1 Ra, 2 Rb, 3 Rc) of form f; 0 = the layout has no such field.
+const GPR_W: [u64; 496] = [
+    1, 0, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 0, 1, 1, 0,
+    0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0,
+    0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0,
+    1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0,
+    1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0, 1, 0,
+    1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
+    0, 0, 1, 0, 1, 0, 0, 0, 1, 2, 0, 0, 2, 2, 0, 0,
+    4, 2, 0, 0, 0, 2, 1, 0, 0, 2, 2, 0, 0, 2, 4, 0,
+    0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 0, 1,
+    1, 1, 0, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0,
+    1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 2, 1, 0, 1,
+    1, 0, 0, 0, 1, 1, 0, 0, 2, 0, 0, 0, 1, 1, 0, 0,
+    1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0,
+    0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0,
+    0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 1, 0, 1,
+    1, 1, 0, 1, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1, 0, 1,
+    0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1, 0, 1,
+    1, 1, 0, 1, 1, 1, 0, 1, 2, 1, 0, 2, 0, 0, 0, 0,
+    1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 2, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0,
+    1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0,
+    0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 1, 0, 1,
+    1, 1, 0, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0,
+    1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 0, 0, 0,
+    0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 1, 1, 1, 1,
+    0, 1, 0, 0, 1, 1, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0,
+];
+
+// width of GPR field s of form f (SPEC 10.4); 0 if the form has no such field or f is not a form id
+#[total]
+fn gpr_w(f: u64, s: u64) -> u64
+    ensures le { result ≤ 4 }
+{
+    if f >= 124 {
+        return 0;
+    }
+    if s >= 4 {
+        return 0;
+    }
+    let ix: usize = (f * 4 + s) as usize;
+    clampv(GPR_W[ix], 4)
+}
+
+// 1 if the layout of op12 has a cbank operand (Coff [40,14], Cbank [54,5]); SPEC 10.2
+#[total]
+fn has_cbank(op: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if op == 1569 {
+        return 1;
+    }
+    if op == 1571 {
+        return 1;
+    }
+    if op == 1572 {
+        return 1;
+    }
+    if op == 1573 {
+        return 1;
+    }
+    if op == 2562 {
+        return 1;
+    }
+    if op == 2567 {
+        return 1;
+    }
+    if op == 2569 {
+        return 1;
+    }
+    if op == 2572 {
+        return 1;
+    }
+    if op == 2576 {
+        return 1;
+    }
+    if op == 2578 {
+        return 1;
+    }
+    if op == 2583 {
+        return 1;
+    }
+    if op == 2592 {
+        return 1;
+    }
+    if op == 2595 {
+        return 1;
+    }
+    if op == 2596 {
+        return 1;
+    }
+    if op == 2822 {
+        return 1;
+    }
+    0
+}
+
+// SPEC 10.1: the form id (0..123) whose signature equals that of the word lo + 2^64 hi, or 124 if the word
+// does not decode. The signature ignores the FREE fields of the op12 layout and the bits [104, 128).
+#[total]
+fn form_of(lo: u64, hi: u64) -> u64
+    ensures range { result ≤ 124 }
+{
+    let op: u64 = lo % 4096;
+    let h: u64 = hi % 1099511627776;
+    if op == 514 {
+        // op12 0x202; fixed bits [24,32) [40,64) [64,104)
+        let x0: u64 = (lo / 16777216) % 256;
+        let x1: u64 = lo / 1099511627776;
+        let x2: u64 = h;
+        if x0 == 0 && x1 == 0 && x2 == 3840 {
+            return 0; // MOV [202]
+        }
+        return 124;
+    }
+    if op == 520 {
+        // op12 0x208; fixed bits [40,64) [64,87) [91,104)
+        let x0: u64 = lo / 1099511627776;
+        let x1: u64 = h % 8388608;
+        let x2: u64 = h / 134217728;
+        if x0 == 0 && x1 == 0 && x2 == 0 {
+            return 1; // FSEL [208]
+        }
+        return 124;
+    }
+    if op == 521 {
+        // op12 0x209; fixed bits [12,16) [40,64) [64,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = lo / 1099511627776;
+        let x2: u64 = h;
+        if x0 == 7 && x1 == 0 && x2 == 125829120 {
+            return 2; // FMNMX [209]
+        }
+        return 124;
+    }
+    if op == 523 {
+        // op12 0x20b; fixed bits [16,24) [40,64) [64,81) [84,87) [91,104)
+        let x0: u64 = (lo / 65536) % 256;
+        let x1: u64 = lo / 1099511627776;
+        let x2: u64 = h % 131072;
+        let x3: u64 = (h / 1048576) % 8;
+        let x4: u64 = h / 134217728;
+        if x0 == 0 && x1 == 0 && x2 == 16384 && x3 == 7 && x4 == 0 {
+            return 3; // FSETP.GT.AND [20b]
+        }
+        if x0 == 0 && x1 == 0 && x2 == 20480 && x3 == 7 && x4 == 0 {
+            return 4; // FSETP.NE.AND [20b]
+        }
+        if x0 == 0 && x1 == 0 && x2 == 118784 && x3 == 7 && x4 == 0 {
+            return 5; // FSETP.NEU.FTZ.AND [20b]
+        }
+        return 124;
+    }
+    if op == 524 {
+        // op12 0x20c; fixed bits [12,24) [40,64) [64,81) [84,87) [91,104)
+        let x0: u64 = (lo / 4096) % 4096;
+        let x1: u64 = lo / 1099511627776;
+        let x2: u64 = h % 131072;
+        let x3: u64 = (h / 1048576) % 8;
+        let x4: u64 = h / 134217728;
+        if x0 == 7 && x1 == 0 && x2 == 4208 && x3 == 7 && x4 == 0 {
+            return 6; // ISETP.LT.U32.AND [20c]
+        }
+        if x0 == 7 && x1 == 0 && x2 == 20592 && x3 == 7 && x4 == 0 {
+            return 7; // ISETP.NE.U32.AND [20c]
+        }
+        if x0 == 7 && x1 == 0 && x2 == 21104 && x3 == 7 && x4 == 0 {
+            return 8; // ISETP.NE.AND [20c]
+        }
+        if x0 == 7 && x1 == 0 && x2 == 24688 && x3 == 7 && x4 == 0 {
+            return 9; // ISETP.GE.U32.AND [20c]
+        }
+        if x0 == 7 && x1 == 0 && x2 == 25200 && x3 == 7 && x4 == 0 {
+            return 10; // ISETP.GE.AND [20c]
+        }
+        if x0 == 7 && x1 == 0 && x2 == 25712 && x3 == 7 && x4 == 0 {
+            return 11; // ISETP.GE.U32.OR [20c]
+        }
+        return 124;
+    }
+    if op == 528 {
+        // op12 0x210; fixed bits [40,64) [64,104)
+        let x0: u64 = lo / 1099511627776;
+        let x1: u64 = h;
+        if x0 == 0 && x1 == 134210047 {
+            return 12; // IADD3 [210]#1
+        }
+        if x0 == 8388608 && x1 == 134209791 {
+            return 13; // IADD3 [210]#2
+        }
+        if x0 == 0 && x1 == 134209791 {
+            return 119; // IADD3 [210] GEMM-v1-119
+        }
+        return 124;
+    }
+    if op == 529 {
+        // op12 0x211; fixed bits [12,16) [40,64) [64,75) [80,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = lo / 1099511627776;
+        let x2: u64 = h % 2048;
+        let x3: u64 = h / 65536;
+        if x0 == 7 && x1 == 0 && x2 == 255 && x3 == 1934 {
+            return 14; // LEA [211]
+        }
+        return 124;
+    }
+    if op == 530 {
+        // op12 0x212; fixed bits [40,64) [80,81) [84,104)
+        let x0: u64 = lo / 1099511627776;
+        let x1: u64 = (h / 65536) % 2;
+        let x2: u64 = h / 1048576;
+        if x0 == 0 && x1 == 0 && x2 == 120 {
+            return 15; // LOP3.LUT [212]
+        }
+        return 124;
+    }
+    if op == 537 {
+        // op12 0x219; fixed bits [12,16) [40,64) [72,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = lo / 1099511627776;
+        let x2: u64 = h / 256;
+        if x0 == 7 && x1 == 0 && x2 == 6 {
+            return 16; // SHF.L.U32 [219]
+        }
+        if x0 == 7 && x1 == 0 && x2 == 278 {
+            return 17; // SHF.R.U32.HI [219]
+        }
+        return 124;
+    }
+    if op == 544 {
+        // op12 0x220; fixed bits [40,64) [64,104)
+        let x0: u64 = lo / 1099511627776;
+        let x1: u64 = h;
+        if x0 == 0 && x1 == 4194304 {
+            return 18; // FMUL [220]
+        }
+        if x0 == 0 && x1 == 4259840 {
+            return 19; // FMUL.FTZ [220]
+        }
+        return 124;
+    }
+    if op == 545 {
+        // op12 0x221; fixed bits [40,64) [64,104)
+        let x0: u64 = lo / 1099511627776;
+        let x1: u64 = h;
+        if x0 == 0 && x1 == 0 {
+            return 20; // FADD [221]#1
+        }
+        if x0 == 0 && x1 == 256 {
+            return 21; // FADD [221]#2
+        }
+        if x0 == 0 && x1 == 65536 {
+            return 22; // FADD.FTZ [221]#1
+        }
+        if x0 == 0 && x1 == 65792 {
+            return 23; // FADD.FTZ [221]#2
+        }
+        if x0 == 8388608 && x1 == 0 {
+            return 24; // FADD [221]#3
+        }
+        if x0 == 8388608 && x1 == 65536 {
+            return 25; // FADD.FTZ [221]#3
+        }
+        if x0 == 8388608 && x1 == 65792 {
+            return 26; // FADD.FTZ [221]#4
+        }
+        return 124;
+    }
+    if op == 547 {
+        // op12 0x223; fixed bits [40,64) [72,104)
+        let x0: u64 = lo / 1099511627776;
+        let x1: u64 = h / 256;
+        if x0 == 0 && x1 == 0 {
+            return 27; // FFMA [223]
+        }
+        if x0 == 0 && x1 == 64 {
+            return 28; // FFMA.RM [223]
+        }
+        if x0 == 0 && x1 == 128 {
+            return 29; // FFMA.RP [223]
+        }
+        return 124;
+    }
+    if op == 548 {
+        // op12 0x224; fixed bits [40,64) [72,104)
+        let x0: u64 = lo / 1099511627776;
+        let x1: u64 = h / 256;
+        if x0 == 0 && x1 == 495104 {
+            return 30; // IMAD.U32 [224]
+        }
+        if x0 == 0 && x1 == 495106 {
+            return 31; // IMAD [224]#1
+        }
+        if x0 == 0 && x1 == 495114 {
+            return 32; // IMAD [224]#2
+        }
+        return 124;
+    }
+    if op == 551 {
+        // op12 0x227; fixed bits [12,16) [40,64) [72,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = lo / 1099511627776;
+        let x2: u64 = h / 256;
+        if x0 == 7 && x1 == 0 && x2 == 495104 {
+            return 33; // IMAD.HI.U32 [227]
+        }
+        return 124;
+    }
+    if op == 773 {
+        // op12 0x305; fixed bits [12,16) [24,32) [40,64) [64,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = (lo / 16777216) % 256;
+        let x2: u64 = lo / 1099511627776;
+        let x3: u64 = h;
+        if x0 == 7 && x1 == 0 && x2 == 0 && x3 == 2224128 {
+            return 34; // F2I.FTZ.U32.TRUNC.NTZ [305]
+        }
+        return 124;
+    }
+    if op == 774 {
+        // op12 0x306; fixed bits [12,16) [24,64) [64,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = lo / 16777216;
+        let x2: u64 = h;
+        if x0 == 7 && x1 == 1280 && x2 == 2134016 {
+            return 35; // I2F.U32.RP [306]
+        }
+        return 124;
+    }
+    if op == 776 {
+        // op12 0x308; fixed bits [24,32) [40,64) [64,104)
+        let x0: u64 = (lo / 16777216) % 256;
+        let x1: u64 = lo / 1099511627776;
+        let x2: u64 = h;
+        if x0 == 0 && x1 == 0 && x2 == 2048 {
+            return 36; // MUFU.EX2 [308]
+        }
+        if x0 == 0 && x1 == 0 && x2 == 3072 {
+            return 37; // MUFU.LG2 [308]
+        }
+        if x0 == 0 && x1 == 0 && x2 == 4096 {
+            return 38; // MUFU.RCP [308]
+        }
+        if x0 == 0 && x1 == 0 && x2 == 5120 {
+            return 39; // MUFU.RSQ [308]
+        }
+        return 124;
+    }
+    if op == 840 {
+        // op12 0x348; fixed bits [12,32) [40,64) [64,104)
+        let x0: u64 = (lo / 4096) % 1048576;
+        let x1: u64 = lo / 1099511627776;
+        let x2: u64 = h;
+        if x0 == 7 && x1 == 0 && x2 == 58720256 {
+            return 40; // WARPSYNC [348]
+        }
+        return 124;
+    }
+    if op == 853 {
+        // op12 0x355; fixed bits [12,24) [28,64) [64,104)
+        let x0: u64 = (lo / 4096) % 4096;
+        let x1: u64 = lo / 268435456;
+        let x2: u64 = h;
+        if x0 == 4087 && x1 == 0 && x2 == 1048576 {
+            return 41; // BMOV.32.CLEAR [355]
+        }
+        return 124;
+    }
+    if op == 897 {
+        // op12 0x381; fixed bits [32,40) [64,104)
+        let x0: u64 = (lo / 4294967296) % 256;
+        let x1: u64 = h;
+        if x0 == 0 && x1 == 2025728 {
+            return 42; // LDG.E.SYS [381]
+        }
+        if x0 == 0 && x1 == 2026240 {
+            return 43; // LDG.E.64.SYS [381]
+        }
+        if x0 == 0 && x1 == 2026752 {
+            return 44; // LDG.E.128.SYS [381]
+        }
+        return 124;
+    }
+    if op == 902 {
+        // op12 0x386; fixed bits [16,24) [64,104)
+        let x0: u64 = (lo / 65536) % 256;
+        let x1: u64 = h;
+        if x0 == 0 && x1 == 1108224 {
+            return 45; // STG.E.SYS [386]
+        }
+        if x0 == 0 && x1 == 1108736 {
+            return 46; // STG.E.64.SYS [386]
+        }
+        if x0 == 0 && x1 == 1109248 {
+            return 47; // STG.E.128.SYS [386]
+        }
+        return 124;
+    }
+    if op == 904 {
+        // op12 0x388; fixed bits [16,24) [64,104)
+        let x0: u64 = (lo / 65536) % 256;
+        let x1: u64 = h;
+        if x0 == 0 && x1 == 2048 {
+            return 48; // STS [388]#1
+        }
+        if x0 == 0 && x1 == 18432 {
+            return 49; // STS [388]#2
+        }
+        return 124;
+    }
+    if op == 905 {
+        // op12 0x389; fixed bits [12,16) [40,64) [72,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = lo / 1099511627776;
+        let x2: u64 = h / 256;
+        if x0 == 7 && x1 == 786432 && x2 == 3584 {
+            return 50; // SHFL.BFLY [389]
+        }
+        return 124;
+    }
+    if op == 1059 {
+        // op12 0x423; fixed bits [72,104)
+        let x0: u64 = h / 256;
+        if x0 == 0 {
+            return 51; // FFMA [423]
+        }
+        return 124;
+    }
+    if op == 1060 {
+        // op12 0x424; fixed bits [24,32) [64,104)
+        let x0: u64 = (lo / 16777216) % 256;
+        let x1: u64 = h;
+        if x0 == 255 && x1 == 126746879 {
+            return 52; // IMAD.U32 [424]
+        }
+        return 124;
+    }
+    if op == 1569 {
+        // op12 0x621; fixed bits [12,16) [32,64) [64,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = lo / 4294967296;
+        let x2: u64 = h;
+        if x0 == 7 && x1 == 24320 && x2 == 0 {
+            return 53; // FADD [621]#1
+        }
+        if x0 == 7 && x1 == 24320 && x2 == 256 {
+            return 54; // FADD [621]#2
+        }
+        if x0 == 7 && x1 == 24320 && x2 == 65536 {
+            return 55; // FADD.FTZ [621]
+        }
+        return 124;
+    }
+    if op == 1571 {
+        // op12 0x623; fixed bits [12,16) [32,64) [72,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = lo / 4294967296;
+        let x2: u64 = h / 256;
+        if x0 == 7 && x1 == 24320 && x2 == 0 {
+            return 56; // FFMA [623]
+        }
+        if x0 == 7 && x1 == 24320 && x2 == 256 {
+            return 57; // FFMA.FTZ [623]
+        }
+        return 124;
+    }
+    if op == 1572 {
+        // op12 0x624; fixed bits [12,16) [24,40) [54,64) [64,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = (lo / 16777216) % 65536;
+        let x2: u64 = lo / 18014398509481984;
+        let x3: u64 = h;
+        if x0 == 7 && x1 == 255 && x2 == 0 && x3 == 126746879 {
+            return 58; // IMAD.U32 [624]
+        }
+        return 124;
+    }
+    if op == 1573 {
+        // op12 0x625; fixed bits [32,40) [54,64) [72,104)
+        let x0: u64 = (lo / 4294967296) % 256;
+        let x1: u64 = lo / 18014398509481984;
+        let x2: u64 = h / 256;
+        if x0 == 0 && x1 == 0 && x2 == 495104 {
+            return 59; // IMAD.WIDE.U32 [625]
+        }
+        return 124;
+    }
+    if op == 2050 {
+        // op12 0x802; fixed bits [12,16) [24,32) [64,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = (lo / 16777216) % 256;
+        let x2: u64 = h;
+        if x0 == 7 && x1 == 0 && x2 == 3840 {
+            return 60; // MOV [802]
+        }
+        return 124;
+    }
+    if op == 2051 {
+        // op12 0x803; fixed bits [12,16) [24,32) [64,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = (lo / 16777216) % 256;
+        let x2: u64 = h;
+        if x0 == 7 && x1 == 255 && x2 == 0 {
+            return 61; // P2R [803]
+        }
+        return 124;
+    }
+    if op == 2053 {
+        // op12 0x805; fixed bits [12,16) [24,64) [64,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = lo / 16777216;
+        let x2: u64 = h;
+        if x0 == 7 && x1 == 0 && x2 == 130816 {
+            return 62; // CS2R [805]
+        }
+        return 124;
+    }
+    if op == 2055 {
+        // op12 0x807; fixed bits [12,16) [24,32) [64,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = (lo / 16777216) % 256;
+        let x2: u64 = h;
+        if x0 == 7 && x1 == 255 && x2 == 75497472 {
+            return 63; // SEL [807]
+        }
+        return 124;
+    }
+    if op == 2056 {
+        // op12 0x808; fixed bits [12,16) [64,87) [91,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = h % 8388608;
+        let x2: u64 = h / 134217728;
+        if x0 == 7 && x1 == 0 && x2 == 0 {
+            return 64; // FSEL [808]
+        }
+        return 124;
+    }
+    if op == 2057 {
+        // op12 0x809; fixed bits [12,16) [64,87) [91,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = h % 8388608;
+        let x2: u64 = h / 134217728;
+        if x0 == 7 && x1 == 0 && x2 == 0 {
+            return 65; // FMNMX [809]
+        }
+        if x0 == 7 && x1 == 65536 && x2 == 0 {
+            return 66; // FMNMX.FTZ [809]
+        }
+        return 124;
+    }
+    if op == 2058 {
+        // op12 0x80a; fixed bits [12,64) [64,104)
+        let x0: u64 = lo / 4096;
+        let x1: u64 = h;
+        if x0 == 4494803534364823 && x1 == 58740736 {
+            return 67; // FSET.BF.NE.AND [80a]
+        }
+        return 124;
+    }
+    if op == 2059 {
+        // op12 0x80b; fixed bits [16,24) [32,64) [64,81) [84,87) [91,104)
+        let x0: u64 = (lo / 65536) % 256;
+        let x1: u64 = lo / 4294967296;
+        let x2: u64 = h % 131072;
+        let x3: u64 = (h / 1048576) % 8;
+        let x4: u64 = h / 134217728;
+        if x0 == 0 && x1 == 4286578688 && x2 == 9216 && x3 == 7 && x4 == 0 {
+            return 68; // FSETP.EQ.OR [80b]
+        }
+        if x0 == 0 && x1 == 4286578688 && x2 == 20480 && x3 == 7 && x4 == 0 {
+            return 69; // FSETP.NE.AND [80b]
+        }
+        if x0 == 0 && x1 == 4286578688 && x2 == 41984 && x3 == 7 && x4 == 0 {
+            return 70; // FSETP.EQU.OR [80b]
+        }
+        if x0 == 0 && x1 == 4286578688 && x2 == 53248 && x3 == 7 && x4 == 0 {
+            return 71; // FSETP.NEU.AND [80b]
+        }
+        return 124;
+    }
+    if op == 2060 {
+        // op12 0x80c; fixed bits [12,24) [64,81) [84,87) [91,104)
+        let x0: u64 = (lo / 4096) % 4096;
+        let x1: u64 = h % 131072;
+        let x2: u64 = (h / 1048576) % 8;
+        let x3: u64 = h / 134217728;
+        if x0 == 7 && x1 == 13424 && x2 == 7 && x3 == 0 {
+            return 72; // ISETP.LE.U32.OR [80c]
+        }
+        if x0 == 7 && x1 == 16496 && x2 == 7 && x3 == 0 {
+            return 73; // ISETP.GT.U32.AND [80c]
+        }
+        if x0 == 7 && x1 == 24688 && x2 == 7 && x3 == 0 {
+            return 74; // ISETP.GE.U32.AND [80c]
+        }
+        return 124;
+    }
+    if op == 2064 {
+        // op12 0x810; fixed bits [64,104)
+        let x0: u64 = h;
+        if x0 == 134209791 {
+            return 75; // IADD3 [810]
+        }
+        return 124;
+    }
+    if op == 2066 {
+        // op12 0x812; fixed bits [12,16) [80,81) [84,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = (h / 65536) % 2;
+        let x2: u64 = h / 1048576;
+        if x0 == 7 && x1 == 0 && x2 == 120 {
+            return 76; // LOP3.LUT [812]
+        }
+        return 124;
+    }
+    if op == 2071 {
+        // op12 0x817; fixed bits [12,64) [64,104)
+        let x0: u64 = lo / 4096;
+        let x1: u64 = h;
+        if x0 == 1069143 && x1 == 125829120 {
+            return 77; // IMNMX.U32 [817]
+        }
+        return 124;
+    }
+    if op == 2073 {
+        // op12 0x819; fixed bits [72,104)
+        let x0: u64 = h / 256;
+        if x0 == 6 {
+            return 78; // SHF.L.U32 [819]
+        }
+        if x0 == 278 {
+            return 79; // SHF.R.U32.HI [819]
+        }
+        return 124;
+    }
+    if op == 2076 {
+        // op12 0x81c; fixed bits [12,64) [67,68) [84,87) [91,104)
+        let x0: u64 = lo / 4096;
+        let x1: u64 = (h / 8) % 2;
+        let x2: u64 = (h / 1048576) % 8;
+        let x3: u64 = h / 134217728;
+        if x0 == 7 && x1 == 0 && x2 == 7 && x3 == 0 {
+            return 80; // PLOP3.LUT [81c]
+        }
+        return 124;
+    }
+    if op == 2080 {
+        // op12 0x820; fixed bits [32,64) [64,104)
+        let x0: u64 = lo / 4294967296;
+        let x1: u64 = h;
+        if x0 == 1069066811 && x1 == 4194304 {
+            return 81; // FMUL [820]
+        }
+        return 124;
+    }
+    if op == 2083 {
+        // op12 0x823; fixed bits [12,16) [32,64) [64,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = lo / 4294967296;
+        let x2: u64 = h;
+        if x0 == 1 && x1 == 1602224128 && x2 == 255 {
+            return 82; // FFMA [823]
+        }
+        return 124;
+    }
+    if op == 2084 {
+        // op12 0x824; fixed bits [72,104)
+        let x0: u64 = h / 256;
+        if x0 == 495104 {
+            return 83; // IMAD.U32 [824]
+        }
+        if x0 == 495106 {
+            return 84; // IMAD [824]#1
+        }
+        if x0 == 495114 {
+            return 85; // IMAD [824]#2
+        }
+        return 124;
+    }
+    if op == 2085 {
+        // op12 0x825; fixed bits [32,64) [72,104)
+        let x0: u64 = lo / 4294967296;
+        let x1: u64 = h / 256;
+        if x0 == 4 && x1 == 495104 {
+            return 86; // IMAD.WIDE.U32 [825]
+        }
+        return 124;
+    }
+    if op == 2328 {
+        // op12 0x918; fixed bits [12,64) [64,104)
+        let x0: u64 = lo / 4096;
+        let x1: u64 = h;
+        if x0 == 7 && x1 == 0 {
+            return 87; // NOP [918]
+        }
+        return 124;
+    }
+    if op == 2329 {
+        // op12 0x919; fixed bits [12,16) [24,64) [64,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = lo / 16777216;
+        let x2: u64 = h;
+        if x0 == 7 && x1 == 0 && x2 == 8448 {
+            return 88; // S2R [919]#1
+        }
+        if x0 == 7 && x1 == 0 && x2 == 9472 {
+            return 89; // S2R [919]#2
+        }
+        return 124;
+    }
+    if op == 2369 {
+        // op12 0x941; fixed bits [12,16) [20,64) [64,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = lo / 1048576;
+        let x2: u64 = h;
+        if x0 == 7 && x1 == 0 && x2 == 58720256 {
+            return 90; // BSYNC [941]
+        }
+        return 124;
+    }
+    if op == 2372 {
+        // op12 0x944; fixed bits [12,34) [82,104)
+        let x0: u64 = (lo / 4096) % 4194304;
+        let x1: u64 = h / 262144;
+        if x0 == 7 && x1 == 240 {
+            return 91; // CALL.REL.NOINC [944]
+        }
+        return 124;
+    }
+    if op == 2373 {
+        // op12 0x945; fixed bits [12,16) [20,34) [82,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = (lo / 1048576) % 16384;
+        let x2: u64 = h / 262144;
+        if x0 == 7 && x1 == 0 && x2 == 224 {
+            return 92; // BSSY [945]
+        }
+        return 124;
+    }
+    if op == 2375 {
+        // op12 0x947; fixed bits [16,34) [82,87) [91,104)
+        let x0: u64 = (lo / 65536) % 262144;
+        let x1: u64 = (h / 262144) % 32;
+        let x2: u64 = h / 134217728;
+        if x0 == 0 && x1 == 0 && x2 == 0 {
+            return 93; // BRA [947]
+        }
+        if x0 == 131072 && x1 == 0 && x2 == 0 {
+            return 94; // BRA.DIV [947]
+        }
+        return 124;
+    }
+    if op == 2376 {
+        // op12 0x948; fixed bits [12,64) [64,104)
+        let x0: u64 = lo / 4096;
+        let x1: u64 = h;
+        if x0 == 4503599626321927 && x1 == 58720256 {
+            return 95; // WARPSYNC [948]
+        }
+        return 124;
+    }
+    if op == 2381 {
+        // op12 0x94d; fixed bits [16,64) [64,87) [91,104)
+        let x0: u64 = lo / 65536;
+        let x1: u64 = h % 8388608;
+        let x2: u64 = h / 134217728;
+        if x0 == 0 && x1 == 0 && x2 == 0 {
+            return 96; // EXIT [94d]
+        }
+        return 124;
+    }
+    if op == 2384 {
+        // op12 0x950; fixed bits [12,24) [32,34) [82,104)
+        let x0: u64 = (lo / 4096) % 4096;
+        let x1: u64 = (lo / 4294967296) % 4;
+        let x2: u64 = h / 262144;
+        if x0 == 7 && x1 == 0 && x2 == 240 {
+            return 97; // RET.REL.NODEC [950]
+        }
+        return 124;
+    }
+    if op == 2436 {
+        // op12 0x984; fixed bits [32,40) [64,104)
+        let x0: u64 = (lo / 4294967296) % 256;
+        let x1: u64 = h;
+        if x0 == 0 && x1 == 6144 {
+            return 98; // LDS.U [984]#1
+        }
+        if x0 == 0 && x1 == 22528 {
+            return 99; // LDS.U [984]#2
+        }
+        return 124;
+    }
+    if op == 2562 {
+        // op12 0xa02; fixed bits [12,16) [24,40) [54,64) [64,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = (lo / 16777216) % 65536;
+        let x2: u64 = lo / 18014398509481984;
+        let x3: u64 = h;
+        if x0 == 7 && x1 == 0 && x2 == 0 && x3 == 3840 {
+            return 100; // MOV [a02]
+        }
+        return 124;
+    }
+    if op == 2567 {
+        // op12 0xa07; fixed bits [12,16) [24,40) [54,64) [64,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = (lo / 16777216) % 65536;
+        let x2: u64 = lo / 18014398509481984;
+        let x3: u64 = h;
+        if x0 == 7 && x1 == 6 && x2 == 0 && x3 == 0 {
+            return 101; // SEL [a07]
+        }
+        return 124;
+    }
+    if op == 2569 {
+        // op12 0xa09; fixed bits [12,16) [24,40) [54,64) [64,87) [91,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = (lo / 16777216) % 65536;
+        let x2: u64 = lo / 18014398509481984;
+        let x3: u64 = h % 8388608;
+        let x4: u64 = h / 134217728;
+        if x0 == 7 && x1 == 0 && x2 == 0 && x3 == 0 && x4 == 0 {
+            return 102; // FMNMX [a09]
+        }
+        if x0 == 7 && x1 == 0 && x2 == 0 && x3 == 65536 && x4 == 0 {
+            return 103; // FMNMX.FTZ [a09]
+        }
+        return 124;
+    }
+    if op == 2572 {
+        // op12 0xa0c; fixed bits [12,24) [32,40) [54,64) [64,81) [84,87) [91,104)
+        let x0: u64 = (lo / 4096) % 4096;
+        let x1: u64 = (lo / 4294967296) % 256;
+        let x2: u64 = lo / 18014398509481984;
+        let x3: u64 = h % 131072;
+        let x4: u64 = (h / 1048576) % 8;
+        let x5: u64 = h / 134217728;
+        if x0 == 7 && x1 == 0 && x2 == 0 && x3 == 4208 && x4 == 7 && x5 == 0 {
+            return 104; // ISETP.LT.U32.AND [a0c]
+        }
+        if x0 == 7 && x1 == 0 && x2 == 0 && x3 == 20592 && x4 == 7 && x5 == 0 {
+            return 105; // ISETP.NE.U32.AND [a0c]
+        }
+        if x0 == 7 && x1 == 0 && x2 == 0 && x3 == 24688 && x4 == 7 && x5 == 0 {
+            return 106; // ISETP.GE.U32.AND [a0c]
+        }
+        if x0 == 7 && x1 == 0 && x2 == 0 && x3 == 5232 && x4 == 7 && x5 == 0 {
+            return 120; // ISETP.LT.U32.OR [a0c] GEMM-v1-120
+        }
+        return 124;
+    }
+    if op == 2576 {
+        // op12 0xa10; fixed bits [32,40) [54,64) [64,104)
+        let x0: u64 = (lo / 4294967296) % 256;
+        let x1: u64 = lo / 18014398509481984;
+        let x2: u64 = h;
+        if x0 == 0 && x1 == 0 && x2 == 134210047 {
+            return 107; // IADD3 [a10]#1
+        }
+        if x0 == 0 && x1 == 512 && x2 == 134209791 {
+            return 108; // IADD3 [a10]#2
+        }
+        return 124;
+    }
+    if op == 2583 {
+        // op12 0xa17; fixed bits [12,16) [32,40) [54,64) [64,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = (lo / 4294967296) % 256;
+        let x2: u64 = lo / 18014398509481984;
+        let x3: u64 = h;
+        if x0 == 7 && x1 == 0 && x2 == 0 && x3 == 58720256 {
+            return 109; // IMNMX.U32 [a17]
+        }
+        return 124;
+    }
+    if op == 2592 {
+        // op12 0xa20; fixed bits [12,16) [32,40) [54,64) [64,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = (lo / 4294967296) % 256;
+        let x2: u64 = lo / 18014398509481984;
+        let x3: u64 = h;
+        if x0 == 7 && x1 == 0 && x2 == 0 && x3 == 4194304 {
+            return 110; // FMUL [a20]
+        }
+        if x0 == 7 && x1 == 0 && x2 == 0 && x3 == 4259840 {
+            return 111; // FMUL.FTZ [a20]
+        }
+        return 124;
+    }
+    if op == 2595 {
+        // op12 0xa23; fixed bits [12,16) [32,40) [54,64) [72,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = (lo / 4294967296) % 256;
+        let x2: u64 = lo / 18014398509481984;
+        let x3: u64 = h / 256;
+        if x0 == 7 && x1 == 0 && x2 == 0 && x3 == 0 {
+            return 112; // FFMA [a23]
+        }
+        if x0 == 7 && x1 == 0 && x2 == 0 && x3 == 256 {
+            return 113; // FFMA.FTZ [a23]
+        }
+        return 124;
+    }
+    if op == 2596 {
+        // op12 0xa24; fixed bits [32,40) [54,64) [72,104)
+        let x0: u64 = (lo / 4294967296) % 256;
+        let x1: u64 = lo / 18014398509481984;
+        let x2: u64 = h / 256;
+        if x0 == 0 && x1 == 0 && x2 == 495106 {
+            return 114; // IMAD [a24]
+        }
+        return 124;
+    }
+    if op == 2822 {
+        // op12 0xb06; fixed bits [12,16) [24,64) [64,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = lo / 16777216;
+        let x2: u64 = h;
+        if x0 == 7 && x1 == 6160384 && x2 == 2134016 {
+            return 115; // I2F.U32.RP [b06]
+        }
+        if x0 == 7 && x1 == 6225920 && x2 == 2134016 {
+            return 122; // I2F.U32.RP [b06] GEMM-v1-122
+        }
+        if x0 == 7 && x1 == 6356992 && x2 == 2134016 {
+            return 123; // I2F.U32.RP [b06] GEMM-v1-123
+        }
+        return 124;
+    }
+    if op == 2845 {
+        // op12 0xb1d; fixed bits [12,64) [64,104)
+        let x0: u64 = lo / 4096;
+        let x1: u64 = h;
+        if x0 == 7 && x1 == 0 {
+            return 116; // BAR.SYNC [b1d]
+        }
+        return 124;
+    }
+    if op == 3977 {
+        // op12 0xf89; fixed bits [12,16) [32,53) [58,64) [64,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = (lo / 4294967296) % 2097152;
+        let x2: u64 = lo / 288230376151711744;
+        let x3: u64 = h;
+        if x0 == 7 && x1 == 7936 && x2 == 3 && x3 == 917504 {
+            return 117; // SHFL.BFLY [f89]
+        }
+        return 124;
+    }
+    if op == 519 {
+        // op12 0x207; fixed bits [12,16) [40,64) [64,87) [91,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = lo / 1099511627776;
+        let x2: u64 = h % 8388608;
+        let x3: u64 = h / 134217728;
+        if x0 == 7 && x1 == 0 && x2 == 0 && x3 == 0 {
+            return 118; // SEL [207] GEMM-v1-118
+        }
+        return 124;
+    }
+    if op == 2578 {
+        // op12 0xa12; fixed bits [12,16) [24,40) [54,64) [64,104)
+        let x0: u64 = (lo / 4096) % 16;
+        let x1: u64 = (lo / 16777216) % 65536;
+        let x2: u64 = lo / 18014398509481984;
+        let x3: u64 = h;
+        if x0 == 7 && x1 == 255 && x2 == 0 && x3 == 126759935 {
+            return 121; // LOP3.LUT [a12] GEMM-v1-121
+        }
+        return 124;
+    }
+    124
+}
+
+// 1 if the bytes at o are ".shstrtab" followed by a 0 byte
+#[total]
+fn lit_shstrtab(buf: &[u8; 65536], o: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if o > 131072 {
+        return 0;
+    }
+    if rd8(buf, o) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 1) != 115 {
+        return 0;
+    }
+    if rd8(buf, o + 2) != 104 {
+        return 0;
+    }
+    if rd8(buf, o + 3) != 115 {
+        return 0;
+    }
+    if rd8(buf, o + 4) != 116 {
+        return 0;
+    }
+    if rd8(buf, o + 5) != 114 {
+        return 0;
+    }
+    if rd8(buf, o + 6) != 116 {
+        return 0;
+    }
+    if rd8(buf, o + 7) != 97 {
+        return 0;
+    }
+    if rd8(buf, o + 8) != 98 {
+        return 0;
+    }
+    if rd8(buf, o + 9) != 0 {
+        return 0;
+    }
+    1
+}
+
+// 1 if the bytes at o are ".strtab" followed by a 0 byte
+#[total]
+fn lit_strtab(buf: &[u8; 65536], o: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if o > 131072 {
+        return 0;
+    }
+    if rd8(buf, o) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 1) != 115 {
+        return 0;
+    }
+    if rd8(buf, o + 2) != 116 {
+        return 0;
+    }
+    if rd8(buf, o + 3) != 114 {
+        return 0;
+    }
+    if rd8(buf, o + 4) != 116 {
+        return 0;
+    }
+    if rd8(buf, o + 5) != 97 {
+        return 0;
+    }
+    if rd8(buf, o + 6) != 98 {
+        return 0;
+    }
+    if rd8(buf, o + 7) != 0 {
+        return 0;
+    }
+    1
+}
+
+// 1 if the bytes at o are ".symtab" followed by a 0 byte
+#[total]
+fn lit_symtab(buf: &[u8; 65536], o: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if o > 131072 {
+        return 0;
+    }
+    if rd8(buf, o) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 1) != 115 {
+        return 0;
+    }
+    if rd8(buf, o + 2) != 121 {
+        return 0;
+    }
+    if rd8(buf, o + 3) != 109 {
+        return 0;
+    }
+    if rd8(buf, o + 4) != 116 {
+        return 0;
+    }
+    if rd8(buf, o + 5) != 97 {
+        return 0;
+    }
+    if rd8(buf, o + 6) != 98 {
+        return 0;
+    }
+    if rd8(buf, o + 7) != 0 {
+        return 0;
+    }
+    1
+}
+
+// 1 if the bytes at o are ".debug_frame" followed by a 0 byte
+#[total]
+fn lit_debug_frame(buf: &[u8; 65536], o: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if o > 131072 {
+        return 0;
+    }
+    if rd8(buf, o) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 1) != 100 {
+        return 0;
+    }
+    if rd8(buf, o + 2) != 101 {
+        return 0;
+    }
+    if rd8(buf, o + 3) != 98 {
+        return 0;
+    }
+    if rd8(buf, o + 4) != 117 {
+        return 0;
+    }
+    if rd8(buf, o + 5) != 103 {
+        return 0;
+    }
+    if rd8(buf, o + 6) != 95 {
+        return 0;
+    }
+    if rd8(buf, o + 7) != 102 {
+        return 0;
+    }
+    if rd8(buf, o + 8) != 114 {
+        return 0;
+    }
+    if rd8(buf, o + 9) != 97 {
+        return 0;
+    }
+    if rd8(buf, o + 10) != 109 {
+        return 0;
+    }
+    if rd8(buf, o + 11) != 101 {
+        return 0;
+    }
+    if rd8(buf, o + 12) != 0 {
+        return 0;
+    }
+    1
+}
+
+// 1 if the bytes at o are ".rel.debug_frame" followed by a 0 byte
+#[total]
+fn lit_rel_debug_frame(buf: &[u8; 65536], o: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if o > 131072 {
+        return 0;
+    }
+    if rd8(buf, o) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 1) != 114 {
+        return 0;
+    }
+    if rd8(buf, o + 2) != 101 {
+        return 0;
+    }
+    if rd8(buf, o + 3) != 108 {
+        return 0;
+    }
+    if rd8(buf, o + 4) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 5) != 100 {
+        return 0;
+    }
+    if rd8(buf, o + 6) != 101 {
+        return 0;
+    }
+    if rd8(buf, o + 7) != 98 {
+        return 0;
+    }
+    if rd8(buf, o + 8) != 117 {
+        return 0;
+    }
+    if rd8(buf, o + 9) != 103 {
+        return 0;
+    }
+    if rd8(buf, o + 10) != 95 {
+        return 0;
+    }
+    if rd8(buf, o + 11) != 102 {
+        return 0;
+    }
+    if rd8(buf, o + 12) != 114 {
+        return 0;
+    }
+    if rd8(buf, o + 13) != 97 {
+        return 0;
+    }
+    if rd8(buf, o + 14) != 109 {
+        return 0;
+    }
+    if rd8(buf, o + 15) != 101 {
+        return 0;
+    }
+    if rd8(buf, o + 16) != 0 {
+        return 0;
+    }
+    1
+}
+
+// 1 if the bytes at o are ".nv.info" followed by a 0 byte
+#[total]
+fn lit_nv_info(buf: &[u8; 65536], o: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if o > 131072 {
+        return 0;
+    }
+    if rd8(buf, o) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 1) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 2) != 118 {
+        return 0;
+    }
+    if rd8(buf, o + 3) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 4) != 105 {
+        return 0;
+    }
+    if rd8(buf, o + 5) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 6) != 102 {
+        return 0;
+    }
+    if rd8(buf, o + 7) != 111 {
+        return 0;
+    }
+    if rd8(buf, o + 8) != 0 {
+        return 0;
+    }
+    1
+}
+
+// 1 if the bytes at o are ".nv.callgraph" followed by a 0 byte
+#[total]
+fn lit_nv_callgraph(buf: &[u8; 65536], o: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if o > 131072 {
+        return 0;
+    }
+    if rd8(buf, o) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 1) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 2) != 118 {
+        return 0;
+    }
+    if rd8(buf, o + 3) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 4) != 99 {
+        return 0;
+    }
+    if rd8(buf, o + 5) != 97 {
+        return 0;
+    }
+    if rd8(buf, o + 6) != 108 {
+        return 0;
+    }
+    if rd8(buf, o + 7) != 108 {
+        return 0;
+    }
+    if rd8(buf, o + 8) != 103 {
+        return 0;
+    }
+    if rd8(buf, o + 9) != 114 {
+        return 0;
+    }
+    if rd8(buf, o + 10) != 97 {
+        return 0;
+    }
+    if rd8(buf, o + 11) != 112 {
+        return 0;
+    }
+    if rd8(buf, o + 12) != 104 {
+        return 0;
+    }
+    if rd8(buf, o + 13) != 0 {
+        return 0;
+    }
+    1
+}
+
+// 1 if the bytes at o are ".nv.rel.action" followed by a 0 byte
+#[total]
+fn lit_nv_rel_action(buf: &[u8; 65536], o: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if o > 131072 {
+        return 0;
+    }
+    if rd8(buf, o) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 1) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 2) != 118 {
+        return 0;
+    }
+    if rd8(buf, o + 3) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 4) != 114 {
+        return 0;
+    }
+    if rd8(buf, o + 5) != 101 {
+        return 0;
+    }
+    if rd8(buf, o + 6) != 108 {
+        return 0;
+    }
+    if rd8(buf, o + 7) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 8) != 97 {
+        return 0;
+    }
+    if rd8(buf, o + 9) != 99 {
+        return 0;
+    }
+    if rd8(buf, o + 10) != 116 {
+        return 0;
+    }
+    if rd8(buf, o + 11) != 105 {
+        return 0;
+    }
+    if rd8(buf, o + 12) != 111 {
+        return 0;
+    }
+    if rd8(buf, o + 13) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 14) != 0 {
+        return 0;
+    }
+    1
+}
+
+// 1 if the bytes at o are ".nv.constant3" followed by a 0 byte
+#[total]
+fn lit_nv_constant3(buf: &[u8; 65536], o: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if o > 131072 {
+        return 0;
+    }
+    if rd8(buf, o) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 1) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 2) != 118 {
+        return 0;
+    }
+    if rd8(buf, o + 3) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 4) != 99 {
+        return 0;
+    }
+    if rd8(buf, o + 5) != 111 {
+        return 0;
+    }
+    if rd8(buf, o + 6) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 7) != 115 {
+        return 0;
+    }
+    if rd8(buf, o + 8) != 116 {
+        return 0;
+    }
+    if rd8(buf, o + 9) != 97 {
+        return 0;
+    }
+    if rd8(buf, o + 10) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 11) != 116 {
+        return 0;
+    }
+    if rd8(buf, o + 12) != 51 {
+        return 0;
+    }
+    if rd8(buf, o + 13) != 0 {
+        return 0;
+    }
+    1
+}
+
+// 1 if the bytes at o are ".note.nv.tkinfo" followed by a 0 byte
+#[total]
+fn lit_note_nv_tkinfo(buf: &[u8; 65536], o: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if o > 131072 {
+        return 0;
+    }
+    if rd8(buf, o) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 1) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 2) != 111 {
+        return 0;
+    }
+    if rd8(buf, o + 3) != 116 {
+        return 0;
+    }
+    if rd8(buf, o + 4) != 101 {
+        return 0;
+    }
+    if rd8(buf, o + 5) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 6) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 7) != 118 {
+        return 0;
+    }
+    if rd8(buf, o + 8) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 9) != 116 {
+        return 0;
+    }
+    if rd8(buf, o + 10) != 107 {
+        return 0;
+    }
+    if rd8(buf, o + 11) != 105 {
+        return 0;
+    }
+    if rd8(buf, o + 12) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 13) != 102 {
+        return 0;
+    }
+    if rd8(buf, o + 14) != 111 {
+        return 0;
+    }
+    if rd8(buf, o + 15) != 0 {
+        return 0;
+    }
+    1
+}
+
+// 1 if the bytes at o are ".note.nv.cuinfo" followed by a 0 byte
+#[total]
+fn lit_note_nv_cuinfo(buf: &[u8; 65536], o: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if o > 131072 {
+        return 0;
+    }
+    if rd8(buf, o) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 1) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 2) != 111 {
+        return 0;
+    }
+    if rd8(buf, o + 3) != 116 {
+        return 0;
+    }
+    if rd8(buf, o + 4) != 101 {
+        return 0;
+    }
+    if rd8(buf, o + 5) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 6) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 7) != 118 {
+        return 0;
+    }
+    if rd8(buf, o + 8) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 9) != 99 {
+        return 0;
+    }
+    if rd8(buf, o + 10) != 117 {
+        return 0;
+    }
+    if rd8(buf, o + 11) != 105 {
+        return 0;
+    }
+    if rd8(buf, o + 12) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 13) != 102 {
+        return 0;
+    }
+    if rd8(buf, o + 14) != 111 {
+        return 0;
+    }
+    if rd8(buf, o + 15) != 0 {
+        return 0;
+    }
+    1
+}
+
+// 1 if the bytes at o are ".text."
+#[total]
+fn pre_text(buf: &[u8; 65536], o: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if o > 131072 {
+        return 0;
+    }
+    if rd8(buf, o) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 1) != 116 {
+        return 0;
+    }
+    if rd8(buf, o + 2) != 101 {
+        return 0;
+    }
+    if rd8(buf, o + 3) != 120 {
+        return 0;
+    }
+    if rd8(buf, o + 4) != 116 {
+        return 0;
+    }
+    if rd8(buf, o + 5) != 46 {
+        return 0;
+    }
+    1
+}
+
+// 1 if the bytes at o are ".nv.info."
+#[total]
+fn pre_nv_info(buf: &[u8; 65536], o: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if o > 131072 {
+        return 0;
+    }
+    if rd8(buf, o) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 1) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 2) != 118 {
+        return 0;
+    }
+    if rd8(buf, o + 3) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 4) != 105 {
+        return 0;
+    }
+    if rd8(buf, o + 5) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 6) != 102 {
+        return 0;
+    }
+    if rd8(buf, o + 7) != 111 {
+        return 0;
+    }
+    if rd8(buf, o + 8) != 46 {
+        return 0;
+    }
+    1
+}
+
+// 1 if the bytes at o are ".nv.constant0."
+#[total]
+fn pre_nv_constant0(buf: &[u8; 65536], o: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if o > 131072 {
+        return 0;
+    }
+    if rd8(buf, o) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 1) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 2) != 118 {
+        return 0;
+    }
+    if rd8(buf, o + 3) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 4) != 99 {
+        return 0;
+    }
+    if rd8(buf, o + 5) != 111 {
+        return 0;
+    }
+    if rd8(buf, o + 6) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 7) != 115 {
+        return 0;
+    }
+    if rd8(buf, o + 8) != 116 {
+        return 0;
+    }
+    if rd8(buf, o + 9) != 97 {
+        return 0;
+    }
+    if rd8(buf, o + 10) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 11) != 116 {
+        return 0;
+    }
+    if rd8(buf, o + 12) != 48 {
+        return 0;
+    }
+    if rd8(buf, o + 13) != 46 {
+        return 0;
+    }
+    1
+}
+
+// 1 if the bytes at o are ".nv.constant2."
+#[total]
+fn pre_nv_constant2(buf: &[u8; 65536], o: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if o > 131072 {
+        return 0;
+    }
+    if rd8(buf, o) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 1) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 2) != 118 {
+        return 0;
+    }
+    if rd8(buf, o + 3) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 4) != 99 {
+        return 0;
+    }
+    if rd8(buf, o + 5) != 111 {
+        return 0;
+    }
+    if rd8(buf, o + 6) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 7) != 115 {
+        return 0;
+    }
+    if rd8(buf, o + 8) != 116 {
+        return 0;
+    }
+    if rd8(buf, o + 9) != 97 {
+        return 0;
+    }
+    if rd8(buf, o + 10) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 11) != 116 {
+        return 0;
+    }
+    if rd8(buf, o + 12) != 50 {
+        return 0;
+    }
+    if rd8(buf, o + 13) != 46 {
+        return 0;
+    }
+    1
+}
+
+// 1 if the bytes at o are ".nv.shared."
+#[total]
+fn pre_nv_shared(buf: &[u8; 65536], o: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if o > 131072 {
+        return 0;
+    }
+    if rd8(buf, o) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 1) != 110 {
+        return 0;
+    }
+    if rd8(buf, o + 2) != 118 {
+        return 0;
+    }
+    if rd8(buf, o + 3) != 46 {
+        return 0;
+    }
+    if rd8(buf, o + 4) != 115 {
+        return 0;
+    }
+    if rd8(buf, o + 5) != 104 {
+        return 0;
+    }
+    if rd8(buf, o + 6) != 97 {
+        return 0;
+    }
+    if rd8(buf, o + 7) != 114 {
+        return 0;
+    }
+    if rd8(buf, o + 8) != 101 {
+        return 0;
+    }
+    if rd8(buf, o + 9) != 100 {
+        return 0;
+    }
+    if rd8(buf, o + 10) != 46 {
+        return 0;
+    }
+    1
+}
+
+
+// ===================================================================================== group 1 (ELF header)
+
+// SPEC 3: checks 101 ... 121 in id order. A result of 0 means that all of them hold (clause accept).
+#[total]
+fn g1_header(buf: &[u8; 65536], len: u64) -> u64
+    requires bound { len ≤ 65536 }
+    ensures range { (result ≡ 0) ⊎ ((101 ≤ result) × (result ≤ 121)) }
+    ensures accept { result ≡ 0 → specs.header_ok buf.now len }
+{
+    if len < 64 {
+        return 101;
+    }
+    if rd8(buf, 0) != 127 {
+        return 102;
+    }
+    if rd8(buf, 1) != 69 {
+        return 102;
+    }
+    if rd8(buf, 2) != 76 {
+        return 102;
+    }
+    if rd8(buf, 3) != 70 {
+        return 102;
+    }
+    if rd8(buf, 4) != 2 {
+        return 103;
+    }
+    if rd8(buf, 5) != 1 {
+        return 104;
+    }
+    if rd8(buf, 6) != 1 {
+        return 105;
+    }
+    let osabi: u64 = rd8(buf, 7);
+    let abi: u64 = rd8(buf, 8);
+    if osabi == 51 {
+        if abi != 7 {
+            return 106;
+        }
+    } else {
+        if osabi != 65 {
+            return 106;
+        }
+        if abi != 8 {
+            return 106;
+        }
+    }
+    if rd8(buf, 9) != 0 {
+        return 107;
+    }
+    if rd8(buf, 10) != 0 {
+        return 107;
+    }
+    if rd8(buf, 11) != 0 {
+        return 107;
+    }
+    if rd8(buf, 12) != 0 {
+        return 107;
+    }
+    if rd8(buf, 13) != 0 {
+        return 107;
+    }
+    if rd8(buf, 14) != 0 {
+        return 107;
+    }
+    if rd8(buf, 15) != 0 {
+        return 107;
+    }
+    if rd16(buf, 16) != 2 {
+        return 108;
+    }
+    if rd16(buf, 18) != 190 {
+        return 109;
+    }
+    let ver: u64 = rd32(buf, 20);
+    if abi == 7 {
+        if ver != 124 {
+            if ver != 128 {
+                if ver != 129 {
+                    return 110;
+                }
+            }
+        }
+    } else {
+        if ver != 1 {
+            return 110;
+        }
+    }
+    if rd64(buf, 24) != 0 {
+        return 111;
+    }
+    let ef: u64 = rd32(buf, 48);
+    if abi == 7 {
+        if ef != 4916555 {
+            return 112;
+        }
+    } else {
+        if ef != 100682500 {
+            return 112;
+        }
+    }
+    if rd16(buf, 52) != 64 {
+        return 113;
+    }
+    if rd16(buf, 54) != 56 {
+        return 114;
+    }
+    if rd16(buf, 58) != 64 {
+        return 115;
+    }
+    let shnum: u64 = rd16(buf, 60);
+    if shnum < 2 {
+        return 116;
+    }
+    if shnum > 256 {
+        return 116;
+    }
+    let phnum: u64 = rd16(buf, 56);
+    if phnum < 3 {
+        return 117;
+    }
+    if phnum > 4 {
+        return 117;
+    }
+    let shstrndx: u64 = rd16(buf, 62);
+    if shstrndx < 1 {
+        return 118;
+    }
+    if shstrndx >= shnum {
+        return 118;
+    }
+    let shoff: u64 = rd64(buf, 40);
+    if shoff < 64 {
+        return 119;
+    }
+    if shoff % 8 != 0 {
+        return 119;
+    }
+    if shoff > len {
+        return 119;
+    }
+    if shnum * 64 > len - shoff {
+        return 119;
+    }
+    let phoff: u64 = rd64(buf, 32);
+    if phoff != shoff + shnum * 64 {
+        return 120;
+    }
+    if len != phoff + phnum * 56 {
+        return 121;
+    }
+    0
+}
+
+// ===================================================================================== group 2 (section headers, layout)
+
+#[total]
+fn type_ok(t: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if t == 1 || t == 2 || t == 3 || t == 7 || t == 8 || t == 9 {
+        return 1;
+    }
+    if t == 1879048192 || t == 1879048193 || t == 1879048203 {
+        return 1;
+    }
+    0
+}
+
+// SPEC 205
+#[total]
+fn entsize_for(t: u64) -> u64
+    ensures le { result ≤ 24 }
+{
+    if t == 2 {
+        return 24;
+    }
+    if t == 9 {
+        return 16;
+    }
+    if t == 1879048193 || t == 1879048203 {
+        return 8;
+    }
+    0
+}
+
+// checks 202 ... 208 of section i; prev_end = end_{i-1}
+#[total]
+fn g2_one(buf: &[u8; 65536], len: u64, i: u64, prev_end: u64) -> u64
+    requires bound { len ≤ 65536 }
+    requires prev { prev_end ≤ 131073 }
+    ensures range { (result ≡ 0) ⊎ ((202 ≤ result) × (result ≤ 208)) }
+{
+    let t: u64 = sh_type(buf, i);
+    if type_ok(t) != 1 {
+        return 202;
+    }
+    if sh_addr(buf, i) != 0 {
+        return 203;
+    }
+    let al: u64 = sh_align(buf, i);
+    if align_ok(al) != 1 {
+        return 204;
+    }
+    let es: u64 = sh_entsize(buf, i);
+    if es != entsize_for(t) {
+        return 205;
+    }
+    let so: u64 = sh_off_raw(buf, i);
+    let ss: u64 = sh_size_raw(buf, i);
+    if t == 8 {
+        if so > len {
+            return 206;
+        }
+    } else {
+        if fits(so, ss, len) != 1 {
+            return 206;
+        }
+    }
+    if es != 0 {
+        if ss % es != 0 {
+            return 207;
+        }
+    }
+    if so != alignup(prev_end, al) {
+        return 208;
+    }
+    0
+}
+
+#[total]
+fn g2_sections(buf: &[u8; 65536], len: u64) -> u64
+    requires bound { len ≤ 65536 }
+    ensures range { (result ≡ 0) ⊎ ((201 ≤ result) × (result ≤ 210)) }
+{
+    let shoff: u64 = hd_shoff(buf);
+    let shnum: u64 = hd_shnum(buf);
+    if zero_range(buf, shoff, shoff + 64) != 1 {
+        return 201;
+    }
+    let mut prev_end: u64 = 64;
+    let mut i: u64 = 1;
+    'secs: while i < shnum {
+        let r: u64 = g2_one(buf, len, i, prev_end);
+        if r != 0 {
+            return r;
+        }
+        prev_end = sec_end(buf, i);
+        i = i + 1;
+    }
+    if shoff != alignup(prev_end, 8) {
+        return 209;
+    }
+    let mut pe: u64 = 64;
+    let mut j: u64 = 1;
+    'pads: while j < shnum {
+        if zero_range(buf, pe, sec_off(buf, j)) != 1 {
+            return 210;
+        }
+        pe = sec_end(buf, j);
+        j = j + 1;
+    }
+    if zero_range(buf, pe, shoff) != 1 {
+        return 210;
+    }
+    0
+}
+
+// ===================================================================================== group 3 (names, roles, symbols)
+
+// 301 ... 306
+#[total]
+fn g3a(buf: &[u8; 65536]) -> u64
+    ensures range { (result ≡ 0) ⊎ ((301 ≤ result) × (result ≤ 306)) }
+{
+    let shnum: u64 = hd_shnum(buf);
+    let shs: u64 = hd_shstrndx(buf);
+    if sh_type(buf, shs) != 3 {
+        return 301;
+    }
+    let so: u64 = sec_off(buf, shs);
+    let ss: u64 = sec_size(buf, shs);
+    if ss < 1 {
+        return 301;
+    }
+    if rd8(buf, so) != 0 {
+        return 301;
+    }
+    if rd8(buf, so + ss - 1) != 0 {
+        return 301;
+    }
+    let mut i: u64 = 0;
+    'names: while i < shnum {
+        if sh_name(buf, i) >= ss {
+            return 302;
+        }
+        i = i + 1;
+    }
+    let mut i3: u64 = 1;
+    'roles: while i3 < shnum {
+        if role_of(buf, i3) == 0 {
+            return 303;
+        }
+        i3 = i3 + 1;
+    }
+    let mut a: u64 = 1;
+    'uq1: while a < shnum {
+        let na: u64 = name_at(buf, a);
+        let mut b: u64 = a + 1;
+        'uq2: while b < shnum {
+            if str_eq(buf, na, name_at(buf, b)) == 1 {
+                return 304;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    let mut r: u64 = 1;
+    'mand: while r < 9 {
+        if find_role(buf, r) == 0 {
+            return 305;
+        }
+        r = r + 1;
+    }
+    if role_of(buf, shs) != 1 {
+        return 305;
+    }
+    if find_role(buf, 12) == 0 {
+        return 305;
+    }
+    let abi: u64 = hd_abi(buf);
+    let tk: u64 = find_role(buf, 10);
+    let cu: u64 = find_role(buf, 11);
+    if abi == 8 {
+        if tk == 0 {
+            return 306;
+        }
+        if cu == 0 {
+            return 306;
+        }
+    } else {
+        if tk != 0 {
+            return 306;
+        }
+        if cu != 0 {
+            return 306;
+        }
+    }
+    0
+}
+
+// SPEC table 5.1 for section i; 1 if its attributes equal the row of its role
+#[total]
+fn attrs_ok(buf: &[u8; 65536], i: u64, abi: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let r: u64 = role_of(buf, i);
+    let ty: u64 = sh_type(buf, i);
+    let fl: u64 = sh_flags(buf, i);
+    let al: u64 = sh_align(buf, i);
+    let lk: u64 = sh_link(buf, i);
+    let inf: u64 = sh_info(buf, i);
+    let isym: u64 = find_role(buf, 3);
+    if r == 1 || r == 2 {
+        if ty == 3 && fl == 0 && al == 1 && lk == 0 && inf == 0 {
+            return 1;
+        }
+        return 0;
+    }
+    if r == 3 {
+        let istr: u64 = find_role(buf, 2);
+        if ty == 2 && fl == 0 && al == 8 && istr != 0 && lk == istr {
+            return 1;
+        }
+        return 0;
+    }
+    if r == 4 {
+        if ty == 1 && fl == 0 && al == 1 && lk == 0 && inf == 0 {
+            return 1;
+        }
+        return 0;
+    }
+    if r == 5 {
+        let idf: u64 = find_role(buf, 4);
+        if ty == 9 && fl == 64 && al == 8 && isym != 0 && lk == isym && idf != 0 && inf == idf {
+            return 1;
+        }
+        return 0;
+    }
+    if r == 6 {
+        if ty == 1879048192 && fl == 0 && al == 4 && isym != 0 && lk == isym && inf == 0 {
+            return 1;
+        }
+        return 0;
+    }
+    if r == 7 {
+        if ty == 1879048193 && fl == 0 && al == 4 && isym != 0 && lk == isym && inf == 0 {
+            return 1;
+        }
+        return 0;
+    }
+    if r == 8 {
+        if ty == 1879048203 && fl == 0 && al == 8 && lk == 0 && inf == 0 {
+            return 1;
+        }
+        return 0;
+    }
+    if r == 9 {
+        if ty == 1 && fl == 2 && (al == 1 || al == 8) && lk == 0 && inf == 0 {
+            return 1;
+        }
+        return 0;
+    }
+    if r == 10 {
+        if ty == 7 && fl == 33554432 && al == 4 && lk == 0 && inf == 0 {
+            return 1;
+        }
+        return 0;
+    }
+    if r == 11 {
+        let itk: u64 = find_role(buf, 10);
+        if ty == 7 && fl == 16777216 && al == 4 && itk != 0 && lk == itk && inf == 0 {
+            return 1;
+        }
+        return 0;
+    }
+    if r == 12 {
+        let flok: u64 = if abi == 7 {
+            if fl % 1048576 == 6 && fl / 1048576 <= 16 { 1 } else { 0 }
+        } else {
+            if fl == 6 { 1 } else { 0 }
+        };
+        if ty == 1 && flok == 1 && al == 128 && isym != 0 && lk == isym && inf / 16777216 >= 1 {
+            return 1;
+        }
+        return 0;
+    }
+    let tk: u64 = text_of(buf, i, r);
+    if tk == 0 {
+        return 0;
+    }
+    if r == 13 {
+        if ty == 1879048192 && fl == 64 && al == 4 && isym != 0 && lk == isym && inf == tk {
+            return 1;
+        }
+        return 0;
+    }
+    if r == 14 || r == 15 {
+        if ty == 1 && fl == 66 && al == 4 && lk == 0 && inf == tk {
+            return 1;
+        }
+        return 0;
+    }
+    if r == 16 {
+        if ty == 8 && fl == 67 && (al == 4 || al == 16) && lk == 0 && inf == tk {
+            return 1;
+        }
+        return 0;
+    }
+    0
+}
+
+// 307, 308
+#[total]
+fn g3b(buf: &[u8; 65536]) -> u64
+    ensures range { (result ≡ 0) ⊎ ((307 ≤ result) × (result ≤ 308)) }
+{
+    let shnum: u64 = hd_shnum(buf);
+    let abi: u64 = hd_abi(buf);
+    let mut i: u64 = 1;
+    'attrs: while i < shnum {
+        if attrs_ok(buf, i, abi) != 1 {
+            return 307;
+        }
+        i = i + 1;
+    }
+    let mut t: u64 = 1;
+    'kern: while t < shnum {
+        if role_of(buf, t) == 12 {
+            if companion(buf, t, 13) == 0 {
+                return 308;
+            }
+            if companion(buf, t, 14) == 0 {
+                return 308;
+            }
+        }
+        t = t + 1;
+    }
+    0
+}
+
+// 309 ... 312
+#[total]
+fn g3c(buf: &[u8; 65536]) -> u64
+    ensures range { (result ≡ 0) ⊎ ((309 ≤ result) × (result ≤ 312)) }
+{
+    let istr: u64 = find_role(buf, 2);
+    let to: u64 = sec_off(buf, istr);
+    let ts: u64 = sec_size(buf, istr);
+    if ts < 1 {
+        return 309;
+    }
+    if rd8(buf, to) != 0 {
+        return 309;
+    }
+    if rd8(buf, to + ts - 1) != 0 {
+        return 309;
+    }
+    let isym: u64 = find_role(buf, 3);
+    let nsym: u64 = sec_size(buf, isym) / 24;
+    if nsym < 1 {
+        return 310;
+    }
+    if nsym > 4096 {
+        return 310;
+    }
+    let si: u64 = sh_info(buf, isym);
+    if si < 1 {
+        return 311;
+    }
+    if si > nsym {
+        return 311;
+    }
+    let so: u64 = sec_off(buf, isym);
+    if zero_range(buf, so, so + 24) != 1 {
+        return 312;
+    }
+    0
+}
+
+// 317 for SECTION symbol k whose name is at sname
+#[total]
+fn chk317(buf: &[u8; 65536], so: u64, k: u64, sx: u64, sname: u64) -> u64
+    ensures range { (result ≡ 0) ⊎ (result ≡ 317) }
+{
+    if sy_info(buf, so, k) != 3 {
+        return 317;
+    }
+    if sy_other(buf, so, k) != 0 {
+        return 317;
+    }
+    if sy_value(buf, so, k) != 0 {
+        return 317;
+    }
+    if sy_size(buf, so, k) != 0 {
+        return 317;
+    }
+    if str_eq(buf, sname, name_at(buf, sx)) != 1 {
+        return 317;
+    }
+    let kc: u64 = clampv(k, 4096);
+    let mut q: u64 = 1;
+    'prev: while q < kc {
+        if sy_info(buf, so, q) % 16 == 3 {
+            if sy_shndx(buf, so, q) == sx {
+                return 317;
+            }
+        }
+        q = q + 1;
+    }
+    0
+}
+
+// 318 for FUNC symbol k
+#[total]
+fn chk318(buf: &[u8; 65536], so: u64, k: u64, sx: u64, sname: u64) -> u64
+    ensures range { (result ≡ 0) ⊎ (result ≡ 318) }
+{
+    if role_of(buf, sx) != 12 {
+        return 318;
+    }
+    let tsz: u64 = sec_size(buf, sx);
+    let info: u64 = sy_info(buf, so, k);
+    let val: u64 = sy_value(buf, so, k);
+    let sz: u64 = sy_size(buf, so, k);
+    if sy_other(buf, so, k) == 16 {
+        if info != 18 {
+            return 318;
+        }
+        if val != 0 {
+            return 318;
+        }
+        if sz != tsz {
+            return 318;
+        }
+        if str_eq(buf, sname, name_at(buf, sx) + 6) != 1 {
+            return 318;
+        }
+        return 0;
+    }
+    if info != 2 && info != 34 {
+        return 318;
+    }
+    if val % 16 != 0 {
+        return 318;
+    }
+    if val >= tsz {
+        return 318;
+    }
+    if sz < 16 {
+        return 318;
+    }
+    if sz % 16 != 0 {
+        return 318;
+    }
+    if sz > tsz - val {
+        return 318;
+    }
+    if rd8(buf, sname) == 0 {
+        return 318;
+    }
+    0
+}
+
+// 319 for OBJECT symbol k
+#[total]
+fn chk319(buf: &[u8; 65536], so: u64, k: u64, sx: u64) -> u64
+    ensures range { (result ≡ 0) ⊎ (result ≡ 319) }
+{
+    if sy_info(buf, so, k) != 1 {
+        return 319;
+    }
+    if sy_other(buf, so, k) != 0 {
+        return 319;
+    }
+    if role_of(buf, sx) != 9 {
+        return 319;
+    }
+    let ssz: u64 = sec_size(buf, sx);
+    let val: u64 = sy_value(buf, so, k);
+    let sz: u64 = sy_size(buf, so, k);
+    if sz < 1 {
+        return 319;
+    }
+    if val > ssz {
+        return 319;
+    }
+    if sz > ssz - val {
+        return 319;
+    }
+    0
+}
+
+// 313 ... 319 for symbol k
+#[total]
+fn sym_check(buf: &[u8; 65536], k: u64) -> u64
+    ensures range { (result ≡ 0) ⊎ ((313 ≤ result) × (result ≤ 319)) }
+{
+    let isym: u64 = find_role(buf, 3);
+    let so: u64 = sec_off(buf, isym);
+    let istr: u64 = find_role(buf, 2);
+    let to: u64 = sec_off(buf, istr);
+    let ts: u64 = sec_size(buf, istr);
+    let nm: u64 = sy_name(buf, so, k);
+    if nm >= ts {
+        return 313;
+    }
+    let info: u64 = sy_info(buf, so, k);
+    let bind: u64 = info / 16;
+    let ty: u64 = info % 16;
+    let oth: u64 = sy_other(buf, so, k);
+    if bind > 2 {
+        return 314;
+    }
+    if ty < 1 {
+        return 314;
+    }
+    if ty > 3 {
+        return 314;
+    }
+    if oth != 0 && oth != 16 {
+        return 314;
+    }
+    if oth == 16 && ty != 2 {
+        return 314;
+    }
+    let shnum: u64 = hd_shnum(buf);
+    let sx: u64 = sy_shndx(buf, so, k);
+    if sx < 1 {
+        return 315;
+    }
+    if sx >= shnum {
+        return 315;
+    }
+    let first_global: u64 = sh_info(buf, isym);
+    let glob: u64 = if bind == 1 { 1 } else { 0 };
+    let above: u64 = if k >= first_global { 1 } else { 0 };
+    if glob != above {
+        return 316;
+    }
+    let sname: u64 = to + nm;
+    if ty == 3 {
+        return chk317(buf, so, k, sx, sname);
+    }
+    if ty == 2 {
+        return chk318(buf, so, k, sx, sname);
+    }
+    chk319(buf, so, k, sx)
+}
+
+// 313 ... 319 for k = 1 ... nsym-1
+#[total]
+fn g3d(buf: &[u8; 65536]) -> u64
+    ensures range { (result ≡ 0) ⊎ ((313 ≤ result) × (result ≤ 319)) }
+{
+    let nsym: u64 = symtab_n(buf);
+    let mut k: u64 = 1;
+    'syms: while k < nsym {
+        let r: u64 = sym_check(buf, k);
+        if r != 0 {
+            return r;
+        }
+        k = k + 1;
+    }
+    0
+}
+
+// 320, 321
+#[total]
+fn g3e(buf: &[u8; 65536]) -> u64
+    ensures range { (result ≡ 0) ⊎ ((320 ≤ result) × (result ≤ 321)) }
+{
+    let shnum: u64 = hd_shnum(buf);
+    let so: u64 = symtab_off(buf);
+    let nsym: u64 = symtab_n(buf);
+    let mut t: u64 = 1;
+    'k320: while t < shnum {
+        if role_of(buf, t) == 12 {
+            let e: u64 = sh_info(buf, t) % 16777216;
+            if e < 1 {
+                return 320;
+            }
+            if e >= nsym {
+                return 320;
+            }
+            if is_entry(buf, so, e) != 1 {
+                return 320;
+            }
+            if sy_shndx(buf, so, e) != t {
+                return 320;
+            }
+            if count_entries(buf, so, nsym, t) != 1 {
+                return 320;
+            }
+        }
+        t = t + 1;
+    }
+    let mut c: u64 = 1;
+    'k321: while c < shnum {
+        if role_of(buf, c) == 14 {
+            if section_sym(buf, so, nsym, c) == 0 {
+                return 321;
+            }
+        }
+        c = c + 1;
+    }
+    0
+}
+
+#[total]
+fn g3(buf: &[u8; 65536]) -> u64
+    ensures range { (result ≡ 0) ⊎ ((301 ≤ result) × (result ≤ 321)) }
+{
+    let r1: u64 = g3a(buf);
+    if r1 != 0 {
+        return r1;
+    }
+    let r2: u64 = g3b(buf);
+    if r2 != 0 {
+        return r2;
+    }
+    let r3: u64 = g3c(buf);
+    if r3 != 0 {
+        return r3;
+    }
+    let r4: u64 = g3d(buf);
+    if r4 != 0 {
+        return r4;
+    }
+    g3e(buf)
+}
+
+// ===================================================================================== group 4 (relocations, .debug_frame)
+
+// r_offset of relocation j (saturated; exact after 403)
+#[total]
+fn rel_off(buf: &[u8; 65536], ro: u64, j: u64) -> u64
+    ensures le { result ≤ 65536 }
+{
+    clampv(rd64(buf, clampv(ro, 65536) + clampv(j, 4096) * 16), 65536)
+}
+
+#[total]
+fn rel_info(buf: &[u8; 65536], ro: u64, j: u64) -> u64 {
+    rd64(buf, clampv(ro, 65536) + clampv(j, 4096) * 16 + 8)
+}
+
+// r_sym (saturated; exact after 402)
+#[total]
+fn rel_sym(buf: &[u8; 65536], ro: u64, j: u64) -> u64
+    ensures le { result ≤ 4096 }
+{
+    clampv(rel_info(buf, ro, j) / 4294967296, 4096)
+}
+
+// the implicit addend A_j = u64(D0 + r_offset_j)
+#[total]
+fn rel_addend(buf: &[u8; 65536], ro: u64, d0: u64, j: u64) -> u64 {
+    rd64(buf, clampv(d0, 65536) + rel_off(buf, ro, j))
+}
+
+// j + 1 for the first relocation with r_offset = target; 0 if none
+#[total]
+fn rel_find(buf: &[u8; 65536], ro: u64, nrel: u64, target: u64) -> u64
+    ensures le { result ≤ 4096 }
+{
+    let nr: u64 = clampv(nrel, 4096);
+    let mut j: u64 = 0;
+    'rf: while j < nr {
+        if rel_off(buf, ro, j) == target {
+            return j + 1;
+        }
+        j = j + 1;
+    }
+    0
+}
+
+// length field u64(D0 + p + 4) of the record at p (SPEC 406 (b))
+#[total]
+fn df_len(buf: &[u8; 65536], d0: u64, p: u64) -> u64
+    ensures value { (d0 ≤ 65536) × ((p ≤ 65536) × (d0 + p + 20 ≤ 65536)) → result ≡ specs.le64 buf.now (d0 + p + 4) }
+{
+    rd64(buf, clampv(d0, 65536) + clampv(p, 65536) + 4)
+}
+
+// CIE id / CIE pointer u64(D0 + p + 12) of the record at p (SPEC 406 (c))
+#[total]
+fn df_id(buf: &[u8; 65536], d0: u64, p: u64) -> u64
+    ensures value { (d0 ≤ 65536) × ((p ≤ 65536) × (d0 + p + 20 ≤ 65536)) → result ≡ specs.le64 buf.now (d0 + p + 12) }
+{
+    rd64(buf, clampv(d0, 65536) + clampv(p, 65536) + 12)
+}
+
+// SPEC 404 for two relocation targets: the 8-byte ranges at a and b do not overlap
+#[total]
+fn disjoint8(a: u64, b: u64) -> u64
+    requires small { (a ≤ 65536) × (b ≤ 65536) }
+    ensures bit { result ≤ 1 }
+    ensures yes { result ≡ 1 → (a + 8 ≤ b) ⊎ (b + 8 ≤ a) }
+    ensures no { result ≡ 0 → (b < a + 8) × (a < b + 8) }
+{
+    if a + 8 <= b {
+        return 1;
+    }
+    if b + 8 <= a {
+        return 1;
+    }
+    0
+}
+
+// 1 if a CIE starts at offset cid, among the records that start before plim
+#[total]
+fn cie_at(buf: &[u8; 65536], d0: u64, ds: u64, cid: u64, plim: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let dsc: u64 = clampv(ds, 65536);
+    let lim: u64 = clampv(plim, dsc);
+    let mut q: u64 = 0;
+    'ca: while q < lim {
+        if dsc - q < 12 {
+            return 0;
+        }
+        let ln: u64 = df_len(buf, d0, q);
+        if ln > dsc - q - 12 {
+            return 0;
+        }
+        if q == cid {
+            if df_id(buf, d0, q) == 18446744073709551615 {
+                return 1;
+            }
+        }
+        q = q + 12 + ln;
+    }
+    0
+}
+
+// F + 1 of SPEC 406 (c) for an FDE whose relocation has symbol e and addend av; 0 if not exactly one
+#[total]
+fn fde_func(buf: &[u8; 65536], so: u64, nsym: u64, e: u64, av: u64) -> u64
+    ensures le { result ≤ 4097 }
+{
+    if av == 0 {
+        return clampv(e, 4096) + 1;
+    }
+    let ns: u64 = clampv(nsym, 4096);
+    let t: u64 = sy_shndx(buf, so, e);
+    let mut m: u64 = 1;
+    let mut cnt: u64 = 0;
+    let mut found: u64 = 0;
+    'ff: while m < ns {
+        if is_internal(buf, so, m) == 1 {
+            if sy_shndx(buf, so, m) == t {
+                if sy_value(buf, so, m) == av {
+                    cnt = cnt + 1;
+                    found = m + 1;
+                }
+            }
+        }
+        m = m + 1;
+    }
+    if cnt != 1 {
+        return 0;
+    }
+    found
+}
+
+// R of SPEC 406 (c)
+#[total]
+fn fde_range(buf: &[u8; 65536], so: u64, nsym: u64, e: u64, av: u64) -> u64 {
+    let ns: u64 = clampv(nsym, 4096);
+    let t: u64 = sy_shndx(buf, so, e);
+    if av == 0 {
+        let mut r: u64 = sy_size(buf, so, e);
+        let mut m: u64 = 1;
+        'fr1: while m < ns {
+            if is_internal(buf, so, m) == 1 {
+                if sy_shndx(buf, so, m) == t {
+                    let v: u64 = sy_value(buf, so, m);
+                    if v < r {
+                        r = v;
+                    }
+                }
+            }
+            m = m + 1;
+        }
+        return r;
+    }
+    let mut m2: u64 = 1;
+    'fr2: while m2 < ns {
+        if is_internal(buf, so, m2) == 1 {
+            if sy_shndx(buf, so, m2) == t {
+                if sy_value(buf, so, m2) == av {
+                    return sy_size(buf, so, m2);
+                }
+            }
+        }
+        m2 = m2 + 1;
+    }
+    0
+}
+
+// the FDE conditions of SPEC 406 (c) for the record at p with CIE pointer cid and length ln
+#[total]
+fn fde_ok(buf: &[u8; 65536], so: u64, nsym: u64, ro: u64, nrel: u64, d0: u64, ds: u64, p: u64, cid: u64, ln: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if p == 0 {
+        return 0;
+    }
+    if cie_at(buf, d0, ds, cid, p) != 1 {
+        return 0;
+    }
+    if ln < 24 {
+        return 0;
+    }
+    let pc: u64 = clampv(p, 65536);
+    let jj: u64 = rel_find(buf, ro, nrel, pc + 20);
+    if jj == 0 {
+        return 0;
+    }
+    let j: u64 = jj - 1;
+    let e: u64 = rel_sym(buf, ro, j);
+    let av: u64 = rel_addend(buf, ro, d0, j);
+    if fde_func(buf, so, nsym, e, av) == 0 {
+        return 0;
+    }
+    let rr: u64 = fde_range(buf, so, nsym, e, av);
+    if rd64(buf, clampv(d0, 65536) + pc + 28) != rr {
+        return 0;
+    }
+    1
+}
+
+// count[k] of SPEC 406: the number of FDEs whose function F is symbol k
+#[total]
+fn fde_count(buf: &[u8; 65536], so: u64, nsym: u64, ro: u64, nrel: u64, d0: u64, ds: u64, k: u64) -> u64
+    ensures le { result ≤ 65536 }
+{
+    let dsc: u64 = clampv(ds, 65536);
+    let kc: u64 = clampv(k, 4096);
+    let mut p: u64 = 0;
+    let mut cnt: u64 = 0;
+    'fc: while p < dsc {
+        if dsc - p < 12 {
+            return cnt;
+        }
+        let ln: u64 = df_len(buf, d0, p);
+        if ln > dsc - p - 12 {
+            return cnt;
+        }
+        if df_id(buf, d0, p) != 18446744073709551615 {
+            let jj: u64 = rel_find(buf, ro, nrel, p + 20);
+            if jj != 0 {
+                let j: u64 = jj - 1;
+                let ff: u64 = fde_func(buf, so, nsym, rel_sym(buf, ro, j), rel_addend(buf, ro, d0, j));
+                if ff == kc + 1 {
+                    cnt = cnt + 1;
+                }
+            }
+        }
+        p = p + 12 + ln;
+    }
+    cnt
+}
+
+// 1 if an FDE record starts at rof - 20 (its relocation is "used")
+#[total]
+fn fde_at(buf: &[u8; 65536], d0: u64, ds: u64, rof: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let dsc: u64 = clampv(ds, 65536);
+    let mut p: u64 = 0;
+    'fa: while p < dsc {
+        if dsc - p < 12 {
+            return 0;
+        }
+        let ln: u64 = df_len(buf, d0, p);
+        if ln > dsc - p - 12 {
+            return 0;
+        }
+        if df_id(buf, d0, p) != 18446744073709551615 {
+            if p + 20 == rof {
+                return 1;
+            }
+        }
+        p = p + 12 + ln;
+    }
+    0
+}
+
+// 1 if [rof, rof + 8) lies inside the body [p + 20, p + 12 + len) of some CIE
+#[total]
+fn in_cie_body(buf: &[u8; 65536], d0: u64, ds: u64, rof: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let dsc: u64 = clampv(ds, 65536);
+    let rc: u64 = clampv(rof, 65536);
+    let mut p: u64 = 0;
+    'cb: while p < dsc {
+        if dsc - p < 12 {
+            return 0;
+        }
+        let ln: u64 = df_len(buf, d0, p);
+        if ln > dsc - p - 12 {
+            return 0;
+        }
+        if df_id(buf, d0, p) == 18446744073709551615 {
+            if p + 20 <= rc {
+                if rc + 8 <= p + 12 + ln {
+                    return 1;
+                }
+            }
+        }
+        p = p + 12 + ln;
+    }
+    0
+}
+
+// SPEC 406
+#[total]
+fn dframe_ok(buf: &[u8; 65536], so: u64, nsym: u64, ro: u64, nrel: u64, d0: u64, ds: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let dsc: u64 = clampv(ds, 65536);
+    if dsc == 0 {
+        return 0;
+    }
+    let dc: u64 = clampv(d0, 65536);
+    let mut p: u64 = 0;
+    'df: while p < dsc {
+        if dsc - p < 12 {
+            return 0;
+        }
+        if rd32(buf, dc + p) != 4294967295 {
+            return 0;
+        }
+        let ln: u64 = df_len(buf, d0, p);
+        if ln < 8 {
+            return 0;
+        }
+        if ln > dsc - p - 12 {
+            return 0;
+        }
+        let cid: u64 = df_id(buf, d0, p);
+        if cid != 18446744073709551615 {
+            if fde_ok(buf, so, nsym, ro, nrel, d0, dsc, p, cid, ln) != 1 {
+                return 0;
+            }
+        }
+        p = p + 12 + ln;
+    }
+    let ns: u64 = clampv(nsym, 4096);
+    let mut k: u64 = 1;
+    'cnt: while k < ns {
+        if is_func(buf, so, k) == 1 {
+            if fde_count(buf, so, nsym, ro, nrel, d0, dsc, k) != 1 {
+                return 0;
+            }
+        }
+        k = k + 1;
+    }
+    let nr: u64 = clampv(nrel, 4096);
+    let mut j: u64 = 0;
+    'unused: while j < nr {
+        let rof: u64 = rel_off(buf, ro, j);
+        if fde_at(buf, d0, dsc, rof) != 1 {
+            if rel_addend(buf, ro, d0, j) != 0 {
+                return 0;
+            }
+            if in_cie_body(buf, d0, dsc, rof) != 1 {
+                return 0;
+            }
+        }
+        j = j + 1;
+    }
+    1
+}
+
+// SPEC 407: the 16 bytes 73 00 00 00 00 00 00 00 00 00 00 11 25 00 05 36
+#[total]
+fn relaction_ok(buf: &[u8; 65536], i: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if sec_size(buf, i) != 16 {
+        return 0;
+    }
+    let o: u64 = sec_off(buf, i);
+    if rd64(buf, o) != 115 {
+        return 0;
+    }
+    if rd64(buf, o + 8) != 3892517612130664448 {
+        return 0;
+    }
+    1
+}
+
+// SPEC 408: (0, 0xffffffff) (0, 0xfffffffe) (0, 0xfffffffd) (0, 0xfffffffc)
+#[total]
+fn callgraph_ok(buf: &[u8; 65536], i: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if sec_size(buf, i) != 32 {
+        return 0;
+    }
+    let o: u64 = sec_off(buf, i);
+    if rd64(buf, o) != 18446744069414584320 {
+        return 0;
+    }
+    if rd64(buf, o + 8) != 18446744065119617024 {
+        return 0;
+    }
+    if rd64(buf, o + 16) != 18446744060824649728 {
+        return 0;
+    }
+    if rd64(buf, o + 24) != 18446744056529682432 {
+        return 0;
+    }
+    1
+}
+
+#[total]
+fn g4(buf: &[u8; 65536]) -> u64
+    ensures range { (result ≡ 0) ⊎ ((401 ≤ result) × (result ≤ 408)) }
+{
+    let so: u64 = symtab_off(buf);
+    let nsym: u64 = symtab_n(buf);
+    let irel: u64 = find_role(buf, 5);
+    let ro: u64 = sec_off(buf, irel);
+    let nrel: u64 = clampv(sec_size(buf, irel) / 16, 4096);
+    let idf: u64 = find_role(buf, 4);
+    let d0: u64 = sec_off(buf, idf);
+    let ds: u64 = clampv(sec_size(buf, idf), 65536);
+    let mut j: u64 = 0;
+    'r403: while j < nrel {
+        let inf: u64 = rel_info(buf, ro, j);
+        if inf % 4294967296 != 2 {
+            return 401;
+        }
+        let rs: u64 = inf / 4294967296;
+        if rs < 1 {
+            return 402;
+        }
+        if rs >= nsym {
+            return 402;
+        }
+        if is_entry(buf, so, rs) != 1 {
+            return 402;
+        }
+        let rof: u64 = rd64(buf, ro + j * 16);
+        if rof > ds {
+            return 403;
+        }
+        if ds - rof < 8 {
+            return 403;
+        }
+        j = j + 1;
+    }
+    let mut a: u64 = 0;
+    'p1: while a < nrel {
+        let oa: u64 = rel_off(buf, ro, a);
+        let mut b: u64 = a + 1;
+        'p2: while b < nrel {
+            let ob: u64 = rel_off(buf, ro, b);
+            if disjoint8(oa, ob) != 1 {
+                return 404;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    let mut j5: u64 = 0;
+    'r405: while j5 < nrel {
+        let av: u64 = rel_addend(buf, ro, d0, j5);
+        if av % 16 != 0 {
+            return 405;
+        }
+        let tsec: u64 = sy_shndx(buf, so, rel_sym(buf, ro, j5));
+        if av >= sec_size(buf, tsec) {
+            return 405;
+        }
+        j5 = j5 + 1;
+    }
+    if dframe_ok(buf, so, nsym, ro, nrel, d0, ds) != 1 {
+        return 406;
+    }
+    if relaction_ok(buf, find_role(buf, 8)) != 1 {
+        return 407;
+    }
+    if callgraph_ok(buf, find_role(buf, 7)) != 1 {
+        return 408;
+    }
+    0
+}
+
+// ===================================================================================== group 5 (.nv.info records)
+
+// SPEC table 7.1 for a record with format f, attribute a and SVAL payload size n (0 for other formats)
+#[total]
+fn attr_ok(glob: u64, abi: u64, f: u64, a: u64, n: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if glob == 1 {
+        if a == 47 || a == 17 || a == 18 {
+            if f == 4 && n == 8 {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if a == 10 {
+        if f == 4 && n == 8 {
+            return 1;
+        }
+        return 0;
+    }
+    if a == 16 || a == 23 {
+        if f == 4 && n == 12 {
+            return 1;
+        }
+        return 0;
+    }
+    if a == 25 || a == 27 {
+        if f == 3 {
+            return 1;
+        }
+        return 0;
+    }
+    if a == 28 || a == 40 || a == 41 || a == 49 {
+        if f == 4 && n >= 4 {
+            return 1;
+        }
+        return 0;
+    }
+    if a == 30 || a == 54 || a == 55 {
+        if f == 4 && n == 4 {
+            return 1;
+        }
+        return 0;
+    }
+    if abi == 8 {
+        if a == 76 {
+            if f == 2 {
+                return 1;
+            }
+            return 0;
+        }
+        if a == 95 {
+            if f == 3 {
+                return 1;
+            }
+            return 0;
+        }
+        if a == 102 {
+            if f == 4 && n == 4 {
+                return 1;
+            }
+            return 0;
+        }
+    }
+    0
+}
+
+// SPEC 501 ... 504 over the records of an info section at o with size n
+#[total]
+fn info_parse(buf: &[u8; 65536], o: u64, n: u64, glob: u64, abi: u64) -> u64
+    ensures range { (result ≡ 0) ⊎ ((501 ≤ result) × (result ≤ 504)) }
+{
+    let oc: u64 = clampv(o, 65536);
+    let nc: u64 = clampv(n, 65536);
+    let mut p: u64 = 0;
+    'ip: while p < nc {
+        if nc - p < 4 {
+            return 501;
+        }
+        let f: u64 = rd8(buf, oc + p);
+        let a: u64 = rd8(buf, oc + p + 1);
+        if f != 2 && f != 3 && f != 4 {
+            return 502;
+        }
+        let sz: u64 = if f == 4 { rd16(buf, oc + p + 2) } else { 0 };
+        if f == 4 {
+            if sz % 4 != 0 {
+                return 503;
+            }
+            if sz > nc - p - 4 {
+                return 503;
+            }
+        }
+        if attr_ok(glob, abi, f, a, sz) != 1 {
+            return 504;
+        }
+        if f == 2 {
+            if rd8(buf, oc + p + 3) != 0 {
+                return 504;
+            }
+        }
+        p = p + 4 + sz;
+    }
+    0
+}
+
+// SPEC 506: 1 if a global record before position p has attribute a, symbol s and a value other than v
+#[total]
+fn dup_conflict(buf: &[u8; 65536], og: u64, p: u64, a: u64, s: u64, v: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let pc: u64 = clampv(p, 65536);
+    let mut q: u64 = 0;
+    'dc: while q < pc {
+        if rec_attr(buf, og, q) == a {
+            if rec_u32(buf, og, q, 0) == s {
+                if rec_u32(buf, og, q, 1) != v {
+                    return 1;
+                }
+            }
+        }
+        q = q + rec_size(buf, og, q);
+    }
+    0
+}
+
+// step C: 505 ... 507 for each global record, in record order
+#[total]
+fn g5c(buf: &[u8; 65536]) -> u64
+    ensures range { (result ≡ 0) ⊎ ((505 ≤ result) × (result ≤ 507)) }
+{
+    let so: u64 = symtab_off(buf);
+    let nsym: u64 = symtab_n(buf);
+    let og: u64 = ginfo_off(buf);
+    let ng: u64 = ginfo_n(buf);
+    let mut p: u64 = 0;
+    'gc: while p < ng {
+        let a: u64 = rec_attr(buf, og, p);
+        let s: u64 = rec_u32(buf, og, p, 0);
+        let v: u64 = rec_u32(buf, og, p, 1);
+        if s < 1 {
+            return 505;
+        }
+        if s >= nsym {
+            return 505;
+        }
+        if a == 47 {
+            if is_entry(buf, so, s) != 1 {
+                return 505;
+            }
+        } else {
+            if is_func(buf, so, s) != 1 {
+                return 505;
+            }
+        }
+        if dup_conflict(buf, og, p, a, s, v) == 1 {
+            return 506;
+        }
+        if a != 47 {
+            if v != 0 {
+                return 507;
+            }
+        }
+        p = p + rec_size(buf, og, p);
+    }
+    0
+}
+
+// step D: 508
+#[total]
+fn g5d(buf: &[u8; 65536]) -> u64
+    ensures range { (result ≡ 0) ⊎ (result ≡ 508) }
+{
+    let so: u64 = symtab_off(buf);
+    let nsym: u64 = symtab_n(buf);
+    let mut k: u64 = 1;
+    'gd: while k < nsym {
+        if is_func(buf, so, k) == 1 {
+            if sy_other(buf, so, k) == 16 {
+                if has_grec(buf, 47, k) != 1 {
+                    return 508;
+                }
+                if has_grec(buf, 17, k) != 1 {
+                    return 508;
+                }
+                if has_grec(buf, 18, k) != 1 {
+                    return 508;
+                }
+            } else {
+                if has_grec(buf, 17, k) != 1 {
+                    return 508;
+                }
+            }
+        }
+        k = k + 1;
+    }
+    0
+}
+
+// SPEC 510: 1 if an attribute other than 0x17 occurs twice
+#[total]
+fn dup_attr(buf: &[u8; 65536], o: u64, n: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let nc: u64 = clampv(n, 65536);
+    let mut p: u64 = 0;
+    'd1: while p < nc {
+        let a: u64 = rec_attr(buf, o, p);
+        if a != 23 {
+            let mut q: u64 = 0;
+            'd2: while q < p {
+                if rec_attr(buf, o, q) == a {
+                    return 1;
+                }
+                q = q + rec_size(buf, o, q);
+            }
+        }
+        p = p + rec_size(buf, o, p);
+    }
+    0
+}
+
+// SPEC 512
+#[total]
+fn values_ok(buf: &[u8; 65536], o: u64, n: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let p36: u64 = find_attr(buf, o, n, 54);
+    if p36 == 0 {
+        return 0;
+    }
+    if rec_u32(buf, o, p36 - 1, 0) != 1 {
+        return 0;
+    }
+    let p37: u64 = find_attr(buf, o, n, 55);
+    if p37 == 0 {
+        return 0;
+    }
+    let v: u64 = rec_u32(buf, o, p37 - 1, 0);
+    if v != 124 && v != 128 && v != 129 && v != 132 {
+        return 0;
+    }
+    let p1b: u64 = find_attr(buf, o, n, 27);
+    if p1b == 0 {
+        return 0;
+    }
+    if rec_h(buf, o, p1b - 1) != 255 {
+        return 0;
+    }
+    let p1e: u64 = find_attr(buf, o, n, 30);
+    if p1e != 0 {
+        if rec_u32(buf, o, p1e - 1, 0) != 0 {
+            return 0;
+        }
+    }
+    let p4c: u64 = find_attr(buf, o, n, 76);
+    if p4c != 0 {
+        let nb: u64 = rec_b(buf, o, p4c - 1);
+        if nb < 1 {
+            return 0;
+        }
+        if nb > 16 {
+            return 0;
+        }
+    }
+    let p5f: u64 = find_attr(buf, o, n, 95);
+    if p5f != 0 {
+        if rec_h(buf, o, p5f - 1) != 0 {
+            return 0;
+        }
+    }
+    let p66: u64 = find_attr(buf, o, n, 102);
+    if p66 != 0 {
+        if rec_u32(buf, o, p66 - 1, 0) != 3 {
+            return 0;
+        }
+    }
+    1
+}
+
+// SPEC 513: x, y, z >= 1 and x y z <= 1024, decided without multiplying (z <= floor(floor(1024 / x) / y))
+#[total]
+fn reqntid_ok(buf: &[u8; 65536], o: u64, n: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let pr: u64 = find_attr(buf, o, n, 16);
+    if pr == 0 {
+        return 1;
+    }
+    let x: u64 = rec_u32(buf, o, pr - 1, 0);
+    let y: u64 = rec_u32(buf, o, pr - 1, 1);
+    let z: u64 = rec_u32(buf, o, pr - 1, 2);
+    if x < 1 {
+        return 0;
+    }
+    if y < 1 {
+        return 0;
+    }
+    if z < 1 {
+        return 0;
+    }
+    let qx: u64 = 1024 / x;
+    if z > qx / y {
+        return 0;
+    }
+    1
+}
+
+// a u32 offset list (record at pp - 1): strictly increasing, multiples of 16, < tsz; 0 if pp = 0
+#[total]
+fn offsets_ok(buf: &[u8; 65536], o: u64, pp: u64, tsz: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    if pp == 0 {
+        return 0;
+    }
+    let p: u64 = pp - 1;
+    let m: u64 = rec_h(buf, o, p) / 4;
+    let mut e: u64 = 0;
+    let mut prev: u64 = 0;
+    'ol: while e < m {
+        let w: u64 = rec_u32(buf, o, p, e);
+        if e > 0 {
+            if w <= prev {
+                return 0;
+            }
+        }
+        if w % 16 != 0 {
+            return 0;
+        }
+        if w >= tsz {
+            return 0;
+        }
+        prev = w;
+        e = e + 1;
+    }
+    1
+}
+
+// SPEC 514
+#[total]
+fn coop_lists_ok(buf: &[u8; 65536], o: u64, n: u64, tsz: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let p28: u64 = find_attr(buf, o, n, 40);
+    let p29: u64 = find_attr(buf, o, n, 41);
+    if p28 == 0 {
+        if p29 == 0 {
+            return 1;
+        }
+        return 0;
+    }
+    if p29 == 0 {
+        return 0;
+    }
+    let q29: u64 = p29 - 1;
+    if rec_h(buf, o, p28 - 1) != rec_h(buf, o, q29) {
+        return 0;
+    }
+    let m: u64 = rec_h(buf, o, q29) / 4;
+    let mut e: u64 = 0;
+    'zm: while e < m {
+        let w: u64 = rec_u32(buf, o, q29, e);
+        if w != 4294967295 {
+            if w / 16777216 != 5 {
+                return 0;
+            }
+            if w % 16777216 >= 255 {
+                return 0;
+            }
+        }
+        e = e + 1;
+    }
+    offsets_ok(buf, o, p28, tsz)
+}
+
+// step E: 509 ... 516 for the kernel .text section t
+#[total]
+fn g5e(buf: &[u8; 65536], t: u64, abi: u64) -> u64
+    ensures range { (result ≡ 0) ⊎ ((509 ≤ result) × (result ≤ 516)) }
+{
+    let inf: u64 = sh_info(buf, t);
+    let e: u64 = inf % 16777216;
+    if grec_value(buf, 47, e) != inf / 16777216 {
+        return 509;
+    }
+    let ik: u64 = companion(buf, t, 13);
+    let oi: u64 = sec_off(buf, ik);
+    let ni: u64 = clampv(sec_size(buf, ik), 65536);
+    if dup_attr(buf, oi, ni) == 1 {
+        return 510;
+    }
+    if find_attr(buf, oi, ni, 10) == 0 {
+        return 511;
+    }
+    if find_attr(buf, oi, ni, 25) == 0 {
+        return 511;
+    }
+    if find_attr(buf, oi, ni, 27) == 0 {
+        return 511;
+    }
+    if find_attr(buf, oi, ni, 28) == 0 {
+        return 511;
+    }
+    if find_attr(buf, oi, ni, 54) == 0 {
+        return 511;
+    }
+    if find_attr(buf, oi, ni, 55) == 0 {
+        return 511;
+    }
+    if abi == 8 {
+        if find_attr(buf, oi, ni, 95) == 0 {
+            return 511;
+        }
+        if find_attr(buf, oi, ni, 102) == 0 {
+            return 511;
+        }
+    }
+    if values_ok(buf, oi, ni) != 1 {
+        return 512;
+    }
+    if reqntid_ok(buf, oi, ni) != 1 {
+        return 513;
+    }
+    let tsz: u64 = sec_size(buf, t);
+    if coop_lists_ok(buf, oi, ni, tsz) != 1 {
+        return 514;
+    }
+    if offsets_ok(buf, oi, find_attr(buf, oi, ni, 28), tsz) != 1 {
+        return 515;
+    }
+    let pw: u64 = find_attr(buf, oi, ni, 49);
+    if pw != 0 {
+        if offsets_ok(buf, oi, pw, tsz) != 1 {
+            return 516;
+        }
+    }
+    0
+}
+
+#[total]
+fn g5(buf: &[u8; 65536]) -> u64
+    ensures range { (result ≡ 0) ⊎ ((501 ≤ result) × (result ≤ 516)) }
+{
+    let abi: u64 = hd_abi(buf);
+    let shnum: u64 = hd_shnum(buf);
+    let ig: u64 = find_role(buf, 6);
+    let r1: u64 = info_parse(buf, sec_off(buf, ig), sec_size(buf, ig), 1, abi);
+    if r1 != 0 {
+        return r1;
+    }
+    let mut t: u64 = 1;
+    'pb: while t < shnum {
+        if role_of(buf, t) == 12 {
+            let ik: u64 = companion(buf, t, 13);
+            let r2: u64 = info_parse(buf, sec_off(buf, ik), sec_size(buf, ik), 0, abi);
+            if r2 != 0 {
+                return r2;
+            }
+        }
+        t = t + 1;
+    }
+    let r3: u64 = g5c(buf);
+    if r3 != 0 {
+        return r3;
+    }
+    let r4: u64 = g5d(buf);
+    if r4 != 0 {
+        return r4;
+    }
+    let mut t2: u64 = 1;
+    'pe: while t2 < shnum {
+        if role_of(buf, t2) == 12 {
+            let r5: u64 = g5e(buf, t2, abi);
+            if r5 != 0 {
+                return r5;
+            }
+        }
+        t2 = t2 + 1;
+    }
+    0
+}
+
+// ===================================================================================== group 6 (parameters, constant bank 0)
+
+// SPEC 604 over the KPARAM_INFO records
+#[total]
+fn kp_fields_ok(buf: &[u8; 65536], o: u64, n: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let nc: u64 = clampv(n, 65536);
+    let mut p: u64 = 0;
+    'k4: while p < nc {
+        if rec_attr(buf, o, p) == 23 {
+            if rec_u32(buf, o, p, 0) != 0 {
+                return 0;
+            }
+            let fl: u64 = rec_u32(buf, o, p, 2);
+            if fl % 262144 != 126976 {
+                return 0;
+            }
+            let sz: u64 = fl / 262144;
+            if sz != 4 && sz != 8 {
+                return 0;
+            }
+        }
+        p = p + rec_size(buf, o, p);
+    }
+    1
+}
+
+// 1 if a KPARAM_INFO record before position p has ordinal q
+#[total]
+fn kp_seen_before(buf: &[u8; 65536], o: u64, p: u64, q: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let pc: u64 = clampv(p, 65536);
+    let mut r: u64 = 0;
+    'kb: while r < pc {
+        if rec_attr(buf, o, r) == 23 {
+            if rec_u32(buf, o, r, 1) % 65536 == q {
+                return 1;
+            }
+        }
+        r = r + rec_size(buf, o, r);
+    }
+    0
+}
+
+// SPEC 605
+#[total]
+fn kp_ordinals_ok(buf: &[u8; 65536], o: u64, n: u64, nk: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let nc: u64 = clampv(n, 65536);
+    let mut p: u64 = 0;
+    'k5: while p < nc {
+        if rec_attr(buf, o, p) == 23 {
+            let q: u64 = rec_u32(buf, o, p, 1) % 65536;
+            if q >= nk {
+                return 0;
+            }
+            if kp_seen_before(buf, o, p, q) == 1 {
+                return 0;
+            }
+        }
+        p = p + rec_size(buf, o, p);
+    }
+    1
+}
+
+// SPEC 606, 607
+#[total]
+fn kp_layout(buf: &[u8; 65536], o: u64, n: u64, nk: u64, psize: u64) -> u64
+    ensures range { (result ≡ 0) ⊎ ((606 ≤ result) × (result ≤ 607)) }
+{
+    let nkc: u64 = clampv(nk, 65536);
+    let mut q: u64 = 0;
+    let mut prev: u64 = 0;
+    'k6: while q < nkc {
+        let pp: u64 = kp_find(buf, o, n, q);
+        if pp == 0 {
+            return 606;
+        }
+        let oq: u64 = (rec_u32(buf, o, pp - 1, 1) / 65536) % 65536;
+        let sq: u64 = (rec_u32(buf, o, pp - 1, 2) / 262144) % 16384;
+        if sq == 4 {
+            if oq % 4 != 0 {
+                return 606;
+            }
+        } else {
+            if sq == 8 {
+                if oq % 8 != 0 {
+                    return 606;
+                }
+            } else {
+                return 606;
+            }
+        }
+        if oq < prev {
+            return 606;
+        }
+        if oq + sq > psize {
+            return 606;
+        }
+        prev = oq + sq;
+        q = q + 1;
+    }
+    if psize != prev {
+        return 607;
+    }
+    0
+}
+
+// CBANK_PARAM_SIZE of the kernel's info section (0 if absent)
+#[total]
+fn param_size(buf: &[u8; 65536], o: u64, n: u64) -> u64
+    ensures range { result < 65536 }
+{
+    let pps: u64 = find_attr(buf, o, n, 25);
+    if pps == 0 {
+        return 0;
+    }
+    rec_h(buf, o, pps - 1)
+}
+
+// 601 ... 610 for the kernel .text section t
+#[total]
+fn g6k(buf: &[u8; 65536], t: u64) -> u64
+    ensures range { (result ≡ 0) ⊎ ((601 ≤ result) × (result ≤ 610)) }
+{
+    let so: u64 = symtab_off(buf);
+    let nsym: u64 = symtab_n(buf);
+    let ik: u64 = companion(buf, t, 13);
+    let oi: u64 = sec_off(buf, ik);
+    let ni: u64 = clampv(sec_size(buf, ik), 65536);
+    let c0: u64 = companion(buf, t, 14);
+    let psize: u64 = param_size(buf, oi, ni);
+    let pcb: u64 = find_attr(buf, oi, ni, 10);
+    if pcb == 0 {
+        return 601;
+    }
+    let csym: u64 = section_sym(buf, so, nsym, c0);
+    if csym == 0 {
+        return 601;
+    }
+    if rec_u32(buf, oi, pcb - 1, 0) != csym {
+        return 601;
+    }
+    let w1: u64 = rec_u32(buf, oi, pcb - 1, 1);
+    if w1 % 65536 != 352 {
+        return 601;
+    }
+    if w1 / 65536 != psize {
+        return 601;
+    }
+    let c0s: u64 = sec_size(buf, c0);
+    if c0s != 352 + psize {
+        return 602;
+    }
+    let c0o: u64 = sec_off(buf, c0);
+    if zero_range(buf, c0o, c0o + c0s) != 1 {
+        return 603;
+    }
+    if kp_fields_ok(buf, oi, ni) != 1 {
+        return 604;
+    }
+    let nk: u64 = count_attr(buf, oi, ni, 23);
+    if kp_ordinals_ok(buf, oi, ni, nk) != 1 {
+        return 605;
+    }
+    let r67: u64 = kp_layout(buf, oi, ni, nk, psize);
+    if r67 != 0 {
+        return r67;
+    }
+    if psize > 4096 {
+        return 608;
+    }
+    let c2: u64 = companion(buf, t, 15);
+    if c2 != 0 {
+        if sec_size(buf, c2) < 1 {
+            return 609;
+        }
+    }
+    let shk: u64 = companion(buf, t, 16);
+    if shk != 0 {
+        let ss: u64 = sec_size(buf, shk);
+        if ss < 1 {
+            return 610;
+        }
+        if ss > 49152 {
+            return 610;
+        }
+    }
+    0
+}
+
+#[total]
+fn g6(buf: &[u8; 65536]) -> u64
+    ensures range { (result ≡ 0) ⊎ ((601 ≤ result) × (result ≤ 611)) }
+{
+    let shnum: u64 = hd_shnum(buf);
+    let mut t: u64 = 1;
+    'kk6: while t < shnum {
+        if role_of(buf, t) == 12 {
+            let r: u64 = g6k(buf, t);
+            if r != 0 {
+                return r;
+            }
+        }
+        t = t + 1;
+    }
+    let c3: u64 = find_role(buf, 9);
+    if c3 != 0 {
+        if sec_size(buf, c3) < 1 {
+            return 611;
+        }
+    }
+    0
+}
+
+// ===================================================================================== group 8 (program headers, notes)
+
+// program header q equals (ty, fl, off, 0, 0, fsz, msz, 8)
+#[total]
+fn ph_is(buf: &[u8; 65536], q: u64, ty: u64, fl: u64, off: u64, fsz: u64, msz: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let b: u64 = hd_phoff(buf) + clampv(q, 4) * 56;
+    if rd32(buf, b) != ty {
+        return 0;
+    }
+    if rd32(buf, b + 4) != fl {
+        return 0;
+    }
+    if rd64(buf, b + 8) != off {
+        return 0;
+    }
+    if rd64(buf, b + 16) != 0 {
+        return 0;
+    }
+    if rd64(buf, b + 24) != 0 {
+        return 0;
+    }
+    if rd64(buf, b + 32) != fsz {
+        return 0;
+    }
+    if rd64(buf, b + 40) != msz {
+        return 0;
+    }
+    if rd64(buf, b + 48) != 8 {
+        return 0;
+    }
+    1
+}
+
+// lowest-index NOBITS section; 0 if none
+#[total]
+fn first_nobits(buf: &[u8; 65536]) -> u64
+    ensures lt { result < 256 }
+{
+    let shnum: u64 = hd_shnum(buf);
+    let mut i: u64 = 1;
+    'fnb: while i < shnum {
+        if sh_type(buf, i) == 8 {
+            return i;
+        }
+        i = i + 1;
+    }
+    0
+}
+
+// sum of the sizes of the NOBITS sections
+#[total]
+fn nobits_sum(buf: &[u8; 65536]) -> u64
+    ensures le { result ≤ 16777472 }
+{
+    let shnum: u64 = hd_shnum(buf);
+    let mut i: u64 = 1;
+    let mut sum: u64 = 0;
+    'nbs: while i < shnum {
+        if sh_type(buf, i) == 8 {
+            sum = sum + sec_size(buf, i);
+        }
+        i = i + 1;
+    }
+    sum
+}
+
+// 1 if some non-NOBITS section has SHF_ALLOC
+#[total]
+fn has_alloc(buf: &[u8; 65536]) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let shnum: u64 = hd_shnum(buf);
+    let mut i: u64 = 1;
+    'ha: while i < shnum {
+        if sh_type(buf, i) != 8 {
+            if is_alloc(buf, i) == 1 {
+                return 1;
+            }
+        }
+        i = i + 1;
+    }
+    0
+}
+
+// lo of SPEC 9
+#[total]
+fn alloc_lo(buf: &[u8; 65536]) -> u64
+    ensures le { result ≤ 65537 }
+{
+    let shnum: u64 = hd_shnum(buf);
+    let mut i: u64 = 1;
+    let mut lo: u64 = 65537;
+    'alo: while i < shnum {
+        if sh_type(buf, i) != 8 {
+            if is_alloc(buf, i) == 1 {
+                let o: u64 = sec_off(buf, i);
+                if o < lo {
+                    lo = o;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    lo
+}
+
+// hi of SPEC 9
+#[total]
+fn alloc_hi(buf: &[u8; 65536]) -> u64
+    ensures le { result ≤ 131073 }
+{
+    let shnum: u64 = hd_shnum(buf);
+    let mut i: u64 = 1;
+    let mut hi: u64 = 0;
+    'ahi: while i < shnum {
+        if sh_type(buf, i) != 8 {
+            if is_alloc(buf, i) == 1 {
+                let e: u64 = sec_off(buf, i) + sec_size(buf, i);
+                if e > hi {
+                    hi = e;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    hi
+}
+
+// SPEC 803, last clause
+#[total]
+fn alloc_layout_ok(buf: &[u8; 65536], lo: u64, hi: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let shnum: u64 = hd_shnum(buf);
+    let mut i: u64 = 1;
+    'lay: while i < shnum {
+        if sh_type(buf, i) != 8 {
+            let sz: u64 = sec_size(buf, i);
+            if sz > 0 {
+                let o: u64 = sec_off(buf, i);
+                let inside: u64 = if o >= lo && o + sz <= hi { 1 } else { 0 };
+                if inside != is_alloc(buf, i) {
+                    return 0;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    1
+}
+
+// SPEC 806
+#[total]
+fn tkinfo_ok(buf: &[u8; 65536], i: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let o: u64 = sec_off(buf, i);
+    let n: u64 = sec_size(buf, i);
+    if n < 48 {
+        return 0;
+    }
+    if rd32(buf, o) != 12 {
+        return 0;
+    }
+    if rd64(buf, o + 12) != 4836937782729987662 {
+        return 0;
+    }
+    if rd32(buf, o + 20) != 7369327 {
+        return 0;
+    }
+    if rd32(buf, o + 8) != 2000 {
+        return 0;
+    }
+    let ds: u64 = rd32(buf, o + 4);
+    if ds < 25 {
+        return 0;
+    }
+    if ds > n - 24 {
+        return 0;
+    }
+    if n - 24 - ds >= 4 {
+        return 0;
+    }
+    if zero_range(buf, o + 24 + ds, o + n) != 1 {
+        return 0;
+    }
+    let d: u64 = o + 24;
+    if rd32(buf, d) != 2 {
+        return 0;
+    }
+    if rd32(buf, d + 4) != 0 {
+        return 0;
+    }
+    if rd8(buf, d + ds - 1) != 0 {
+        return 0;
+    }
+    let lim: u64 = ds - 24;
+    if rd32(buf, d + 8) >= lim {
+        return 0;
+    }
+    if rd32(buf, d + 12) >= lim {
+        return 0;
+    }
+    if rd32(buf, d + 16) >= lim {
+        return 0;
+    }
+    if rd32(buf, d + 20) >= lim {
+        return 0;
+    }
+    1
+}
+
+// CUDA_API_VERSION of the kernel's info section (0 if absent)
+#[total]
+fn api_version(buf: &[u8; 65536], o: u64, n: u64) -> u64
+    ensures range { result < 4294967296 }
+{
+    let p37: u64 = find_attr(buf, o, n, 55);
+    if p37 == 0 {
+        return 0;
+    }
+    rec_u32(buf, o, p37 - 1, 0)
+}
+
+// SPEC 807
+#[total]
+fn cuinfo_ok(buf: &[u8; 65536], i: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let o: u64 = sec_off(buf, i);
+    if sec_size(buf, i) != 32 {
+        return 0;
+    }
+    if rd32(buf, o) != 12 {
+        return 0;
+    }
+    if rd32(buf, o + 4) != 8 {
+        return 0;
+    }
+    if rd32(buf, o + 8) != 1000 {
+        return 0;
+    }
+    if rd64(buf, o + 12) != 4836937782729987662 {
+        return 0;
+    }
+    if rd32(buf, o + 20) != 7369327 {
+        return 0;
+    }
+    if rd16(buf, o + 24) != 2 {
+        return 0;
+    }
+    if rd16(buf, o + 26) != 75 {
+        return 0;
+    }
+    let v: u64 = rd32(buf, o + 28);
+    let shnum: u64 = hd_shnum(buf);
+    let mut t: u64 = 1;
+    'cu: while t < shnum {
+        if role_of(buf, t) == 12 {
+            let ik: u64 = companion(buf, t, 13);
+            let p37: u64 = find_attr(buf, sec_off(buf, ik), clampv(sec_size(buf, ik), 65536), 55);
+            if p37 == 0 {
+                return 0;
+            }
+            if rec_u32(buf, sec_off(buf, ik), p37 - 1, 0) != v {
+                return 0;
+            }
+        }
+        t = t + 1;
+    }
+    1
+}
+
+#[total]
+fn g8(buf: &[u8; 65536]) -> u64
+    ensures range { (result ≡ 0) ⊎ ((801 ≤ result) × (result ≤ 807)) }
+{
+    let phoff: u64 = hd_phoff(buf);
+    let phnum: u64 = hd_phnum(buf);
+    let nb: u64 = first_nobits(buf);
+    let want: u64 = if nb != 0 { 4 } else { 3 };
+    if phnum != want {
+        return 801;
+    }
+    let tsz: u64 = phnum * 56;
+    if ph_is(buf, 0, 6, 5, phoff, tsz, tsz) != 1 {
+        return 802;
+    }
+    if has_alloc(buf) != 1 {
+        return 803;
+    }
+    let lo: u64 = alloc_lo(buf);
+    let hi: u64 = alloc_hi(buf);
+    if hi < lo {
+        return 803;
+    }
+    if ph_is(buf, 1, 1, 5, lo, hi - lo, hi - lo) != 1 {
+        return 803;
+    }
+    if alloc_layout_ok(buf, lo, hi) != 1 {
+        return 803;
+    }
+    if nb != 0 {
+        if ph_is(buf, 2, 1, 6, sec_off(buf, nb), 0, nobits_sum(buf)) != 1 {
+            return 804;
+        }
+    }
+    if phnum < 1 {
+        return 805;
+    }
+    if ph_is(buf, phnum - 1, 1, 5, phoff, tsz, tsz) != 1 {
+        return 805;
+    }
+    if hd_abi(buf) == 8 {
+        if tkinfo_ok(buf, find_role(buf, 10)) != 1 {
+            return 806;
+        }
+        if cuinfo_ok(buf, find_role(buf, 11)) != 1 {
+            return 807;
+        }
+    }
+    0
+}
+
+// ===================================================================================== group 7 (.text against metadata)
+
+// 702: bits(126, 2) = 0 in every word
+#[total]
+fn scan_top(buf: &[u8; 65536], tof: u64, nw: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let mut w: u64 = 0;
+    'st: while w < nw {
+        if f_top2(whi(buf, tof, w)) != 0 {
+            return 0;
+        }
+        w = w + 1;
+    }
+    1
+}
+
+// 703, 704: no word has base = bits(0, 9) equal to b1 or b2
+#[total]
+fn scan_base(buf: &[u8; 65536], tof: u64, nw: u64, b1: u64, b2: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let mut w: u64 = 0;
+    'sb: while w < nw {
+        let base: u64 = f_base(wlo(buf, tof, w));
+        if base == b1 {
+            return 0;
+        }
+        if base == b2 {
+            return 0;
+        }
+        w = w + 1;
+    }
+    1
+}
+
+// 705: every word decodes
+#[total]
+fn scan_decode(buf: &[u8; 65536], tof: u64, nw: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let mut w: u64 = 0;
+    'sd: while w < nw {
+        if form_of(wlo(buf, tof, w), whi(buf, tof, w)) >= 124 {
+            return 0;
+        }
+        w = w + 1;
+    }
+    1
+}
+
+// 706: guard G = bits(12, 4) is not 15 (@!PT)
+#[total]
+fn scan_guard(buf: &[u8; 65536], tof: u64, nw: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let mut w: u64 = 0;
+    'sg: while w < nw {
+        if f_guard(wlo(buf, tof, w)) == 15 {
+            return 0;
+        }
+        w = w + 1;
+    }
+    1
+}
+
+// 707 for one word of form f: every GPR field r != 255 of width wd has r + wd <= 255 and r mod wd = 0
+#[total]
+fn regs_ok(lo: u64, hi: u64, f: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let mut s: u64 = 0;
+    'ro: while s < 4 {
+        let wd: u64 = gpr_w(f, s);
+        if wd != 0 {
+            let r: u64 = gpr_val(lo, hi, s);
+            if r != 255 {
+                if r + wd > 255 {
+                    return 0;
+                }
+                if wd == 2 {
+                    if r % 2 != 0 {
+                        return 0;
+                    }
+                }
+                if wd == 4 {
+                    if r % 4 != 0 {
+                        return 0;
+                    }
+                }
+            }
+        }
+        s = s + 1;
+    }
+    1
+}
+
+#[total]
+fn scan_regs(buf: &[u8; 65536], tof: u64, nw: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let mut w: u64 = 0;
+    'sr: while w < nw {
+        let lo: u64 = wlo(buf, tof, w);
+        let hi: u64 = whi(buf, tof, w);
+        if regs_ok(lo, hi, form_of(lo, hi)) != 1 {
+            return 0;
+        }
+        w = w + 1;
+    }
+    1
+}
+
+// max over the GPR fields r != 255 of one word of r + width (0 if none)
+#[total]
+fn word_e(lo: u64, hi: u64, f: u64) -> u64
+    ensures le { result ≤ 259 }
+{
+    let mut s: u64 = 0;
+    let mut mx: u64 = 0;
+    'we: while s < 4 {
+        let wd: u64 = gpr_w(f, s);
+        if wd != 0 {
+            let r: u64 = gpr_val(lo, hi, s);
+            if r != 255 {
+                if r + wd > mx {
+                    mx = r + wd;
+                }
+            }
+        }
+        s = s + 1;
+    }
+    mx
+}
+
+// E of SPEC 708
+#[total]
+fn max_e(buf: &[u8; 65536], tof: u64, nw: u64) -> u64
+    ensures le { result ≤ 259 }
+{
+    let mut w: u64 = 0;
+    let mut mx: u64 = 0;
+    'me: while w < nw {
+        let lo: u64 = wlo(buf, tof, w);
+        let hi: u64 = whi(buf, tof, w);
+        let e: u64 = word_e(lo, hi, form_of(lo, hi));
+        if e > mx {
+            mx = e;
+        }
+        w = w + 1;
+    }
+    mx
+}
+
+// 709: the ascending offsets of the EXIT words (op12 0x94d) equal EXIT_INSTR_OFFSETS
+#[total]
+fn exits_match(buf: &[u8; 65536], tof: u64, nw: u64, o: u64, n: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let pe: u64 = find_attr(buf, o, n, 28);
+    if pe == 0 {
+        return 0;
+    }
+    let p: u64 = pe - 1;
+    let m: u64 = rec_h(buf, o, p) / 4;
+    let nwc: u64 = clampv(nw, 4096);
+    let mut idx: u64 = 0;
+    let mut w: u64 = 0;
+    'ex: while w < nwc {
+        if f_op12(wlo(buf, tof, w)) == 2381 {
+            if idx >= m {
+                return 0;
+            }
+            if rec_u32(buf, o, p, idx) != w * 16 {
+                return 0;
+            }
+            idx = idx + 1;
+        }
+        w = w + 1;
+    }
+    if idx != m {
+        return 0;
+    }
+    1
+}
+
+// declared of SPEC 710
+#[total]
+fn bar_declared(buf: &[u8; 65536], t: u64, o: u64, n: u64) -> u64 {
+    if hd_abi(buf) == 7 {
+        return sh_flags(buf, t) / 1048576;
+    }
+    let pb: u64 = find_attr(buf, o, n, 76);
+    if pb == 0 {
+        return 0;
+    }
+    rec_b(buf, o, pb - 1)
+}
+
+// (max Bar over BAR words, op12 0xb1d) + 1, or 0 if there is no BAR word
+#[total]
+fn bar_used(buf: &[u8; 65536], tof: u64, nw: u64) -> u64
+    ensures le { result ≤ 16 }
+{
+    let mut w: u64 = 0;
+    let mut mx: u64 = 0;
+    'bu: while w < nw {
+        let lo: u64 = wlo(buf, tof, w);
+        if f_op12(lo) == 2845 {
+            let b: u64 = f_bar(lo);
+            if b + 1 > mx {
+                mx = b + 1;
+            }
+        }
+        w = w + 1;
+    }
+    mx
+}
+
+// 1 if some KPARAM_INFO parameter q has 0x160 + o_q <= off and off + aw <= 0x160 + o_q + s_q
+#[total]
+fn param_covers(buf: &[u8; 65536], o: u64, n: u64, off: u64, aw: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let nc: u64 = clampv(n, 65536);
+    let offc: u64 = clampv(off, 65536);
+    let awc: u64 = clampv(aw, 8);
+    let mut p: u64 = 0;
+    'pcv: while p < nc {
+        if rec_attr(buf, o, p) == 23 {
+            let oq: u64 = (rec_u32(buf, o, p, 1) / 65536) % 65536;
+            let sq: u64 = (rec_u32(buf, o, p, 2) / 262144) % 16384;
+            if 352 + oq <= offc {
+                if offc + awc <= 352 + oq + sq {
+                    return 1;
+                }
+            }
+        }
+        p = p + rec_size(buf, o, p);
+    }
+    0
+}
+
+// 711
+#[total]
+fn cbank_ok(buf: &[u8; 65536], tof: u64, nw: u64, o: u64, n: u64, c0s: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let mut w: u64 = 0;
+    'cbk: while w < nw {
+        let lo: u64 = wlo(buf, tof, w);
+        let op: u64 = f_op12(lo);
+        if has_cbank(op) == 1 {
+            let off: u64 = f_coff(lo) * 4;
+            let aw: u64 = if op == 1573 { 8 } else { 4 };
+            if f_cbank(lo) != 0 {
+                return 0;
+            }
+            if aw == 8 {
+                if off % 8 != 0 {
+                    return 0;
+                }
+            } else {
+                if off % 4 != 0 {
+                    return 0;
+                }
+            }
+            if off + aw > c0s {
+                return 0;
+            }
+            if off >= 352 {
+                if param_covers(buf, o, n, off, aw) != 1 {
+                    return 0;
+                }
+            }
+        }
+        w = w + 1;
+    }
+    1
+}
+
+// 712: STS (0x388) / LDS (0x984) with Ra = RZ: Moff + 4 * width <= size(.nv.shared.K)
+#[total]
+fn shared_ok(buf: &[u8; 65536], tof: u64, nw: u64, shs: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let mut w: u64 = 0;
+    'sho: while w < nw {
+        let lo: u64 = wlo(buf, tof, w);
+        let hi: u64 = whi(buf, tof, w);
+        let op: u64 = f_op12(lo);
+        if op == 904 || op == 2436 {
+            if f_ra(lo) == 255 {
+                let f: u64 = form_of(lo, hi);
+                let wd: u64 = if op == 904 { gpr_w(f, 2) } else { gpr_w(f, 0) };
+                let moff: u64 = f_moff(lo);
+                if moff + 4 * wd > shs {
+                    return 0;
+                }
+            }
+        }
+        w = w + 1;
+    }
+    1
+}
+
+// 713, 714 in one loop over the words
+#[total]
+fn branches_ok(buf: &[u8; 65536], t: u64, tof: u64, nw: u64, ts: u64) -> u64
+    ensures range { (result ≡ 0) ⊎ ((713 ≤ result) × (result ≤ 714)) }
+{
+    let so: u64 = symtab_off(buf);
+    let nsym: u64 = symtab_n(buf);
+    let nwc: u64 = clampv(nw, 4096);
+    let mut w: u64 = 0;
+    'br: while w < nwc {
+        let lo: u64 = wlo(buf, tof, w);
+        let hi: u64 = whi(buf, tof, w);
+        let op: u64 = f_op12(lo);
+        if op == 2372 || op == 2373 || op == 2375 || op == 2384 {
+            let tv: u64 = f_t(lo, hi);
+            let base: u64 = w * 16 + 16;
+            if tv >= 140737488355328 {
+                if (281474976710656 - tv) * 4 > base {
+                    return 713;
+                }
+            }
+            let tgt: u64 = if tv < 140737488355328 { base + tv * 4 } else { base - (281474976710656 - tv) * 4 };
+            if tgt % 16 != 0 {
+                return 713;
+            }
+            if tgt >= ts {
+                return 713;
+            }
+            if op == 2384 {
+                if tgt != 0 {
+                    return 713;
+                }
+            }
+            if op == 2372 {
+                if internal_at(buf, so, nsym, t, tgt) != 1 {
+                    return 714;
+                }
+            }
+        }
+        w = w + 1;
+    }
+    0
+}
+
+// 1 if off is one of the m u32 words of the record at p
+#[total]
+fn listed(buf: &[u8; 65536], o: u64, p: u64, m: u64, off: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let mut e: u64 = 0;
+    'li: while e < m {
+        if rec_u32(buf, o, p, e) == off {
+            return 1;
+        }
+        e = e + 1;
+    }
+    0
+}
+
+// 715
+#[total]
+fn coop_ok(buf: &[u8; 65536], t: u64, tof: u64, nw: u64, o: u64, n: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let so: u64 = symtab_off(buf);
+    let nsym: u64 = symtab_n(buf);
+    let pc: u64 = find_attr(buf, o, n, 40);
+    let pp: u64 = if pc == 0 { 0 } else { pc - 1 };
+    let m: u64 = if pc == 0 { 0 } else { rec_h(buf, o, pp) / 4 };
+    let mut e: u64 = 0;
+    'c1: while e < m {
+        let off: u64 = rec_u32(buf, o, pp, e);
+        let op: u64 = f_op12(rd64(buf, clampv(tof, 65536) + clampv(off, 65536)));
+        if op != 905 && op != 3977 && op != 2372 {
+            return 0;
+        }
+        e = e + 1;
+    }
+    let nwc: u64 = clampv(nw, 4096);
+    let mut w: u64 = 0;
+    'c2: while w < nwc {
+        let op2: u64 = f_op12(wlo(buf, tof, w));
+        if op2 == 905 || op2 == 3977 {
+            if inside_internal(buf, so, nsym, t, w * 16) != 1 {
+                if listed(buf, o, pp, m, w * 16) != 1 {
+                    return 0;
+                }
+            }
+        }
+        w = w + 1;
+    }
+    1
+}
+
+// 701 ... 715 for the kernel .text section t
+#[total]
+fn g7k(buf: &[u8; 65536], t: u64) -> u64
+    ensures range { (result ≡ 0) ⊎ ((701 ≤ result) × (result ≤ 715)) }
+{
+    let tof: u64 = sec_off(buf, t);
+    let ts: u64 = sec_size(buf, t);
+    if ts < 16 {
+        return 701;
+    }
+    if ts % 16 != 0 {
+        return 701;
+    }
+    let nw: u64 = clampv(ts / 16, 4096);
+    let shk: u64 = companion(buf, t, 16);
+    if scan_top(buf, tof, nw) != 1 {
+        return 702;
+    }
+    if scan_base(buf, tof, nw, 387, 391) != 1 {
+        return 703;
+    }
+    if shk == 0 {
+        if scan_base(buf, tof, nw, 388, 392) != 1 {
+            return 704;
+        }
+    }
+    if scan_decode(buf, tof, nw) != 1 {
+        return 705;
+    }
+    if scan_guard(buf, tof, nw) != 1 {
+        return 706;
+    }
+    if scan_regs(buf, tof, nw) != 1 {
+        return 707;
+    }
+    let rc: u64 = sh_info(buf, t) / 16777216;
+    if max_e(buf, tof, nw) + 2 > rc {
+        return 708;
+    }
+    let ik: u64 = companion(buf, t, 13);
+    let oi: u64 = sec_off(buf, ik);
+    let ni: u64 = clampv(sec_size(buf, ik), 65536);
+    if exits_match(buf, tof, nw, oi, ni) != 1 {
+        return 709;
+    }
+    if bar_declared(buf, t, oi, ni) != bar_used(buf, tof, nw) {
+        return 710;
+    }
+    let c0: u64 = companion(buf, t, 14);
+    if cbank_ok(buf, tof, nw, oi, ni, sec_size(buf, c0)) != 1 {
+        return 711;
+    }
+    let shs: u64 = if shk == 0 { 0 } else { sec_size(buf, shk) };
+    if shared_ok(buf, tof, nw, shs) != 1 {
+        return 712;
+    }
+    let r34: u64 = branches_ok(buf, t, tof, nw, ts);
+    if r34 != 0 {
+        return r34;
+    }
+    if coop_ok(buf, t, tof, nw, oi, ni) != 1 {
+        return 715;
+    }
+    0
+}
+
+#[total]
+fn g7(buf: &[u8; 65536]) -> u64
+    ensures range { (result ≡ 0) ⊎ ((701 ≤ result) × (result ≤ 715)) }
+{
+    let shnum: u64 = hd_shnum(buf);
+    let mut t: u64 = 1;
+    'g7t: while t < shnum {
+        if role_of(buf, t) == 12 {
+            let r: u64 = g7k(buf, t);
+            if r != 0 {
+                return r;
+            }
+        }
+        t = t + 1;
+    }
+    0
+}
+
+// ===================================================================================== the whole check
+
+// SPEC 1: groups 1 ... 6, then 8, then 7
+#[total]
+fn check_all(buf: &[u8; 65536], len: u64) -> u64
+    requires bound { len ≤ 65536 }
+    ensures header { result ≡ 0 → specs.header_ok buf.now len }
+    ensures code { (result ≡ 0) ⊎ (((101 ≤ result) × (result ≤ 121)) ⊎ (((201 ≤ result) × (result ≤ 210)) ⊎ (((301 ≤ result) × (result ≤ 321)) ⊎ (((401 ≤ result) × (result ≤ 408)) ⊎ (((501 ≤ result) × (result ≤ 516)) ⊎ (((601 ≤ result) × (result ≤ 611)) ⊎ (((701 ≤ result) × (result ≤ 715)) ⊎ ((801 ≤ result) × (result ≤ 807))))))))) }
+{
+    let r1: u64 = g1_header(buf, len);
+    if r1 != 0 {
+        return r1;
+    }
+    let r2: u64 = g2_sections(buf, len);
+    if r2 != 0 {
+        return r2;
+    }
+    let r3: u64 = g3(buf);
+    if r3 != 0 {
+        return r3;
+    }
+    let r4: u64 = g4(buf);
+    if r4 != 0 {
+        return r4;
+    }
+    let r5: u64 = g5(buf);
+    if r5 != 0 {
+        return r5;
+    }
+    let r6: u64 = g6(buf);
+    if r6 != 0 {
+        return r6;
+    }
+    let r8: u64 = g8(buf);
+    if r8 != 0 {
+        return r8;
+    }
+    g7(buf)
+}
+
+// ===================================================================================== facts (SPEC 11)
+
+#[total]
+fn exit_count(buf: &[u8; 65536], o: u64, n: u64) -> u64
+    ensures lt { result < 16384 }
+{
+    let pe: u64 = find_attr(buf, o, n, 28);
+    if pe == 0 {
+        return 0;
+    }
+    rec_h(buf, o, pe - 1) / 4
+}
+
+#[total]
+fn exit_elem(buf: &[u8; 65536], o: u64, n: u64, e: u64) -> u64
+    ensures range { result < 4294967296 }
+{
+    let pe: u64 = find_attr(buf, o, n, 28);
+    if pe == 0 {
+        return 0;
+    }
+    if e >= rec_h(buf, o, pe - 1) / 4 {
+        return 0;
+    }
+    rec_u32(buf, o, pe - 1, e)
+}
+
+// 1 if a BAR word uses barrier id b
+#[total]
+fn bar_id_used(buf: &[u8; 65536], tof: u64, nw: u64, b: u64) -> u64
+    ensures bit { result ≤ 1 }
+{
+    let mut w: u64 = 0;
+    'bi: while w < nw {
+        let lo: u64 = wlo(buf, tof, w);
+        if f_op12(lo) == 2845 {
+            if f_bar(lo) == b {
+                return 1;
+            }
+        }
+        w = w + 1;
+    }
+    0
+}
+
+#[total]
+fn bar_ids_count(buf: &[u8; 65536], tof: u64, nw: u64) -> u64
+    ensures le { result ≤ 16 }
+{
+    let mut b: u64 = 0;
+    let mut c: u64 = 0;
+    'bc: while b < 16 {
+        if bar_id_used(buf, tof, nw, b) == 1 {
+            c = c + 1;
+        }
+        b = b + 1;
+    }
+    c
+}
+
+#[total]
+fn bar_id_elem(buf: &[u8; 65536], tof: u64, nw: u64, e: u64) -> u64
+    ensures lt { result < 16 }
+{
+    let mut b: u64 = 0;
+    let mut c: u64 = 0;
+    'be: while b < 16 {
+        if bar_id_used(buf, tof, nw, b) == 1 {
+            if c == e {
+                return b;
+            }
+            c = c + 1;
+        }
+        b = b + 1;
+    }
+    0
+}
+
+// key 16 * offset + width of the constant-bank operand of a word; 0 if it has none
+#[total]
+fn cb_key(lo: u64) -> u64
+    ensures lt { result < 1048576 }
+{
+    let op: u64 = f_op12(lo);
+    if has_cbank(op) != 1 {
+        return 0;
+    }
+    let off: u64 = f_coff(lo) * 4;
+    let aw: u64 = if op == 1573 { 8 } else { 4 };
+    off * 16 + aw
+}
+
+// the smallest key >= after among the words; 1048576 if none
+#[total]
+fn cb_next(buf: &[u8; 65536], tof: u64, nw: u64, after: u64) -> u64
+    requires small { after ≤ 1048576 }
+    ensures le { result ≤ 1048576 }
+    ensures ge { after ≤ result }
+{
+    let mut w: u64 = 0;
+    let mut best: u64 = 1048576;
+    'cn: while w < nw {
+        let k: u64 = cb_key(wlo(buf, tof, w));
+        if k != 0 {
+            if k >= after {
+                if k < best {
+                    best = k;
+                }
+            }
+        }
+        w = w + 1;
+    }
+    best
+}
+
+#[total]
+fn cbank_count(buf: &[u8; 65536], tof: u64, nw: u64) -> u64
+    ensures le { result ≤ 1048576 }
+{
+    let mut after: u64 = 1;
+    let mut c: u64 = 0;
+    'cc: while after < 1048576 {
+        let k: u64 = cb_next(buf, tof, nw, after);
+        if k >= 1048576 {
+            return c;
+        }
+        c = c + 1;
+        after = k + 1;
+    }
+    c
+}
+
+// element e of the ordered list of distinct reads: its offset (which = 0) or its width (which = 1)
+#[total]
+fn cbank_elem(buf: &[u8; 65536], tof: u64, nw: u64, e: u64, which: u64) -> u64
+    ensures lt { result < 65536 }
+{
+    let mut after: u64 = 1;
+    let mut c: u64 = 0;
+    'cel: while after < 1048576 {
+        let k: u64 = cb_next(buf, tof, nw, after);
+        if k >= 1048576 {
+            return 0;
+        }
+        if c == e {
+            if which == 0 {
+                return k / 16;
+            }
+            return k % 16;
+        }
+        c = c + 1;
+        after = k + 1;
+    }
+    0
+}
+
+// number of words of form f
+#[total]
+fn form_count(buf: &[u8; 65536], tof: u64, nw: u64, f: u64) -> u64
+    ensures le { result ≤ 4096 }
+{
+    let mut w: u64 = 0;
+    let mut cnt: u64 = 0;
+    'fcn: while w < nw {
+        if form_of(wlo(buf, tof, w), whi(buf, tof, w)) == f {
+            cnt = cnt + 1;
+        }
+        w = w + 1;
+    }
+    clampv(cnt, 4096)
+}
+
+// offset (which = 0) or size (which = 1) of the parameter with ordinal e
+#[total]
+fn param_elem(buf: &[u8; 65536], o: u64, n: u64, e: u64, which: u64) -> u64
+    ensures range { result < 65536 }
+{
+    let pp: u64 = kp_find(buf, o, n, e);
+    if pp == 0 {
+        return 0;
+    }
+    if which == 0 {
+        return (rec_u32(buf, o, pp - 1, 1) / 65536) % 65536;
+    }
+    (rec_u32(buf, o, pp - 1, 2) / 262144) % 16384
+}
+
+// REQNTID component d (0 if absent)
+#[total]
+fn reqntid(buf: &[u8; 65536], o: u64, n: u64, d: u64) -> u64
+    ensures range { result < 4294967296 }
+{
+    let pr: u64 = find_attr(buf, o, n, 16);
+    if pr == 0 {
+        return 0;
+    }
+    rec_u32(buf, o, pr - 1, d)
+}
+
+// fact i of the kernel .text section t (SPEC 11); the caller has established check = 0
+#[total]
+fn fact_k(buf: &[u8; 65536], t: u64, i: u64) -> u64
+    ensures range { result < 4294967296 }
+{
+    let tof: u64 = sec_off(buf, t);
+    let ts: u64 = sec_size(buf, t);
+    let nw: u64 = clampv(ts / 16, 4096);
+    let ik: u64 = companion(buf, t, 13);
+    let oi: u64 = sec_off(buf, ik);
+    let ni: u64 = clampv(sec_size(buf, ik), 65536);
+    let kn: u64 = name_at(buf, t) + 6;
+    if i == 0 {
+        return n_kernels(buf);
+    }
+    if i == 1 {
+        return clampv(t, 65535);
+    }
+    if i == 2 {
+        return str_len(buf, kn);
+    }
+    if i == 3 {
+        return sh_info(buf, t) / 16777216;
+    }
+    if i == 4 {
+        let e: u64 = max_e(buf, tof, nw);
+        if e == 0 {
+            return 255;
+        }
+        return e - 1;
+    }
+    if i == 5 {
+        return ts / 16;
+    }
+    if i == 6 {
+        return exit_count(buf, oi, ni);
+    }
+    if i == 7 {
+        return bar_ids_count(buf, tof, nw);
+    }
+    if i == 8 {
+        return clampv(bar_declared(buf, t, oi, ni), 4294967295);
+    }
+    if i == 9 {
+        return param_size(buf, oi, ni);
+    }
+    if i == 10 {
+        let shk: u64 = companion(buf, t, 16);
+        if shk == 0 {
+            return 0;
+        }
+        return sec_size(buf, shk);
+    }
+    if i == 11 {
+        return grec_value(buf, 17, sh_info(buf, t) % 16777216);
+    }
+    if i == 12 {
+        return cbank_count(buf, tof, nw);
+    }
+    if i == 13 {
+        return 124;
+    }
+    if i == 14 {
+        return count_attr(buf, oi, ni, 23);
+    }
+    if i == 15 {
+        return grec_value(buf, 18, sh_info(buf, t) % 16777216);
+    }
+    if i == 16 {
+        return reqntid(buf, oi, ni, 0);
+    }
+    if i == 17 {
+        return reqntid(buf, oi, ni, 1);
+    }
+    if i == 18 {
+        return reqntid(buf, oi, ni, 2);
+    }
+    if i == 19 {
+        return hd_abi(buf);
+    }
+    if i == 20 {
+        return api_version(buf, oi, ni);
+    }
+    if i == 21 {
+        return n_internal(buf, t);
+    }
+    if i == 22 {
+        return ts;
+    }
+    if i >= 4096 && i < 8192 {
+        return exit_elem(buf, oi, ni, i - 4096);
+    }
+    if i >= 8192 && i < 12288 {
+        return bar_id_elem(buf, tof, nw, i - 8192);
+    }
+    if i >= 12288 && i < 16384 {
+        return cbank_elem(buf, tof, nw, i - 12288, 0);
+    }
+    if i >= 16384 && i < 20480 {
+        return cbank_elem(buf, tof, nw, i - 16384, 1);
+    }
+    if i >= 20480 && i < 20604 {
+        return form_count(buf, tof, nw, i - 20480);
+    }
+    if i >= 24576 && i < 28672 {
+        let e2: u64 = i - 24576;
+        if e2 < str_len(buf, kn) {
+            return rd8(buf, kn + e2);
+        }
+        return 0;
+    }
+    if i >= 28672 && i < 32768 {
+        return param_elem(buf, oi, ni, i - 28672, 0);
+    }
+    if i >= 32768 && i < 36864 {
+        return param_elem(buf, oi, ni, i - 32768, 1);
+    }
+    0
+}
+
+// ===================================================================================== exports
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn cubin_check(buf: &[u8; 65536], len: i64) -> i64
+    ensures size { pos 65536 <ℤ len → result ≡ pos 1 }
+    ensures short { len <ℤ pos 64 → result ≡ pos 101 }
+    ensures code { (result ≡ pos 0) ⊎ ((result ≡ pos 1) ⊎ (((pos 101 ≤ℤ result) × (result ≤ℤ pos 121)) ⊎ (((pos 201 ≤ℤ result) × (result ≤ℤ pos 210)) ⊎ (((pos 301 ≤ℤ result) × (result ≤ℤ pos 321)) ⊎ (((pos 401 ≤ℤ result) × (result ≤ℤ pos 408)) ⊎ (((pos 501 ≤ℤ result) × (result ≤ℤ pos 516)) ⊎ (((pos 601 ≤ℤ result) × (result ≤ℤ pos 611)) ⊎ (((pos 701 ≤ℤ result) × (result ≤ℤ pos 715)) ⊎ ((pos 801 ≤ℤ result) × (result ≤ℤ pos 807)))))))))) }
+{
+    if len > 65536 {
+        return 1;
+    }
+    if len < 64 {
+        return 101;
+    }
+    let n: u64 = len as u64;
+    let c: u64 = check_all(buf, n);
+    c as i64
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn cubin_fact(buf: &[u8; 65536], len: i64, which: i64) -> i64
+    ensures range { (pos 0 ≤ℤ result) × (result <ℤ pos 4294967296) }
+    ensures negative { which <ℤ pos 0 → result ≡ pos 0 }
+    ensures size { (pos 65536 <ℤ len) × (which ≡ pos 65535) → result ≡ pos 1 }
+    ensures code { which ≡ pos 65535 → (result ≡ pos 0) ⊎ ((result ≡ pos 1) ⊎ (((pos 101 ≤ℤ result) × (result ≤ℤ pos 121)) ⊎ (((pos 201 ≤ℤ result) × (result ≤ℤ pos 210)) ⊎ (((pos 301 ≤ℤ result) × (result ≤ℤ pos 321)) ⊎ (((pos 401 ≤ℤ result) × (result ≤ℤ pos 408)) ⊎ (((pos 501 ≤ℤ result) × (result ≤ℤ pos 516)) ⊎ (((pos 601 ≤ℤ result) × (result ≤ℤ pos 611)) ⊎ (((pos 701 ≤ℤ result) × (result ≤ℤ pos 715)) ⊎ ((pos 801 ≤ℤ result) × (result ≤ℤ pos 807)))))))))) }
+{
+    if which < 0 {
+        return 0;
+    }
+    if len > 65536 {
+        if which == 65535 {
+            return 1;
+        }
+        return 0;
+    }
+    if len < 64 {
+        if which == 65535 {
+            return 101;
+        }
+        return 0;
+    }
+    let n: u64 = len as u64;
+    let c: u64 = check_all(buf, n);
+    if which == 65535 {
+        return c as i64;
+    }
+    if c != 0 {
+        return 0;
+    }
+    let wu: u64 = which as u64;
+    let k: u64 = wu / 65536;
+    let i: u64 = wu % 65536;
+    if k >= n_kernels(buf) {
+        return 0;
+    }
+    let t: u64 = kernel_sec(buf, k);
+    let v: u64 = fact_k(buf, t, i);
+    v as i64
+}
+
+// ===================================================================================== self-test (stage `execute`)
+// The exports take a 65536-byte array, which main cannot build (an array-repeat expression is refused by
+// this toolchain), so main tests scalar helpers and the generated decoder; the exports are tested from C.
+
+pub fn main() -> u8 {
+    if clampv(5, 3) == 3
+        && clampv(2, 3) == 2
+        && fits(1, 2, 3) == 1
+        && fits(1, 3, 3) == 0
+        && fits(18446744073709551615, 1, 65536) == 0
+        && align_ok(16) == 1
+        && align_ok(2) == 0
+        && alignup(65, 8) == 72
+        && alignup(64, 128) == 128
+        && alignup(0, 16) == 0
+        && form_of(31053, 58720256) == 96
+        && form_of(0, 0) == 124
+        && f_t(17179869184, 0) == 1
+        && gpr_w(59, 0) == 2
+        && gpr_w(96, 0) == 0
+        && has_cbank(1573) == 1
+        && has_cbank(514) == 0
+    {
+        0
+    } else {
+        1
+    }
+}

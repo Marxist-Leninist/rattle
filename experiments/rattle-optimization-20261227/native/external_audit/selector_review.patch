@@ -1,0 +1,50 @@
+--- a/select_candidate.py
++++ b/select_candidate.py
+@@ -16,16 +16,29 @@
+     return math.exp(statistics.mean(math.log(v) for v in values))
+ 
+ 
+-def summarize(raw,protocol):
+-    methods=['pytorch','old_rattle']+['native_'+str(t) for t in protocol['proposal_order']]
++def summarize(raw,protocol,correctness):
++    methods=['pytorch','old_rattle']+['native_'+str(t) for t in protocol['proposal_order'] if correctness['native_'+str(t)]]
+     cells={}
+     for row in raw:
++        if any(type(x) is not int for x in row['shape']) or type(row['seed']) is not int:
++            raise ValueError('Invalid shape or seed')
++        if set(row['raw_wall_ms'])!=set(methods):
++            raise ValueError('Missing or unexpected method within a matched seed')
++        expected=[]
++        for trial in range(protocol['timing_trials']):
++            shift=(protocol['seeds'].index(row['seed'])+trial)%len(methods)
++            order=methods[shift:]+methods[:shift]
++            expected.append(order[::-1] if trial%2 else order)
++        if row['order']!=expected:
++            raise ValueError('Unmatched trial order')
+         key=','.join(map(str,row['shape']))+'/'+row['mode']
+         cell=cells.setdefault(key,{'shape':row['shape'],'mode':row['mode'],'seeds':[],'methods':{}})
+         if row['seed'] in cell['seeds']:
+             raise ValueError('Duplicate cell seed')
+         cell['seeds'].append(row['seed'])
+         for method,samples in row['raw_wall_ms'].items():
++            if any(type(x) not in (int,float) or not math.isfinite(x) or x<=0 for x in samples):
++                raise ValueError('Invalid wall timing')
+             if len(samples)!=protocol['timing_trials']:
+                 raise ValueError('Incomplete timing trials')
+             median=statistics.median(samples)
+@@ -44,7 +57,14 @@
+ def select(report,protocol):
+     if report.get('prelaunch_passed') is not True or report.get('baseline_correctness') is not True:
+         raise ValueError('Missing mandatory proof/baseline correctness')
+-    cells=summarize(report['timing'],protocol)
++    if (report.get('passed') is not True or report.get('all_canaries') is not True
++            or report.get('errors')!=[] or report.get('close_errors')!=[]):
++        raise ValueError('GPU report incomplete or unsuccessful')
++    correctness=report['candidate_correctness']
++    if (set(correctness)!={'native_'+str(t) for t in protocol['proposal_order']}
++            or any(type(flag) is not bool for flag in correctness.values())):
++        raise ValueError('Missing candidate status')
++    cells=summarize(report['timing'],protocol,correctness)
+     incumbent='old_rattle';ledger=[]
+     for threads in protocol['proposal_order']:
+         method='native_'+str(threads)

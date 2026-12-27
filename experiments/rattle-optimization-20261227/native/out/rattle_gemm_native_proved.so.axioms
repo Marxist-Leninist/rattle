@@ -1,0 +1,136 @@
+this verdict is conditional: the program's MIR keeps `main`'s contract if these axioms hold
+
+proved C-ABI exports (unconditional safe Rattle bodies; foreign caller must uphold C ABI & pointer/slice validity)
+
+export rattle_gemm_native::rattle_gemm_admit, as symbol `rattle_gemm_admit`
+    // Its type is `fn(i64, i64, i64, i64, i64, i64, i64) -> i64`.
+    // A clause can assume more than it reads. See "With foreign code" in docs/THREAT_MODEL.md.
+    #[unsafe(no_mangle)]
+    #[inline(never)]
+    #[total]
+    pub extern "C" fn rattle_gemm_admit(batch:i64,m:i64,k:i64,n:i64,ta:i64,tb:i64,threads:i64) -> i64
+        ensures exact_admission {
+           ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+           × (result ≡ pos 1 → (pos 1 ≤ℤ batch × batch ≤ℤ pos 8
+              × pos 1 ≤ℤ m × m ≤ℤ pos 128 × pos 1 ≤ℤ k × k ≤ℤ pos 128
+              × pos 1 ≤ℤ n × n ≤ℤ pos 128 × pos 0 ≤ℤ ta × ta ≤ℤ pos 1
+              × pos 0 ≤ℤ tb × tb ≤ℤ pos 1 × ((threads ≡ pos 128) ⊎ (threads ≡ pos 256))))
+        }
+    {
+        if batch < 1 {return 0;} if batch > 8 {return 0;}
+        if m < 1 {return 0;} if m > 128 {return 0;}
+        if k < 1 {return 0;} if k > 128 {return 0;}
+        if n < 1 {return 0;} if n > 128 {return 0;}
+        if ta < 0 {return 0;} if ta > 1 {return 0;}
+        if tb < 0 {return 0;} if tb > 1 {return 0;}
+        if threads == 128 {return 1;}
+        if threads == 256 {return 1;}
+        0
+    }
+
+export rattle_gemm_native::rattle_gemm_index, as symbol `rattle_gemm_index`
+    // Its type is `fn(i64, i64, i64, i64, i64, i64) -> i64`.
+    // A clause can assume more than it reads. See "With foreign code" in docs/THREAT_MODEL.md.
+    #[unsafe(no_mangle)]
+    #[inline(never)]
+    #[total]
+    pub extern "C" fn rattle_gemm_index(b:i64,r:i64,c:i64,rows:i64,cols:i64,trans:i64) -> i64
+        ensures exact_index {
+          (pos 0 ≤ℤ b × b ≤ℤ pos 7 × pos 1 ≤ℤ rows × rows ≤ℤ pos 128
+           × pos 1 ≤ℤ cols × cols ≤ℤ pos 128 × pos 0 ≤ℤ r × r +ℤ pos 1 ≤ℤ rows
+           × pos 0 ≤ℤ c × c +ℤ pos 1 ≤ℤ cols × pos 0 ≤ℤ trans × trans ≤ℤ pos 1)
+          → ((pos 0 ≤ℤ result × result ≤ℤ pos 131071)
+             × (trans ≡ pos 0 → result ≡ b *ℤ (rows *ℤ cols) +ℤ r *ℤ cols +ℤ c)
+             × (trans ≡ pos 1 → result ≡ b *ℤ (rows *ℤ cols) +ℤ c *ℤ rows +ℤ r))
+        }
+    {
+        if b < 0 {return -1;} if b > 7 {return -1;}
+        if rows < 1 {return -1;} if rows > 128 {return -1;}
+        if cols < 1 {return -1;} if cols > 128 {return -1;}
+        if r < 0 {return -1;} if r >= rows {return -1;}
+        if c < 0 {return -1;} if c >= cols {return -1;}
+        if trans < 0 {return -1;} if trans > 1 {return -1;}
+        let base:i64=b * (rows * cols);
+        if trans == 0 {return base + r * cols + c;}
+        base + c * rows + r
+    }
+
+export rattle_gemm_native::rattle_gemm_grid, as symbol `rattle_gemm_grid`
+    // Its type is `fn(i64, i64) -> i64`.
+    // A clause can assume more than it reads. See "With foreign code" in docs/THREAT_MODEL.md.
+    #[unsafe(no_mangle)]
+    #[inline(never)]
+    #[total]
+    pub extern "C" fn rattle_gemm_grid(count:i64,threads:i64) -> i64
+        ensures exact_grid {
+           (pos 1 ≤ℤ count × count ≤ℤ pos 131072 × ((threads ≡ pos 128) ⊎ (threads ≡ pos 256)))
+           → (pos 1 ≤ℤ result × result ≤ℤ pos 1024
+              × count ≤ℤ result *ℤ threads
+              × (result -ℤ pos 1) *ℤ threads +ℤ pos 1 ≤ℤ count)
+        }
+    {
+        if count < 1 {return -1;} if count > 131072 {return -1;}
+        if threads == 128 {return (count + 127) / 128;}
+        if threads == 256 {return (count + 255) / 256;}
+        -1
+    }
+
+export rattle_gemm_native::rattle_gemm_emit_text, as symbol `rattle_gemm_emit_text`
+    // Its type is `fn(i64, &'0 mut [u8; 3328]) -> u64`.
+    // A clause can assume more than it reads. See "With foreign code" in docs/THREAT_MODEL.md.
+    #[unsafe(no_mangle)]
+    #[inline(never)]
+    #[total]
+    pub extern "C" fn rattle_gemm_emit_text(kernel_id:i64,out_buf:&mut [u8;3328]) -> u64
+        ensures exact_emitted_len {
+           (kernel_id ≡ pos 0 → result ≡ 3328) × (kernel_id ≡ pos 1 → result ≡ 3328)
+        }
+    {
+        let mut base:usize=0; let mut len:usize=0;
+        if kernel_id == 0 {base=0;len=208;}
+        else if kernel_id == 1 {base=208;len=208;}
+        else {return 0;}
+        let mut i:usize=0;
+        'loop_emit: while i < len {
+            write_slot_le(out_buf,i,ALL_LO[base+i],ALL_HI_BODY[base+i],ALL_CTRL24[base+i]);
+            i=i+1;
+        }
+        (len as u64)*16
+    }
+
+export rattle_gemm_native::rattle_sm75_verify_bar_schedule, as symbol `rattle_sm75_verify_bar_schedule`
+    // Its type is `fn(&'0 [i64; 8], i64, i64) -> i64`.
+    // A clause can assume more than it reads. See "With foreign code" in docs/THREAT_MODEL.md.
+    #[unsafe(no_mangle)]
+    #[inline(never)]
+    #[total]
+    pub extern "C" fn rattle_sm75_verify_bar_schedule(
+        bar_slots: &[i64; 8], n_bars: i64, text_slots: i64
+    ) -> i64
+        ensures bool_result {
+            (result ≡ pos 0) ⊎ (result ≡ pos 1)
+        }
+    {
+        if n_bars < 0        { return 0; }
+        if n_bars > 8        { return 0; }
+        if text_slots < 8    { return 0; }
+        if text_slots > 4096 { return 0; }
+        if n_bars == 0       { return 1; }
+        let n_u: usize = n_bars as usize;
+        let first: i64 = bar_slots[0];
+        if first < 1          { return 0; }
+        if first >= text_slots { return 0; }
+        let mut prev: i64 = first;
+        let mut k: usize = 1;
+        'loop_bar: while k < n_u {
+            let cur: i64 = bar_slots[k];
+            if cur >= text_slots { return 0; }
+            if cur < prev + 4    { return 0; }
+            prev = cur;
+            k = k + 1;
+        }
+        1
+    }
+
+Each also says that what it gives is valid at its type, and that it doesn't exit unless it is unconfined.
+No theorem covers the executable. It also trusts the backend, the link, libc and all other code in the image.
