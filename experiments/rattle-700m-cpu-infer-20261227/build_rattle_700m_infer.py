@@ -239,6 +239,93 @@ pub extern "C" fn rattle_700m_selfopt_admit_winner(
     1
 }
 
+// Proved Verified-Prefix Speculative Block Width Gate:
+// Guarantees 0 <= result <= 3, result <= avail (when avail >= 0), and result < left (when left >= 1).
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_spec_width(avail: i64, left: i64) -> i64
+    ensures exact_spec_width {
+        (pos 0 ≤ℤ result) × (result ≤ℤ pos 3)
+        × ((pos 0 ≤ℤ avail × pos 1 ≤ℤ left) → (result ≤ℤ avail × result <ℤ left))
+    }
+{
+    if avail <= 0 || left <= 1 { return 0; }
+    let mut w: i64 = avail;
+    if w > 3 { w = 3; }
+    let max_left: i64 = left - 1;
+    if w > max_left { w = max_left; }
+    w
+}
+
+// Proved Verified-Prefix Speculative Acceptance Gate:
+// Returns first mismatch position + 1 in [1..4]; NEVER accepts any mismatched draft token.
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_spec_accept(
+    p0: i64, p1: i64, p2: i64, d0: i64, d1: i64, d2: i64
+) -> i64
+    ensures exact_spec_accept {
+        (pos 1 ≤ℤ result) × (result ≤ℤ pos 4)
+        × (result ≡ pos 2 → p0 ≡ d0)
+        × (result ≡ pos 3 → (p0 ≡ d0 × p1 ≡ d1))
+        × (result ≡ pos 4 → (p0 ≡ d0 × p1 ≡ d1 × p2 ≡ d2))
+        × ((p0 ≡ d0 × p1 ≡ d1 × p2 ≡ d2) → result ≡ pos 4)
+    }
+{
+    if p0 != d0 { return 1; }
+    if p1 != d1 { return 2; }
+    if p2 != d2 { return 3; }
+    4
+}
+
+// Proved Verified-Prefix Speculative KV-Keep Calculator:
+// Returns prior + take when valid, or -1 if any speculative bound is violated.
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_spec_keep(
+    prior: i64, take: i64, width: i64, max_seq: i64
+) -> i64
+    ensures exact_spec_keep {
+        ((result <ℤ pos 0) ⊎ (prior <ℤ result × result ≤ℤ max_seq))
+        × (pos 0 ≤ℤ result → (
+            pos 0 ≤ℤ prior × pos 0 ≤ℤ width × width ≤ℤ pos 3
+            × pos 1 ≤ℤ take × take ≤ℤ width +ℤ pos 1
+            × pos 1 ≤ℤ max_seq × max_seq ≤ℤ pos 512
+            × result ≡ prior +ℤ take
+        ))
+    }
+{
+    if max_seq < 1 || max_seq > 512 { return -1; }
+    if prior < 0 || width < 0 || width > 3 { return -1; }
+    if take < 1 || take > width + 1 { return -1; }
+    if prior > max_seq - (width + 1) { return -1; }
+    prior + take
+}
+
+// Proved O(1) KV-Cache Rollback Safety Gate:
+// Guarantees 0 <= keep_len <= cur_len <= max_seq <= 512 before rewinding kv_len.
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_verify_kv_rollback(
+    cur_len: i64, keep_len: i64, max_seq: i64
+) -> i64
+    ensures exact_kv_rollback {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 1 ≤ℤ max_seq × max_seq ≤ℤ pos 512
+            × pos 0 ≤ℤ keep_len × keep_len ≤ℤ cur_len × cur_len ≤ℤ max_seq
+        ))
+    }
+{
+    if max_seq < 1 || max_seq > 512 { return 0; }
+    if keep_len < 0 || cur_len < keep_len || cur_len > max_seq { return 0; }
+    1
+}
+
 #[total]
 pub fn main() {
     let _g = rattle_700m_verify_gemv_shape(128815, 1024, 8, 2);
@@ -246,6 +333,10 @@ pub fn main() {
     let _k = rattle_700m_verify_kv_write(24, 32, 1, 288, 28);
     let _d = rattle_700m_verify_disjoint(4096, 1024, 8192, 1024, 12288, 1024);
     let _w = rattle_700m_selfopt_admit_winner(2, 1, 1000, 5000);
+    let _sw = rattle_700m_spec_width(3, 10);
+    let _sa = rattle_700m_spec_accept(1, 2, 3, 1, 2, 3);
+    let _sk = rattle_700m_spec_keep(30, 2, 3, 512);
+    let _rb = rattle_700m_verify_kv_rollback(34, 32, 512);
 }
 """
 
@@ -283,6 +374,10 @@ def run_negative_mutants(rt_src, logic, common, interface, specs_args, proofs_ar
         (
             "mutant3_admit_unproved_winner",
             rt_src.replace("if winner_gate_ok != 1 { return 0; }", "if winner_gate_ok < 0 { return 0; }", 1),
+        ),
+        (
+            "mutant4_allow_spec_overaccept",
+            rt_src.replace("if p2 != d2 { return 3; }", "if p2 != d2 { return 4; }", 1),
         ),
     ]
     results = []
@@ -393,7 +488,7 @@ def main():
     neg = run_negative_mutants(RT_SRC, logic, common, interface, specs_args, proofs_args)
     receipt["negative_mutants"] = neg
     (OUT / "build_receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
-    print(f"ALL 7 STRICT STAGES + 3/3 NEGATIVE MUTANTS PASSED! proved_so sha256={receipt['proved_so_sha256'][:16]}", flush=True)
+    print(f"ALL 7 STRICT STAGES + {len(neg)}/{len(neg)} NEGATIVE MUTANTS PASSED! proved_so sha256={receipt['proved_so_sha256'][:16]}", flush=True)
 
 
 if __name__ == "__main__":

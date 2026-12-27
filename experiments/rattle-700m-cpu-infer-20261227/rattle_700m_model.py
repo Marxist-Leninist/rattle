@@ -6,8 +6,10 @@ for AGILLM-3 700M v21 (+ Mix25 Simplex Refiner & Sparse Chat Rows).
 Compatible with `reasoner.py` (`answer`) and `chat_inference.py` (`answer_chat`, `TextRows`).
 Reads the merged v21 checkpoint strictly read-only; NEVER touches GPU (`CUDA_VISIBLE_DEVICES=""`).
 """
+from collections import Counter, defaultdict
 import ctypes as C
 import hashlib
+import json
 import time
 from pathlib import Path
 
@@ -37,6 +39,86 @@ def _norm(x: torch.Tensor, w: dict, key: str) -> torch.Tensor:
     return F.layer_norm(x, (x.size(-1),), w[key + ".weight"], w[key + ".bias"])
 
 
+class ReasoningDraft:
+    """Exact reasoning structural token drafter matching speed/fast.py:Draft.
+
+    Proposes up to 3 next tokens based only on already-generated token IDs.
+    Every proposed token must pass exact full-model verification.
+    """
+
+    def __init__(self, tok: Tokenizer):
+        numbers = {n for s, n in tok.get_vocab().items() if s.isascii() and s.isdigit()}
+        self.normal = lambda n: -1 if n in numbers else n
+        rules = defaultdict(Counter)
+        a = "Ones: #+#=# (digit #, carry #). Tens: #+#+#=#"
+        short = a + ". Combine: #."
+        long = a + " (digit #, carry #). Hundreds: #+#+#=#. Combine: #."
+        sub = "Ones: #-#=#. Higher digits: #-#=#. Combine: #."
+        borrow = sub.replace("Ones: ", "Ones: borrow # so ")
+        slots = [
+            short, long, sub, borrow,
+            "Add # to #: " + short + " Divide by #: #/#=#.",
+            "Subtract # from #: " + sub + " Divide by #: #/#=#.",
+            "First add #+#: " + short + " Next subtract #-#: " + sub,
+            "Multiply #*#=#. Then add #+#: " + short,
+            "Multiply #*#=#. Then subtract #-#: " + sub,
+            "Boxes hold #*#=#. Add #: " + short,
+            "After buying #+#: " + short + " After giving #: " + sub,
+            "Cost is #*#=#. Change #-#: " + sub,
+        ]
+        for pattern in slots:
+            seq = [
+                self.normal(n)
+                for n in tok.encode(" <think>" + pattern.replace("#", "5") + "</think>\nAnswer: 5", add_special_tokens=False).ids
+            ]
+            for i in range(1, len(seq)):
+                for length in range(1, min(i, 12) + 1):
+                    rules[tuple(seq[i - length : i])][seq[i]] += 1
+        self.rules = {k: v.most_common(1)[0][0] for k, v in rules.items()}
+
+    def propose(self, output: list[int]) -> list[int]:
+        ctx = [self.normal(t) for t in output[-12:]]
+        proposed = []
+        for _ in range(3):
+            for m in range(min(len(ctx), 12), 0, -1):
+                x = self.rules.get(tuple(ctx[-m:]))
+                if x is not None:
+                    break
+            else:
+                break
+            if x < 0:
+                break
+            proposed.append(x)
+            ctx.append(x)
+        return proposed
+
+
+class ChatTextDraft:
+    """Exact chat next-token proposal table matching speed/fast.py:TextDraft.
+
+    Loads proposals.json (next-token table estimated from chat edit target tokens).
+    Every proposed token must pass exact full-model verification.
+    """
+
+    def __init__(self, proposals_path: str | Path):
+        with open(proposals_path, "r", encoding="utf-8") as f:
+            self.rules = {tuple(ids): int(v) for ids, v in json.load(f)}
+
+    def propose(self, ids: list[int]) -> list[int]:
+        ctx = list(ids[-4:])
+        result = []
+        for _ in range(3):
+            for size in range(min(4, len(ctx)), 0, -1):
+                v = self.rules.get(tuple(ctx[-size:]))
+                if v is not None:
+                    break
+            else:
+                break
+            result.append(v)
+            ctx.append(v)
+        return result
+
+
 class Rattle700mLibrary:
     """Binds both the formally verified Pure-Rattle gate library and the AVX2 C engine."""
 
@@ -64,6 +146,14 @@ class Rattle700mLibrary:
         self.proved.rattle_700m_selfopt_select.restype = C.c_int64
         self.proved.rattle_700m_selfopt_admit_winner.argtypes = [C.c_int64] * 4
         self.proved.rattle_700m_selfopt_admit_winner.restype = C.c_int64
+        self.proved.rattle_700m_spec_width.argtypes = [C.c_int64] * 2
+        self.proved.rattle_700m_spec_width.restype = C.c_int64
+        self.proved.rattle_700m_spec_accept.argtypes = [C.c_int64] * 6
+        self.proved.rattle_700m_spec_accept.restype = C.c_int64
+        self.proved.rattle_700m_spec_keep.argtypes = [C.c_int64] * 4
+        self.proved.rattle_700m_spec_keep.restype = C.c_int64
+        self.proved.rattle_700m_verify_kv_rollback.argtypes = [C.c_int64] * 3
+        self.proved.rattle_700m_verify_kv_rollback.restype = C.c_int64
 
         self.c = C.CDLL(str(self.avx2_path))
         self.c.rattle_700m_init_gates.argtypes = [C.c_char_p]
@@ -80,6 +170,10 @@ class Rattle700mLibrary:
         self.c.rattle_700m_set_threads.restype = C.c_int
         self.c.rattle_700m_reset_kv.argtypes = [C.c_void_p]
         self.c.rattle_700m_reset_kv.restype = None
+        self.c.rattle_700m_get_kv_len.argtypes = [C.c_void_p]
+        self.c.rattle_700m_get_kv_len.restype = C.c_int
+        self.c.rattle_700m_rollback_kv.argtypes = [C.c_void_p, C.c_int]
+        self.c.rattle_700m_rollback_kv.restype = C.c_int
         self.c.rattle_700m_reset_stats.argtypes = [C.c_void_p]
         self.c.rattle_700m_reset_stats.restype = None
         self.c.rattle_700m_get_stats.argtypes = [C.c_void_p, C.c_void_p]
@@ -94,6 +188,8 @@ class Rattle700mLibrary:
         self.c.rattle_700m_backbone_forward.restype = C.c_int
         self.c.rattle_700m_ar_head.argtypes = [C.c_void_p, C.c_void_p, C.c_void_p, C.c_void_p]
         self.c.rattle_700m_ar_head.restype = C.c_int
+        self.c.rattle_700m_ar_head_batch.argtypes = [C.c_void_p, C.c_int, C.c_void_p, C.c_void_p, C.c_void_p]
+        self.c.rattle_700m_ar_head_batch.restype = C.c_int
         self.c.rattle_700m_unit_gemv.argtypes = [
             C.c_void_p, C.c_void_p, C.c_void_p, C.c_void_p,
             C.c_int, C.c_int, C.c_int, C.c_int,
@@ -109,6 +205,7 @@ class Rattle700mLibrary:
 
     def selfopt_admit_winner(self, winner_idx: int, winner_gate_ok: int, winner_ns: int, baseline_ns: int) -> bool:
         return int(self.proved.rattle_700m_selfopt_admit_winner(winner_idx, winner_gate_ok, winner_ns, baseline_ns)) == 1
+
 
 
 class Rattle700mModel:
@@ -221,9 +318,13 @@ class Rattle700mModel:
         obj._ref_v = torch.empty((4, 1, 6, max_seq, 64), dtype=torch.float32)
         obj._ref_pos = 0
         obj._logits_buf = torch.empty((obj.vocab,), dtype=torch.float32)
+        obj._logits_batch_buf = torch.empty((4, obj.vocab), dtype=torch.float32)
+        obj._argmax_batch_buf = (C.c_int64 * 8)()
         obj._h_buf = torch.empty((max_seq, 1024), dtype=torch.float32)
         obj._x_buf = torch.empty((max_seq, 1024), dtype=torch.float32)
         obj._td_buf = torch.empty((max_seq, 1024), dtype=torch.float32)
+        obj._reason_draft = None
+        obj._chat_draft_cache = {}
 
         obj.pack_elapsed_s = round(time.perf_counter() - t0, 4)
         return obj
@@ -308,6 +409,17 @@ class Rattle700mModel:
         self._lib.c.rattle_700m_reset_kv(self._engine)
         self._ref_pos = 0
 
+    def get_kv_len(self) -> int:
+        return int(self._lib.c.rattle_700m_get_kv_len(self._engine))
+
+    def rollback_kv(self, keep_len: int):
+        if self._lib.proved.rattle_700m_verify_kv_rollback(self._ref_pos, keep_len, self.max_seq) != 1:
+            raise RuntimeError(f"Proved KV rollback gate rejected refiner rewind cur={self._ref_pos} keep={keep_len}")
+        rc = self._lib.c.rattle_700m_rollback_kv(self._engine, int(keep_len))
+        if rc != 0:
+            raise RuntimeError(f"rattle_700m_rollback_kv({keep_len}) failed rc={rc}")
+        self._ref_pos = int(keep_len)
+
     def reset_stats(self):
         self._lib.c.rattle_700m_reset_stats(self._engine)
 
@@ -325,6 +437,22 @@ class Rattle700mModel:
 
     def encode(self, text: str) -> list[int]:
         return self.tok.encode(text, add_special_tokens=False).ids
+
+    def _get_reason_draft(self) -> ReasoningDraft:
+        if self._reason_draft is None:
+            self._reason_draft = ReasoningDraft(self.tok)
+        return self._reason_draft
+
+    def _get_chat_draft(self, proposals_path: str | Path | None = None) -> ChatTextDraft:
+        if proposals_path is None:
+            cand = Path(__file__).resolve().parent / "speed" / "proposals.json"
+            if not cand.exists():
+                cand = Path(__file__).resolve().parent / "proposals.json"
+            proposals_path = cand
+        key = str(Path(proposals_path).resolve())
+        if key not in self._chat_draft_cache:
+            self._chat_draft_cache[key] = ChatTextDraft(key)
+        return self._chat_draft_cache[key]
 
     def _backbone_step(self, token_ids: list[int]) -> torch.Tensor:
         B = len(token_ids)
@@ -353,7 +481,7 @@ class Rattle700mModel:
             raise RuntimeError(f"rattle_700m_backbone_forward failed rc={rc}")
         return h_out.unsqueeze(0)  # [1, B, 1024]
 
-    def _refine_step(self, h0: torch.Tensor, passes: int) -> torch.Tensor:
+    def _refine_step(self, h0: torch.Tensor, passes: int, return_all: bool = False) -> torch.Tensor:
         w = self.r
         n = h0.size(1)
         pos = self._ref_pos
@@ -364,6 +492,8 @@ class Rattle700mModel:
         z0 = h.new_full((1, n, 64), 1.0 / 64.0)
         u, t, x = z0, 1.0, h
         end = pos + n
+        # Explicit bottom-right causal mask handles BOTH prefill (pos == 0) and speculative verify (pos > 0, n > 1).
+        mask = torch.full((n, end), -torch.inf, dtype=h0.dtype).triu_(pos + 1) if n > 1 else None
         for j in range(passes):
             if j:
                 t = 0.00125
@@ -380,11 +510,13 @@ class Rattle700mModel:
             self._ref_v[j, :, :, pos:end, :].copy_(v)
             kk = self._ref_k[j, :, :, :end, :]
             vv = self._ref_v[j, :, :, :end, :]
-            att = F.scaled_dot_product_attention(q, kk, vv, is_causal=(n > 1))
+            att = F.scaled_dot_product_attention(q, kk, vv, attn_mask=mask)
             x = x + _linear(att.transpose(1, 2).reshape(1, n, 384), w, "block.o_proj")
             state = x + _linear(F.gelu(_linear(_norm(x, w, "block.ln2"), w, "block.ff.0")), w, "block.ff.3")
             p = _linear(state, w, "simplex_head").softmax(-1)
         self._ref_pos = end
+        if return_all:
+            return h0[0] + _linear(_norm(state[0] + _linear(p[0], w, "simplex_val"), w, "out_ln"), w, "out_proj")
         return h0[:, -1, :] + _linear(_norm(state[:, -1, :] + _linear(p[:, -1, :], w, "simplex_val"), w, "out_ln"), w, "out_proj")
 
     def _ar_step(self, h_last: torch.Tensor, rows=None) -> tuple[int, torch.Tensor]:
@@ -402,6 +534,38 @@ class Rattle700mModel:
             rows.apply(h_c, self._logits_buf)
             return int(self._logits_buf.argmax().item()), self._logits_buf
         return int(argmax_out.value), self._logits_buf
+
+    def _ar_step_batch(self, h_all: torch.Tensor, rows=None) -> list[int]:
+        h_c = h_all.detach().contiguous().float()
+        if h_c.dim() == 1:
+            h_c = h_c.unsqueeze(0)
+        B = int(h_c.size(0))
+        if B == 1:
+            tok, _ = self._ar_step(h_c, rows=rows)
+            return [tok]
+        if rows is None:
+            rc = self._lib.c.rattle_700m_ar_head_batch(
+                self._engine,
+                B,
+                C.c_void_p(h_c.data_ptr()),
+                C.c_void_p(0),
+                self._argmax_batch_buf,
+            )
+            if rc != 0:
+                raise RuntimeError(f"rattle_700m_ar_head_batch(B={B}, reg) failed rc={rc}")
+            return [int(self._argmax_batch_buf[i]) for i in range(B)]
+        logits_b = self._logits_batch_buf[:B]
+        rc = self._lib.c.rattle_700m_ar_head_batch(
+            self._engine,
+            B,
+            C.c_void_p(h_c.data_ptr()),
+            C.c_void_p(logits_b.data_ptr()),
+            self._argmax_batch_buf,
+        )
+        if rc != 0:
+            raise RuntimeError(f"rattle_700m_ar_head_batch(B={B}, logits) failed rc={rc}")
+        rows.apply(h_c, logits_b)
+        return logits_b.argmax(-1).tolist()
 
     @torch.inference_mode()
     def generate_tokens(
@@ -430,14 +594,16 @@ class Rattle700mModel:
 
             output = []
             cur_ids = prompt_tokens
+            calls = 0
             for step in range(limit):
                 ta = time.perf_counter()
                 h_seq = self._backbone_step(cur_ids)
                 tb = time.perf_counter()
-                h_last = self._refine_step(h_seq, passes)
+                h_last = self._refine_step(h_seq, passes, return_all=False)
                 tc = time.perf_counter()
                 tok, _ = self._ar_step(h_last, rows=rows)
                 td = time.perf_counter()
+                calls += 1
 
                 if step == 0:
                     t_prefill = td - ta
@@ -454,9 +620,14 @@ class Rattle700mModel:
             stats = self.get_stats()
             n_out = len(output)
             return {
+                "decoder": "Rattle AVX2 serial",
                 "text": self.tok.decode(output, skip_special_tokens=True),
                 "token_ids": output,
+                "id_digest": hashlib.sha256(json.dumps(output).encode()).hexdigest(),
                 "tokens": n_out,
+                "forward_calls": calls,
+                "drafted": 0,
+                "accepted": 0,
                 "k": passes,
                 "elapsed_s": round(elapsed, 4),
                 "tok_s": round(n_out / elapsed, 2) if elapsed > 0 and n_out > 0 else 0.0,
@@ -471,12 +642,150 @@ class Rattle700mModel:
             torch.set_num_threads(prev_torch_threads)
 
     @torch.inference_mode()
+    def generate_tokens_spec(
+        self,
+        prompt_tokens: list[int],
+        drafter,
+        passes: int = 1,
+        limit: int = 96,
+        rows=None,
+        max_draft: int = 3,
+        abort_after: int = 10,
+        min_accept_ratio: float = 0.32,
+    ) -> dict:
+        if passes not in (1, 2, 3, 4) or not (1 <= limit <= 128):
+            raise ValueError("Invalid generation settings")
+        if len(prompt_tokens) + limit > self.max_seq:
+            raise ValueError(f"Sequence exceeds max_seq={self.max_seq}")
+
+        prev_torch_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        try:
+            self.reset_kv()
+            self.reset_stats()
+            t_start = time.perf_counter()
+            t_bb = 0.0
+            t_ref = 0.0
+            t_ar = 0.0
+
+            # Prefill prompt and obtain first generated token
+            ta = time.perf_counter()
+            h_seq = self._backbone_step(prompt_tokens)
+            tb = time.perf_counter()
+            h_last = self._refine_step(h_seq, passes, return_all=False)
+            tc = time.perf_counter()
+            first, _ = self._ar_step(h_last, rows=rows)
+            td = time.perf_counter()
+
+            t_prefill = td - ta
+            t_bb += tb - ta
+            t_ref += tc - tb
+            t_ar += td - tc
+
+            ids = [first]
+            calls = 1
+            drafted = 0
+            rollbacks = 0
+            proved = self._lib.proved
+
+            while len(ids) < limit and ids[-1] != self.eos:
+                prior = self.get_kv_len()
+                if prior != self._ref_pos:
+                    raise RuntimeError(f"KV desync backbone={prior} refiner={self._ref_pos}")
+
+                draft = drafter.propose(ids) if drafter is not None else []
+                # Same adaptive productivity gate as speed/fast.py
+                if drafted >= abort_after and (len(ids) - calls) < drafted * min_accept_ratio:
+                    draft = []
+
+                avail = min(len(draft), max_draft)
+                width = int(proved.rattle_700m_spec_width(avail, limit - len(ids)))
+                if not (0 <= width <= 3):
+                    raise RuntimeError(f"Proved spec_width out of bounds: {width}")
+                draft = draft[:width]
+                drafted += width
+
+                seq = [ids[-1], *draft]
+                ta = time.perf_counter()
+                h_seq = self._backbone_step(seq)
+                tb = time.perf_counter()
+                h_out = self._refine_step(h_seq, passes, return_all=(width > 0))
+                tc = time.perf_counter()
+                pred = self._ar_step_batch(h_out, rows=rows)
+                td = time.perf_counter()
+
+                t_bb += tb - ta
+                t_ref += tc - tb
+                t_ar += td - tc
+                calls += 1
+
+                p_pad = (pred + [0, 0, 0])[:3]
+                d_pad = (draft + [-1, -1, -1])[:3]
+                take = int(proved.rattle_700m_spec_accept(
+                    p_pad[0], p_pad[1], p_pad[2],
+                    d_pad[0], d_pad[1], d_pad[2],
+                ))
+                if not (1 <= take <= width + 1):
+                    raise RuntimeError(f"Proved spec_accept out of bounds: take={take} width={width}")
+
+                if take < width + 1:
+                    keep = int(proved.rattle_700m_spec_keep(prior, take, width, self.max_seq))
+                    if keep < 0 or not (prior < keep <= prior + width):
+                        raise RuntimeError(f"Proved spec_keep rejected prior={prior} take={take} width={width} -> {keep}")
+                    self.rollback_kv(keep)
+                    rollbacks += 1
+
+                for tok in pred[:take]:
+                    ids.append(tok)
+                    if tok == self.eos:
+                        break
+
+            ended = bool(ids and ids[-1] == self.eos)
+            if ended:
+                ids.pop()
+
+            elapsed = time.perf_counter() - t_start
+            stats = self.get_stats()
+            n_out = len(ids)
+            accepted = n_out + int(ended) - calls
+            return {
+                "decoder": "Rattle AVX2 + verified-prefix spec",
+                "text": self.tok.decode(ids, skip_special_tokens=True),
+                "token_ids": ids,
+                "id_digest": hashlib.sha256(json.dumps(ids).encode()).hexdigest(),
+                "tokens": n_out,
+                "forward_calls": calls,
+                "drafted": drafted,
+                "accepted": accepted,
+                "rollbacks": rollbacks,
+                "k": passes,
+                "elapsed_s": round(elapsed, 4),
+                "tok_s": round(n_out / elapsed, 2) if elapsed > 0 and n_out > 0 else 0.0,
+                "prefill_s": round(t_prefill, 4),
+                "backbone_s": round(t_bb, 4),
+                "refine_s": round(t_ref, 4),
+                "ar_s": round(t_ar, 4),
+                "relu_sparsity": stats["relu_sparsity"],
+                "finish_reason": "eos" if ended else "length",
+            }
+        finally:
+            torch.set_num_threads(prev_torch_threads)
+
+    @torch.inference_mode()
     def answer(self, question: str, passes: int = 1, limit: int = 96) -> dict:
         prompt = f"User: {question}\nReason step by step.\nAssistant:"
         tokens = self.encode(prompt)
         if len(tokens) > 160:
             raise ValueError("Please shorten your question to fit 160 input tokens including the prompt.")
         return self.generate_tokens(tokens, passes=passes, limit=limit, rows=None)
+
+    @torch.inference_mode()
+    def answer_spec(self, question: str, passes: int = 1, limit: int = 96) -> dict:
+        prompt = f"User: {question}\nReason step by step.\nAssistant:"
+        tokens = self.encode(prompt)
+        if len(tokens) > 160:
+            raise ValueError("Please shorten your question to fit 160 input tokens including the prompt.")
+        return self.generate_tokens_spec(tokens, self._get_reason_draft(), passes=passes, limit=limit, rows=None)
 
     @torch.inference_mode()
     def answer_chat(self, question: str, rows=None, passes: int = 1, limit: int = 64, prompt: str | None = None) -> dict:
@@ -487,3 +796,23 @@ class Rattle700mModel:
         res = self.generate_tokens(tokens, passes=passes, limit=limit, rows=rows)
         res["mode"] = "chat"
         return res
+
+    @torch.inference_mode()
+    def answer_chat_spec(
+        self,
+        question: str,
+        rows=None,
+        proposals_path: str | Path | None = None,
+        passes: int = 1,
+        limit: int = 64,
+        prompt: str | None = None,
+    ) -> dict:
+        txt = prompt if prompt is not None else f"User: {question.strip()}\nAssistant:"
+        tokens = self.encode(txt)
+        if len(tokens) > self.max_seq - limit:
+            raise ValueError("Please shorten your question.")
+        drafter = self._get_chat_draft(proposals_path)
+        res = self.generate_tokens_spec(tokens, drafter, passes=passes, limit=limit, rows=rows)
+        res["mode"] = "chat"
+        return res
+

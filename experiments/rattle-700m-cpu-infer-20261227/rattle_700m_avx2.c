@@ -38,16 +38,24 @@ typedef int64_t (*fn_verify_kv_write_t)(int64_t layer, int64_t kv_pos, int64_t n
 typedef int64_t (*fn_verify_disjoint_t)(int64_t w_ptr, int64_t w_bytes, int64_t x_ptr, int64_t x_bytes, int64_t y_ptr, int64_t y_bytes);
 typedef int64_t (*fn_selfopt_select_t)(int64_t n_cands, const int64_t *gate_ok, const int64_t *median_ns);
 typedef int64_t (*fn_selfopt_admit_t)(int64_t winner_idx, int64_t winner_gate_ok, int64_t winner_ns, int64_t baseline_ns);
+typedef int64_t (*fn_spec_width_t)(int64_t avail, int64_t left);
+typedef int64_t (*fn_spec_accept_t)(int64_t p0, int64_t p1, int64_t p2, int64_t d0, int64_t d1, int64_t d2);
+typedef int64_t (*fn_spec_keep_t)(int64_t prior, int64_t take, int64_t width, int64_t max_seq);
+typedef int64_t (*fn_verify_kv_rollback_t)(int64_t cur_len, int64_t keep_len, int64_t max_seq);
 
 typedef struct {
     void *dl;
-    fn_verify_gemv_shape_t verify_gemv_shape;
-    fn_verify_q8_bounds_t  verify_q8_bounds;
-    fn_thread_slice_t      thread_slice;
-    fn_verify_kv_write_t   verify_kv_write;
-    fn_verify_disjoint_t   verify_disjoint;
-    fn_selfopt_select_t    selfopt_select;
-    fn_selfopt_admit_t     selfopt_admit;
+    fn_verify_gemv_shape_t  verify_gemv_shape;
+    fn_verify_q8_bounds_t   verify_q8_bounds;
+    fn_thread_slice_t       thread_slice;
+    fn_verify_kv_write_t    verify_kv_write;
+    fn_verify_disjoint_t    verify_disjoint;
+    fn_selfopt_select_t     selfopt_select;
+    fn_selfopt_admit_t      selfopt_admit;
+    fn_spec_width_t         spec_width;
+    fn_spec_accept_t        spec_accept;
+    fn_spec_keep_t          spec_keep;
+    fn_verify_kv_rollback_t verify_kv_rollback;
     int initialized;
 } RattleGates;
 
@@ -69,16 +77,21 @@ int rattle_700m_init_gates(const char *proved_so_path) {
         return -2;
     }
     g_gates.dl = h;
-    g_gates.verify_gemv_shape = (fn_verify_gemv_shape_t)dlsym(h, "rattle_700m_verify_gemv_shape");
-    g_gates.verify_q8_bounds  = (fn_verify_q8_bounds_t)dlsym(h, "rattle_700m_verify_q8_bounds");
-    g_gates.thread_slice      = (fn_thread_slice_t)dlsym(h, "rattle_700m_thread_slice");
-    g_gates.verify_kv_write   = (fn_verify_kv_write_t)dlsym(h, "rattle_700m_verify_kv_write");
-    g_gates.verify_disjoint   = (fn_verify_disjoint_t)dlsym(h, "rattle_700m_verify_disjoint");
-    g_gates.selfopt_select    = (fn_selfopt_select_t)dlsym(h, "rattle_700m_selfopt_select");
-    g_gates.selfopt_admit     = (fn_selfopt_admit_t)dlsym(h, "rattle_700m_selfopt_admit_winner");
+    g_gates.verify_gemv_shape  = (fn_verify_gemv_shape_t)dlsym(h, "rattle_700m_verify_gemv_shape");
+    g_gates.verify_q8_bounds   = (fn_verify_q8_bounds_t)dlsym(h, "rattle_700m_verify_q8_bounds");
+    g_gates.thread_slice       = (fn_thread_slice_t)dlsym(h, "rattle_700m_thread_slice");
+    g_gates.verify_kv_write    = (fn_verify_kv_write_t)dlsym(h, "rattle_700m_verify_kv_write");
+    g_gates.verify_disjoint    = (fn_verify_disjoint_t)dlsym(h, "rattle_700m_verify_disjoint");
+    g_gates.selfopt_select     = (fn_selfopt_select_t)dlsym(h, "rattle_700m_selfopt_select");
+    g_gates.selfopt_admit      = (fn_selfopt_admit_t)dlsym(h, "rattle_700m_selfopt_admit_winner");
+    g_gates.spec_width         = (fn_spec_width_t)dlsym(h, "rattle_700m_spec_width");
+    g_gates.spec_accept        = (fn_spec_accept_t)dlsym(h, "rattle_700m_spec_accept");
+    g_gates.spec_keep          = (fn_spec_keep_t)dlsym(h, "rattle_700m_spec_keep");
+    g_gates.verify_kv_rollback = (fn_verify_kv_rollback_t)dlsym(h, "rattle_700m_verify_kv_rollback");
     if (!g_gates.verify_gemv_shape || !g_gates.verify_q8_bounds || !g_gates.thread_slice ||
         !g_gates.verify_kv_write || !g_gates.verify_disjoint || !g_gates.selfopt_select ||
-        !g_gates.selfopt_admit) {
+        !g_gates.selfopt_admit || !g_gates.spec_width || !g_gates.spec_accept ||
+        !g_gates.spec_keep || !g_gates.verify_kv_rollback) {
         fprintf(stderr, "[rattle_700m_avx2] missing proved Rattle symbol in %s\n", proved_so_path);
         return -3;
     }
@@ -889,25 +902,26 @@ static void ff2_sparse_slice_batch(const PackedColMajorFF2 *m, const float *H_ff
             wc = col_f32;
         } else {
             const int8_t *wq = m->w_q8 + (size_t)k * D + r0;
-            __m256 vsc = _mm256_set1_ps(m->col_scales[k]);
             int64_t i = 0;
             for (; i + 7 < len; i += 8) {
                 __m256 wf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(wq + i))));
-                _mm256_storeu_ps(col_f32 + i, _mm256_mul_ps(wf, vsc));
+                _mm256_storeu_ps(col_f32 + i, wf);
             }
-            for (; i < len; i++) col_f32[i] = (float)wq[i] * m->col_scales[k];
+            for (; i < len; i++) col_f32[i] = (float)wq[i];
             wc = col_f32;
         }
 
+        const float scale_k = (m->mode == 2) ? m->col_scales[k] : 1.0f;
         for (int a = 0; a < n_act; a++) {
             float *xr = X_res + (size_t)active_b[a] * D + r0;
-            __m256 vv = _mm256_set1_ps(active_v[a]);
+            const float av = (m->mode == 2) ? (active_v[a] * scale_k) : active_v[a];
+            __m256 vv = _mm256_set1_ps(av);
             int64_t i = 0;
             for (; i + 7 < len; i += 8) {
                 __m256 vx = _mm256_loadu_ps(xr + i);
                 _mm256_storeu_ps(xr + i, _mm256_fmadd_ps(vv, _mm256_loadu_ps(wc + i), vx));
             }
-            for (; i < len; i++) xr[i] += active_v[a] * wc[i];
+            for (; i < len; i++) xr[i] += av * wc[i];
         }
     }
 }
@@ -1030,6 +1044,17 @@ int rattle_700m_set_threads(Rattle700mEngine *e, int n_threads) {
 
 void rattle_700m_reset_kv(Rattle700mEngine *e) {
     if (e) e->kv_len = 0;
+}
+
+int rattle_700m_get_kv_len(const Rattle700mEngine *e) {
+    return e ? e->kv_len : -1;
+}
+
+int rattle_700m_rollback_kv(Rattle700mEngine *e, int keep_len) {
+    if (!e || !g_gates.initialized) return -1;
+    if (g_gates.verify_kv_rollback(e->kv_len, keep_len, e->max_seq) != 1) return -2;
+    e->kv_len = keep_len;
+    return 0;
 }
 
 void rattle_700m_reset_stats(Rattle700mEngine *e) {
@@ -1390,8 +1415,7 @@ int rattle_700m_backbone_forward(
                 gemm_batch_slice(&L->ff0, e->buf_h, e->buf_xq, e->buf_xsc, e->buf_ff, B, b_ff[0], b_ff[1], 0, 1);
                 #pragma omp barrier
 
-                #pragma omp single
-                {
+                if (tid == 0) {
                     uint64_t act = 0;
                     for (int idx = 0; idx < B * R700_D_FF; idx++) {
                         if (e->buf_ff[idx] > 0.0f) act++;
@@ -1489,6 +1513,243 @@ int rattle_700m_ar_head(
             }
         }
         *out_argmax = bi;
+    }
+    return 0;
+}
+
+// ============================================================================
+// Single-Read Multi-Token LM Head (B in 1..8) for Speculative Verification
+// Reads each of the 128,815 LM-head rows ONCE from DRAM across all B tokens!
+// If out_logits_opt == NULL, computes exact argmax purely in registers (zero 2MB write).
+// ============================================================================
+int rattle_700m_ar_head_batch(
+    Rattle700mEngine *e, int B, const float *H_last,
+    float *out_logits_opt, int64_t *out_argmax_B
+) {
+    if (!e || !g_gates.initialized || !H_last || !out_argmax_B || B < 1 || B > 8) return -1;
+    if (B == 1 && out_logits_opt != NULL) {
+        return rattle_700m_ar_head(e, H_last, out_logits_opt, out_argmax_B);
+    }
+
+    const int n_threads = e->n_threads;
+    const int ar_mode = e->ar_mode;
+    const int vocab = e->vocab;
+    const int K = R700_D_MODEL;
+    const int n_grp = K / R700_Q8_GRP;
+
+    if (out_logits_opt != NULL) {
+        if (g_gates.verify_disjoint(
+                (int64_t)(uintptr_t)(ar_mode == 0 ? (void *)e->ar_proj.w_fp32 :
+                                     ar_mode == 1 ? (void *)e->ar_proj.w_f16 : (void *)e->ar_proj.w_q8),
+                (int64_t)e->ar_proj.w_bytes,
+                (int64_t)(uintptr_t)H_last, (int64_t)((size_t)B * K * sizeof(float)),
+                (int64_t)(uintptr_t)out_logits_opt, (int64_t)((size_t)B * (size_t)vocab * sizeof(float))) != 1) {
+            return -2;
+        }
+    }
+
+    int8_t hq[8][R700_D_MODEL];
+    float hsc[8][R700_D_MODEL / R700_Q8_GRP];
+    if (ar_mode == 2) {
+        for (int b = 0; b < B; b++) {
+            int mq = quantize_vec_q8_g128(H_last + (size_t)b * K, K, hq[b], hsc[b]);
+            if (g_gates.verify_q8_bounds(K, 127, mq) != 1) return -3;
+        }
+    }
+
+    float td0[8], td1[8];
+    for (int b = 0; b < B; b++) {
+        const float *hb = H_last + (size_t)b * K;
+        float s0 = e->ar_think_bias[0];
+        float s1 = e->ar_think_bias[1];
+        for (int i = 0; i < K; i++) {
+            s0 += hb[i] * e->ar_think_delta[i];
+            s1 += hb[i] * e->ar_think_delta[K + i];
+        }
+        td0[b] = s0;
+        td1[b] = s1;
+    }
+
+    float best_v_t[32][8];
+    int64_t best_i_t[32][8];
+
+    #pragma omp parallel num_threads(n_threads)
+    {
+        const int tid = omp_get_thread_num();
+        int64_t bounds[2] = {0, 0};
+        g_gates.thread_slice(vocab, n_threads, tid, bounds);
+        const int64_t r0 = bounds[0], r1 = bounds[1];
+
+        float bv[8];
+        int64_t bi[8];
+        for (int b = 0; b < B; b++) { bv[b] = -1e30f; bi[b] = r0; }
+
+        const float *bias = e->ar_proj.bias;
+
+        if (ar_mode == 0 || ar_mode == 1) {
+            float w_buf[R700_D_MODEL];
+            for (int64_t r = r0; r < r1; r++) {
+                const float *wr;
+                if (ar_mode == 0) {
+                    wr = e->ar_proj.w_fp32 + (size_t)r * K;
+                } else {
+                    const uint16_t *wh = e->ar_proj.w_f16 + (size_t)r * K;
+                    for (int k = 0; k < K; k += 8) {
+                        _mm256_storeu_ps(w_buf + k, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(wh + k))));
+                    }
+                    wr = w_buf;
+                }
+                const float br = bias ? bias[r] : 0.0f;
+                float vals[8];
+
+                int b = 0;
+                for (; b + 3 < B; b += 4) {
+                    const float *h0 = H_last + (size_t)(b + 0) * K;
+                    const float *h1 = H_last + (size_t)(b + 1) * K;
+                    const float *h2 = H_last + (size_t)(b + 2) * K;
+                    const float *h3 = H_last + (size_t)(b + 3) * K;
+                    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+                    for (int k = 0; k < K; k += 8) {
+                        __m256 vw = _mm256_loadu_ps(wr + k);
+                        a0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(h0 + k), a0);
+                        a1 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(h1 + k), a1);
+                        a2 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(h2 + k), a2);
+                        a3 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(h3 + k), a3);
+                    }
+                    vals[b + 0] = hsum256_ps(a0) + br;
+                    vals[b + 1] = hsum256_ps(a1) + br;
+                    vals[b + 2] = hsum256_ps(a2) + br;
+                    vals[b + 3] = hsum256_ps(a3) + br;
+                }
+                if (b + 2 < B) {
+                    const float *h0 = H_last + (size_t)(b + 0) * K;
+                    const float *h1 = H_last + (size_t)(b + 1) * K;
+                    const float *h2 = H_last + (size_t)(b + 2) * K;
+                    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps();
+                    for (int k = 0; k < K; k += 8) {
+                        __m256 vw = _mm256_loadu_ps(wr + k);
+                        a0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(h0 + k), a0);
+                        a1 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(h1 + k), a1);
+                        a2 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(h2 + k), a2);
+                    }
+                    vals[b + 0] = hsum256_ps(a0) + br;
+                    vals[b + 1] = hsum256_ps(a1) + br;
+                    vals[b + 2] = hsum256_ps(a2) + br;
+                    b += 3;
+                } else if (b + 1 < B) {
+                    const float *h0 = H_last + (size_t)(b + 0) * K;
+                    const float *h1 = H_last + (size_t)(b + 1) * K;
+                    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                    for (int k = 0; k < K; k += 8) {
+                        __m256 vw = _mm256_loadu_ps(wr + k);
+                        a0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(h0 + k), a0);
+                        a1 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(h1 + k), a1);
+                    }
+                    vals[b + 0] = hsum256_ps(a0) + br;
+                    vals[b + 1] = hsum256_ps(a1) + br;
+                    b += 2;
+                }
+                for (; b < B; b++) {
+                    const float *h0 = H_last + (size_t)b * K;
+                    __m256 a0 = _mm256_setzero_ps();
+                    for (int k = 0; k < K; k += 8) {
+                        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + k), _mm256_loadu_ps(h0 + k), a0);
+                    }
+                    vals[b] = hsum256_ps(a0) + br;
+                }
+
+                if (r == 128798) { for (int u = 0; u < B; u++) vals[u] += td0[u]; }
+                else if (r == 128799) { for (int u = 0; u < B; u++) vals[u] += td1[u]; }
+
+                for (int u = 0; u < B; u++) {
+                    if (out_logits_opt) out_logits_opt[(size_t)u * vocab + r] = vals[u];
+                    if (vals[u] > bv[u]) { bv[u] = vals[u]; bi[u] = r; }
+                }
+            }
+        } else {
+            const __m256i ones16 = _mm256_set1_epi16(1);
+            for (int64_t r = r0; r < r1; r++) {
+                const int8_t *wr = e->ar_proj.w_q8 + (size_t)r * K;
+                const float *ws = e->ar_proj.w_scales + (size_t)r * n_grp;
+                const float br = bias ? bias[r] : 0.0f;
+                float vals[8];
+
+                int b = 0;
+                for (; b + 3 < B; b += 4) {
+                    __m128 accf = _mm_setzero_ps();
+                    for (int g = 0; g < n_grp; g++) {
+                        int base = g * R700_Q8_GRP;
+                        __m256i i0 = _mm256_setzero_si256(), i1 = _mm256_setzero_si256();
+                        __m256i i2 = _mm256_setzero_si256(), i3 = _mm256_setzero_si256();
+                        for (int off = 0; off < R700_Q8_GRP; off += 32) {
+                            __m256i vw = _mm256_loadu_si256((const __m256i *)(wr + base + off));
+                            __m256i aw = _mm256_abs_epi8(vw);
+                            __m256i p0 = _mm256_maddubs_epi16(aw, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)(hq[b+0] + base + off)), vw));
+                            __m256i p1 = _mm256_maddubs_epi16(aw, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)(hq[b+1] + base + off)), vw));
+                            __m256i p2 = _mm256_maddubs_epi16(aw, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)(hq[b+2] + base + off)), vw));
+                            __m256i p3 = _mm256_maddubs_epi16(aw, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)(hq[b+3] + base + off)), vw));
+                            i0 = _mm256_add_epi32(i0, _mm256_madd_epi16(p0, ones16));
+                            i1 = _mm256_add_epi32(i1, _mm256_madd_epi16(p1, ones16));
+                            i2 = _mm256_add_epi32(i2, _mm256_madd_epi16(p2, ones16));
+                            i3 = _mm256_add_epi32(i3, _mm256_madd_epi16(p3, ones16));
+                        }
+                        __m256i h01 = _mm256_hadd_epi32(i0, i1);
+                        __m256i h23 = _mm256_hadd_epi32(i2, i3);
+                        __m256i h0123 = _mm256_hadd_epi32(h01, h23);
+                        __m128i sum4 = _mm_add_epi32(_mm256_castsi256_si128(h0123),
+                                                     _mm256_extracti128_si256(h0123, 1));
+                        __m128 f4 = _mm_cvtepi32_ps(sum4);
+                        __m128 sc4 = _mm_mul_ps(_mm_set_ps(hsc[b+3][g], hsc[b+2][g], hsc[b+1][g], hsc[b+0][g]),
+                                                _mm_set1_ps(ws[g]));
+                        accf = _mm_fmadd_ps(f4, sc4, accf);
+                    }
+                    float v4[4];
+                    _mm_storeu_ps(v4, accf);
+                    for (int u = 0; u < 4; u++) vals[b + u] = v4[u] + br;
+                }
+                for (; b < B; b++) {
+                    float acc = 0.0f;
+                    for (int g = 0; g < n_grp; g++) {
+                        int base = g * R700_Q8_GRP;
+                        __m256i i0 = _mm256_setzero_si256();
+                        for (int off = 0; off < R700_Q8_GRP; off += 32) {
+                            __m256i vw = _mm256_loadu_si256((const __m256i *)(wr + base + off));
+                            __m256i p = _mm256_maddubs_epi16(_mm256_abs_epi8(vw),
+                                                              _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)(hq[b] + base + off)), vw));
+                            i0 = _mm256_add_epi32(i0, _mm256_madd_epi16(p, ones16));
+                        }
+                        acc += (float)hsum256_epi32(i0) * (ws[g] * hsc[b][g]);
+                    }
+                    vals[b] = acc + br;
+                }
+
+                if (r == 128798) { for (int u = 0; u < B; u++) vals[u] += td0[u]; }
+                else if (r == 128799) { for (int u = 0; u < B; u++) vals[u] += td1[u]; }
+
+                for (int u = 0; u < B; u++) {
+                    if (out_logits_opt) out_logits_opt[(size_t)u * vocab + r] = vals[u];
+                    if (vals[u] > bv[u]) { bv[u] = vals[u]; bi[u] = r; }
+                }
+            }
+        }
+
+        for (int b = 0; b < B; b++) {
+            best_v_t[tid][b] = bv[b];
+            best_i_t[tid][b] = bi[b];
+        }
+    }
+
+    for (int b = 0; b < B; b++) {
+        float bv = best_v_t[0][b];
+        int64_t bi = best_i_t[0][b];
+        for (int t = 1; t < n_threads; t++) {
+            if (best_v_t[t][b] > bv || (best_v_t[t][b] == bv && best_i_t[t][b] < bi)) {
+                bv = best_v_t[t][b];
+                bi = best_i_t[t][b];
+            }
+        }
+        out_argmax_B[b] = bi;
     }
     return 0;
 }
