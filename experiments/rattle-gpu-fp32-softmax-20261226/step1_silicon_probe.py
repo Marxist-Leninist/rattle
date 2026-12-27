@@ -256,8 +256,20 @@ _, got_ra, got_rr = run_sfu_batch(rcp_active_sorted)
 ref_r64 = 1.0 / rcp_active_sorted.astype(np.float64)
 ulp_ra = fp32_ulp_dist(got_ra, ref_r64)
 ulp_rr = fp32_ulp_dist(got_rr, ref_r64)
-rel_ra = np.abs(got_ra.astype(np.float64) - ref_r64) / ref_r64
-rel_rr = np.abs(got_rr.astype(np.float64) - ref_r64) / ref_r64
+# For x > 0 the relative error of y vs 1/x is |x*y - 1|.
+# Two binary32 numbers have an exact binary64 product. Near 1 the
+# subtraction is also exact. Keep the ULP and relative witnesses separate.
+def rcp_relative(x, y):
+    prod = x.astype(np.float64) * y.astype(np.float64)
+    if not np.all((prod >= 0.5) & (prod <= 2.0)):
+        raise ValueError("non-finite or grossly inaccurate reciprocal")
+    return np.abs(prod - 1.0)
+
+
+rel_ra = rcp_relative(rcp_active_sorted, got_ra)
+rel_rr = rcp_relative(rcp_active_sorted, got_rr)
+idx_rel_ra = int(np.argmax(rel_ra))
+idx_rel_rr = int(np.argmax(rel_rr))
 idx_max_ra = int(np.argmax(ulp_ra))
 idx_max_rr = int(np.argmax(ulp_rr))
 pow2_vals = np.array([2.0**k for k in range(0, 13)], dtype=np.float32)
@@ -301,8 +313,6 @@ libm.fmaf.restype = C.c_float
 fma_ref_4k = np.array(
     [
         np.float32(libm.fmaf(float(a_ar[i]), float(b_ar[i]), float(c_ar[i])))
-        if (math.isfinite(a_ar[i]) and math.isfinite(b_ar[i]) and math.isfinite(c_ar[i]))
-        else g_fma[i]
         for i in range(4096)
     ],
     dtype=np.float32,
@@ -335,12 +345,16 @@ sfu_report = {
         "n_inputs": int(len(rcp_active_sorted)),
         "approx_ftz_max_ulp": int(ulp_ra[idx_max_ra]),
         "approx_ftz_mean_ulp": float(np.mean(ulp_ra)),
-        "approx_ftz_max_rel_err": float(rel_ra[idx_max_ra]),
+        "approx_ftz_max_rel_err": float(rel_ra[idx_rel_ra]),
+        "approx_ftz_max_rel_in_val": float(rcp_active_sorted[idx_rel_ra]),
+        "approx_ftz_max_rel_out_val": float(got_ra[idx_rel_ra]),
         "approx_ftz_worst_in_hex": f"0x{int(rcp_active_sorted[idx_max_ra:idx_max_ra+1].view(np.uint32)[0]):08x}",
         "approx_ftz_worst_in_val": float(rcp_active_sorted[idx_max_ra]),
         "approx_ftz_pow2_exact": pow2_ra_exact,
         "rcp_rn_max_ulp": int(ulp_rr[idx_max_rr]),
-        "rcp_rn_max_rel_err": float(rel_rr[idx_max_rr]),
+        "rcp_rn_max_rel_err": float(rel_rr[idx_rel_rr]),
+        "rcp_rn_max_rel_in_val": float(rcp_active_sorted[idx_rel_rr]),
+        "rcp_rn_max_rel_out_val": float(got_rr[idx_rel_rr]),
     },
     "ieee754_basic_ops_gtx1650": {
         "n_inputs": N_AR,

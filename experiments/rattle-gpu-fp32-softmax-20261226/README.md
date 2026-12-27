@@ -1,5 +1,7 @@
 # GPU IEEE-754 FP32 Online Softmax & Backward VJP: Direct `sm_75` SASS, Polymorphic `OrderedField` + `RattleFloats` Theory, Z3 `QF_FPBV` ELF Translation Validation, & Physical GTX 1650 Silicon Qualification
 
+**27 December correction.** The archived GTX 1650 probe selected the largest ULP distance when reporting two reciprocal relative errors. Those two historical relative-error fields are invalid. The corrected script computes the maxima independently and also compares the infinite-input FMA case against libm. The archived output is preserved. The [new short-row experiment](../rattle-sm75-small-softmax-20261227/) includes exhaustive interval checks and a separate GTX 1660 SUPER measurement.
+
 Closes the open **GPU floating-point softmax** verification and physical silicon gaps in `Marxist-Leninist/rattle`:
 
 1. **Physical Turing `sm_75` (`NVIDIA GeForce GTX 1650`) Hardware SFU & IEEE-754 Silicon Characterization** (`1,179,648` SFU probes + `131,072` basic IEEE-754 probes).
@@ -21,9 +23,9 @@ Confirmed with `nvdisasm` that the probe cubin emits literal `MUFU.EX2` and `MUF
 |---|---|---:|---:|---:|---|
 | `MUFU.EX2` (`ex2.approx.ftz.f32`) | Active softmax `[-126.0, 0.0]` | `524,288` | **2** (`0.598`) | `1.423e-7` (`< 2.4 u_32`) | `0` monotonicity violations; `ex2(±0.0)=1.0` & `ex2(-inf)=+0.0` exact |
 | `MUFU.EX2` FTZ subnormal cliff | `[-150.0, -126.0]` | `131,072` | FTZ flush | max abs `1.175e-38` | `131,071/131,072` flush cleanly to `+0.0`; `first_nonzero = -126.0` |
-| `MUFU.RCP` (`rcp.approx.ftz.f32`) | Softmax denom `[1.0, 4096.0]` | `524,288` | **1** (`0.134`) | `2.984e-8` (`0.50 u_32`) | Exact on all `2^0..2^12` |
-| `rcp.rn.f32` (used in our online kernel) | Softmax denom `[1.0, 4096.0]` | `524,288` | **0** (`0.000`) | `0.0` | Bit-exact IEEE-754 reciprocal (`0.0 ULP`) across all `524,288` denominators |
-| `FADD` / `FMUL` / `FFMA` / `FMNMX` | Random + tie/specials | `131,072` | `0` | — | `FADD` `131,072/131,072`, `FMUL` `131,072/131,072`, `FFMA` `4,096/4,096` vs `libm fmaf`; `FMNMX` `131,071/131,072` (signed-zero `max(+0.0, -0.0)` IEEE-754-2008 quirk) |
+| `MUFU.RCP` (`rcp.approx.ftz.f32`) | Softmax denom `[1.0, 4096.0]` | `524,288` | **1** (`0.134`) | withdrawn | Exact on all `2^0..2^12` |
+| `rcp.rn.f32` (used in our online kernel) | Softmax denom `[1.0, 4096.0]` | `524,288` | **0** (`0.000`) | withdrawn | Bit-exact IEEE-754 reciprocal (`0.0 ULP`) across all `524,288` denominators |
+| `FADD` / `FMUL` / `FFMA` / `FMNMX` | Random + tie/specials | `131,072` | `0` | — | `FADD` `131,072/131,072`, `FMUL` `131,072/131,072`, `FFMA` `4,095` independent comparisons against `libm fmaf` in the archived run; `FMNMX` `131,071/131,072` (signed-zero `max(+0.0, -0.0)` IEEE-754-2008 quirk) |
 
 ---
 
@@ -49,7 +51,7 @@ Emitted live by `rattle_gpu_fp32_softmax_proved.so` (`rattle_sm75_emit_softmax_t
   - Global max errors vs exact FP64: `max_abs_p = 1.97e-7`, `max_prob_sum_err = 2.10e-7`, `max_norm_vjp = 1.69e-7`, `max_norm_vjp_sum_err = 1.98e-7`; central finite-difference Jacobian max error at `N=64`: `5.60e-8`.
   - All-masked (`-inf`) rows with `g = 1e10` produce exact `0.0` probabilities and `0.0` VJP gradients (zero `0/0 = NaN`).
   - Causal triangle attention (`S = 64, 256, 512`, `3,328` rows): upper triangle strictly `0.0` on both `P` and `dX`, matching PyTorch CUDA within `1.79e-7..3.58e-7` (`P`) and `4.62e-7..1.37e-6` (`dX`).
-  - **Empirical Silicon NaN Finding**: Turing `FMNMX` (`maxNum`) + ordered PTX `setp.ne.f32` treats a `NaN` logit lane as masked `0.0` (`sum(P) = 1.0`, `nan_propagation_verified = false`, `nan_fmnmx_ordered_ne_masked_zero = true`). Host/pre-launch NaN rejection is therefore enforced by our Z3-proved `rattle_fp32_classify_softmax_logit` (`-2` on all `NaN` payloads) and `rattle_fp32_max_ieee_bits` (IEEE-754-2019 NaN-propagating `maximum`).
+  - **Empirical Silicon NaN Finding**: Turing `FMNMX` (`maxNum`) + ordered PTX `setp.ne.f32` treats a `NaN` logit lane as masked `0.0` (`sum(P) = 1.0`, `nan_propagation_verified = false`, `nan_fmnmx_ordered_ne_masked_zero = true`). The original timing harness does not call the classifier. A host adapter can use the Z3-proved `rattle_fp32_classify_softmax_logit` (`-2` on all `NaN` payloads) and `rattle_fp32_max_ieee_bits` (IEEE-754-2019 NaN-propagating `maximum`).
   - **Physical Silicon Hardware Mutants (`3/3` caught on live `GTX 1650`)**: NOPing `MUFU.EX2` (slot `61` → `max_err = 0.7045`), `BAR.SYNC` (slot `150` → `max_err = 0.0177`), and backward `SHFL.BFLY` (slot `112` → `max_err = 0.4035`).
 
 ### Wall-Clock GPU Benchmark (`GTX 1650`, CUDA Events, 7 Trials × 20 Replays)
