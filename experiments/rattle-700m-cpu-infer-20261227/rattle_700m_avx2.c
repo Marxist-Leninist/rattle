@@ -42,20 +42,26 @@ typedef int64_t (*fn_spec_width_t)(int64_t avail, int64_t left);
 typedef int64_t (*fn_spec_accept_t)(int64_t p0, int64_t p1, int64_t p2, int64_t d0, int64_t d1, int64_t d2);
 typedef int64_t (*fn_spec_keep_t)(int64_t prior, int64_t take, int64_t width, int64_t max_seq);
 typedef int64_t (*fn_verify_kv_rollback_t)(int64_t cur_len, int64_t keep_len, int64_t max_seq);
+typedef int64_t (*fn_verify_ff2_overlay_t)(int64_t rank, int64_t d_ff, int64_t d_model);
+typedef int64_t (*fn_verify_prefix_reuse_t)(int64_t cached_len, int64_t lcp_len, int64_t new_prompt_len, int64_t max_seq);
+typedef int64_t (*fn_verify_chat_mask_t)(int64_t think_start, int64_t think_end, int64_t vocab);
 
 typedef struct {
     void *dl;
-    fn_verify_gemv_shape_t  verify_gemv_shape;
-    fn_verify_q8_bounds_t   verify_q8_bounds;
-    fn_thread_slice_t       thread_slice;
-    fn_verify_kv_write_t    verify_kv_write;
-    fn_verify_disjoint_t    verify_disjoint;
-    fn_selfopt_select_t     selfopt_select;
-    fn_selfopt_admit_t      selfopt_admit;
-    fn_spec_width_t         spec_width;
-    fn_spec_accept_t        spec_accept;
-    fn_spec_keep_t          spec_keep;
-    fn_verify_kv_rollback_t verify_kv_rollback;
+    fn_verify_gemv_shape_t   verify_gemv_shape;
+    fn_verify_q8_bounds_t    verify_q8_bounds;
+    fn_thread_slice_t        thread_slice;
+    fn_verify_kv_write_t     verify_kv_write;
+    fn_verify_disjoint_t     verify_disjoint;
+    fn_selfopt_select_t      selfopt_select;
+    fn_selfopt_admit_t       selfopt_admit;
+    fn_spec_width_t          spec_width;
+    fn_spec_accept_t         spec_accept;
+    fn_spec_keep_t           spec_keep;
+    fn_verify_kv_rollback_t  verify_kv_rollback;
+    fn_verify_ff2_overlay_t  verify_ff2_overlay;
+    fn_verify_prefix_reuse_t verify_prefix_reuse;
+    fn_verify_chat_mask_t    verify_chat_mask;
     int initialized;
 } RattleGates;
 
@@ -77,21 +83,25 @@ int rattle_700m_init_gates(const char *proved_so_path) {
         return -2;
     }
     g_gates.dl = h;
-    g_gates.verify_gemv_shape  = (fn_verify_gemv_shape_t)dlsym(h, "rattle_700m_verify_gemv_shape");
-    g_gates.verify_q8_bounds   = (fn_verify_q8_bounds_t)dlsym(h, "rattle_700m_verify_q8_bounds");
-    g_gates.thread_slice       = (fn_thread_slice_t)dlsym(h, "rattle_700m_thread_slice");
-    g_gates.verify_kv_write    = (fn_verify_kv_write_t)dlsym(h, "rattle_700m_verify_kv_write");
-    g_gates.verify_disjoint    = (fn_verify_disjoint_t)dlsym(h, "rattle_700m_verify_disjoint");
-    g_gates.selfopt_select     = (fn_selfopt_select_t)dlsym(h, "rattle_700m_selfopt_select");
-    g_gates.selfopt_admit      = (fn_selfopt_admit_t)dlsym(h, "rattle_700m_selfopt_admit_winner");
-    g_gates.spec_width         = (fn_spec_width_t)dlsym(h, "rattle_700m_spec_width");
-    g_gates.spec_accept        = (fn_spec_accept_t)dlsym(h, "rattle_700m_spec_accept");
-    g_gates.spec_keep          = (fn_spec_keep_t)dlsym(h, "rattle_700m_spec_keep");
-    g_gates.verify_kv_rollback = (fn_verify_kv_rollback_t)dlsym(h, "rattle_700m_verify_kv_rollback");
+    g_gates.verify_gemv_shape   = (fn_verify_gemv_shape_t)dlsym(h, "rattle_700m_verify_gemv_shape");
+    g_gates.verify_q8_bounds    = (fn_verify_q8_bounds_t)dlsym(h, "rattle_700m_verify_q8_bounds");
+    g_gates.thread_slice        = (fn_thread_slice_t)dlsym(h, "rattle_700m_thread_slice");
+    g_gates.verify_kv_write     = (fn_verify_kv_write_t)dlsym(h, "rattle_700m_verify_kv_write");
+    g_gates.verify_disjoint     = (fn_verify_disjoint_t)dlsym(h, "rattle_700m_verify_disjoint");
+    g_gates.selfopt_select      = (fn_selfopt_select_t)dlsym(h, "rattle_700m_selfopt_select");
+    g_gates.selfopt_admit       = (fn_selfopt_admit_t)dlsym(h, "rattle_700m_selfopt_admit_winner");
+    g_gates.spec_width          = (fn_spec_width_t)dlsym(h, "rattle_700m_spec_width");
+    g_gates.spec_accept         = (fn_spec_accept_t)dlsym(h, "rattle_700m_spec_accept");
+    g_gates.spec_keep           = (fn_spec_keep_t)dlsym(h, "rattle_700m_spec_keep");
+    g_gates.verify_kv_rollback  = (fn_verify_kv_rollback_t)dlsym(h, "rattle_700m_verify_kv_rollback");
+    g_gates.verify_ff2_overlay  = (fn_verify_ff2_overlay_t)dlsym(h, "rattle_700m_verify_ff2_overlay");
+    g_gates.verify_prefix_reuse = (fn_verify_prefix_reuse_t)dlsym(h, "rattle_700m_verify_prefix_reuse");
+    g_gates.verify_chat_mask    = (fn_verify_chat_mask_t)dlsym(h, "rattle_700m_verify_chat_mask");
     if (!g_gates.verify_gemv_shape || !g_gates.verify_q8_bounds || !g_gates.thread_slice ||
         !g_gates.verify_kv_write || !g_gates.verify_disjoint || !g_gates.selfopt_select ||
         !g_gates.selfopt_admit || !g_gates.spec_width || !g_gates.spec_accept ||
-        !g_gates.spec_keep || !g_gates.verify_kv_rollback) {
+        !g_gates.spec_keep || !g_gates.verify_kv_rollback || !g_gates.verify_ff2_overlay ||
+        !g_gates.verify_prefix_reuse || !g_gates.verify_chat_mask) {
         fprintf(stderr, "[rattle_700m_avx2] missing proved Rattle symbol in %s\n", proved_so_path);
         return -3;
     }
@@ -926,6 +936,73 @@ static void ff2_sparse_slice_batch(const PackedColMajorFF2 *m, const float *H_ff
     }
 }
 
+// Exact sparse AVX2 Layer-23 AlphaEdit low-rank overlay (B @ (A @ ReLU(ff.0))) for B=1:
+// Reuses the 97.3%-sparse nz_idx/nz_val already computed for ff.2! (<1 us per token, zero barriers)
+static void ff2_overlay_sparse_slice_b1(
+    const float *A_col, const float *B_mat, int rank,
+    const int *nz_idx, const float *nz_val, int nnz,
+    float *x_res, int64_t r0, int64_t r1
+) {
+    float tmp[128];
+    memset(tmp, 0, (size_t)rank * sizeof(float));
+    for (int j = 0; j < nnz; j++) {
+        const float *ac = A_col + (size_t)nz_idx[j] * rank;
+        __m256 vv = _mm256_set1_ps(nz_val[j]);
+        int u = 0;
+        for (; u + 7 < rank; u += 8) {
+            _mm256_storeu_ps(tmp + u, _mm256_fmadd_ps(vv, _mm256_loadu_ps(ac + u), _mm256_loadu_ps(tmp + u)));
+        }
+        for (; u < rank; u++) tmp[u] += nz_val[j] * ac[u];
+    }
+    for (int64_t r = r0; r < r1; r++) {
+        const float *br = B_mat + (size_t)r * rank;
+        __m256 acc = _mm256_setzero_ps();
+        int u = 0;
+        for (; u + 7 < rank; u += 8) {
+            acc = _mm256_fmadd_ps(_mm256_loadu_ps(br + u), _mm256_loadu_ps(tmp + u), acc);
+        }
+        float s = hsum256_ps(acc);
+        for (; u < rank; u++) s += br[u] * tmp[u];
+        x_res[r] += s;
+    }
+}
+
+// Exact sparse AVX2 Layer-23 AlphaEdit low-rank overlay for B > 1 (prefill / speculative verify)
+static void ff2_overlay_sparse_slice_batch(
+    const float *A_col, const float *B_mat, int rank,
+    const float *H_ff, float *X_res, int B, int64_t r0, int64_t r1
+) {
+    float tmp[128];
+    for (int b = 0; b < B; b++) {
+        const float *hf = H_ff + (size_t)b * R700_D_FF;
+        memset(tmp, 0, (size_t)rank * sizeof(float));
+        for (int k = 0; k < R700_D_FF; k++) {
+            float v = hf[k];
+            if (v > 0.0f) {
+                const float *ac = A_col + (size_t)k * rank;
+                __m256 vv = _mm256_set1_ps(v);
+                int u = 0;
+                for (; u + 7 < rank; u += 8) {
+                    _mm256_storeu_ps(tmp + u, _mm256_fmadd_ps(vv, _mm256_loadu_ps(ac + u), _mm256_loadu_ps(tmp + u)));
+                }
+                for (; u < rank; u++) tmp[u] += v * ac[u];
+            }
+        }
+        float *xr = X_res + (size_t)b * R700_D_MODEL;
+        for (int64_t r = r0; r < r1; r++) {
+            const float *br = B_mat + (size_t)r * rank;
+            __m256 acc = _mm256_setzero_ps();
+            int u = 0;
+            for (; u + 7 < rank; u += 8) {
+                acc = _mm256_fmadd_ps(_mm256_loadu_ps(br + u), _mm256_loadu_ps(tmp + u), acc);
+            }
+            float s = hsum256_ps(acc);
+            for (; u < rank; u++) s += br[u] * tmp[u];
+            xr[r] += s;
+        }
+    }
+}
+
 // ============================================================================
 // Full 24-Layer AGILLM-3 700M Engine State
 // ============================================================================
@@ -955,6 +1032,12 @@ typedef struct {
     PackedLinear ar_proj; // [vocab, 1024]
     float ar_think_delta[2 * R700_D_MODEL];
     float ar_think_bias[2];
+
+    // Optional runtime-toggleable Layer-23 AlphaEdit low-rank overlay (B @ A) & chat <think> mask
+    int    ff2_ov_rank;          // 0 if unloaded, 1..128 if loaded
+    float *ff2_ov_A_col;         // [4096, rank] column-major FP32
+    float *ff2_ov_B;             // [1024, rank] row-major FP32
+    int    chat_overlay_enabled; // 0 = untouched reasoning, 1 = chat AlphaEdit + <think> mask
 
     // Pre-allocated KV Cache:
     //   K: [24, 16, max_seq, 128]
@@ -1023,6 +1106,8 @@ void rattle_700m_destroy(Rattle700mEngine *e) {
         free_packed_ff2(&e->layers[i].ff2);
     }
     free_packed_linear(&e->ar_proj);
+    free(e->ff2_ov_A_col);
+    free(e->ff2_ov_B);
     free(e->k_cache);
     free(e->v_cache);
     free(e->buf_x);
@@ -1054,6 +1139,41 @@ int rattle_700m_rollback_kv(Rattle700mEngine *e, int keep_len) {
     if (!e || !g_gates.initialized) return -1;
     if (g_gates.verify_kv_rollback(e->kv_len, keep_len, e->max_seq) != 1) return -2;
     e->kv_len = keep_len;
+    return 0;
+}
+
+int rattle_700m_load_ff2_overlay(
+    Rattle700mEngine *e, int rank, const float *A_rowmajor, const float *B_rowmajor
+) {
+    if (!e || !g_gates.initialized || !A_rowmajor || !B_rowmajor) return -1;
+    if (g_gates.verify_ff2_overlay(rank, R700_D_FF, R700_D_MODEL) != 1) return -2;
+    float *A_col = (float *)aligned_alloc64((size_t)R700_D_FF * (size_t)rank * sizeof(float));
+    float *B_mat = (float *)aligned_alloc64((size_t)R700_D_MODEL * (size_t)rank * sizeof(float));
+    if (!A_col || !B_mat) {
+        free(A_col);
+        free(B_mat);
+        return -3;
+    }
+    for (int k = 0; k < R700_D_FF; k++) {
+        for (int j = 0; j < rank; j++) {
+            A_col[(size_t)k * rank + j] = A_rowmajor[(size_t)j * R700_D_FF + k];
+        }
+    }
+    memcpy(B_mat, B_rowmajor, (size_t)R700_D_MODEL * (size_t)rank * sizeof(float));
+    free(e->ff2_ov_A_col);
+    free(e->ff2_ov_B);
+    e->ff2_ov_A_col = A_col;
+    e->ff2_ov_B = B_mat;
+    e->ff2_ov_rank = rank;
+    return 0;
+}
+
+int rattle_700m_set_chat_overlay(Rattle700mEngine *e, int enabled) {
+    if (!e || !g_gates.initialized || (enabled != 0 && enabled != 1)) return -1;
+    if (enabled == 1) {
+        if (g_gates.verify_chat_mask(128798, 128799, e->vocab) != 1) return -2;
+    }
+    e->chat_overlay_enabled = enabled;
     return 0;
 }
 
@@ -1277,6 +1397,12 @@ int rattle_700m_backbone_forward(
                     e->ff2_active_neurons += (uint64_t)nnz;
                 }
                 ff2_sparse_slice_b1(&L->ff2, nz_idx_loc, nz_val_loc, nnz, e->buf_x, b_d[0], b_d[1]);
+                if (layer == R700_N_LAYERS - 1 && e->chat_overlay_enabled && e->ff2_ov_rank > 0) {
+                    ff2_overlay_sparse_slice_b1(
+                        e->ff2_ov_A_col, e->ff2_ov_B, e->ff2_ov_rank,
+                        nz_idx_loc, nz_val_loc, nnz, e->buf_x, b_d[0], b_d[1]
+                    );
+                }
 
                 // Race-free layer-8 think-delta re-injection (matches reasoner.py:91-92)
                 if (layer == 7 && td_in) {
@@ -1424,6 +1550,12 @@ int rattle_700m_backbone_forward(
                     e->ff2_active_neurons += act;
                 }
                 ff2_sparse_slice_batch(&L->ff2, e->buf_ff, e->buf_x, B, b_d[0], b_d[1]);
+                if (layer == R700_N_LAYERS - 1 && e->chat_overlay_enabled && e->ff2_ov_rank > 0) {
+                    ff2_overlay_sparse_slice_batch(
+                        e->ff2_ov_A_col, e->ff2_ov_B, e->ff2_ov_rank,
+                        e->buf_ff, e->buf_x, B, b_d[0], b_d[1]
+                    );
+                }
                 #pragma omp barrier
             }
 
@@ -1452,6 +1584,7 @@ int rattle_700m_ar_head(
     const int n_threads = e->n_threads;
     const int ar_mode = e->ar_mode;
     const int vocab = e->vocab;
+    const int mask_think = e->chat_overlay_enabled;
 
     if (g_gates.verify_disjoint(
             (int64_t)(uintptr_t)(ar_mode == 0 ? (void *)e->ar_proj.w_fp32 :
@@ -1469,12 +1602,15 @@ int rattle_700m_ar_head(
         if (g_gates.verify_q8_bounds(R700_D_MODEL, 127, mq) != 1) return -3;
     }
 
-    // Compute ar_think_deltas on tokens 128798 and 128799
-    float td0 = e->ar_think_bias[0];
-    float td1 = e->ar_think_bias[1];
-    for (int i = 0; i < R700_D_MODEL; i++) {
-        td0 += h_last[i] * e->ar_think_delta[i];
-        td1 += h_last[i] * e->ar_think_delta[R700_D_MODEL + i];
+    // Compute ar_think_deltas on tokens 128798 and 128799 (skipped when chat_overlay_enabled masks them)
+    float td0 = 0.0f, td1 = 0.0f;
+    if (!mask_think) {
+        td0 = e->ar_think_bias[0];
+        td1 = e->ar_think_bias[1];
+        for (int i = 0; i < R700_D_MODEL; i++) {
+            td0 += h_last[i] * e->ar_think_delta[i];
+            td1 += h_last[i] * e->ar_think_delta[R700_D_MODEL + i];
+        }
     }
 
     float best_v_t[32];
@@ -1490,8 +1626,13 @@ int rattle_700m_ar_head(
         else if (ar_mode == 1) gemv_slice_f16c(&e->ar_proj, h_last, out_logits, b[0], b[1], 0, 0);
         else                   gemv_slice_q8  (&e->ar_proj, hq, hsc, out_logits, b[0], b[1], 0, 0);
 
-        if (128798 >= b[0] && 128798 < b[1]) out_logits[128798] += td0;
-        if (128799 >= b[0] && 128799 < b[1]) out_logits[128799] += td1;
+        if (mask_think) {
+            if (128798 >= b[0] && 128798 < b[1]) out_logits[128798] = -1e30f;
+            if (128799 >= b[0] && 128799 < b[1]) out_logits[128799] = -1e30f;
+        } else {
+            if (128798 >= b[0] && 128798 < b[1]) out_logits[128798] += td0;
+            if (128799 >= b[0] && 128799 < b[1]) out_logits[128799] += td1;
+        }
 
         float bv = -1e30f;
         int64_t bi = b[0];
@@ -1536,6 +1677,7 @@ int rattle_700m_ar_head_batch(
     const int vocab = e->vocab;
     const int K = R700_D_MODEL;
     const int n_grp = K / R700_Q8_GRP;
+    const int mask_think = e->chat_overlay_enabled;
 
     if (out_logits_opt != NULL) {
         if (g_gates.verify_disjoint(
@@ -1557,17 +1699,19 @@ int rattle_700m_ar_head_batch(
         }
     }
 
-    float td0[8], td1[8];
-    for (int b = 0; b < B; b++) {
-        const float *hb = H_last + (size_t)b * K;
-        float s0 = e->ar_think_bias[0];
-        float s1 = e->ar_think_bias[1];
-        for (int i = 0; i < K; i++) {
-            s0 += hb[i] * e->ar_think_delta[i];
-            s1 += hb[i] * e->ar_think_delta[K + i];
+    float td0[8] = {0}, td1[8] = {0};
+    if (!mask_think) {
+        for (int b = 0; b < B; b++) {
+            const float *hb = H_last + (size_t)b * K;
+            float s0 = e->ar_think_bias[0];
+            float s1 = e->ar_think_bias[1];
+            for (int i = 0; i < K; i++) {
+                s0 += hb[i] * e->ar_think_delta[i];
+                s1 += hb[i] * e->ar_think_delta[K + i];
+            }
+            td0[b] = s0;
+            td1[b] = s1;
         }
-        td0[b] = s0;
-        td1[b] = s1;
     }
 
     float best_v_t[32][8];
@@ -1659,8 +1803,12 @@ int rattle_700m_ar_head_batch(
                     vals[b] = hsum256_ps(a0) + br;
                 }
 
-                if (r == 128798) { for (int u = 0; u < B; u++) vals[u] += td0[u]; }
-                else if (r == 128799) { for (int u = 0; u < B; u++) vals[u] += td1[u]; }
+                if (mask_think) {
+                    if (r == 128798 || r == 128799) { for (int u = 0; u < B; u++) vals[u] = -1e30f; }
+                } else {
+                    if (r == 128798) { for (int u = 0; u < B; u++) vals[u] += td0[u]; }
+                    else if (r == 128799) { for (int u = 0; u < B; u++) vals[u] += td1[u]; }
+                }
 
                 for (int u = 0; u < B; u++) {
                     if (out_logits_opt) out_logits_opt[(size_t)u * vocab + r] = vals[u];
@@ -1724,8 +1872,12 @@ int rattle_700m_ar_head_batch(
                     vals[b] = acc + br;
                 }
 
-                if (r == 128798) { for (int u = 0; u < B; u++) vals[u] += td0[u]; }
-                else if (r == 128799) { for (int u = 0; u < B; u++) vals[u] += td1[u]; }
+                if (mask_think) {
+                    if (r == 128798 || r == 128799) { for (int u = 0; u < B; u++) vals[u] = -1e30f; }
+                } else {
+                    if (r == 128798) { for (int u = 0; u < B; u++) vals[u] += td0[u]; }
+                    else if (r == 128799) { for (int u = 0; u < B; u++) vals[u] += td1[u]; }
+                }
 
                 for (int u = 0; u < B; u++) {
                     if (out_logits_opt) out_logits_opt[(size_t)u * vocab + r] = vals[u];

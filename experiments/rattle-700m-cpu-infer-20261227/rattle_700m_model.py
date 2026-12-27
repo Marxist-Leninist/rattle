@@ -94,15 +94,19 @@ class ReasoningDraft:
 
 
 class ChatTextDraft:
-    """Exact chat next-token proposal table matching speed/fast.py:TextDraft.
+    """Exact chat next-token proposal table matching speed/fast.py:TextDraft & mt_weight_edit_v4.
 
-    Loads proposals.json (next-token table estimated from chat edit target tokens).
+    Accepts either a proposals.json file path or an in-memory [[ids, v], ...] list.
     Every proposed token must pass exact full-model verification.
     """
 
-    def __init__(self, proposals_path: str | Path):
-        with open(proposals_path, "r", encoding="utf-8") as f:
-            self.rules = {tuple(ids): int(v) for ids, v in json.load(f)}
+    def __init__(self, proposals_source: str | Path | list):
+        if isinstance(proposals_source, (str, Path)):
+            with open(proposals_source, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+        else:
+            raw = proposals_source
+        self.rules = {tuple(ids): int(v) for ids, v in raw}
 
     def propose(self, ids: list[int]) -> list[int]:
         ctx = list(ids[-4:])
@@ -117,6 +121,130 @@ class ChatTextDraft:
             result.append(v)
             ctx.append(v)
         return result
+
+
+def route_v3(question: str) -> str:
+    """Hardened Auto-router fixing bare-number banter misroutes (e.g. 'not 2', 'my 1st message')."""
+    import re
+    q = re.sub(r"\bAGILLM[ -]?3\b|\b(?:v21|700M)\b", "model", str(question or "").strip(), flags=re.I)
+    q = re.sub(r"(?<=[A-Za-z])-(?=[A-Za-z])", " ", q)
+    # Strip turn/ordinal references so "what was my 1st message?" stays in chat
+    q_no_ord = re.sub(r"\b(?:1st|2nd|3rd|\d+th|turn\s+\d+|message\s+\d+)\b", "", q, flags=re.I)
+    # Explicit arithmetic expression or algebraic term (e.g. 3x + 13 = 28, 37 + 15)
+    if re.search(r"\d+\s*[-+×÷=*/%<>^]\s*\d+|\b\d+\s*[a-zA-Z]\b", q_no_ord):
+        return "reason"
+    # Explicit puzzle / math / ordering cues
+    if re.search(
+        r"\b(?:oldest|tallest|youngest|smallest|older|younger|earlier|later than|"
+        r"longest|shortest|reverse|letters|alphabetical|sort(?!\s+of\b)|"
+        r"multiply|subtract|divide|sum|difference|twice|plus|minus|calculate|"
+        r"solve|puzzle|step by step|greater|less than|how many|total|count|"
+        r"in order|left over|secret number|find\s+[a-z])\b",
+        q_no_ord,
+        flags=re.I,
+    ):
+        return "reason"
+    # Multiple numbers combined with a word-problem cue or question mark
+    nums = re.findall(r"\b\d+(?:\.\d+)?\b", q_no_ord)
+    if len(nums) >= 2 and ("?" in q_no_ord or re.search(r"\b(?:bought|gave|left|cost|change|boxes|hold|each|per|more|fewer)\b", q_no_ord, flags=re.I)):
+        return "reason"
+    return "chat"
+
+
+def _escape_role_markers(text: str) -> str:
+    import re
+    s = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    return re.sub(r"(?im)^(\s*)(user|assistant)\s*:", r"\1[\2]:", s)
+
+
+def normalize_history(history) -> list[dict[str, str]]:
+    if not history:
+        return []
+    pairs: list[dict[str, str]] = []
+    pending_user: str | None = None
+    for item in history:
+        if not isinstance(item, dict):
+            continue
+        if "user" in item and "assistant" in item:
+            u = str(item.get("user") or "").strip()
+            a = str(item.get("assistant") or "").strip()
+            if u and a:
+                pairs.append({"user": u, "assistant": a})
+        elif "role" in item:
+            role = str(item.get("role") or "").strip().lower()
+            txt = str(item.get("text") if "text" in item else item.get("content", "")).strip()
+            if not txt:
+                continue
+            if role == "user":
+                pending_user = txt
+            elif role == "assistant" and pending_user is not None:
+                pairs.append({"user": pending_user, "assistant": txt})
+                pending_user = None
+    return pairs
+
+
+def pack_multi_turn(
+    prompt: str,
+    history,
+    encode_fn,
+    max_prompt_tokens: int = 384,
+    mode: str = "chat",
+) -> tuple[list[int], int, int, str]:
+    """Pack newest complete exchanges + current user message inside max_prompt_tokens (matches mt_weight_edit_v4)."""
+    q_clean = _escape_role_markers(prompt)
+    if not q_clean:
+        raise ValueError("Prompt must be non-empty.")
+    suffix = "\nReason step by step.\nAssistant:" if mode == "reason" else "\nAssistant:"
+    tail_text = f"User: {q_clean}{suffix}"
+    tail_ids = encode_fn(tail_text)
+    if len(tail_ids) > max_prompt_tokens:
+        raise ValueError(f"Current message exceeds {max_prompt_tokens} input tokens.")
+
+    pairs = normalize_history(history)
+    total = len(pairs)
+    chosen: list[str] = []
+    cur_len = len(tail_ids)
+    for turn in reversed(pairs):
+        u_txt = _escape_role_markers(turn["user"])
+        a_txt = _escape_role_markers(turn["assistant"])
+        block = f"User: {u_txt}\nAssistant: {a_txt}\n"
+        b_ids = encode_fn(block)
+        if cur_len + len(b_ids) > max_prompt_tokens:
+            break
+        chosen.append(block)
+        cur_len += len(b_ids)
+    chosen.reverse()
+    full_text = "".join(chosen) + tail_text
+    full_ids = encode_fn(full_text)
+    while len(full_ids) > max_prompt_tokens and chosen:
+        chosen.pop(0)
+        full_text = "".join(chosen) + tail_text
+        full_ids = encode_fn(full_text)
+    return full_ids, len(chosen), total, full_text
+
+
+class WeightEditV4Overlay:
+    """Loads Multi-Turn AlphaEdit v4/v4.1 checkpoint (Layer-23 sparse B@A + 496-row LM head + draft table)."""
+
+    def __init__(self, path: str | Path):
+        p = Path(path)
+        self.path = str(p)
+        with open(p, "rb") as f:
+            self.sha256 = hashlib.file_digest(f, "sha256").hexdigest()
+        d = torch.load(p, map_location="cpu", weights_only=True)
+        self.ff2_A = d["ff2_A"].detach().contiguous().float()
+        self.ff2_B = d["ff2_B"].detach().contiguous().float()
+        self.rank = int(self.ff2_A.shape[0])
+        self.ids = d["ids"].detach().contiguous().long()
+        self.lm_weight = d["lm_weight"].detach().contiguous().float()
+        self.lm_bias = d["lm_bias"].detach().contiguous().float()
+        self.drafter = ChatTextDraft(d["draft"]) if d.get("draft") else None
+        self.meta = {k: d[k] for k in ("version", "rank", "vocab_subset", "k0_drift") if k in d}
+
+    def apply(self, x: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+        logits[..., 128798:128800] = -torch.inf
+        logits[..., self.ids] = F.linear(x, self.lm_weight, self.lm_bias)
+        return logits
 
 
 class Rattle700mLibrary:
@@ -154,6 +282,12 @@ class Rattle700mLibrary:
         self.proved.rattle_700m_spec_keep.restype = C.c_int64
         self.proved.rattle_700m_verify_kv_rollback.argtypes = [C.c_int64] * 3
         self.proved.rattle_700m_verify_kv_rollback.restype = C.c_int64
+        self.proved.rattle_700m_verify_ff2_overlay.argtypes = [C.c_int64] * 3
+        self.proved.rattle_700m_verify_ff2_overlay.restype = C.c_int64
+        self.proved.rattle_700m_verify_prefix_reuse.argtypes = [C.c_int64] * 4
+        self.proved.rattle_700m_verify_prefix_reuse.restype = C.c_int64
+        self.proved.rattle_700m_verify_chat_mask.argtypes = [C.c_int64] * 3
+        self.proved.rattle_700m_verify_chat_mask.restype = C.c_int64
 
         self.c = C.CDLL(str(self.avx2_path))
         self.c.rattle_700m_init_gates.argtypes = [C.c_char_p]
@@ -174,6 +308,10 @@ class Rattle700mLibrary:
         self.c.rattle_700m_get_kv_len.restype = C.c_int
         self.c.rattle_700m_rollback_kv.argtypes = [C.c_void_p, C.c_int]
         self.c.rattle_700m_rollback_kv.restype = C.c_int
+        self.c.rattle_700m_load_ff2_overlay.argtypes = [C.c_void_p, C.c_int, C.c_void_p, C.c_void_p]
+        self.c.rattle_700m_load_ff2_overlay.restype = C.c_int
+        self.c.rattle_700m_set_chat_overlay.argtypes = [C.c_void_p, C.c_int]
+        self.c.rattle_700m_set_chat_overlay.restype = C.c_int
         self.c.rattle_700m_reset_stats.argtypes = [C.c_void_p]
         self.c.rattle_700m_reset_stats.restype = None
         self.c.rattle_700m_get_stats.argtypes = [C.c_void_p, C.c_void_p]
@@ -317,6 +455,10 @@ class Rattle700mModel:
         obj._ref_k = torch.empty((4, 1, 6, max_seq, 64), dtype=torch.float32)
         obj._ref_v = torch.empty((4, 1, 6, max_seq, 64), dtype=torch.float32)
         obj._ref_pos = 0
+        obj._kv_tokens: list[int] = []
+        obj._kv_passes: int = 0
+        obj._kv_overlay: int = -1
+        obj._v4_edit: WeightEditV4Overlay | None = None
         obj._logits_buf = torch.empty((obj.vocab,), dtype=torch.float32)
         obj._logits_batch_buf = torch.empty((4, obj.vocab), dtype=torch.float32)
         obj._argmax_batch_buf = (C.c_int64 * 8)()
@@ -405,9 +547,32 @@ class Rattle700mModel:
             raise RuntimeError(f"rattle_700m_set_threads({n_threads}) failed rc={rc}")
         self.threads = n_threads
 
+    def load_weight_edit_v4(self, path: str | Path) -> WeightEditV4Overlay:
+        ov = WeightEditV4Overlay(path)
+        rc = self._lib.c.rattle_700m_load_ff2_overlay(
+            self._engine,
+            ov.rank,
+            _f32_ptr(ov.ff2_A),
+            _f32_ptr(ov.ff2_B),
+        )
+        if rc != 0:
+            raise RuntimeError(f"rattle_700m_load_ff2_overlay(rank={ov.rank}) failed rc={rc}")
+        self._v4_edit = ov
+        self.reset_kv()
+        return ov
+
+    def set_chat_overlay(self, enabled: bool):
+        val = 1 if enabled else 0
+        rc = self._lib.c.rattle_700m_set_chat_overlay(self._engine, val)
+        if rc != 0:
+            raise RuntimeError(f"rattle_700m_set_chat_overlay({val}) failed rc={rc}")
+
     def reset_kv(self):
         self._lib.c.rattle_700m_reset_kv(self._engine)
         self._ref_pos = 0
+        self._kv_tokens = []
+        self._kv_passes = 0
+        self._kv_overlay = -1
 
     def get_kv_len(self) -> int:
         return int(self._lib.c.rattle_700m_get_kv_len(self._engine))
@@ -419,6 +584,7 @@ class Rattle700mModel:
         if rc != 0:
             raise RuntimeError(f"rattle_700m_rollback_kv({keep_len}) failed rc={rc}")
         self._ref_pos = int(keep_len)
+        self._kv_tokens = self._kv_tokens[: int(keep_len)]
 
     def reset_stats(self):
         self._lib.c.rattle_700m_reset_stats(self._engine)
@@ -574,6 +740,7 @@ class Rattle700mModel:
         passes: int = 1,
         limit: int = 96,
         rows=None,
+        use_chat_overlay: bool = False,
     ) -> dict:
         if passes not in (1, 2, 3, 4) or not (1 <= limit <= 128):
             raise ValueError("Invalid generation settings")
@@ -584,8 +751,11 @@ class Rattle700mModel:
         prev_torch_threads = torch.get_num_threads()
         torch.set_num_threads(1)
         try:
+            self.set_chat_overlay(use_chat_overlay)
             self.reset_kv()
             self.reset_stats()
+            self._kv_passes = passes
+            self._kv_overlay = 1 if use_chat_overlay else 0
             t_start = time.perf_counter()
             t_bb = 0.0
             t_ref = 0.0
@@ -603,6 +773,7 @@ class Rattle700mModel:
                 tc = time.perf_counter()
                 tok, _ = self._ar_step(h_last, rows=rows)
                 td = time.perf_counter()
+                self._kv_tokens.extend(cur_ids)
                 calls += 1
 
                 if step == 0:
@@ -628,6 +799,8 @@ class Rattle700mModel:
                 "forward_calls": calls,
                 "drafted": 0,
                 "accepted": 0,
+                "kv_reused_tokens": 0,
+                "prefill_new_tokens": len(prompt_tokens),
                 "k": passes,
                 "elapsed_s": round(elapsed, 4),
                 "tok_s": round(n_out / elapsed, 2) if elapsed > 0 and n_out > 0 else 0.0,
@@ -652,6 +825,9 @@ class Rattle700mModel:
         max_draft: int = 3,
         abort_after: int = 10,
         min_accept_ratio: float = 0.32,
+        use_chat_overlay: bool = False,
+        reuse_kv: bool = False,
+        repeat_guard: bool = False,
     ) -> dict:
         if passes not in (1, 2, 3, 4) or not (1 <= limit <= 128):
             raise ValueError("Invalid generation settings")
@@ -661,21 +837,51 @@ class Rattle700mModel:
         prev_torch_threads = torch.get_num_threads()
         torch.set_num_threads(1)
         try:
-            self.reset_kv()
+            self.set_chat_overlay(use_chat_overlay)
             self.reset_stats()
+            proved = self._lib.proved
+            ov_flag = 1 if use_chat_overlay else 0
+
+            # Formally-gated O(1) incremental multi-turn KV-cache prefix reuse
+            lcp = 0
+            if (
+                reuse_kv
+                and self._kv_overlay == ov_flag
+                and passes <= self._kv_passes
+                and len(self._kv_tokens) > 0
+                and len(self._kv_tokens) == self.get_kv_len() == self._ref_pos
+            ):
+                max_lcp = min(len(self._kv_tokens), len(prompt_tokens) - 1)
+                while lcp < max_lcp and self._kv_tokens[lcp] == prompt_tokens[lcp]:
+                    lcp += 1
+
             t_start = time.perf_counter()
             t_bb = 0.0
             t_ref = 0.0
             t_ar = 0.0
 
-            # Prefill prompt and obtain first generated token
+            if lcp > 0:
+                if proved.rattle_700m_verify_prefix_reuse(len(self._kv_tokens), lcp, len(prompt_tokens), self.max_seq) != 1:
+                    raise RuntimeError(
+                        f"Proved prefix-reuse gate rejected cached={len(self._kv_tokens)} lcp={lcp} new={len(prompt_tokens)}"
+                    )
+                self.rollback_kv(lcp)
+                prefill_chunk = prompt_tokens[lcp:]
+            else:
+                self.reset_kv()
+                self._kv_passes = passes
+                self._kv_overlay = ov_flag
+                prefill_chunk = prompt_tokens
+
+            # Prefill new prompt suffix (or full prompt on cold turn) and obtain first token
             ta = time.perf_counter()
-            h_seq = self._backbone_step(prompt_tokens)
+            h_seq = self._backbone_step(prefill_chunk)
             tb = time.perf_counter()
             h_last = self._refine_step(h_seq, passes, return_all=False)
             tc = time.perf_counter()
             first, _ = self._ar_step(h_last, rows=rows)
             td = time.perf_counter()
+            self._kv_tokens.extend(prefill_chunk)
 
             t_prefill = td - ta
             t_bb += tb - ta
@@ -686,12 +892,12 @@ class Rattle700mModel:
             calls = 1
             drafted = 0
             rollbacks = 0
-            proved = self._lib.proved
+            looped = False
 
             while len(ids) < limit and ids[-1] != self.eos:
                 prior = self.get_kv_len()
-                if prior != self._ref_pos:
-                    raise RuntimeError(f"KV desync backbone={prior} refiner={self._ref_pos}")
+                if prior != self._ref_pos or prior != len(self._kv_tokens):
+                    raise RuntimeError(f"KV desync backbone={prior} refiner={self._ref_pos} toks={len(self._kv_tokens)}")
 
                 draft = drafter.propose(ids) if drafter is not None else []
                 # Same adaptive productivity gate as speed/fast.py
@@ -713,6 +919,7 @@ class Rattle700mModel:
                 tc = time.perf_counter()
                 pred = self._ar_step_batch(h_out, rows=rows)
                 td = time.perf_counter()
+                self._kv_tokens.extend(seq)
 
                 t_bb += tb - ta
                 t_ref += tc - tb
@@ -740,6 +947,11 @@ class Rattle700mModel:
                     if tok == self.eos:
                         break
 
+                if repeat_guard and ids[-1] != self.eos:
+                    if any(len(ids) >= 4 * w and ids[-w:] * 4 == ids[-4 * w:] for w in (1, 2, 3, 4, 5)):
+                        looped = True
+                        break
+
             ended = bool(ids and ids[-1] == self.eos)
             if ended:
                 ids.pop()
@@ -747,9 +959,9 @@ class Rattle700mModel:
             elapsed = time.perf_counter() - t_start
             stats = self.get_stats()
             n_out = len(ids)
-            accepted = n_out + int(ended) - calls
+            accepted = max(0, n_out + int(ended) - calls)
             return {
-                "decoder": "Rattle AVX2 + verified-prefix spec",
+                "decoder": "Rattle AVX2 + verified-prefix spec" + (" + KV-reuse" if lcp > 0 else ""),
                 "text": self.tok.decode(ids, skip_special_tokens=True),
                 "token_ids": ids,
                 "id_digest": hashlib.sha256(json.dumps(ids).encode()).hexdigest(),
@@ -758,6 +970,9 @@ class Rattle700mModel:
                 "drafted": drafted,
                 "accepted": accepted,
                 "rollbacks": rollbacks,
+                "kv_reused_tokens": lcp,
+                "prefill_new_tokens": len(prefill_chunk),
+                "prompt_tokens": len(prompt_tokens),
                 "k": passes,
                 "elapsed_s": round(elapsed, 4),
                 "tok_s": round(n_out / elapsed, 2) if elapsed > 0 and n_out > 0 else 0.0,
@@ -766,7 +981,7 @@ class Rattle700mModel:
                 "refine_s": round(t_ref, 4),
                 "ar_s": round(t_ar, 4),
                 "relu_sparsity": stats["relu_sparsity"],
-                "finish_reason": "eos" if ended else "length",
+                "finish_reason": "eos" if ended else ("repeat" if looped else "length"),
             }
         finally:
             torch.set_num_threads(prev_torch_threads)
@@ -777,7 +992,7 @@ class Rattle700mModel:
         tokens = self.encode(prompt)
         if len(tokens) > 160:
             raise ValueError("Please shorten your question to fit 160 input tokens including the prompt.")
-        return self.generate_tokens(tokens, passes=passes, limit=limit, rows=None)
+        return self.generate_tokens(tokens, passes=passes, limit=limit, rows=None, use_chat_overlay=False)
 
     @torch.inference_mode()
     def answer_spec(self, question: str, passes: int = 1, limit: int = 96) -> dict:
@@ -785,7 +1000,10 @@ class Rattle700mModel:
         tokens = self.encode(prompt)
         if len(tokens) > 160:
             raise ValueError("Please shorten your question to fit 160 input tokens including the prompt.")
-        return self.generate_tokens_spec(tokens, self._get_reason_draft(), passes=passes, limit=limit, rows=None)
+        return self.generate_tokens_spec(
+            tokens, self._get_reason_draft(), passes=passes, limit=limit, rows=None,
+            use_chat_overlay=False, reuse_kv=False, repeat_guard=False,
+        )
 
     @torch.inference_mode()
     def answer_chat(self, question: str, rows=None, passes: int = 1, limit: int = 64, prompt: str | None = None) -> dict:
@@ -793,7 +1011,7 @@ class Rattle700mModel:
         tokens = self.encode(txt)
         if len(tokens) > self.max_seq - limit:
             raise ValueError("Please shorten your question.")
-        res = self.generate_tokens(tokens, passes=passes, limit=limit, rows=rows)
+        res = self.generate_tokens(tokens, passes=passes, limit=limit, rows=rows, use_chat_overlay=False)
         res["mode"] = "chat"
         return res
 
@@ -812,7 +1030,67 @@ class Rattle700mModel:
         if len(tokens) > self.max_seq - limit:
             raise ValueError("Please shorten your question.")
         drafter = self._get_chat_draft(proposals_path)
-        res = self.generate_tokens_spec(tokens, drafter, passes=passes, limit=limit, rows=rows)
+        res = self.generate_tokens_spec(
+            tokens, drafter, passes=passes, limit=limit, rows=rows,
+            use_chat_overlay=False, reuse_kv=False, repeat_guard=False,
+        )
         res["mode"] = "chat"
         return res
+
+    @torch.inference_mode()
+    def answer_mt_chat_spec(
+        self,
+        prompt: str,
+        history=(),
+        passes: int = 1,
+        limit: int = 64,
+        max_prompt_tokens: int = 384,
+        reuse_kv: bool = True,
+        serial: bool = False,
+    ) -> dict:
+        """Multi-turn AlphaEdit v4/v4.1 Chat with O(1) incremental KV prefix reuse & verified speculation."""
+        if self._v4_edit is None:
+            raise RuntimeError("Call load_weight_edit_v4(path) before answer_mt_chat_spec().")
+        prompt_ids, hist_seen, hist_total, _ = pack_multi_turn(
+            prompt, history, self.encode, max_prompt_tokens=max_prompt_tokens, mode="chat"
+        )
+        drafter = None if serial else self._v4_edit.drafter
+        res = self.generate_tokens_spec(
+            prompt_ids,
+            drafter,
+            passes=passes,
+            limit=limit,
+            rows=self._v4_edit,
+            use_chat_overlay=True,
+            reuse_kv=reuse_kv,
+            repeat_guard=True,
+        )
+        res["text"] = res["text"].strip()
+        res["mode"] = "chat"
+        res["source"] = "rattle-v3-alphaedit-v4"
+        res["history_seen"] = hist_seen
+        res["history_total"] = hist_total
+        res["edit_sha256"] = self._v4_edit.sha256
+        res["chat_head"] = self._v4_edit.meta.get("version", "v21-mt-alphaedit-v4")
+        return res
+
+    @torch.inference_mode()
+    def answer_auto(
+        self,
+        prompt: str,
+        history=(),
+        passes: int = 1,
+        mode: str = "auto",
+        reuse_kv: bool = True,
+    ) -> dict:
+        """Unified drop-in Auto/Chat/Reasoning router using hardened route_v3 + single-model overlay isolation."""
+        chosen = route_v3(prompt) if mode == "auto" else mode
+        if chosen == "reason":
+            res = self.answer_spec(prompt, passes=passes, limit=96)
+            res["mode"] = "reason"
+            return res
+        if self._v4_edit is not None:
+            return self.answer_mt_chat_spec(prompt, history=history, passes=passes, limit=64, reuse_kv=reuse_kv)
+        return self.answer_chat_spec(prompt, passes=passes, limit=64)
+
 

@@ -326,6 +326,70 @@ pub extern "C" fn rattle_700m_verify_kv_rollback(
     1
 }
 
+// Proved Layer-23 Sparse AlphaEdit Low-Rank Overlay Bounds Gate:
+// Guarantees 1 <= rank <= 128 and exact AGILLM-3 FFN geometry (d_ff=4096, d_model=1024).
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_verify_ff2_overlay(
+    rank: i64, d_ff: i64, d_model: i64
+) -> i64
+    ensures exact_ff2_overlay {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 1 ≤ℤ rank × rank ≤ℤ pos 128
+            × d_ff ≡ pos 4096 × d_model ≡ pos 1024
+        ))
+    }
+{
+    if rank < 1 || rank > 128 { return 0; }
+    if d_ff != 4096 || d_model != 1024 { return 0; }
+    1
+}
+
+// Proved Incremental Multi-Turn KV-Cache Prefix Reuse Gate:
+// Guarantees 0 <= lcp_len <= cached_len <= max_seq <= 512 AND lcp_len < new_prompt_len <= max_seq
+// so at least 1 fresh token is always evaluated to produce next-token logits (512-tok safe).
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_verify_prefix_reuse(
+    cached_len: i64, lcp_len: i64, new_prompt_len: i64, max_seq: i64
+) -> i64
+    ensures exact_prefix_reuse {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 1 ≤ℤ max_seq × max_seq ≤ℤ pos 512
+            × pos 0 ≤ℤ lcp_len × lcp_len ≤ℤ cached_len × cached_len ≤ℤ max_seq
+            × lcp_len <ℤ new_prompt_len × new_prompt_len ≤ℤ max_seq
+        ))
+    }
+{
+    if max_seq < 1 || max_seq > 512 { return 0; }
+    if lcp_len < 0 || cached_len < lcp_len || cached_len > max_seq { return 0; }
+    if lcp_len >= new_prompt_len || new_prompt_len > max_seq { return 0; }
+    1
+}
+
+// Proved Chat <think> / </think> Masking Bounds Gate:
+// Guarantees 0 <= think_start <= think_end < vocab before suppressing special tokens in C.
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_verify_chat_mask(
+    think_start: i64, think_end: i64, vocab: i64
+) -> i64
+    ensures exact_chat_mask {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 0 ≤ℤ think_start × think_start ≤ℤ think_end × think_end <ℤ vocab
+        ))
+    }
+{
+    if think_start < 0 || think_end < think_start || think_end >= vocab { return 0; }
+    1
+}
+
 #[total]
 pub fn main() {
     let _g = rattle_700m_verify_gemv_shape(128815, 1024, 8, 2);
@@ -337,6 +401,9 @@ pub fn main() {
     let _sa = rattle_700m_spec_accept(1, 2, 3, 1, 2, 3);
     let _sk = rattle_700m_spec_keep(30, 2, 3, 512);
     let _rb = rattle_700m_verify_kv_rollback(34, 32, 512);
+    let _ov = rattle_700m_verify_ff2_overlay(64, 4096, 1024);
+    let _pr = rattle_700m_verify_prefix_reuse(120, 100, 118, 512);
+    let _cm = rattle_700m_verify_chat_mask(128798, 128799, 128815);
 }
 """
 
@@ -378,6 +445,10 @@ def run_negative_mutants(rt_src, logic, common, interface, specs_args, proofs_ar
         (
             "mutant4_allow_spec_overaccept",
             rt_src.replace("if p2 != d2 { return 3; }", "if p2 != d2 { return 4; }", 1),
+        ),
+        (
+            "mutant5_allow_prefix_reuse_zero_delta",
+            rt_src.replace("if lcp_len >= new_prompt_len || new_prompt_len > max_seq { return 0; }", "if lcp_len > new_prompt_len || new_prompt_len > max_seq { return 0; }", 1),
         ),
     ]
     results = []
