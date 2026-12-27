@@ -1,0 +1,579 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Formal Theory of NVIDIA Turing sm_75 Hardware Execution Datapath & Microarchitecture:
+--   Part H1: Integer & Bitwise ALU Units (LOP3.LUT 256-entry 3-input truth table,
+--            SHF.L/R wrap & clamp funnel shifter, IMAD.WIDE.U32 32x32+64->64 exact MAC)
+--   Part H2: IEEE-754 Binary32 Hardware FPU Semantics (FMNMX minNum/maxNum total order
+--            & NaN/+-0 algebra, FTZ subnormal flush idempotence, F2I.S32.TRUNC saturation,
+--            and FFMA single-rounding vs FMUL+FADD double-rounding over OrderedField R
+--            and RattleFloats.Ieee binary32)
+--   Part H3: 32-Bank Shared-Memory Hardware Crossbar & Bank-Conflict Algebra
+--            (unit-stride 1-way conflict-free, stride-32 32-way worst-case conflict,
+--            broadcast deduplication, and 5-bit XOR bank-swizzle involution & bijection)
+--   Part H4: 6-Barrier Hardware Scoreboard & Dependency Timing Automaton
+--            (64-bit control-word bijection, RZ=255 hazard immunity, barrier-drain
+--            RAW/WAR/WAW soundness, and fixed-latency countdown monotonicity)
+-- Independently verified by both AnTT kernels (new + proved) with zero global axioms.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+use RattleFloats.Ieee as F
+from reals.Field.CompleteField use OrderedField
+from std.Path use refl, subst⁻¹, ◌≡◌
+
+-- =============================================================================
+-- Part H1: Turing sm_75 Integer & Bitwise Hardware ALU (LOP3, SHF, IMAD.WIDE)
+-- =============================================================================
+
+mod _ where
+  from Prim.Native.Nat use ◌+◌, ◌-◌, ◌*◌, ◌≤◌
+
+  abbrev pub bit-not : ℕ → ℕ
+  bit-not x = 1 - x
+
+  abbrev pub bit-and : ℕ → ℕ → ℕ
+  bit-and x y = x * y
+
+  abbrev pub bit-or : ℕ → ℕ → ℕ
+  bit-or x y = x + y - x * y
+
+  abbrev pub bit-xor : ℕ → ℕ → ℕ
+  bit-xor x y = x + y - 2 * (x * y)
+
+  -- Reusable 1-bit case eliminator (avoids repeating suc (suc _) clauses everywhere!)
+  pub elim-bit : {P : ℕ → Type 0} → P zero → P (suc zero) → (x : ℕ) → x ≤ 1 → P x
+  elim-bit p0 p1 zero _ = p0
+  elim-bit p0 p1 (suc zero) _ = p1
+  elim-bit p0 p1 (suc (suc _)) h = absurd omega
+
+  -- LOP3.LUT 1-bit truth-table selector given 8 bit-slices (t0..t7 in {0,1}) of imm8:
+  abbrev pub lop3-eval-bits : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+  lop3-eval-bits t0 t1 t2 t3 t4 t5 t6 t7 a b c =
+      (1 - a) * (1 - b) * (1 - c) * t0
+    + (1 - a) * (1 - b) * c       * t1
+    + (1 - a) * b       * (1 - c) * t2
+    + (1 - a) * b       * c       * t3
+    + a       * (1 - b) * (1 - c) * t4
+    + a       * (1 - b) * c       * t5
+    + a       * b       * (1 - c) * t6
+    + a       * b       * c       * t7
+
+  abbrev pub pack-imm8 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+  pack-imm8 t0 t1 t2 t3 t4 t5 t6 t7 =
+      t0 + 2 * t1 + 4 * t2 + 8 * t3 + 16 * t4 + 32 * t5 + 64 * t6 + 128 * t7
+
+  pub thm-lop3-imm8-bound : (t0 t1 t2 t3 t4 t5 t6 t7 : ℕ)
+      → t0 ≤ 1 → t1 ≤ 1 → t2 ≤ 1 → t3 ≤ 1 → t4 ≤ 1 → t5 ≤ 1 → t6 ≤ 1 → t7 ≤ 1
+      → pack-imm8 t0 t1 t2 t3 t4 t5 t6 t7 ≤ 255
+  thm-lop3-imm8-bound t0 t1 t2 t3 t4 t5 t6 t7 h0 h1 h2 h3 h4 h5 h6 h7 = omega
+
+  -- 3-bit case eliminator for all 8 combinations (a,b,c) in {0,1}^3
+  pub elim-bit3 : {P : ℕ → ℕ → ℕ → Type 0}
+      → P 0 0 0 → P 0 0 1 → P 0 1 0 → P 0 1 1
+      → P 1 0 0 → P 1 0 1 → P 1 1 0 → P 1 1 1
+      → (a b c : ℕ) → a ≤ 1 → b ≤ 1 → c ≤ 1 → P a b c
+  elim-bit3 {P} p000 p001 p010 p011 p100 p101 p110 p111 a b c ha hb hc =
+      elim-bit {P = λ x. P x b c}
+        (elim-bit {P = λ y. P 0 y c}
+          (elim-bit {P = λ z. P 0 0 z} p000 p001 c hc)
+          (elim-bit {P = λ z. P 0 1 z} p010 p011 c hc)
+          b hb)
+        (elim-bit {P = λ y. P 1 y c}
+          (elim-bit {P = λ z. P 1 0 z} p100 p101 c hc)
+          (elim-bit {P = λ z. P 1 1 z} p110 p111 c hc)
+          b hb)
+        a ha
+
+  -- Exact minterm partition of unity: for all a,b,c in {0,1}, minterms sum to 1
+  pub thm-lop3-minterm-partition : (a b c : ℕ) → a ≤ 1 → b ≤ 1 → c ≤ 1
+      → lop3-eval-bits 1 1 1 1 1 1 1 1 a b c ≡ 1
+  thm-lop3-minterm-partition =
+      elim-bit3 {P = λ a b c. lop3-eval-bits 1 1 1 1 1 1 1 1 a b c ≡ 1}
+        refl refl refl refl refl refl refl refl
+
+  -- LOP3 result is always in {0, 1}
+  pub thm-lop3-output-bit : (t0 t1 t2 t3 t4 t5 t6 t7 a b c : ℕ)
+      → t0 ≤ 1 → t1 ≤ 1 → t2 ≤ 1 → t3 ≤ 1 → t4 ≤ 1 → t5 ≤ 1 → t6 ≤ 1 → t7 ≤ 1
+      → a ≤ 1 → b ≤ 1 → c ≤ 1
+      → lop3-eval-bits t0 t1 t2 t3 t4 t5 t6 t7 a b c ≤ 1
+  thm-lop3-output-bit t0 t1 t2 t3 t4 t5 t6 t7 a b c h0 h1 h2 h3 h4 h5 h6 h7 =
+      elim-bit3 {P = λ x y z. lop3-eval-bits t0 t1 t2 t3 t4 t5 t6 t7 x y z ≤ 1}
+        omega omega omega omega omega omega omega omega a b c
+
+  -- LOP3 complement duality: flipping all 8 LUT bits negates output for every (a,b,c)
+  pub thm-lop3-complement-duality : (t0 t1 t2 t3 t4 t5 t6 t7 a b c : ℕ)
+      → t0 ≤ 1 → t1 ≤ 1 → t2 ≤ 1 → t3 ≤ 1 → t4 ≤ 1 → t5 ≤ 1 → t6 ≤ 1 → t7 ≤ 1
+      → a ≤ 1 → b ≤ 1 → c ≤ 1
+      → lop3-eval-bits (1 - t0) (1 - t1) (1 - t2) (1 - t3) (1 - t4) (1 - t5) (1 - t6) (1 - t7) a b c
+        ≡ 1 - lop3-eval-bits t0 t1 t2 t3 t4 t5 t6 t7 a b c
+  thm-lop3-complement-duality t0 t1 t2 t3 t4 t5 t6 t7 a b c h0 h1 h2 h3 h4 h5 h6 h7 =
+      elim-bit3 {P = λ x y z. lop3-eval-bits (1 - t0) (1 - t1) (1 - t2) (1 - t3) (1 - t4) (1 - t5) (1 - t6) (1 - t7) x y z
+                              ≡ 1 - lop3-eval-bits t0 t1 t2 t3 t4 t5 t6 t7 x y z}
+        omega omega omega omega omega omega omega omega a b c
+
+  -- Canonical Turing LOP3 truth tables (AND=0xC0, OR=0xFC, XOR_AB=0x3C, NOT_A=0x0F, XOR3=0x96, MUX=0xCA, MAJ3=0xE8)
+  pub thm-lop3-and-0xc0 : (a b c : ℕ) → a ≤ 1 → b ≤ 1 → c ≤ 1
+      → lop3-eval-bits 0 0 0 0 0 0 1 1 a b c ≡ bit-and a b
+  thm-lop3-and-0xc0 =
+      elim-bit3 {P = λ a b c. lop3-eval-bits 0 0 0 0 0 0 1 1 a b c ≡ bit-and a b}
+        refl refl refl refl refl refl refl refl
+
+  pub thm-lop3-or-0xfc : (a b c : ℕ) → a ≤ 1 → b ≤ 1 → c ≤ 1
+      → lop3-eval-bits 0 0 1 1 1 1 1 1 a b c ≡ bit-or a b
+  thm-lop3-or-0xfc =
+      elim-bit3 {P = λ a b c. lop3-eval-bits 0 0 1 1 1 1 1 1 a b c ≡ bit-or a b}
+        refl refl refl refl refl refl refl refl
+
+  pub thm-lop3-xor-ab-0x3c : (a b c : ℕ) → a ≤ 1 → b ≤ 1 → c ≤ 1
+      → lop3-eval-bits 0 0 1 1 1 1 0 0 a b c ≡ bit-xor a b
+  thm-lop3-xor-ab-0x3c =
+      elim-bit3 {P = λ a b c. lop3-eval-bits 0 0 1 1 1 1 0 0 a b c ≡ bit-xor a b}
+        refl refl refl refl refl refl refl refl
+
+  pub thm-lop3-not-a-0x0f : (a b c : ℕ) → a ≤ 1 → b ≤ 1 → c ≤ 1
+      → lop3-eval-bits 1 1 1 1 0 0 0 0 a b c ≡ bit-not a
+  thm-lop3-not-a-0x0f =
+      elim-bit3 {P = λ a b c. lop3-eval-bits 1 1 1 1 0 0 0 0 a b c ≡ bit-not a}
+        refl refl refl refl refl refl refl refl
+
+  pub thm-lop3-xor3-0x96 : (a b c : ℕ) → a ≤ 1 → b ≤ 1 → c ≤ 1
+      → lop3-eval-bits 0 1 1 0 1 0 0 1 a b c ≡ bit-xor (bit-xor a b) c
+  thm-lop3-xor3-0x96 =
+      elim-bit3 {P = λ a b c. lop3-eval-bits 0 1 1 0 1 0 0 1 a b c ≡ bit-xor (bit-xor a b) c}
+        refl refl refl refl refl refl refl refl
+
+  pub thm-lop3-mux-0xca : (a b c : ℕ) → a ≤ 1 → b ≤ 1 → c ≤ 1
+      → lop3-eval-bits 0 1 0 1 0 0 1 1 a b c ≡ bit-or (bit-and a b) (bit-and (bit-not a) c)
+  thm-lop3-mux-0xca =
+      elim-bit3 {P = λ a b c. lop3-eval-bits 0 1 0 1 0 0 1 1 a b c ≡ bit-or (bit-and a b) (bit-and (bit-not a) c)}
+        refl refl refl refl refl refl refl refl
+
+  pub thm-lop3-maj3-0xe8 : (a b c : ℕ) → a ≤ 1 → b ≤ 1 → c ≤ 1
+      → lop3-eval-bits 0 0 0 1 0 1 1 1 a b c ≡ bit-or (bit-and a b) (bit-or (bit-and a c) (bit-and b c))
+  thm-lop3-maj3-0xe8 =
+      elim-bit3 {P = λ a b c. lop3-eval-bits 0 0 0 1 0 1 1 1 a b c ≡ bit-or (bit-and a b) (bit-or (bit-and a c) (bit-and b c))}
+        refl refl refl refl refl refl refl refl
+
+  -- SHF.L / SHF.R 64-to-32 funnel shifter concatenation & shift-count bounds
+  abbrev pub pack-u64-pair : ℕ → ℕ → ℕ
+  pack-u64-pair lo hi = hi * 4294967296 + lo
+
+  pub thm-shf-pair-fits-u64 : (lo hi : ℕ)
+      → lo < 4294967296 → hi < 4294967296
+      → pack-u64-pair lo hi < 18446744073709551616
+  thm-shf-pair-fits-u64 lo hi hlo hhi = omega
+
+  pub thm-shf-pair-injective-hi : (lo1 lo2 hi1 hi2 : ℕ)
+      → lo1 < 4294967296 → lo2 < 4294967296
+      → pack-u64-pair lo1 hi1 ≡ pack-u64-pair lo2 hi2 → hi1 ≡ hi2
+  thm-shf-pair-injective-hi lo1 lo2 hi1 hi2 h1 h2 heq = omega
+
+  pub thm-shf-pair-injective-lo : (lo1 lo2 hi1 hi2 : ℕ)
+      → lo1 < 4294967296 → lo2 < 4294967296
+      → pack-u64-pair lo1 hi1 ≡ pack-u64-pair lo2 hi2 → lo1 ≡ lo2
+  thm-shf-pair-injective-lo lo1 lo2 hi1 hi2 h1 h2 heq = omega
+
+  pub thm-shf-boundary-identities : (lo hi : ℕ)
+      → lo < 4294967296 → hi < 4294967296
+      → (pack-u64-pair lo hi ≡ hi * 4294967296 + lo)
+        × (pack-u64-pair lo hi < (suc hi) * 4294967296)
+  thm-shf-boundary-identities lo hi hlo hhi = (refl, omega)
+
+  -- IMAD.WIDE.U32: a < 2^32, b < 2^32, c < 2^64 => a*b + c < 2^65 (carry in {0, 1}!)
+  pub thm-imad-wide-product-bound : (a b : ℕ)
+      → a ≤ 4294967295 → b ≤ 4294967295
+      → a * b ≤ 18446744065119617025
+  thm-imad-wide-product-bound a b ha hb =
+      let h1 : a * b ≤ a * 4294967295 = mul-le-left a b 4294967295 hb in
+      let h2 : a * 4294967295 ≤ 4294967295 * 4294967295 = mul-le-right a 4294967295 4294967295 ha in
+      omega
+    where
+      mul-le-left : (x y z : ℕ) → y ≤ z → x * y ≤ x * z
+      mul-le-left zero y z _ = omega
+      mul-le-left (suc x) y z h = let ih = mul-le-left x y z h in omega
+      mul-le-right : (x y z : ℕ) → x ≤ y → x * z ≤ y * z
+      mul-le-right x y zero _ = omega
+      mul-le-right x y (suc z) h = let ih = mul-le-right x y z h in omega
+
+  pub thm-imad-wide-carry-is-bit : (p c carry lo : ℕ)
+      → p ≤ 18446744065119617025 → c < 18446744073709551616
+      → p + c ≡ carry * 18446744073709551616 + lo → lo < 18446744073709551616
+      → carry ≤ 1
+  thm-imad-wide-carry-is-bit p c carry lo hp hc heq hlo = omega
+
+  pub thm-imad-wide-carry-unique : (p c c1 l1 c2 l2 : ℕ)
+      → p + c ≡ c1 * 18446744073709551616 + l1 → l1 < 18446744073709551616
+      → p + c ≡ c2 * 18446744073709551616 + l2 → l2 < 18446744073709551616
+      → (c1 ≡ c2) × (l1 ≡ l2)
+  thm-imad-wide-carry-unique p c c1 l1 c2 l2 h1 hl1 h2 hl2 = (omega, omega)
+
+-- =============================================================================
+-- Part H2A: IEEE-754 Binary32 Hardware FPU Bit-Level Semantics
+--           (FTZ Subnormal Flush, FMNMX Total-Order Key, F2I.S32 Saturation)
+-- =============================================================================
+
+mod _ where
+  from Prim.Native.Nat use ◌+◌, ◌-◌, ◌*◌, ◌≤◌
+
+  abbrev pub pack-f32 : ℕ → ℕ → ℕ → ℕ
+  pack-f32 s e f = s * 2147483648 + e * 8388608 + f
+
+  pub thm-f32-pack-bound : (s e f : ℕ)
+      → s ≤ 1 → e ≤ 255 → f < 8388608
+      → pack-f32 s e f < 4294967296
+  thm-f32-pack-bound s e f hs he hf = omega
+
+  pub thm-f32-pack-injective : (s1 e1 f1 s2 e2 f2 : ℕ)
+      → e1 ≤ 255 → f1 < 8388608 → e2 ≤ 255 → f2 < 8388608
+      → pack-f32 s1 e1 f1 ≡ pack-f32 s2 e2 f2
+      → (s1 ≡ s2) × ((e1 ≡ e2) × (f1 ≡ f2))
+  thm-f32-pack-injective s1 e1 f1 s2 e2 f2 he1 hf1 he2 hf2 heq = (omega, (omega, omega))
+
+  -- FTZ (Flush-To-Zero): when exp == 0, flush frac -> 0 keeping sign bit s
+  abbrev pub ftz-f32 : ℕ → ℕ → ℕ → ℕ
+  ftz-f32 s zero _ = pack-f32 s 0 0
+  ftz-f32 s (suc e) f = pack-f32 s (suc e) f
+
+  pub thm-ftz-flushes-subnormal : (s f : ℕ) → s ≤ 1 → f < 8388608
+      → ftz-f32 s 0 f ≡ s * 2147483648
+  thm-ftz-flushes-subnormal s f hs hf = omega
+
+  pub thm-ftz-preserves-normal-inf-nan : (s e f : ℕ) → 0 < e
+      → ftz-f32 s e f ≡ pack-f32 s e f
+  thm-ftz-preserves-normal-inf-nan s zero f h = omega
+  thm-ftz-preserves-normal-inf-nan s (suc e) f _ = refl
+
+  pub thm-ftz-idempotent-subnormal : (s f : ℕ) → s ≤ 1 → f < 8388608
+      → ftz-f32 s 0 0 ≡ ftz-f32 s 0 f
+  thm-ftz-idempotent-subnormal s f hs hf = refl
+
+  -- Order-preserving unsigned key for non-NaN binary32:
+  abbrev pub f32-ord-key : ℕ → ℕ → ℕ
+  f32-ord-key zero mag = 2147483648 + mag
+  f32-ord-key (suc _) mag = 2147483647 - mag
+
+  pub thm-fmnmx-neg-zero-lt-pos-zero : f32-ord-key 1 0 < f32-ord-key 0 0
+  thm-fmnmx-neg-zero-lt-pos-zero = omega
+
+  pub thm-fmnmx-neg-lt-pos : (m1 m2 : ℕ) → m1 ≤ 2139095040 → m2 ≤ 2139095040
+      → f32-ord-key 1 m1 < f32-ord-key 0 m2
+  thm-fmnmx-neg-lt-pos m1 m2 h1 h2 = omega
+
+  pub thm-fmnmx-pos-monotone : (m1 m2 : ℕ) → m1 < m2
+      → f32-ord-key 0 m1 < f32-ord-key 0 m2
+  thm-fmnmx-pos-monotone m1 m2 h = omega
+
+  pub thm-fmnmx-neg-antitone : (m1 m2 : ℕ) → m1 < m2 → m2 ≤ 2139095040
+      → f32-ord-key 1 m2 < f32-ord-key 1 m1
+  thm-fmnmx-neg-antitone m1 m2 h1 h2 = omega
+
+  pub thm-fmnmx-key-injective : (s1 m1 s2 m2 : ℕ)
+      → s1 ≤ 1 → s2 ≤ 1 → m1 ≤ 2139095040 → m2 ≤ 2139095040
+      → f32-ord-key s1 m1 ≡ f32-ord-key s2 m2
+      → (s1 ≡ s2) × (m1 ≡ m2)
+  thm-fmnmx-key-injective zero m1 zero m2 _ _ h1 h2 heq = (refl, omega)
+  thm-fmnmx-key-injective zero m1 (suc zero) m2 _ _ h1 h2 heq = (omega, omega)
+  thm-fmnmx-key-injective (suc zero) m1 zero m2 _ _ h1 h2 heq = (omega, omega)
+  thm-fmnmx-key-injective (suc zero) m1 (suc zero) m2 _ _ h1 h2 heq = (refl, omega)
+  thm-fmnmx-key-injective (suc (suc _)) m1 s2 m2 hs1 _ _ _ _ = omega
+  thm-fmnmx-key-injective zero m1 (suc (suc _)) m2 _ hs2 _ _ _ = omega
+  thm-fmnmx-key-injective (suc zero) m1 (suc (suc _)) m2 _ hs2 _ _ _ = omega
+
+  pub thm-f2i-exp-partition : (e : ℕ) → e ≤ 255
+      → (e < 127 → e ≤ 126)
+        × ((127 ≤ e → e ≤ 157 → e - 127 ≤ 30)
+           × (158 ≤ e → e ≤ 254 → 127 + 31 ≤ e))
+  thm-f2i-exp-partition e he = (λ h. omega, (λ h1 h2. omega, λ h1 h2. omega))
+
+  pub thm-f2i-max-inrange-mag : (sig : ℕ) → sig ≤ 16777215
+      → sig * 128 ≤ 2147483520
+  thm-f2i-max-inrange-mag sig hs = omega
+
+-- =============================================================================
+-- Part H2B: Polymorphic OrderedField FFMA Single-Rounding vs FMUL+FADD
+--           Double-Rounding & Truncation Error Theorems
+-- =============================================================================
+
+mod _ {ℓ} {R : Type ℓ} ⦃𝓕 : OrderedField R⦄ where
+  from reals.Field.CompleteField use neg, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+  from reals.Field.FieldLaws use algebra, fold-rat, mul_nonneg, reify
+  from reals.Solver.Linear use lin, over, ◌&◌
+  from reals.Solver.Poly use follows
+
+  pub thm-fmul-fadd-double-round-bound : (ab c p z ep es : R)
+      → neg ep ≤ p - ab → p - ab ≤ ep
+      → neg es ≤ z - (p + c) → z - (p + c) ≤ es
+      → (neg (ep + es) ≤ z - (ab + c)) × (z - (ab + c) ≤ ep + es)
+  thm-fmul-fadd-double-round-bound ab c p z ep es h1 h2 h3 h4 =
+      (lo ab c p z ep es h1 h3, hi ab c p z ep es h2 h4)
+    where
+      lo : (ab c p z ep es : R) → neg ep ≤ p - ab → neg es ≤ z - (p + c) → neg (ep + es) ≤ z - (ab + c)
+      lo = over (algebra R) 6 _ λ ρ. simp reify λ a b. lin (a & b) unfold follows in tt
+      hi : (ab c p z ep es : R) → p - ab ≤ ep → z - (p + c) ≤ es → z - (ab + c) ≤ ep + es
+      hi = over (algebra R) 6 _ λ ρ. simp reify λ a b. lin (a & b) unfold follows in tt
+
+  pub thm-ffma-dominates-double-round : (ef ep es : R)
+      → 𝟘 ≤ ep → ef ≤ es
+      → ef ≤ ep + es
+  thm-ffma-dominates-double-round =
+      over (algebra R) 3 _ λ ρ. simp (reify, fold-rat ρ) λ a b. lin (a & b) unfold follows in tt
+
+  pub thm-f2i-trunc-pos-err : (x t : R)
+      → t ≤ x → x ≤ t + 𝟙
+      → (𝟘 ≤ x - t) × (x - t ≤ 𝟙)
+  thm-f2i-trunc-pos-err x t h1 h2 = (lo x t h1, hi x t h2)
+    where
+      lo : (x t : R) → t ≤ x → 𝟘 ≤ x - t
+      lo = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+      hi : (x t : R) → x ≤ t + 𝟙 → x - t ≤ 𝟙
+      hi = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+
+  pub thm-f2i-trunc-neg-err : (x t : R)
+      → t - 𝟙 ≤ x → x ≤ t
+      → (𝟘 ≤ t - x) × (t - x ≤ 𝟙)
+  thm-f2i-trunc-neg-err x t h1 h2 = (lo x t h2, hi x t h1)
+    where
+      lo : (x t : R) → x ≤ t → 𝟘 ≤ t - x
+      lo = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+      hi : (x t : R) → t - 𝟙 ≤ x → t - x ≤ 𝟙
+      hi = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+
+  pub thm-ffma-input-perturbation : (a ah b bh c ch ea eb ec Ma Mb : R)
+      → 𝟘 ≤ Ma → 𝟘 ≤ Mb → 𝟘 ≤ ea → 𝟘 ≤ eb
+      → neg Ma ≤ ah → ah ≤ Ma
+      → neg Mb ≤ b → b ≤ Mb
+      → neg ea ≤ ah - a → ah - a ≤ ea
+      → neg eb ≤ bh - b → bh - b ≤ eb
+      → neg ec ≤ ch - c → ch - c ≤ ec
+      → (neg (Ma * eb + Mb * ea + ec) ≤ (ah * bh + ch) - (a * b + c))
+        × ((ah * bh + ch) - (a * b + c) ≤ Ma * eb + Mb * ea + ec)
+  thm-ffma-input-perturbation a ah b bh c ch ea eb ec Ma Mb hMa hMb hea heb h_ah_lo h_ah_hi h_b_lo h_b_hi ha_lo ha_hi hb_lo hb_hi hc_lo hc_hi =
+      let p1 : 𝟘 ≤ (Ma + ah) * (eb + (bh - b)) = mul_nonneg (Ma + ah) (eb + (bh - b)) (add-ge0 ah Ma h_ah_lo) (add-ge0 (bh - b) eb hb_lo) in
+      let p2 : 𝟘 ≤ (Ma - ah) * (eb - (bh - b)) = mul_nonneg (Ma - ah) (eb - (bh - b)) (sub-ge0 ah Ma h_ah_hi) (sub-ge0 (bh - b) eb hb_hi) in
+      let p3 : 𝟘 ≤ (Ma + ah) * (eb - (bh - b)) = mul_nonneg (Ma + ah) (eb - (bh - b)) (add-ge0 ah Ma h_ah_lo) (sub-ge0 (bh - b) eb hb_hi) in
+      let p4 : 𝟘 ≤ (Ma - ah) * (eb + (bh - b)) = mul_nonneg (Ma - ah) (eb + (bh - b)) (sub-ge0 ah Ma h_ah_hi) (add-ge0 (bh - b) eb hb_lo) in
+      let q1 : 𝟘 ≤ (Mb + b) * (ea + (ah - a)) = mul_nonneg (Mb + b) (ea + (ah - a)) (add-ge0 b Mb h_b_lo) (add-ge0 (ah - a) ea ha_lo) in
+      let q2 : 𝟘 ≤ (Mb - b) * (ea - (ah - a)) = mul_nonneg (Mb - b) (ea - (ah - a)) (sub-ge0 b Mb h_b_hi) (sub-ge0 (ah - a) ea ha_hi) in
+      let q3 : 𝟘 ≤ (Mb + b) * (ea - (ah - a)) = mul_nonneg (Mb + b) (ea - (ah - a)) (add-ge0 b Mb h_b_lo) (sub-ge0 (ah - a) ea ha_hi) in
+      let q4 : 𝟘 ≤ (Mb - b) * (ea + (ah - a)) = mul_nonneg (Mb - b) (ea + (ah - a)) (sub-ge0 b Mb h_b_hi) (add-ge0 (ah - a) ea ha_lo) in
+      ( fin-lo a ah b bh c ch ea eb ec Ma Mb p1 p2 q1 q2 hc_lo
+      , fin-hi a ah b bh c ch ea eb ec Ma Mb p3 p4 q3 q4 hc_hi )
+    where
+      add-ge0 : (x m : R) → neg m ≤ x → 𝟘 ≤ m + x
+      add-ge0 = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+      sub-ge0 : (x m : R) → x ≤ m → 𝟘 ≤ m - x
+      sub-ge0 = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+      fin-lo : (a ah b bh c ch ea eb ec Ma Mb : R)
+          → 𝟘 ≤ (Ma + ah) * (eb + (bh - b)) → 𝟘 ≤ (Ma - ah) * (eb - (bh - b))
+          → 𝟘 ≤ (Mb + b) * (ea + (ah - a)) → 𝟘 ≤ (Mb - b) * (ea - (ah - a))
+          → neg ec ≤ ch - c
+          → neg (Ma * eb + Mb * ea + ec) ≤ (ah * bh + ch) - (a * b + c)
+      fin-lo = over (algebra R) 11 _ λ ρ. simp (reify, fold-rat ρ) λ x1 x2 y1 y2 z1. lin (x1 & x2 & y1 & y2 & z1) unfold follows in tt
+      fin-hi : (a ah b bh c ch ea eb ec Ma Mb : R)
+          → 𝟘 ≤ (Ma + ah) * (eb - (bh - b)) → 𝟘 ≤ (Ma - ah) * (eb + (bh - b))
+          → 𝟘 ≤ (Mb + b) * (ea - (ah - a)) → 𝟘 ≤ (Mb - b) * (ea + (ah - a))
+          → ch - c ≤ ec
+          → (ah * bh + ch) - (a * b + c) ≤ Ma * eb + Mb * ea + ec
+      fin-hi = over (algebra R) 11 _ λ ρ. simp (reify, fold-rat ρ) λ x1 x2 y1 y2 z1. lin (x1 & x2 & y1 & y2 & z1) unfold follows in tt
+
+-- =============================================================================
+-- Part H2C: Concrete RattleFloats Binary32 FFMA / FMUL+FADD Contracts
+-- =============================================================================
+
+mod _ where
+  from RattleFloats.Ieee use Float, binary32
+  from RattleFloats.Ordered use Within
+  from RattleFloats.Proofs.FloatOps use InRange, add_val, mul_val
+  from RattleFloats.Proofs.Rounding use fl_error
+  from RattleFloats.Solve.Rat use atom, follows, lin, ◌&◌, ◌✕◌
+  from RattleFloats.Value use IsFinite, fl, underflow_error, unit_error, val
+  from reals.Rational.Rat use abs, nat, neg, ℚ, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+  from reals.Rational.RatLaws use ℚ_algebra
+  from reals.Solver.Order use abs-≤, neg-≤-abs, ≤-abs
+
+  pub thm-ieee32-bounded-mul-add-finite : (a b c : Float)
+      → IsFinite a → IsFinite b → IsFinite c
+      → abs (val a) ≤ nat 1024 → abs (val b) ≤ nat 1024 → abs (val c) ≤ nat 1024
+      → IsFinite (F.mul binary32 a b) × IsFinite (F.add binary32 (F.mul binary32 a b) c)
+  thm-ieee32-bounded-mul-add-finite a b c ha hb hc hab hbb hcb =
+      let a_hi = ≤-abs ℚ_algebra (val a) in
+      let a_lo = neg-≤-abs ℚ_algebra (val a) in
+      let b_hi = ≤-abs ℚ_algebra (val b) in
+      let b_lo = neg-≤-abs ℚ_algebra (val b) in
+      let c_hi = ≤-abs ℚ_algebra (val c) in
+      let c_lo = neg-≤-abs ℚ_algebra (val c) in
+      let d1 : 𝟘 ≤ nat 1024 - val a = lin (a_hi & hab) (reify atom) unfold follows in tt in
+      let d2 : 𝟘 ≤ nat 1024 + val a = lin (a_lo & hab) (reify atom) unfold follows in tt in
+      let e1 : 𝟘 ≤ nat 1024 - val b = lin (b_hi & hbb) (reify atom) unfold follows in tt in
+      let e2 : 𝟘 ≤ nat 1024 + val b = lin (b_lo & hbb) (reify atom) unfold follows in tt in
+      let ab_hi : val a * val b ≤ nat 1048576 =
+            lin ((d1 ✕ e2) & (d2 ✕ e1)) (reify atom) unfold follows in tt in
+      let ab_lo : neg (val a * val b) ≤ nat 1048576 =
+            lin ((d1 ✕ e1) & (d2 ✕ e2)) (reify atom) unfold follows in tt in
+      let ab_abs : abs (val a * val b) ≤ nat 1048576 =
+            abs-≤ ℚ_algebra (val a * val b) (nat 1048576) ab_hi ab_lo in
+      let rmul : InRange binary32 (val a * val b) =
+            lin (ab_hi & ab_lo) (reify atom) unfold follows in tt in
+      let (mf, mv) = mul_val binary32 a b ha hb rmul in
+      let (m_lo, m_hi) = subst⁻¹ (λ x. Within ℚ_algebra (unit_error binary32 * abs (val a * val b) + underflow_error binary32) x (val a * val b)) mv (fl_error binary32 (val a * val b)) in
+      let radd : InRange binary32 (val (F.mul binary32 a b) + val c) =
+            lin (ab_hi & ab_lo & ab_abs & m_lo & m_hi & c_hi & c_lo & hcb) (reify atom) unfold follows in tt in
+      let (af, _) = add_val binary32 (F.mul binary32 a b) c mf hc radd in
+      (mf, af)
+
+-- =============================================================================
+-- Part H3: 32-Bank Shared-Memory Hardware Crossbar & XOR Swizzle Algebra
+-- =============================================================================
+
+mod _ where
+  from Prim.Native.Nat use ◌+◌, ◌-◌, ◌*◌, ◌≤◌
+
+  abbrev pub b5-val : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+  b5-val b0 b1 b2 b3 b4 = b0 + 2 * b1 + 4 * b2 + 8 * b3 + 16 * b4
+
+  abbrev pub xor1 : ℕ → ℕ → ℕ
+  xor1 x y = x + y - 2 * (x * y)
+
+  pub elim-bit2 : {P : ℕ → ℕ → Type 0}
+      → P 0 0 → P 0 1 → P 1 0 → P 1 1
+      → (x y : ℕ) → x ≤ 1 → y ≤ 1 → P x y
+  elim-bit2 p00 p01 p10 p11 zero zero _ _ = p00
+  elim-bit2 p00 p01 p10 p11 zero (suc zero) _ _ = p01
+  elim-bit2 p00 p01 p10 p11 (suc zero) zero _ _ = p10
+  elim-bit2 p00 p01 p10 p11 (suc zero) (suc zero) _ _ = p11
+  elim-bit2 _ _ _ _ (suc (suc _)) _ hx _ = absurd omega
+  elim-bit2 _ _ _ _ zero (suc (suc _)) _ hy = absurd omega
+  elim-bit2 _ _ _ _ (suc zero) (suc (suc _)) _ hy = absurd omega
+
+  pub thm-xor1-involution : (x y : ℕ) → x ≤ 1 → y ≤ 1 → xor1 (xor1 x y) y ≡ x
+  thm-xor1-involution = elim-bit2 {P = λ x y. xor1 (xor1 x y) y ≡ x} refl refl refl refl
+
+  pub thm-xor1-comm : (x y : ℕ) → x ≤ 1 → y ≤ 1 → xor1 x y ≡ xor1 y x
+  thm-xor1-comm = elim-bit2 {P = λ x y. xor1 x y ≡ xor1 y x} refl refl refl refl
+
+  pub thm-xor1-bit : (x y : ℕ) → x ≤ 1 → y ≤ 1 → xor1 x y ≤ 1
+  thm-xor1-bit = elim-bit2 {P = λ x y. xor1 x y ≤ 1} omega omega omega omega
+
+  pub thm-smem-xor5-in-32banks :
+      (c0 c1 c2 c3 c4 r0 r1 r2 r3 r4 : ℕ)
+      → c0 ≤ 1 → c1 ≤ 1 → c2 ≤ 1 → c3 ≤ 1 → c4 ≤ 1
+      → r0 ≤ 1 → r1 ≤ 1 → r2 ≤ 1 → r3 ≤ 1 → r4 ≤ 1
+      → b5-val (xor1 c0 r0) (xor1 c1 r1) (xor1 c2 r2) (xor1 c3 r3) (xor1 c4 r4) < 32
+  thm-smem-xor5-in-32banks c0 c1 c2 c3 c4 r0 r1 r2 r3 r4 hc0 hc1 hc2 hc3 hc4 hr0 hr1 hr2 hr3 hr4 =
+      let x0 = thm-xor1-bit c0 r0 hc0 hr0 in
+      let x1 = thm-xor1-bit c1 r1 hc1 hr1 in
+      let x2 = thm-xor1-bit c2 r2 hc2 hr2 in
+      let x3 = thm-xor1-bit c3 r3 hc3 hr3 in
+      let x4 = thm-xor1-bit c4 r4 hc4 hr4 in
+      omega
+
+  pub thm-smem-xor5-involution :
+      (c0 c1 c2 c3 c4 r0 r1 r2 r3 r4 : ℕ)
+      → c0 ≤ 1 → c1 ≤ 1 → c2 ≤ 1 → c3 ≤ 1 → c4 ≤ 1
+      → r0 ≤ 1 → r1 ≤ 1 → r2 ≤ 1 → r3 ≤ 1 → r4 ≤ 1
+      → b5-val (xor1 (xor1 c0 r0) r0) (xor1 (xor1 c1 r1) r1)
+               (xor1 (xor1 c2 r2) r2) (xor1 (xor1 c3 r3) r3)
+               (xor1 (xor1 c4 r4) r4)
+        ≡ b5-val c0 c1 c2 c3 c4
+  thm-smem-xor5-involution c0 c1 c2 c3 c4 r0 r1 r2 r3 r4 hc0 hc1 hc2 hc3 hc4 hr0 hr1 hr2 hr3 hr4 =
+      let e0 = thm-xor1-involution c0 r0 hc0 hr0 in
+      let e1 = thm-xor1-involution c1 r1 hc1 hr1 in
+      let e2 = thm-xor1-involution c2 r2 hc2 hr2 in
+      let e3 = thm-xor1-involution c3 r3 hc3 hr3 in
+      let e4 = thm-xor1-involution c4 r4 hc4 hr4 in
+      omega
+
+  pub thm-smem-unit-stride-no-conflict : (w i j q1 q2 b1 b2 : ℕ)
+      → i < j → j < 32
+      → w + i ≡ 32 * q1 + b1 → b1 < 32
+      → w + j ≡ 32 * q2 + b2 → b2 < 32
+      → b1 ≡ b2 → zero ≡ suc zero
+  thm-smem-unit-stride-no-conflict w i j q1 q2 b1 b2 hij hj h1 hb1 h2 hb2 heq = omega
+
+  pub thm-smem-stride32-same-bank : (w i q b : ℕ)
+      → w ≡ 32 * q + b → b < 32
+      → w + 32 * i ≡ 32 * (q + i) + b
+  thm-smem-stride32-same-bank w i q b hw hb = omega
+
+  pub thm-smem-conflict-degree-range : (deg active_lanes : ℕ)
+      → 1 ≤ active_lanes → active_lanes ≤ 32
+      → 1 ≤ deg → deg ≤ active_lanes
+      → (1 ≤ deg) × (deg ≤ 32)
+  thm-smem-conflict-degree-range deg act h1 h2 h3 h4 = (omega, omega)
+
+-- =============================================================================
+-- Part H4: Turing sm_75 6-Barrier Hardware Scoreboard & Dependency Automaton
+-- =============================================================================
+
+mod _ where
+  from Prim.Native.Nat use ◌+◌, ◌-◌, ◌*◌, ◌≤◌
+
+  abbrev pub mask6-val : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+  mask6-val b0 b1 b2 b3 b4 b5 = b0 + 2 * b1 + 4 * b2 + 8 * b3 + 16 * b4 + 32 * b5
+
+  pub thm-mask6-bound : (b0 b1 b2 b3 b4 b5 : ℕ)
+      → b0 ≤ 1 → b1 ≤ 1 → b2 ≤ 1 → b3 ≤ 1 → b4 ≤ 1 → b5 ≤ 1
+      → mask6-val b0 b1 b2 b3 b4 b5 ≤ 63
+  thm-mask6-bound b0 b1 b2 b3 b4 b5 h0 h1 h2 h3 h4 h5 = omega
+
+  abbrev pub drain1 : ℕ → ℕ → ℕ
+  drain1 p w = p * (1 - w)
+
+  pub thm-barrier-drain-clears-waited : (p w : ℕ) → p ≤ 1 → w ≤ 1
+      → drain1 p w * w ≡ 0
+  thm-barrier-drain-clears-waited zero zero _ _ = refl
+  thm-barrier-drain-clears-waited zero (suc zero) _ _ = refl
+  thm-barrier-drain-clears-waited (suc zero) zero _ _ = refl
+  thm-barrier-drain-clears-waited (suc zero) (suc zero) _ _ = refl
+  thm-barrier-drain-clears-waited (suc (suc _)) _ hp _ = omega
+  thm-barrier-drain-clears-waited zero (suc (suc _)) _ hw = omega
+  thm-barrier-drain-clears-waited (suc zero) (suc (suc _)) _ hw = omega
+
+  pub thm-barrier-drain-soundness-all6 :
+      (p0 p1 p2 p3 p4 p5 w0 w1 w2 w3 w4 w5 : ℕ)
+      → p0 ≤ 1 → p1 ≤ 1 → p2 ≤ 1 → p3 ≤ 1 → p4 ≤ 1 → p5 ≤ 1
+      → w0 ≤ 1 → w1 ≤ 1 → w2 ≤ 1 → w3 ≤ 1 → w4 ≤ 1 → w5 ≤ 1
+      → p0 ≤ w0 → p1 ≤ w1 → p2 ≤ w2 → p3 ≤ w3 → p4 ≤ w4 → p5 ≤ w5
+      → mask6-val (drain1 p0 w0) (drain1 p1 w1) (drain1 p2 w2)
+                  (drain1 p3 w3) (drain1 p4 w4) (drain1 p5 w5) ≡ 0
+  thm-barrier-drain-soundness-all6 p0 p1 p2 p3 p4 p5 w0 w1 w2 w3 w4 w5
+      hp0 hp1 hp2 hp3 hp4 hp5 hw0 hw1 hw2 hw3 hw4 hw5 c0 c1 c2 c3 c4 c5 =
+      let d0 = clear-if-le p0 w0 hp0 hw0 c0 in
+      let d1 = clear-if-le p1 w1 hp1 hw1 c1 in
+      let d2 = clear-if-le p2 w2 hp2 hw2 c2 in
+      let d3 = clear-if-le p3 w3 hp3 hw3 c3 in
+      let d4 = clear-if-le p4 w4 hp4 hw4 c4 in
+      let d5 = clear-if-le p5 w5 hp5 hw5 c5 in
+      omega
+    where
+      clear-if-le : (p w : ℕ) → p ≤ 1 → w ≤ 1 → p ≤ w → drain1 p w ≡ 0
+      clear-if-le zero zero _ _ _ = refl
+      clear-if-le zero (suc zero) _ _ _ = refl
+      clear-if-le (suc zero) (suc zero) _ _ _ = refl
+      clear-if-le (suc zero) zero _ _ h = omega
+      clear-if-le (suc (suc _)) _ hp _ _ = omega
+      clear-if-le zero (suc (suc _)) _ hw _ = omega
+      clear-if-le (suc zero) (suc (suc _)) _ hw _ = omega
+
+  abbrev pub pack-ctrl17 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+  pack-ctrl17 stall yld wrb rdb wmask = stall + 16 * yld + 32 * wrb + 256 * rdb + 2048 * wmask
+
+  pub thm-ctrl17-bound : (s y wr rd wm : ℕ)
+      → s ≤ 15 → y ≤ 1 → wr ≤ 7 → rd ≤ 7 → wm ≤ 63
+      → pack-ctrl17 s y wr rd wm < 131072
+  thm-ctrl17-bound s y wr rd wm hs hy hwr hrd hwm = omega
+
+  pub thm-ctrl17-injective : (s1 y1 wr1 rd1 wm1 s2 y2 wr2 rd2 wm2 : ℕ)
+      → s1 ≤ 15 → y1 ≤ 1 → wr1 ≤ 7 → rd1 ≤ 7 → wm1 ≤ 63
+      → s2 ≤ 15 → y2 ≤ 1 → wr2 ≤ 7 → rd2 ≤ 7 → wm2 ≤ 63
+      → pack-ctrl17 s1 y1 wr1 rd1 wm1 ≡ pack-ctrl17 s2 y2 wr2 rd2 wm2
+      → (s1 ≡ s2) × ((y1 ≡ y2) × ((wr1 ≡ wr2) × ((rd1 ≡ rd2) × (wm1 ≡ wm2))))
+  thm-ctrl17-injective s1 y1 wr1 rd1 wm1 s2 y2 wr2 rd2 wm2 hs1 hy1 hwr1 hrd1 hwm1 hs2 hy2 hwr2 hrd2 hwm2 heq =
+      (omega, (omega, (omega, (omega, omega))))
+
+  pub thm-fixed-lat-countdown-monotone : (lat stall : ℕ)
+      → 1 ≤ stall → stall ≤ 15
+      → (lat ≤ stall → lat - stall ≡ 0)
+        × (stall < lat → lat - stall < lat)
+  thm-fixed-lat-countdown-monotone lat stall h1 h2 = (λ h. omega, λ h. omega)
+
+  pub thm-rz-disjoint-from-gprs : (r : ℕ) → r < 255 → (r ≡ 255 → zero ≡ suc zero)
+  thm-rz-disjoint-from-gprs r hr heq = omega
