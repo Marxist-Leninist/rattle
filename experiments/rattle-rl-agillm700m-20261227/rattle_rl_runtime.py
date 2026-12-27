@@ -65,7 +65,7 @@ class ProvedRattleRLEngine:
     """Wrapper around `rattle_rl_700m_proved.so`."""
 
     def __init__(self, so_path: str | pathlib.Path):
-        self.so_path = pathlib.Path(so_path)
+        self.so_path = pathlib.Path(so_path).resolve()
         self.so_sha256 = hashlib.sha256(self.so_path.read_bytes()).hexdigest()
         self.lib = ctypes.CDLL(str(self.so_path))
 

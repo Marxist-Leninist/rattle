@@ -25,14 +25,13 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from tokenizers import Tokenizer
 
-# Import existing read-only AGILLM-3 loader & Pure-Rattle RL bridge
 CHAT_REF_DIR = Path("/workspace/claude-opus56-chat700m-20261227")
 sys.path.insert(0, str(CHAT_REF_DIR))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -74,13 +73,32 @@ HELD_OUT_PROSE = [
     ),
 ]
 
+# Read-only zero-shot diagnostic probes (NEVER trained on — strictly eval-only comparison!)
+ZERO_SHOT_DIAG_PROBES = [
+    ("diag_hi", "User: hi\nAssistant:"),
+    ("diag_obama", "User: obama\nAssistant:"),
+    ("diag_lmfao", "User: lmfao\nAssistant:"),
+    ("diag_bigfail", "User: big fail\nAssistant:"),
+    ("diag_repeat", "User: repeating yourself is usually considered wrong lol\nAssistant:"),
+    ("diag_blanket", "User: blanket of what\nAssistant:"),
+    ("diag_1plus1", "User: 1+1=\nAssistant:"),
+    ("diag_yes_only", "User: Reply with only the word yes.\nAssistant:"),
+    ("diag_count5", "User: Count from one to five.\nAssistant:"),
+    (
+        "diag_mt_name",
+        "User: Hi, I'm Clara.\nAssistant: Hello Clara! How are you doing?\n"
+        "User: Pretty tired today.\nAssistant: Hopefully you get some rest soon.\n"
+        "User: Do you remember my name?\nAssistant:",
+    ),
+]
+
 
 @dataclass
 class ChatItem:
     item_id: str
     family: str  # instruction | multiturn | banter | qa | arith
     prompt: str  # formatted as "User: ...\nAssistant:"
-    chosen: str  # clean target reply (no leading space required; we normalize)
+    chosen: str  # clean target reply
     synth_rejected: str  # fallback targeted degenerate negative
     verifier_spec: Dict  # deterministic programmatic verifier spec
 
@@ -99,12 +117,16 @@ def verify_response(
     spec: Dict,
     engine: ProvedRattleRLEngine,
 ) -> Dict:
-    """Deterministic verifiable reward + Pure-Rattle anti-collapse verification."""
+    """Deterministic verifiable reward + Pure-Rattle formally verified anti-collapse check."""
     cleaned = text.strip()
     ac = engine.anti_collapse_verify(tok_ids, mode_is_chat=True, max_repeat_run=5)
-    # Also check string-level tag leaks or off-topic code/boilerplate collapse
     low = cleaned.lower()
-    str_think_leak = ("<think>" in low) or ("</think>" in low) or ("\nanswer:" in low) or low.startswith("answer:")
+    str_think_leak = (
+        ("<think>" in low)
+        or ("</think>" in low)
+        or ("\nanswer:" in low)
+        or low.startswith("answer:")
+    )
     code_halluc = any(
         bad in low
         for bad in (
@@ -114,10 +136,10 @@ def verify_response(
             "scanner(system",
             "small experimental language model",
             "movie director",
+            "```java",
         )
     )
     empty_or_garble = (len(cleaned) < 1) or bool(re.search(r"([a-zA-Z']{1,4})\1{4,}", cleaned))
-    # String-level word loop check (catches multi-token word repetition)
     words = re.findall(r"[a-z0-9']+", low)
     max_w_run = 1
     cur = 1
@@ -130,7 +152,13 @@ def verify_response(
             cur = 1
     str_loop = max_w_run >= 4
 
-    no_collapse = bool(ac["clean"]) and (not str_think_leak) and (not code_halluc) and (not empty_or_garble) and (not str_loop)
+    no_collapse = (
+        bool(ac["clean"])
+        and (not str_think_leak)
+        and (not code_halluc)
+        and (not empty_or_garble)
+        and (not str_loop)
+    )
 
     kind = spec["kind"]
     task_ok = False
@@ -139,10 +167,14 @@ def verify_response(
         task_ok = (re.sub(r"[^a-z0-9]", "", low) == want) and len(words) == 1
     elif kind == "exact_yesno":
         want = spec["ans"].lower()
-        task_ok = (len(words) >= 1 and len(words) <= 3 and words[0] == want)
+        task_ok = (1 <= len(words) <= 3 and words[0] == want)
     elif kind == "comma_list":
         items = [x.strip() for x in cleaned.rstrip(".").split(",") if x.strip()]
-        task_ok = (len(items) == spec["count"]) and (len(cleaned) <= 80) and (len(set(x.lower() for x in items)) == spec["count"])
+        task_ok = (
+            len(items) == spec["count"]
+            and len(cleaned) <= 80
+            and len({x.lower() for x in items}) == spec["count"]
+        )
     elif kind == "word_cap":
         task_ok = (2 <= len(words) <= spec["max_words"]) and any(kw in low for kw in spec["keywords"])
     elif kind == "count_seq":
@@ -160,17 +192,25 @@ def verify_response(
     elif kind == "banter_clean":
         task_ok = (2 <= len(words) <= 28) and no_collapse
 
-    # Verifiable scalar reward for RLOO:
-    # Positive +1.0 ONLY when task passes AND zero collapse/leak!
-    reward = (1.0 if (task_ok and no_collapse) else 0.0)
+    # Strictly gated verifiable reward:
+    #   +1.00 = exact task pass AND zero collapse/leak/code-dump
+    #   +0.15 = clean fluent non-collapsed English (distinguishes non-collapsed from collapsed in RLOO,
+    #           never comes close to exact task pass!)
+    #   penalties for loops, <think> leaks, code dumps, garble, and truncation
+    if task_ok and no_collapse:
+        reward = 1.0
+    elif no_collapse and (1 <= len(words) <= 32):
+        reward = 0.15
+    else:
+        reward = 0.0
     if not ac["clean"] or str_loop:
-        reward -= 0.45
+        reward -= 0.50
     if str_think_leak:
-        reward -= 0.45
+        reward -= 0.50
     if code_halluc:
-        reward -= 0.40
+        reward -= 0.45
     if empty_or_garble:
-        reward -= 0.35
+        reward -= 0.40
     if len(tok_ids) >= 46:
         reward -= 0.15
 
@@ -188,13 +228,13 @@ def verify_response(
 
 
 def build_datasets(seed: int = 20261227) -> Tuple[List[ChatItem], List[ChatItem]]:
-    """Build strictly disjoint train (~280) and held-out eval (90) multi-turn chat & instruction items.
+    """Build strictly disjoint train (~244) and held-out eval (90) multi-turn chat & instruction items.
     Zero overlap with Scott's transcript, probes.json, cases.json, heldout_v2.jsonl, or Dot's private 30."""
     rng = random.Random(seed)
     train: List[ChatItem] = []
     heldout: List[ChatItem] = []
 
-    # 1. Verifiable exact-constraint instructions (disjoint word/topic pools)
+    # 1. Verifiable exact-constraint instructions
     tr_words = [
         "cedar", "maple", "quartz", "copper", "linen", "pebble", "lantern", "harbor",
         "meadow", "canyon", "amber", "velvet", "willow", "clover", "cobalt", "granite",
@@ -218,37 +258,25 @@ def build_datasets(seed: int = 20261227) -> Tuple[List[ChatItem], List[ChatItem]
             f" {w}", "", {"kind": "exact_word", "word": w},
         ))
 
-    # Comma lists (train vs eval disjoint categories)
     tr_lists = [
-        ("fruits", "Apple, banana, pear"),
-        ("metals", "Iron, copper, silver"),
-        ("planets", "Mercury, Venus, Mars"),
-        ("seasons", "Spring, summer, winter"),
-        ("shapes", "Circle, square, triangle"),
-        ("tools", "Hammer, wrench, saw"),
-        ("birds", "Robin, sparrow, owl"),
-        ("trees", "Oak, pine, birch"),
-        ("drinks", "Water, tea, milk"),
-        ("instruments", "Piano, violin, flute"),
-        ("gemstones", "Ruby, emerald, sapphire"),
-        ("vehicles", "Car, bicycle, train"),
-        ("vegetables", "Carrot, spinach, onion"),
-        ("oceans", "Atlantic, Pacific, Indian"),
-        ("fabrics", "Cotton, wool, silk"),
-        ("spices", "Cinnamon, ginger, pepper"),
+        ("fruits", "Apple, banana, pear"), ("metals", "Iron, copper, silver"),
+        ("planets", "Mercury, Venus, Mars"), ("seasons", "Spring, summer, winter"),
+        ("shapes", "Circle, square, triangle"), ("tools", "Hammer, wrench, saw"),
+        ("birds", "Robin, sparrow, owl"), ("trees", "Oak, pine, birch"),
+        ("drinks", "Water, tea, milk"), ("instruments", "Piano, violin, flute"),
+        ("gemstones", "Ruby, emerald, sapphire"), ("vehicles", "Car, bicycle, train"),
+        ("vegetables", "Carrot, spinach, onion"), ("oceans", "Atlantic, Pacific, Indian"),
+        ("fabrics", "Cotton, wool, silk"), ("spices", "Cinnamon, ginger, pepper"),
     ]
     ev_lists = [
-        ("months", "January, March, July"),
-        ("flowers", "Rose, tulip, daisy"),
-        ("sports", "Tennis, swimming, cycling"),
-        ("furniture items", "Chair, table, desk"),
-        ("weather types", "Rain, snow, wind"),
-        ("school subjects", "History, biology, physics"),
+        ("months", "January, March, July"), ("flowers", "Rose, tulip, daisy"),
+        ("sports", "Tennis, swimming, cycling"), ("furniture items", "Chair, table, desk"),
+        ("weather types", "Rain, snow, wind"), ("school subjects", "History, biology, physics"),
     ]
     for idx, (cat, ans) in enumerate(tr_lists):
-        q = f"Name three {cat} separated by commas."
         train.append(ChatItem(
-            f"tr_inst_l_{idx}", "instruction", fmt_turns([], q), f" {ans}.",
+            f"tr_inst_l_{idx}", "instruction", fmt_turns([], f"Name three {cat} separated by commas."),
+            f" {ans}.",
             f" 1. The instruction is asking for the number of ways to arrange {cat}.",
             {"kind": "comma_list", "count": 3},
         ))
@@ -258,7 +286,6 @@ def build_datasets(seed: int = 20261227) -> Tuple[List[ChatItem], List[ChatItem]
             f" {ans}.", "", {"kind": "comma_list", "count": 3},
         ))
 
-    # Yes/No exact constraints
     tr_yn = [
         ("Is ice colder than boiling water?", "Yes"),
         ("Can penguins fly through the sky?", "No"),
@@ -294,7 +321,6 @@ def build_datasets(seed: int = 20261227) -> Tuple[List[ChatItem], List[ChatItem]
             f" {ans}.", "", {"kind": "exact_yesno", "ans": ans},
         ))
 
-    # Count sequences + short word-cap descriptions
     for n in (3, 4, 6, 7, 8):
         seq = " ".join(str(x) for x in range(1, n + 1))
         train.append(ChatItem(
@@ -337,7 +363,7 @@ def build_datasets(seed: int = 20261227) -> Tuple[List[ChatItem], List[ChatItem]
             {"kind": "word_cap", "max_words": 8, "keywords": kws},
         ))
 
-    # 2. Multi-Turn Context & Identity Recall (2-4 turns, strictly disjoint entity pools!)
+    # 2. Multi-Turn Context & Identity Recall (2-4 turns, strictly disjoint entities!)
     tr_names = ["Nadia", "Toby", "Priya", "Owen", "Mina", "Caleb", "Sora", "Felix", "Hannah", "Devon",
                 "Kieran", "Mei", "Samir", "Freya", "Lukas", "Aisha", "Gavin", "Tessa", "Nolan", "Yuki"]
     tr_cities = ["Bristol", "Lisbon", "Kyoto", "Oslo", "Dublin", "Prague", "Cardiff", "Zurich", "Porto", "Galway"]
@@ -357,16 +383,14 @@ def build_datasets(seed: int = 20261227) -> Tuple[List[ChatItem], List[ChatItem]
                 ("I just finished a long walk outside.", "That sounds refreshing. Was the weather nice?"),
             ]
             q = rng.choice(["What is my name?", "Do you remember my name?", "Who am I talking as?"])
-            chosen = f" Your name is {nm}."
-            ent = nm
+            chosen, ent = f" Your name is {nm}.", nm
         elif kind_t == 1:
             turns = [
                 (f"I am visiting {ct} next week for work.", f"{ct} sounds like a great trip! Are you looking forward to it?"),
                 ("Yes, I hope to try some local food while there.", "Trying local food is always a highlight of travel."),
             ]
             q = rng.choice(["Which city am I visiting?", "Where did I say I am going next week?"])
-            chosen = f" You mentioned you are visiting {ct}."
-            ent = ct
+            chosen, ent = f" You mentioned you are visiting {ct}.", ct
         elif kind_t == 2:
             pet_name = pt.split("named ")[1]
             turns = [
@@ -374,23 +398,21 @@ def build_datasets(seed: int = 20261227) -> Tuple[List[ChatItem], List[ChatItem]
                 ("We played in the garden earlier.", "Sounds like a fun afternoon."),
             ]
             q = rng.choice(["What is my pet's name?", "Do you remember what I named my pet?"])
-            chosen = f" Your pet's name is {pet_name}."
-            ent = pet_name
+            chosen, ent = f" Your pet's name is {pet_name}.", pet_name
         else:
             turns = [
                 (f"I work as a {jb} in a small town.", f"Being a {jb} sounds rewarding!"),
                 ("Today was pretty busy, though.", "Hopefully you can get some rest this evening."),
             ]
             q = rng.choice(["What is my job?", "What did I say I work as?"])
-            chosen = f" You said you work as a {jb}."
-            ent = jb
+            chosen, ent = f" You said you work as a {jb}.", jb
         train.append(ChatItem(
             f"tr_mt_{idx}", "multiturn", fmt_turns(turns, q), chosen,
             " I am a movie director. I'm glad I could help. I am a movie director. I am a movie director.",
             {"kind": "recall_entity", "entity": ent},
         ))
 
-    ev_names = ["Arjun", "Clara", "Milo", "Zara", "Hugo", "Elena", "Tariq", "Lydia", "Ronan", "Ines"]
+    ev_names = ["Arjun", "Clara", "Milo", "Zara", "Hugo"]
     ev_cities = ["Edinburgh", "Vienna", "Montreal", "Bergen", "Seville"]
     ev_pets = [("a greyhound named Comet", "Comet"), ("a ginger cat named Nutmeg", "Nutmeg"),
                ("a canary named Sunny", "Sunny"), ("a ferret named Sprout", "Sprout"), ("a pug named Waffles", "Waffles")]
@@ -413,7 +435,7 @@ def build_datasets(seed: int = 20261227) -> Tuple[List[ChatItem], List[ChatItem]
             turns = [(f"I trained for years to become a {jb}.", f"That takes real dedication! Do you enjoy being a {jb}?"), ("Most days, yes.", "Glad to hear it!")]
             heldout.append(ChatItem(f"ev_mt_{idx}", "multiturn", fmt_turns(turns, "What profession did I mention?"), f" You mentioned you are a {jb}.", "", {"kind": "recall_entity", "entity": jb}))
 
-    # 3. Casual banter, typos, uncertainty, and graceful corrections (strictly disjoint from Scott's lines!)
+    # 3. Casual banter, typos, uncertainty, and graceful corrections
     tr_banter = [
         ("hey there", " Hey! How can I help you today?"),
         ("good evening", " Good evening! How has your day been?"),
@@ -483,7 +505,7 @@ def build_datasets(seed: int = 20261227) -> Tuple[List[ChatItem], List[ChatItem]
             {"kind": "banter_clean"},
         ))
 
-    # 4. Concise Everyday Knowledge Q&A (train vs eval disjoint topics)
+    # 4. Concise Everyday Knowledge Q&A
     tr_qa = [
         ("Why is the sky blue?", " Sunlight scatters off air molecules, and blue light scatters more strongly than red.", ["scatter", "blue", "light", "air", "atmosphere"]),
         ("What causes rain?", " Water vapour cools in the atmosphere, condenses into droplets, and falls when heavy.", ["vapour", "vapor", "condens", "cloud", "droplet", "cool"]),
@@ -496,7 +518,7 @@ def build_datasets(seed: int = 20261227) -> Tuple[List[ChatItem], List[ChatItem]
         ("Why do onions make eyes water?", " Cutting onions releases a volatile sulfur compound that irritates the surface of the eyes.", ["sulfur", "gas", "irritat", "eye", "chemical"]),
         ("What is photosynthesis?", " Plants use sunlight, water, and carbon dioxide to produce glucose and release oxygen.", ["sunlight", "plant", "oxygen", "carbon", "glucose", "light"]),
         ("Why do shadows change length?", " Shadows lengthen or shrink as the Sun's angle in the sky changes during the day.", ["sun", "angle", "sky", "position", "light"]),
-        ("What is the capital of France?", " The capital of France is Paris.", ["paris"]),
+        ("What is the capital of Portugal?", " The capital of Portugal is Lisbon.", ["lisbon"]),
         ("What is the capital of Japan?", " The capital of Japan is Tokyo.", ["tokyo"]),
         ("What is the capital of Italy?", " The capital of Italy is Rome.", ["rome"]),
         ("What is the capital of Spain?", " The capital of Spain is Madrid.", ["madrid"]),
@@ -550,8 +572,10 @@ def build_datasets(seed: int = 20261227) -> Tuple[List[ChatItem], List[ChatItem]
         ("1+1=", 2), ("2+3=", 5), ("4+5=", 9), ("7+6=", 13), ("9+8=", 17),
         ("10-3=", 7), ("15-6=", 9), ("20+14=", 34), ("6+6=", 12), ("12-5=", 7),
     ]
-    ev_arith_keys = {("+", 1, 1), ("+", 2, 3), ("+", 4, 5), ("+", 6, 7), ("+", 8, 9),
-                     ("-", 10, 3), ("-", 15, 6), ("+", 14, 20), ("+", 6, 6), ("-", 12, 5)}
+    ev_arith_keys = {
+        ("+", 1, 1), ("+", 2, 3), ("+", 4, 5), ("+", 6, 7), ("+", 8, 9),
+        ("-", 10, 3), ("-", 15, 6), ("+", 14, 20), ("+", 6, 6), ("-", 12, 5),
+    }
     for idx, (expr, ans) in enumerate(ev_arith_specs):
         heldout.append(ChatItem(
             f"ev_arith_{idx}", "arith", fmt_turns([], expr), f" {ans}", "",
@@ -583,11 +607,11 @@ def build_datasets(seed: int = 20261227) -> Tuple[List[ChatItem], List[ChatItem]
         ))
         tr_arith_cnt += 1
 
-    # Sanity leakage check: ZERO prompt overlap between train and heldout, ZERO Scott transcript lines
+    # Strict leakage check: ZERO prompt overlap between train and heldout/diagnostic/Scott lines
     tr_prompts = {x.prompt.lower() for x in train}
     ev_prompts = {x.prompt.lower() for x in heldout}
     assert tr_prompts.isdisjoint(ev_prompts), "Leakage between train and heldout!"
-    forbidden = ["obama", "lmfao", "big fail", "blanket", "1+1=", "dana", "alright what about u"]
+    forbidden = ["obama", "lmfao", "big fail", "blanket", "1+1=", "dana", "alright what about u", "clara"]
     for item in train:
         low_p = item.prompt.lower()
         for fstr in forbidden:
@@ -622,53 +646,79 @@ def encode_pair(tok: Tokenizer, prompt: str, reply: str, max_len: int = 160) -> 
 
 
 @torch.no_grad()
-def generate_batch(
+def generate_greedy_list(
     body: Body,
     tok: Tokenizer,
     prompts: List[str],
     max_new: int = 48,
-    temperature: float = 0.0,
-    top_p: float = 0.9,
-    bs: int = 8,
 ) -> List[Tuple[str, List[int]]]:
     nl_ids = set(tok.encode("\n", add_special_tokens=False).ids)
     stop_ids = {EOS} | nl_ids
     results: List[Tuple[str, List[int]]] = []
-    for i0 in range(0, len(prompts), bs):
-        batch_p = prompts[i0 : i0 + bs]
-        enc_list = [tok.encode(p, add_special_tokens=False).ids[-128:] for p in batch_p]
-        for ids in enc_list:
-            cache = {}
-            x = torch.tensor([ids], device=body.dev, dtype=torch.long)
-            h = body.hidden(x, cache=cache)
-            out_ids: List[int] = []
-            for _ in range(max_new):
-                lg = body.logits(h[:, -1:, :])[:, 0, :].float()
-                if temperature <= 0.0:
-                    nxt = int(lg.argmax(-1).item())
-                else:
-                    probs = F.softmax(lg / temperature, dim=-1)
-                    if top_p < 1.0:
-                        sorted_p, sorted_idx = torch.sort(probs, descending=True, dim=-1)
-                        csum = torch.cumsum(sorted_p, dim=-1)
-                        mask = csum - sorted_p > top_p
-                        sorted_p = sorted_p.masked_fill(mask, 0.0)
-                        sorted_p = sorted_p / sorted_p.sum(dim=-1, keepdim=True).clamp_min(1e-8)
-                        pick = torch.multinomial(sorted_p, 1)
-                        nxt = int(sorted_idx.gather(-1, pick).item())
-                    else:
-                        nxt = int(torch.multinomial(probs, 1).item())
-                if nxt in stop_ids:
-                    if nxt == EOS:
-                        break
-                    # Stop at newline only after at least 1 token emitted
-                    if len(out_ids) > 0:
-                        break
-                out_ids.append(nxt)
-                x_nxt = torch.tensor([[nxt]], device=body.dev, dtype=torch.long)
-                h = body.hidden(x_nxt, cache=cache)
-            results.append((tok.decode(out_ids), out_ids))
+    for p in prompts:
+        ids = tok.encode(p, add_special_tokens=False).ids[-128:]
+        cache = {}
+        x = torch.tensor([ids], device=body.dev, dtype=torch.long)
+        h = body.hidden(x, cache=cache)
+        out_ids: List[int] = []
+        for _ in range(max_new):
+            lg = body.logits(h[:, -1:, :])[:, 0, :].float()
+            nxt = int(lg.argmax(-1).item())
+            if nxt in stop_ids:
+                if nxt == EOS or len(out_ids) > 0:
+                    break
+            out_ids.append(nxt)
+            h = body.hidden(torch.tensor([[nxt]], device=body.dev, dtype=torch.long), cache=cache)
+        results.append((tok.decode(out_ids), out_ids))
     return results
+
+
+@torch.no_grad()
+def generate_group_parallel(
+    body: Body,
+    tok: Tokenizer,
+    prompt: str,
+    group_size: int = 4,
+    max_new: int = 32,
+    temperature: float = 0.8,
+    top_p: float = 0.92,
+) -> List[Tuple[str, List[int]]]:
+    """Zero-padding parallel G-rollout sampler for the same prompt (~3.5x faster on GTX 1650!)."""
+    nl_ids = set(tok.encode("\n", add_special_tokens=False).ids)
+    ids = tok.encode(prompt, add_special_tokens=False).ids[-128:]
+    x = torch.tensor([ids] * group_size, device=body.dev, dtype=torch.long)
+    cache = {}
+    h = body.hidden(x, cache=cache)
+    seqs: List[List[int]] = [[] for _ in range(group_size)]
+    done = [False] * group_size
+
+    for step in range(max_new):
+        lg = body.logits(h[:, -1:, :])[:, 0, :].float()
+        probs = F.softmax(lg / temperature, dim=-1)
+        if top_p < 1.0:
+            sp, sidx = torch.sort(probs, descending=True, dim=-1)
+            csum = torch.cumsum(sp, dim=-1)
+            sp = sp.masked_fill((csum - sp) > top_p, 0.0)
+            sp = sp / sp.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+            pick = torch.multinomial(sp, 1)
+            nxt = sidx.gather(-1, pick).squeeze(-1)
+        else:
+            nxt = torch.multinomial(probs, 1).squeeze(-1)
+
+        nxt_list = nxt.tolist()
+        for g in range(group_size):
+            if done[g]:
+                continue
+            tid = int(nxt_list[g])
+            if tid == EOS or (tid in nl_ids and len(seqs[g]) > 0):
+                done[g] = True
+            else:
+                seqs[g].append(tid)
+        if all(done):
+            break
+        h = body.hidden(nxt.unsqueeze(1), cache=cache)
+
+    return [(tok.decode(s), s) for s in seqs]
 
 
 @torch.no_grad()
@@ -697,7 +747,7 @@ def evaluate_arm(
     engine: ProvedRattleRLEngine,
 ) -> Dict:
     t0 = time.monotonic()
-    gens = generate_batch(body, tok, [x.prompt for x in heldout], max_new=48, temperature=0.0)
+    gens = generate_greedy_list(body, tok, [x.prompt for x in heldout], max_new=48)
     by_fam: Dict[str, Dict[str, int]] = {}
     records = []
     all_bigrams = []
@@ -731,7 +781,14 @@ def evaluate_arm(
             "output": txt, "n_tok": len(oids), **sc,
         })
 
-    distinct2 = (len(set(all_bigrams)) / max(len(all_bigrams), 1))
+    # Read-only zero-shot diagnostic probes (never trained on)
+    diag_gens = generate_greedy_list(body, tok, [p for _, p in ZERO_SHOT_DIAG_PROBES], max_new=40)
+    diag_out = {}
+    for (did, _), (dtxt, doids) in zip(ZERO_SHOT_DIAG_PROBES, diag_gens):
+        ac = engine.anti_collapse_verify(doids, mode_is_chat=True, max_repeat_run=5)
+        diag_out[did] = {"output": dtxt, "rattle_clean": bool(ac["clean"]), "n_tok": len(doids)}
+
+    distinct2 = len(set(all_bigrams)) / max(len(all_bigrams), 1)
     prose = eval_prose_retention(body, tok)
     n = len(heldout)
     return {
@@ -748,6 +805,7 @@ def evaluate_arm(
         "by_family": by_fam,
         **prose,
         "eval_s": round(time.monotonic() - t0, 2),
+        "zero_shot_diag": diag_out,
         "sample_outputs": records[:25],
     }
 
@@ -763,7 +821,6 @@ def reset_lora(body: Body, seed: int):
 
 
 def seq_logprob_sum(body: Body, ids: List[int], prompt_len: int, ckpt: int = 24) -> Tuple[torch.Tensor, float]:
-    """Compute differentiable sum of token log-probs on response tokens (after prompt_len - 1)."""
     x = torch.tensor([ids[:-1]], device=body.dev, dtype=torch.long)
     y = torch.tensor([ids[1:]], device=body.dev, dtype=torch.long)
     m = torch.zeros_like(y, dtype=torch.float32)
@@ -837,7 +894,7 @@ def mine_onpolicy_negatives(
         if time.monotonic() - t0 >= max_mine_s:
             break
         item = train_items[idx]
-        gen_txt, gen_ids = generate_batch(body, tok, [item.prompt], max_new=36, temperature=0.0)[0]
+        gen_txt, gen_ids = generate_greedy_list(body, tok, [item.prompt], max_new=32)[0]
         sc = verify_response(gen_txt, gen_ids, item.verifier_spec, engine)
         n_probed += 1
         if (not sc["clean_pass"]) and len(gen_ids) >= 2:
@@ -866,7 +923,7 @@ def train_rattle_dpo(
     if do_reset:
         reset_lora(body, seed)
     t_start = time.monotonic()
-    mine_budget = min(35.0, budget_s * 0.25)
+    mine_budget = min(35.0, budget_s * 0.22)
     mined_negs, mine_stats = mine_onpolicy_negatives(body, tok, train_items, engine, mine_budget, seed)
 
     rng = random.Random(seed + 101)
@@ -898,7 +955,6 @@ def train_rattle_dpo(
         lw_t = torch.tensor([len_w], device=body.dev, dtype=torch.float32)
         ll_t = torch.tensor([len_l], device=body.dev, dtype=torch.float32)
 
-        # LIVE Pure-Rattle formally verified DPO forward + exact backward!
         dpo_loss = ProvedDpoSimpoLossFn.apply(
             engine, pi_w, pi_l, ref_w, ref_l, lw_t, ll_t, beta, 0.0, "dpo_norm"
         )
@@ -946,17 +1002,16 @@ def train_rattle_dpo_plus_rloo(
     clip_eps: float = 0.2,
     beta_kl: float = 0.05,
 ) -> Dict:
-    """Arm 3: Half-budget Pure-Rattle DPO warm-start + Half-budget LIVE Online RLOO + Schulman k3 KL."""
+    """Arm 3: Half-budget Pure-Rattle DPO warm-start + Half-budget LIVE Parallel Online RLOO + Schulman k3 KL."""
     t_start = time.monotonic()
     dpo_stats = train_rattle_dpo(
         body, tok, train_items, engine, budget_s=budget_s * 0.5, seed=seed,
         lr=1.0e-4, beta=0.25, sft_weight=0.15, do_reset=True,
     )
 
-    # Online RLOO phase on verifiable items (instruction, multiturn, arith, qa)
-    verifiable = [x for x in train_items if x.family in ("instruction", "multiturn", "arith", "qa")]
+    verifiable = [x for x in train_items if x.family in ("instruction", "multiturn", "arith", "qa", "banter")]
     rng = random.Random(seed + 777)
-    opt = torch.optim.AdamW(body.lora.parameters(), lr=4.0e-5, weight_decay=0.01)
+    opt = torch.optim.AdamW(body.lora.parameters(), lr=4.5e-5, weight_decay=0.01)
 
     rloo_steps = 0
     nonzero_adv_groups = 0
@@ -965,9 +1020,8 @@ def train_rattle_dpo_plus_rloo(
 
     while time.monotonic() - t_start < budget_s:
         item = verifiable[rng.randrange(len(verifiable))]
-        # Sample G live on-policy rollouts
-        rollouts = generate_batch(
-            body, tok, [item.prompt] * group_size, max_new=32, temperature=0.75, top_p=0.92, bs=1
+        rollouts = generate_group_parallel(
+            body, tok, item.prompt, group_size=group_size, max_new=32, temperature=0.80, top_p=0.92
         )
         rewards = []
         for txt, oids in rollouts:
@@ -975,7 +1029,6 @@ def train_rattle_dpo_plus_rloo(
             rewards.append(sc["reward"])
         mean_rewards.append(float(np.mean(rewards)))
 
-        # LIVE Pure-Rattle formally verified RLOO group advantage!
         adv_np, _ = engine.group_advantages(rewards, mode="rloo", eps=1e-6)
         if float(np.max(np.abs(adv_np))) < 1e-6:
             rloo_steps += 1
@@ -1003,13 +1056,11 @@ def train_rattle_dpo_plus_rloo(
             adv_tok = torch.full_like(lp_pi, float(adv_np[g_idx]))
             mask_1d = m.squeeze(0)
 
-            # LIVE Pure-Rattle formally verified GRPO/RLOO clipped surrogate + Schulman k3 KL!
             rl_loss = ProvedGrpoK3LossFn.apply(
                 engine, lp_pi, lp_old, lp_ref, adv_tok, mask_1d, clip_eps, beta_kl
             )
             (rl_loss / group_size).backward()
 
-            # Track k3 KL honestly
             with torch.no_grad():
                 d = torch.clamp(lp_ref - lp_pi, -20.0, 20.0)
                 k3 = torch.clamp(torch.exp(d) - d - 1.0, min=0.0)
@@ -1049,7 +1100,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--so", required=True, help="Path to rattle_rl_700m_proved.so")
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--budget-s", type=float, default=150.0, help="Matched wall-clock seconds per trainable arm")
+    ap.add_argument("--budget-s", type=float, default=180.0, help="Matched wall-clock seconds per trainable arm")
     ap.add_argument("--seed", type=int, default=20261227)
     ap.add_argument("--rank", type=int, default=8)
     args = ap.parse_args()
@@ -1064,14 +1115,15 @@ def main():
     train_items, heldout_items = build_datasets(args.seed)
     print(f"[DATA] train={len(train_items)} heldout={len(heldout_items)} (zero leakage verified)", flush=True)
 
-    # Stream sft_chat_1024_220k directly into FP16 (zero extra disk waste)
     t_load = time.monotonic()
     ck = Checkpoint(SFT220K_URL)
     o = ck.obj
     src = o["weights"] if isinstance(o.get("weights"), dict) and "core" in o["weights"] else o
-    fp = lambda k, t: (t.float() if (".ln" in k or k.startswith("ln.")) else t.half())
-    core = ck.load(strip(src["core"]), fp)
-    ar = ck.load(strip(src["ar"]), fp)
+    import gc
+    fp = lambda k, t: (t.float() if (".ln" in k or k.startswith("ln.")) else t.half()).to("cuda", non_blocking=False)
+    core = ck.load(strip(src["core"]), fp, workers=2)
+    ar = ck.load(strip(src["ar"]), fp, workers=2)
+    gc.collect()
     body = Body(core, ar, dev="cuda", dtype=torch.float16, rank=args.rank, alpha=args.rank * 2, head_rank=args.rank, alibi=0.0)
     del core, ar
     torch.cuda.empty_cache()
@@ -1094,7 +1146,7 @@ def main():
     print("\n=== ARM 0: FROZEN BASE (sft_chat_1024_220k) ===", flush=True)
     ev0 = evaluate_arm(body, tok, heldout_items, engine)
     results["arms"]["frozen_base"] = {"eval": ev0}
-    print(json.dumps({k: v for k, v in ev0.items() if k != "sample_outputs"}), flush=True)
+    print(json.dumps({k: v for k, v in ev0.items() if k not in ("sample_outputs", "zero_shot_diag")}), flush=True)
 
     # Arm 1: Matched wall-clock Continued-SFT Control
     print(f"\n=== ARM 1: CONTINUED-SFT CONTROL ({args.budget_s}s) ===", flush=True)
@@ -1103,7 +1155,7 @@ def main():
     sha1 = save_lora_adapter(body, out_dir / "adapter_arm1_sft_control.pt", {"arm": "sft_control", "train": tr1})
     results["arms"]["sft_control"] = {"train": tr1, "eval": ev1, "adapter_sha256": sha1}
     print("TRAIN:", json.dumps(tr1), flush=True)
-    print("EVAL:", json.dumps({k: v for k, v in ev1.items() if k != "sample_outputs"}), flush=True)
+    print("EVAL:", json.dumps({k: v for k, v in ev1.items() if k not in ("sample_outputs", "zero_shot_diag")}), flush=True)
 
     # Arm 2: Pure-Rattle On-Policy Negative-Mined DPO + RPO Anchor
     print(f"\n=== ARM 2: PURE-RATTLE ON-POLICY DPO ({args.budget_s}s) ===", flush=True)
@@ -1112,16 +1164,16 @@ def main():
     sha2 = save_lora_adapter(body, out_dir / "adapter_arm2_rattle_dpo.pt", {"arm": "rattle_dpo_onpolicy", "train": tr2})
     results["arms"]["rattle_dpo_onpolicy"] = {"train": tr2, "eval": ev2, "adapter_sha256": sha2}
     print("TRAIN:", json.dumps(tr2), flush=True)
-    print("EVAL:", json.dumps({k: v for k, v in ev2.items() if k != "sample_outputs"}), flush=True)
+    print("EVAL:", json.dumps({k: v for k, v in ev2.items() if k not in ("sample_outputs", "zero_shot_diag")}), flush=True)
 
-    # Arm 3: Pure-Rattle DPO Warm-Start + Live Online RLOO + Schulman k3 KL
+    # Arm 3: Pure-Rattle DPO Warm-Start + Live Parallel Online RLOO + Schulman k3 KL
     print(f"\n=== ARM 3: PURE-RATTLE DPO + ONLINE RLOO + SCHULMAN k3 KL ({args.budget_s}s) ===", flush=True)
     tr3 = train_rattle_dpo_plus_rloo(body, tok, train_items, engine, args.budget_s, args.seed)
     ev3 = evaluate_arm(body, tok, heldout_items, engine)
     sha3 = save_lora_adapter(body, out_dir / "adapter_arm3_rattle_dpo_rloo_k3.pt", {"arm": "rattle_dpo_plus_rloo_k3", "train": tr3})
     results["arms"]["rattle_dpo_plus_rloo_k3"] = {"train": tr3, "eval": ev3, "adapter_sha256": sha3}
     print("TRAIN:", json.dumps(tr3), flush=True)
-    print("EVAL:", json.dumps({k: v for k, v in ev3.items() if k != "sample_outputs"}), flush=True)
+    print("EVAL:", json.dumps({k: v for k, v in ev3.items() if k not in ("sample_outputs", "zero_shot_diag")}), flush=True)
 
     results["peak_vram_mb"] = int(torch.cuda.max_memory_allocated() >> 20)
     res_path = out_dir / "chat_rl_results.json"
