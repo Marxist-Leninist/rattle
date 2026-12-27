@@ -1,0 +1,340 @@
+--- original_qualify_softmax_v2.py
++++ qualify_softmax_v2_review.py
+@@ -1,13 +1,14 @@
+ #!/usr/bin/env python3
+ # SPDX-License-Identifier: Apache-2.0
+ """Physical NVIDIA GeForce GTX 1650 (sm_75) Qualification, 6-Regime Silicon Mutant
+-Detection, and Dual-Mode (Eager + CUDA-Graph Zero-Overhead) Wall-Clock Benchmark
++Detection, and CUDA-Event Eager/Graph-Replay Benchmark Review Addendum
+ for Pure-Rattle-Emitted Direct sm_75 SASS Multi-Regime FP32 Softmax v2 (12 Kernels).
+ 
+-ZERO ptxas/nvcc at runtime: all 12 cubins are assembled purely from
+-  (a) Pure-Rattle `-O3 --no-fallback` proved cdylib emitted `.text` bytes, and
+-  (b) ZERO-text ELF metadata scaffolds (asserted all-zero across .text range).
++Loads 12 pre-existing Rattle-emitted cubins and records exact input hashes.
++No ptxas/nvcc, kernel rebuilding, or native emitter-library execution occurs.
++The emitter-library identity is provenance supplied by the pinned metadata.
+ """
++import argparse
+ import ctypes as C
+ import hashlib
+ import json
+@@ -15,14 +16,69 @@
+ import re
+ import statistics
+ import subprocess
++import sys
++import time
+ from pathlib import Path
++
++# This isolated copy only reads the existing emitted metadata and cubins.
++# It does not build, modify, or execute the native Rattle emitter library.
++ORIGINAL_HARNESS_SHA256 = "8d4b239433d11cf399686e5f12c1dc9222c8af0ad90b17c555c3fdc8c9e29223"
++EXPECTED_METADATA_SHA256 = "3979440ce55f3b3fb7a5f9eea33f94849f83eb90e402cd4d792db28347c3b000"
++EXPECTED_EMITTER_SHA256 = "7f4f4507d11dd53229247c7f2a63a4baecfadff2f91430da31fc477bc8896f97"
++parser = argparse.ArgumentParser(description=__doc__)
++parser.add_argument("--input-dir", type=Path, required=True,
++                    help="Read-only directory containing rattle_emitted_v2_meta.json and cubins/")
++parser.add_argument("--output-dir", type=Path, required=True,
++                    help="New isolated directory; must not already exist")
++parser.add_argument("--source-artifact", type=Path, action="append", default=[],
++                    help="Optional additional source file to hash; repeatable, read-only")
++args = parser.parse_args()
++if not __debug__:
++    parser.error("Run with Python assertions enabled; -O is unsupported")
++WORK = args.input_dir.resolve()
++OUTPUT = args.output_dir.resolve()
++if OUTPUT == WORK:
++    parser.error("Input and output directories must differ")
++OUTPUT.mkdir(parents=True, exist_ok=False)
++REPORT_PATH = OUTPUT / "step4c_gpu_softmax_v2_review_report.json"
++TIMING_SAMPLES = {}
++PROVENANCE = {
++    "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
++    "copied_from_harness_sha256": ORIGINAL_HARNESS_SHA256,
++    "source_artifact_sha256": {},
++    "input_cubin_sha256": {},
++    "native_emitter_library_executed": False,
++    "started_at_unix": time.time(),
++}
++
++
++def preserve_uncaught_error(exc_type, exc, traceback):
++    # A rejected timing launch must leave a failed receipt, never stale success.
++    failed = {"schema": "rattle-gpu-fp32-softmax-v2-review-v1", "status": "failed",
++              "error": {"type": exc_type.__name__, "message": str(exc)},
++              "provenance": PROVENANCE, "raw_timing_samples": TIMING_SAMPLES,
++              "finished_at_unix": time.time()}
++    if not REPORT_PATH.exists():
++        REPORT_PATH.write_text(json.dumps(failed, indent=2) + "\n")
++    sys.__excepthook__(exc_type, exc, traceback)
++
++
++sys.excepthook = preserve_uncaught_error
++metadata_path = WORK / "rattle_emitted_v2_meta.json"
++metadata_raw = metadata_path.read_bytes()
++PROVENANCE["metadata_sha256"] = hashlib.sha256(metadata_raw).hexdigest()
++if PROVENANCE["metadata_sha256"] != EXPECTED_METADATA_SHA256:
++    raise RuntimeError("Input metadata differs from the pinned V2 release")
++META = json.loads(metadata_raw)
++if META["proved_so_sha256"] != EXPECTED_EMITTER_SHA256:
++    raise RuntimeError("Metadata names an unexpected native emitter artifact")
++PROVENANCE["emitter_library_sha256_from_metadata"] = META["proved_so_sha256"]
++for source in args.source_artifact:
++    PROVENANCE["source_artifact_sha256"][str(source.resolve())] = hashlib.sha256(source.read_bytes()).hexdigest()
+ 
+ import numpy as np
+ import torch
+ import torch.nn.functional as F
+-
+-WORK = Path("/tmp/gpu_fp32_softmax_v2_run")
+-META = json.loads((WORK / "rattle_emitted_v2_meta.json").read_text())
+ 
+ torch.cuda.init()
+ _ = torch.zeros(1, device="cuda")
+@@ -52,6 +108,7 @@
+     cpath = WORK / "cubins" / km["cubin_file"]
+     cbytes = cpath.read_bytes()
+     assert hashlib.sha256(cbytes).hexdigest() == km["cubin_sha256"], f"SHA mismatch kid={kid}"
++    PROVENANCE["input_cubin_sha256"][km["cubin_file"]] = hashlib.sha256(cbytes).hexdigest()
+     dis = subprocess.check_output(["/usr/local/cuda/bin/nvdisasm", str(cpath)], text=True)
+     assert "SHFL.BFLY" in dis, f"Missing SHFL.BFLY in {km['name']}"
+     if km["direction"] == "fwd":
+@@ -162,9 +219,9 @@
+ CANARY_VAL = np.float32(987654.25)
+ 
+ # =====================================================================
+-# 1. Exhaustive 19-Length Multi-Regime Accuracy + Odd-B + Unaligned + OOB Canary
+-# =====================================================================
+-SIZES = [1, 4, 7, 8, 16, 28, 31, 32, 33, 64, 128, 255, 256, 257, 512, 1024, 2048, 4096, 8192]
++# 1. Twenty-one selected lengths: multi-regime accuracy, odd B, alignment, canaries
++# =====================================================================
++SIZES = [1, 4, 7, 8, 16, 28, 31, 32, 33, 63, 64, 65, 128, 255, 256, 257, 512, 1024, 2048, 4096, 8192]
+ size_results = {}
+ regimes_exercised = set()
+ total_rows_checked = 0
+@@ -393,10 +450,30 @@
+ assert all(v["detected"] for v in silicon_mutants.values()), f"Missed silicon mutant: {silicon_mutants}"
+ 
+ # =====================================================================
+-# 5. Dual-Mode Wall-Clock GPU Benchmark vs PyTorch CUDA
+-#    (A) Eager (matches v1 protocol), AND (B) CUDA Graph (0 Python/Alloc Overhead!)
+-# =====================================================================
+-def time_eager(fn_call, warmup=10, reps=30, trials=7):
++# 5. CUDA-event GPU timeline measurements vs PyTorch CUDA
++#    (A) Eager API/allocation-inclusive, (B) amortized CUDA Graph replay
++# =====================================================================
++def timed_launch(fn, grid_x, block_x, stream, parameters):
++    cu_chk(cu.cuLaunchKernel(fn, grid_x, 1, 1, block_x, 1, 1, 0,
++                            C.c_void_p(stream), parameters, C.c_void_p(0)),
++           "timed cuLaunchKernel")
++
++
++def record_timing(label, samples, protocol):
++    if label in TIMING_SAMPLES:
++        raise RuntimeError(f"Duplicate timing label: {label}")
++    if len(samples) != 7 or not all(math.isfinite(t) and t > 0 for t in samples):
++        raise RuntimeError(f"Invalid seven-trial CUDA-event measurements: {label}")
++    median = statistics.median(samples)
++    TIMING_SAMPLES[label] = {
++        **protocol, "samples_us": samples, "median_us": median,
++        "median_absolute_deviation_us": statistics.median(abs(t - median) for t in samples),
++        "minimum_us": min(samples), "maximum_us": max(samples),
++    }
++    return median
++
++
++def time_eager(fn_call, warmup=10, reps=30, trials=7, *, label):
+     for _ in range(warmup):
+         fn_call()
+     torch.cuda.synchronize()
+@@ -409,10 +486,11 @@
+         e1.record()
+         torch.cuda.synchronize()
+         ts.append((e0.elapsed_time(e1) * 1000.0) / reps)
+-    return statistics.median(ts)
+-
+-
+-def time_graph(fn_setup, reps=50, trials=7):
++    return record_timing(label, ts, {"mode": "eager_cuda_event", "warmup_calls": warmup,
++                                     "calls_per_trial": reps, "trials": trials})
++
++
++def time_graph(fn_setup, reps=50, trials=7, *, label):
+     s = torch.cuda.Stream()
+     s.wait_stream(torch.cuda.current_stream())
+     with torch.cuda.stream(s):
+@@ -432,19 +510,20 @@
+     for _ in range(trials):
+         e0.record(); g.replay(); e1.record(); torch.cuda.synchronize()
+         ts.append((e0.elapsed_time(e1) * 1000.0) / reps)
+-    return statistics.median(ts)
+-
+-
+-# Raw hardware DRAM memcpy roofline (8.39 MB = 4.19 MB read + 4.19 MB write)
++    return record_timing(label, ts, {"mode": "cuda_graph_replay_event", "warmup_calls": 5,
++                                     "warmup_graph_replays": 3, "calls_per_graph": reps, "trials": trials})
++
++
++# Observed device-copy reference (8.39 MB logical traffic); not a hardware roofline proof
+ _a = torch.randn((1024, 1024), dtype=torch.float32, device="cuda")
+ _b = torch.empty_like(_a)
+-copy_eager_us = time_eager(lambda: _b.copy_(_a))
+-copy_graph_us = time_graph(lambda st: _b.copy_(_a))
++copy_eager_us = time_eager(lambda: _b.copy_(_a), label="device_copy:eager")
++copy_graph_us = time_graph(lambda st: _b.copy_(_a), label="device_copy:graph")
+ roofline = {
+     "bytes_8mb": 8 * 1024 * 1024,
+-    "torch_copy_eager_us": round(copy_eager_us, 2),
++    "torch_copy_eager_us": copy_eager_us,
+     "torch_copy_eager_gbps": round((8 * 1024 * 1024) / (copy_eager_us * 1e-6) / 1e9, 2),
+-    "torch_copy_graph_us": round(copy_graph_us, 2),
++    "torch_copy_graph_us": copy_graph_us,
+     "torch_copy_graph_gbps": round((8 * 1024 * 1024) / (copy_graph_us * 1e-6) / 1e9, 2),
+ }
+ 
+@@ -479,44 +558,49 @@
+     bp = [C.c_uint64(tp_ref.data_ptr()), C.c_uint64(tg.data_ptr()), C.c_uint64(tdx.data_ptr()), C.c_uint32(B), C.c_uint32(N)]
+     barr = (C.c_void_p * 5)(*[C.cast(C.byref(p), C.c_void_p) for p in bp])
+ 
+-    # Eager timing
+-    rf_e = time_eager(lambda: cu.cuLaunchKernel(ff, gx, 1, 1, fkm["block_x"], 1, 1, 0, C.c_void_p(0), farr, C.c_void_p(0)))
+-    pf_e = time_eager(lambda: F.softmax(tx, dim=-1))
+-    rb_e = time_eager(lambda: cu.cuLaunchKernel(bf, gx, 1, 1, bkm["block_x"], 1, 1, 0, C.c_void_p(0), barr, C.c_void_p(0)))
+-    pb_e = time_eager(lambda: torch.ops.aten._softmax_backward_data(tg, tp_ref, -1, torch.float32))
++    # Eager timing: resolve the matching event/launch stream outside the timed loop.
++    eager_stream = torch.cuda.current_stream().cuda_stream
++    rf_e = time_eager(lambda: timed_launch(ff, gx, fkm["block_x"], eager_stream, farr), label=f"{B}x{N}:rattle:fwd:eager")
++    pf_e = time_eager(lambda: F.softmax(tx, dim=-1), label=f"{B}x{N}:pytorch:fwd:eager")
++    rb_e = time_eager(lambda: timed_launch(bf, gx, bkm["block_x"], eager_stream, barr), label=f"{B}x{N}:rattle:bwd:eager")
++    pb_e = time_eager(lambda: torch.ops.aten._softmax_backward_data(tg, tp_ref, -1, torch.float32), label=f"{B}x{N}:pytorch:bwd:eager")
+     bench_eager.append({
+         "B": B, "N": N, "regime": reg, "kernel_fwd": fkm["name"],
+-        "rattle_fwd_us": round(rf_e, 2), "pytorch_fwd_us": round(pf_e, 2),
++        "rattle_fwd_us": rf_e, "pytorch_fwd_us": pf_e,
+         "fwd_speedup_vs_pytorch": round(pf_e / rf_e, 3),
+         "rattle_fwd_gbps": round(bytes_fwd / (rf_e * 1e-6) / 1e9, 2),
+-        "rattle_bwd_us": round(rb_e, 2), "pytorch_aten_bwd_us": round(pb_e, 2),
++        "rattle_bwd_us": rb_e, "pytorch_aten_bwd_us": pb_e,
+         "bwd_speedup_vs_pytorch": round(pb_e / rb_e, 3),
+         "rattle_bwd_gbps": round(bytes_bwd / (rb_e * 1e-6) / 1e9, 2),
+     })
+ 
+-    # CUDA Graph timing (pure hardware GPU execution, zero Python/alloc overhead)
+-    rf_g = time_graph(lambda st: cu.cuLaunchKernel(ff, gx, 1, 1, fkm["block_x"], 1, 1, 0, C.c_void_p(st), farr, C.c_void_p(0)))
+-    pf_g = time_graph(lambda st: F.softmax(tx, dim=-1))
+-    rb_g = time_graph(lambda st: cu.cuLaunchKernel(bf, gx, 1, 1, bkm["block_x"], 1, 1, 0, C.c_void_p(st), barr, C.c_void_p(0)))
+-    pb_g = time_graph(lambda st: torch.ops.aten._softmax_backward_data(tg, tp_ref, -1, torch.float32))
++    # CUDA Graph replay timing; launch overhead is amortized across 50 captured calls
++    rf_g = time_graph(lambda st: timed_launch(ff, gx, fkm["block_x"], st, farr), label=f"{B}x{N}:rattle:fwd:graph")
++    pf_g = time_graph(lambda st: F.softmax(tx, dim=-1), label=f"{B}x{N}:pytorch:fwd:graph")
++    rb_g = time_graph(lambda st: timed_launch(bf, gx, bkm["block_x"], st, barr), label=f"{B}x{N}:rattle:bwd:graph")
++    pb_g = time_graph(lambda st: torch.ops.aten._softmax_backward_data(tg, tp_ref, -1, torch.float32), label=f"{B}x{N}:pytorch:bwd:graph")
+     bench_graph.append({
+         "B": B, "N": N, "regime": reg, "kernel_fwd": fkm["name"],
+-        "rattle_fwd_us": round(rf_g, 2), "pytorch_fwd_us": round(pf_g, 2),
++        "rattle_fwd_us": rf_g, "pytorch_fwd_us": pf_g,
+         "fwd_speedup_vs_pytorch": round(pf_g / rf_g, 3),
+         "rattle_fwd_gbps": round(bytes_fwd / (rf_g * 1e-6) / 1e9, 2),
+-        "rattle_bwd_us": round(rb_g, 2), "pytorch_aten_bwd_us": round(pb_g, 2),
++        "rattle_bwd_us": rb_g, "pytorch_aten_bwd_us": pb_g,
+         "bwd_speedup_vs_pytorch": round(pb_g / rb_g, 3),
+         "rattle_bwd_gbps": round(bytes_bwd / (rb_g * 1e-6) / 1e9, 2),
+     })
+ 
+ report = {
+-    "schema": "rattle-gpu-fp32-softmax-v2-qualification-v1",
++    "schema": "rattle-gpu-fp32-softmax-v2-review-v1",
++    "provenance": PROVENANCE,
++    "raw_timing_samples": TIMING_SAMPLES,
++    "torch_version": torch.__version__,
++    "torch_cuda_version": torch.version.cuda,
+     "device": torch.cuda.get_device_name(0),
+     "compute_capability": list(torch.cuda.get_device_capability(0)),
+     "zero_ptxas_at_runtime": True,
+     "proved_so_sha256": META["proved_so_sha256"],
+     "nvdisasm_audit_12_kernels": nvdisasm_audit,
+-    "dram_roofline": roofline,
++    "observed_device_copy_reference": roofline,
+     "qualification_summary": {
+         "row_lengths_tested": SIZES,
+         "regimes_exercised": sorted(regimes_exercised),
+@@ -536,16 +620,72 @@
+     "causal_attention_qualification": causal_results,
+     "per_size_qualification": size_results,
+     "physical_silicon_mutants_6_regimes": silicon_mutants,
+-    "wallclock_benchmark_eager": bench_eager,
+-    "wallclock_benchmark_cuda_graph": bench_graph,
++    "cuda_event_benchmark_eager": bench_eager,
++    "cuda_event_benchmark_graph_replay": bench_graph,
+ }
+-(WORK / "step4c_gpu_softmax_v2_report.json").write_text(json.dumps(report, indent=2) + "\n")
+-print("ROOFLINE:", json.dumps(roofline))
+-print("\n=== EAGER BENCHMARK (MATCHES V1 PROTOCOL) ===")
++def finite_tree(value):
++    if isinstance(value, float):
++        return math.isfinite(value)
++    if isinstance(value, dict):
++        return all(finite_tree(v) for v in value.values())
++    if isinstance(value, (list, tuple)):
++        return all(finite_tree(v) for v in value)
++    return True
++
++
++# These gates summarize existing qualification checks. No new accuracy or
++# performance thresholds are introduced by this benchmark-review addendum.
++checks = {
++    "zero_canary_corruptions": total_oob_corruptions == 0,
++    "zero_existing_bound_violations": theorem_bound_violations == 0,
++    "all_six_regimes": regimes_exercised == {0, 1, 2, 3, 4, 5},
++    "all_six_mutants_detected": len(silicon_mutants) == 6 and all(v["detected"] for v in silicon_mutants.values()),
++    "all_six_regimes_deterministic": len(det_results) == 6 and all(
++        v["fwd"] == "128/128" and v["bwd"] == "128/128" for v in det_results.values()),
++    "finite_recorded_numerical_metrics": finite_tree({"qualification": report["qualification_summary"],
++        "per_size": size_results, "causal": causal_results, "timings": TIMING_SAMPLES}),
++    "all_masked_rows_exact_zero": all(v["all_masked_exact_zero"] for v in size_results.values()),
++    "causal_upper_triangles_exact_zero": all(v["upper_triangle_exact_zero"] for v in causal_results.values()),
++    "requested_63_65_boundaries_present": {63, 65}.issubset(SIZES),
++    "all_nine_benchmark_shapes": len(bench_graph) == 9 and [(r["B"], r["N"]) for r in bench_graph] == BENCH_SHAPES,
++    "all_74_timing_series_have_seven_trials": len(TIMING_SAMPLES) == 74 and all(len(v["samples_us"]) == 7 for v in TIMING_SAMPLES.values()),
++}
++shape_scores = []
++for row in bench_graph:
++    reference = row["pytorch_fwd_us"] + row["pytorch_aten_bwd_us"]
++    candidate = row["rattle_fwd_us"] + row["rattle_bwd_us"]
++    shape_scores.append({"B": row["B"], "N": row["N"], "pytorch_pair_us": reference,
++                         "rattle_pair_us": candidate, "pair_speed_factor": reference / candidate})
++index = 100.0 * math.exp(sum(math.log(r["pair_speed_factor"]) for r in shape_scores) / len(shape_scores))
++report["combined_graph_speed_index"] = {
++    "formula": "100 * exp(mean(log((pytorch_fwd_us+pytorch_bwd_us)/(rattle_fwd_us+rattle_bwd_us))))",
++    "pytorch_baseline": 100.0, "rattle_index": index, "shape_count": len(shape_scores),
++    "per_shape": shape_scores,
++    "ranking_best_to_worst": sorted([{"implementation": "Rattle V2", "index": index},
++                                     {"implementation": "PyTorch", "index": 100.0}], key=lambda v: -v["index"]),
++    "scope": "Equal weight per declared shape, including N8192; sum of separately timed Fwd/Bwd medians, not a chained training step.",
++}
++report["benchmark_protocol"] = {
++    "primary_index_mode": "CUDA Graph replay event time per call",
++    "eager_mode": "CUDA-event timeline, including possible CPU enqueue gaps; Rattle outputs are preallocated, PyTorch operators allocate outputs.",
++    "graph_mode": "50 captured calls per replay; allocation/capture overhead excluded, replay overhead amortized rather than literally zero.",
++    "fixed_measurement_order": ["rattle_forward", "pytorch_forward", "rattle_backward", "pytorch_backward"],
++    "dispersion": "Seven raw samples, unrounded median, median absolute deviation, minimum and maximum, in microseconds.",
++}
++report["qualification_checks"] = checks
++report["status"] = "passed" if all(checks.values()) else "failed"
++report["finished_at_unix"] = time.time()
++REPORT_PATH.write_text(json.dumps(report, indent=2) + "\n")
++if report["status"] != "passed":
++    raise RuntimeError("Qualification checks failed; see the preserved review receipt")
++print("OBSERVED DEVICE-COPY REFERENCE:", json.dumps(roofline))
++print("\n=== EAGER CUDA-EVENT TIMING (API/ALLOCATION-INCLUSIVE) ===")
+ for r in bench_eager:
+     print(f"({r['B']:4d},{r['N']:4d}) r{r['regime']} | Fwd: {r['rattle_fwd_us']:6.2f} vs {r['pytorch_fwd_us']:6.2f} ({r['fwd_speedup_vs_pytorch']:5.3f}x, {r['rattle_fwd_gbps']:5.1f} GB/s) | Bwd: {r['rattle_bwd_us']:6.2f} vs {r['pytorch_aten_bwd_us']:6.2f} ({r['bwd_speedup_vs_pytorch']:5.3f}x, {r['rattle_bwd_gbps']:5.1f} GB/s)")
+-print("\n=== CUDA-GRAPH BENCHMARK (PURE GPU HARDWARE TIME, 0 PYTHON/ALLOC OVERHEAD) ===")
++print("\n=== CUDA-GRAPH REPLAY EVENT TIME PER CALL ===")
+ for r in bench_graph:
+     print(f"({r['B']:4d},{r['N']:4d}) r{r['regime']} | Fwd: {r['rattle_fwd_us']:6.2f} vs {r['pytorch_fwd_us']:6.2f} ({r['fwd_speedup_vs_pytorch']:5.3f}x, {r['rattle_fwd_gbps']:5.1f} GB/s) | Bwd: {r['rattle_bwd_us']:6.2f} vs {r['pytorch_aten_bwd_us']:6.2f} ({r['bwd_speedup_vs_pytorch']:5.3f}x, {r['rattle_bwd_gbps']:5.1f} GB/s)")
+ print("\nQUAL SUMMARY:", json.dumps(report["qualification_summary"], indent=2))
+ print("MUTANTS 6/6:", json.dumps(silicon_mutants, indent=2))
++
++print("COMBINED GRAPH INDEX:", json.dumps(report["combined_graph_speed_index"], indent=2))
