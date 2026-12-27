@@ -1,0 +1,629 @@
+this verdict is conditional: the program's MIR keeps `main`'s contract if these axioms hold
+
+proved C-ABI exports (unconditional safe Rattle bodies; foreign caller must uphold C ABI & pointer/slice validity)
+
+export rattle_rl_700m::rattle_rl_group_advantages_f32, as symbol `rattle_rl_group_advantages_f32`
+    // Its type is `fn(&'0 [f32; 256], &'1 mut [f32; 256], &'2 mut [f32; 4], u64, u64, f32) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_rl_group_advantages_f32(
+        rewards: &[f32; 256],
+        out_adv: &mut [f32; 256],
+        out_stats: &mut [f32; 4],
+        n: u64,
+        mode: u64,
+        eps: f32,
+    ) -> i64 {
+        if n == 0 || n > 256 || mode > 1 {
+            return -1;
+        }
+        if !is_pos_fin(eps) {
+            return -1;
+        }
+        let nu = n as usize;
+        let nf = n as f32;
+        if !is_pos_fin(nf) {
+            return -1;
+        }
+        let r0 = rewards[0];
+        if !is_fin(r0) {
+            return -3;
+        }
+        let mut sum_r: f32 = r0;
+        let mut min_r: f32 = r0;
+        let mut max_r: f32 = r0;
+        let mut i: usize = 1;
+        while i < nu {
+            let ri = rewards[i];
+            if !is_fin(ri) {
+                return -3;
+            }
+            sum_r = fadd(sum_r, ri);
+            if ri < min_r {
+                min_r = ri;
+            }
+            if ri > max_r {
+                max_r = ri;
+            }
+            i += 1;
+        }
+        let mean_r = fdiv(sum_r, nf);
+    
+        let mut sum_sq: f32 = 0.0;
+        let mut j: usize = 0;
+        while j < nu {
+            let rj = rewards[j];
+            if !is_fin(rj) {
+                return -3;
+            }
+            let diff = fsub(rj, mean_r);
+            sum_sq = fadd(sum_sq, fmul(diff, diff));
+            j += 1;
+        }
+        let var_r = fdiv(sum_sq, nf);
+        let std_r = fsqrt_nonneg(var_r);
+    
+        out_stats[0] = mean_r;
+        out_stats[1] = std_r;
+        out_stats[2] = min_r;
+        out_stats[3] = max_r;
+    
+        if n < 2 {
+            out_adv[0] = 0.0;
+            return 0;
+        }
+    
+        if mode == 0 {
+            if !(var_r > 1.0e-12) {
+                let mut k0: usize = 0;
+                while k0 < nu {
+                    out_adv[k0] = 0.0;
+                    k0 += 1;
+                }
+                return 0;
+            }
+            let denom = fadd(std_r, eps);
+            if !is_pos_fin(denom) {
+                return -4;
+            }
+            let mut k1: usize = 0;
+            while k1 < nu {
+                let rk = rewards[k1];
+                if !is_fin(rk) {
+                    return -3;
+                }
+                out_adv[k1] = fdiv(fsub(rk, mean_r), denom);
+                k1 += 1;
+            }
+            return 0;
+        }
+    
+        let nm1 = (n - 1) as f32;
+        if !is_pos_fin(nm1) {
+            return -1;
+        }
+        let mut k2: usize = 0;
+        while k2 < nu {
+            let rk = rewards[k2];
+            if !is_fin(rk) {
+                return -3;
+            }
+            let loo_mean = fdiv(fsub(sum_r, rk), nm1);
+            out_adv[k2] = fsub(rk, loo_mean);
+            k2 += 1;
+        }
+        0
+    }
+
+export rattle_rl_700m::rattle_rl_grpo_k3_fwd_bwd_f32, as symbol `rattle_rl_grpo_k3_fwd_bwd_f32`
+    // Its type is `fn(&'0 [f32; 4096], &'1 [f32; 4096], &'2 [f32; 4096], &'3 [f32; 4096], &'4 [f32; 4096], &'5 mut [f32; 4096], &'6 mut [f32; 6], u64, f32, f32) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_rl_grpo_k3_fwd_bwd_f32(
+        logp_pi: &[f32; 4096],
+        logp_old: &[f32; 4096],
+        logp_ref: &[f32; 4096],
+        adv: &[f32; 4096],
+        mask: &[f32; 4096],
+        out_grad_pi: &mut [f32; 4096],
+        out_metrics: &mut [f32; 6],
+        n: u64,
+        clip_eps: f32,
+        beta_kl: f32,
+    ) -> i64 {
+        if n == 0 || n > 4096 {
+            return -1;
+        }
+        if !is_fin(clip_eps) || !is_fin(beta_kl) || clip_eps < 0.0 || clip_eps > 1.0 || beta_kl < 0.0 || beta_kl > 100.0 {
+            return -1;
+        }
+        let nu = n as usize;
+        let mut mask_sum: f32 = 0.0;
+        let mut i0: usize = 0;
+        while i0 < nu {
+            let m = mask[i0];
+            if !is_fin(m) {
+                return -3;
+            }
+            if m > 0.0 {
+                mask_sum = fadd(mask_sum, m);
+            }
+            i0 += 1;
+        }
+        if !is_pos_fin(mask_sum) {
+            let mut iz: usize = 0;
+            while iz < nu {
+                out_grad_pi[iz] = 0.0;
+                iz += 1;
+            }
+            out_metrics[0] = 0.0;
+            out_metrics[1] = 0.0;
+            out_metrics[2] = 0.0;
+            out_metrics[3] = 0.0;
+            out_metrics[4] = 0.0;
+            out_metrics[5] = 0.0;
+            return 0;
+        }
+    
+        let lo_r = fsub(1.0, clip_eps);
+        let hi_r = fadd(1.0, clip_eps);
+        let mut sum_pg: f32 = 0.0;
+        let mut sum_kl: f32 = 0.0;
+        let mut sum_clip: f32 = 0.0;
+        let mut max_g: f32 = 0.0;
+    
+        let mut i: usize = 0;
+        while i < nu {
+            let m = mask[i];
+            let lp = logp_pi[i];
+            let lo = logp_old[i];
+            let lr_ref = logp_ref[i];
+            let a = adv[i];
+            if !is_fin(m) || !is_fin(lp) || !is_fin(lo) || !is_fin(lr_ref) || !is_fin(a) {
+                return -3;
+            }
+            if !(m > 0.0) {
+                out_grad_pi[i] = 0.0;
+            } else {
+                let w = fdiv(m, mask_sum);
+                let lr_raw = fsub(lp, lo);
+                let lr_c: f32 = if lr_raw > 20.0 {
+                    20.0
+                } else if lr_raw < -20.0 {
+                    -20.0
+                } else {
+                    lr_raw
+                };
+                let ratio = fexp_f32(lr_c);
+                let r_clip: f32 = if ratio < lo_r {
+                    lo_r
+                } else if ratio > hi_r {
+                    hi_r
+                } else {
+                    ratio
+                };
+                let u1 = fmul(ratio, a);
+                let u2 = fmul(r_clip, a);
+                let mut pg_loss: f32 = 0.0;
+                let mut d_pg: f32 = 0.0;
+                if u1 <= u2 {
+                    pg_loss = fsub(0.0, u1);
+                    d_pg = fsub(0.0, u1);
+                } else {
+                    pg_loss = fsub(0.0, u2);
+                    d_pg = 0.0;
+                    sum_clip = fadd(sum_clip, w);
+                }
+    
+                let d_raw = fsub(lr_ref, lp);
+                let d_c: f32 = if d_raw > 20.0 {
+                    20.0
+                } else if d_raw < -20.0 {
+                    -20.0
+                } else {
+                    d_raw
+                };
+                let exp_d = fexp_f32(d_c);
+                let kl_raw = fsub(fsub(exp_d, d_c), 1.0);
+                let kl: f32 = if kl_raw > 0.0 { kl_raw } else { 0.0 };
+                let d_kl = fsub(1.0, exp_d);
+    
+                let g_tok = fmul(w, fadd(d_pg, fmul(beta_kl, d_kl)));
+                out_grad_pi[i] = g_tok;
+    
+                let abs_g: f32 = if g_tok < 0.0 { fsub(0.0, g_tok) } else { g_tok };
+                if abs_g > max_g {
+                    max_g = abs_g;
+                }
+                sum_pg = fadd(sum_pg, fmul(w, pg_loss));
+                sum_kl = fadd(sum_kl, fmul(w, kl));
+            }
+            i += 1;
+        }
+    
+        let tot = fadd(sum_pg, fmul(beta_kl, sum_kl));
+        out_metrics[0] = tot;
+        out_metrics[1] = sum_pg;
+        out_metrics[2] = sum_kl;
+        out_metrics[3] = sum_clip;
+        out_metrics[4] = mask_sum;
+        out_metrics[5] = max_g;
+        0
+    }
+
+export rattle_rl_700m::rattle_rl_dpo_simpo_fwd_bwd_f32, as symbol `rattle_rl_dpo_simpo_fwd_bwd_f32`
+    // Its type is `fn(&'0 [f32; 256], &'1 [f32; 256], &'2 [f32; 256], &'3 [f32; 256], &'4 [f32; 256], &'5 [f32; 256], &'6 mut [f32; 256], &'7 mut [f32; 256], &'8 mut [f32; 6], u64, f32, f32, u64) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_rl_dpo_simpo_fwd_bwd_f32(
+        logp_w: &[f32; 256],
+        logp_l: &[f32; 256],
+        ref_w: &[f32; 256],
+        ref_l: &[f32; 256],
+        len_w: &[f32; 256],
+        len_l: &[f32; 256],
+        out_gw: &mut [f32; 256],
+        out_gl: &mut [f32; 256],
+        out_metrics: &mut [f32; 6],
+        n: u64,
+        beta: f32,
+        gamma: f32,
+        mode: u64,
+    ) -> i64 {
+        if n == 0 || n > 256 || mode > 2 {
+            return -1;
+        }
+        if !is_pos_fin(beta) || !is_fin(gamma) {
+            return -1;
+        }
+        let nu = n as usize;
+        let nf = n as f32;
+        if !is_pos_fin(nf) {
+            return -1;
+        }
+        let coeff = fdiv(beta, nf);
+    
+        let mut sum_loss: f32 = 0.0;
+        let mut sum_win: f32 = 0.0;
+        let mut sum_margin: f32 = 0.0;
+        let mut sum_rw: f32 = 0.0;
+        let mut sum_rl: f32 = 0.0;
+        let mut sum_sn: f32 = 0.0;
+    
+        let mut i: usize = 0;
+        while i < nu {
+            let pw = logp_w[i];
+            let pl = logp_l[i];
+            let rfw = ref_w[i];
+            let rfl = ref_l[i];
+            let lw = len_w[i];
+            let ll = len_l[i];
+            if !is_fin(pw) || !is_fin(pl) || !is_fin(rfw) || !is_fin(rfl) || !is_pos_fin(lw) || !is_pos_fin(ll) {
+                return -3;
+            }
+            let mut rw: f32 = 0.0;
+            let mut rl: f32 = 0.0;
+            let mut sw: f32 = 1.0;
+            let mut sl: f32 = 1.0;
+            if mode == 0 {
+                rw = fsub(pw, rfw);
+                rl = fsub(pl, rfl);
+                sw = 1.0;
+                sl = 1.0;
+            } else if mode == 1 {
+                rw = fdiv(pw, lw);
+                rl = fdiv(pl, ll);
+                sw = lw;
+                sl = ll;
+            } else {
+                rw = fdiv(fsub(pw, rfw), lw);
+                rl = fdiv(fsub(pl, rfl), ll);
+                sw = lw;
+                sl = ll;
+            }
+            let diff = fsub(rw, rl);
+            let z = fsub(fmul(beta, diff), gamma);
+            let loss_i = fsoftplus_neg_f32(z);
+            let sn = fsigmoid_neg_f32(z);
+    
+            let g_base = fmul(coeff, sn);
+            if !is_pos_fin(sw) || !is_pos_fin(sl) {
+                return -4;
+            }
+            out_gw[i] = fsub(0.0, fdiv(g_base, sw));
+            out_gl[i] = fdiv(g_base, sl);
+    
+            sum_loss = fadd(sum_loss, loss_i);
+            if diff > 0.0 {
+                sum_win = fadd(sum_win, 1.0);
+            }
+            sum_margin = fadd(sum_margin, z);
+            sum_rw = fadd(sum_rw, rw);
+            sum_rl = fadd(sum_rl, rl);
+            sum_sn = fadd(sum_sn, sn);
+            i += 1;
+        }
+    
+        out_metrics[0] = fdiv(sum_loss, nf);
+        out_metrics[1] = fdiv(sum_win, nf);
+        out_metrics[2] = fdiv(sum_margin, nf);
+        out_metrics[3] = fdiv(sum_rw, nf);
+        out_metrics[4] = fdiv(sum_rl, nf);
+        out_metrics[5] = fdiv(sum_sn, nf);
+        0
+    }
+
+export rattle_rl_700m::rattle_rl_online_lse_chunk_f32, as symbol `rattle_rl_online_lse_chunk_f32`
+    // Its type is `fn(&'0 [f32; 16384], u64, u64, f32, f32, &'1 mut [f32; 2]) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_rl_online_lse_chunk_f32(
+        logits_chunk: &[f32; 16384],
+        chunk_len: u64,
+        is_first: u64,
+        prev_max: f32,
+        prev_sum: f32,
+        out_state: &mut [f32; 2],
+    ) -> i64 {
+        if chunk_len == 0 || chunk_len > 16384 || is_first > 1 {
+            return -1;
+        }
+        if is_first == 0 && (!is_fin(prev_max) || !is_fin(prev_sum) || prev_sum < 0.0) {
+            return -3;
+        }
+        let cl = chunk_len as usize;
+        let x0 = logits_chunk[0];
+        if !is_fin(x0) {
+            return -3;
+        }
+        let mut m_chunk: f32 = x0;
+        let mut i: usize = 1;
+        while i < cl {
+            let xi = logits_chunk[i];
+            if !is_fin(xi) {
+                return -3;
+            }
+            if xi > m_chunk {
+                m_chunk = xi;
+            }
+            i += 1;
+        }
+    
+        let mut m_new: f32 = m_chunk;
+        let mut s_acc: f32 = 0.0;
+        if is_first == 0 {
+            if prev_max > m_chunk {
+                m_new = prev_max;
+                s_acc = prev_sum;
+            } else {
+                m_new = m_chunk;
+                s_acc = fmul(prev_sum, fexp_f32(fsub(prev_max, m_new)));
+            }
+        }
+    
+        let mut j: usize = 0;
+        while j < cl {
+            let xj = logits_chunk[j];
+            if !is_fin(xj) {
+                return -3;
+            }
+            let e = fexp_f32(fsub(xj, m_new));
+            s_acc = fadd(s_acc, e);
+            j += 1;
+        }
+    
+        out_state[0] = m_new;
+        out_state[1] = s_acc;
+        0
+    }
+
+export rattle_rl_700m::rattle_rl_logprob_bwd_chunk_f32, as symbol `rattle_rl_logprob_bwd_chunk_f32`
+    // Its type is `fn(&'0 [f32; 16384], &'1 mut [f32; 16384], u64, u64, u64, f32, f32) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_rl_logprob_bwd_chunk_f32(
+        logits_chunk: &[f32; 16384],
+        out_dlogits: &mut [f32; 16384],
+        chunk_len: u64,
+        chunk_offset: u64,
+        target_id: u64,
+        log_z: f32,
+        upstream_grad: f32,
+    ) -> i64 {
+        if chunk_len == 0 || chunk_len > 16384 || chunk_offset > 1048576 {
+            return -1;
+        }
+        if !is_fin(log_z) || !is_fin(upstream_grad) {
+            return -3;
+        }
+        let cl = chunk_len as usize;
+        let mut i: usize = 0;
+        while i < cl {
+            let xi = logits_chunk[i];
+            if !is_fin(xi) {
+                return -3;
+            }
+            let p = fexp_f32(fsub(xi, log_z));
+            let vid = chunk_offset + (i as u64);
+            let ind: f32 = if vid == target_id { 1.0 } else { 0.0 };
+            out_dlogits[i] = fmul(upstream_grad, fsub(ind, p));
+            i += 1;
+        }
+        0
+    }
+
+export rattle_rl_700m::rattle_rl_anti_collapse_verify_u64, as symbol `rattle_rl_anti_collapse_verify_u64`
+    // Its type is `fn(&'0 [u64; 512], u64, u64, u64, u64, u64, &'1 mut [u64; 6]) -> i64`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rattle_rl_anti_collapse_verify_u64(
+        tokens: &[u64; 512],
+        n_tok: u64,
+        think_id: u64,
+        unthink_id: u64,
+        mode_is_chat: u64,
+        max_repeat_run: u64,
+        out_flags: &mut [u64; 6],
+    ) -> i64 {
+        if n_tok == 0 || n_tok > 512 || mode_is_chat > 1 || max_repeat_run < 2 || max_repeat_run > 64 {
+            return -1;
+        }
+        let nt = n_tok as usize;
+        let mut max_run: u64 = 1;
+        let mut cur_run: u64 = 1;
+        let mut prev_tok: u64 = tokens[0];
+        let mut think_cnt: u64 = 0;
+        let mut unthink_cnt: u64 = 0;
+        let mut first_think: u64 = 9999;
+        let mut first_unthink: u64 = 9999;
+    
+        if prev_tok == think_id {
+            think_cnt = 1;
+            first_think = 0;
+        }
+        if prev_tok == unthink_id {
+            unthink_cnt = 1;
+            first_unthink = 0;
+        }
+    
+        let mut i: usize = 1;
+        while i < nt {
+            let tk = tokens[i];
+            if tk == prev_tok {
+                cur_run = cur_run + 1;
+                if cur_run > max_run {
+                    max_run = cur_run;
+                }
+            } else {
+                cur_run = 1;
+                prev_tok = tk;
+            }
+            if tk == think_id {
+                if think_cnt == 0 {
+                    first_think = i as u64;
+                }
+                think_cnt = think_cnt + 1;
+            }
+            if tk == unthink_id {
+                if unthink_cnt == 0 {
+                    first_unthink = i as u64;
+                }
+                unthink_cnt = unthink_cnt + 1;
+            }
+            i += 1;
+        }
+    
+        // Count max repeated bigrams and trigrams across sequence (exact bounded loops)
+        let mut max_bi: u64 = 0;
+        if nt >= 2 {
+            let lim2: usize = nt - 1;
+            let mut a: usize = 0;
+            while a < lim2 {
+                let t0 = tokens[a];
+                let t1 = tokens[a + 1];
+                let mut cnt: u64 = 0;
+                let mut b: usize = a;
+                while b < lim2 {
+                    if tokens[b] == t0 && tokens[b + 1] == t1 {
+                        cnt = cnt + 1;
+                    }
+                    b += 1;
+                }
+                if cnt > max_bi {
+                    max_bi = cnt;
+                }
+                a += 1;
+            }
+        }
+    
+        let mut max_tri: u64 = 0;
+        if nt >= 3 {
+            let lim3: usize = nt - 2;
+            let mut a3: usize = 0;
+            while a3 < lim3 {
+                let s0 = tokens[a3];
+                let s1 = tokens[a3 + 1];
+                let s2 = tokens[a3 + 2];
+                let mut cnt3: u64 = 0;
+                let mut b3: usize = a3;
+                while b3 < lim3 {
+                    if tokens[b3] == s0 && tokens[b3 + 1] == s1 && tokens[b3 + 2] == s2 {
+                        cnt3 = cnt3 + 1;
+                    }
+                    b3 += 1;
+                }
+                if cnt3 > max_tri {
+                    max_tri = cnt3;
+                }
+                a3 += 1;
+            }
+        }
+    
+        let mut mask: u64 = 0;
+        if max_run >= max_repeat_run {
+            mask = mask + 1;
+        }
+        if max_bi >= 4 {
+            mask = mask + 2;
+        }
+        if max_tri >= 3 {
+            mask = mask + 4;
+        }
+        if mode_is_chat == 1 {
+            if think_cnt > 0 || unthink_cnt > 0 {
+                mask = mask + 8;
+            }
+        } else {
+            if think_cnt != 1 || unthink_cnt != 1 || first_unthink <= first_think {
+                mask = mask + 16;
+            }
+        }
+    
+        out_flags[0] = max_run;
+        out_flags[1] = max_bi;
+        out_flags[2] = max_tri;
+        out_flags[3] = think_cnt;
+        out_flags[4] = unthink_cnt;
+        out_flags[5] = mask;
+        if mask == 0 { 1 } else { 0 }
+    }
+
+export rattle_rl_700m::rattle_rl_verify_vram_budget, as symbol `rattle_rl_verify_vram_budget`
+    // Its type is `fn(u64, u64, u64, u64, u64) -> i64`.
+    // A clause can assume more than it reads. See "With foreign code" in docs/THREAT_MODEL.md.
+    #[unsafe(no_mangle)]
+    #[total]
+    pub extern "C" fn rattle_rl_verify_vram_budget(
+        vocab: u64,
+        seq_len: u64,
+        group_size: u64,
+        chunk_v: u64,
+        vram_budget_mb: u64,
+    ) -> i64
+        ensures exact_vram_contract {
+            ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+            × (result ≡ pos 1 → (
+                1 ≤ vocab × vocab ≤ 262144
+                × 1 ≤ seq_len × seq_len ≤ 2048
+                × 1 ≤ group_size × group_size ≤ 64
+                × 1 ≤ chunk_v × chunk_v ≤ 16384
+                × chunk_v ≤ vocab
+                × 1 ≤ vram_budget_mb × vram_budget_mb ≤ 65536
+                × chunk_v * 8 ≤ vram_budget_mb * 1048576
+            ))
+            × ((
+                1 ≤ vocab × vocab ≤ 262144
+                × 1 ≤ seq_len × seq_len ≤ 2048
+                × 1 ≤ group_size × group_size ≤ 64
+                × 1 ≤ chunk_v × chunk_v ≤ 16384
+                × chunk_v ≤ vocab
+                × 1 ≤ vram_budget_mb × vram_budget_mb ≤ 65536
+                × chunk_v * 8 ≤ vram_budget_mb * 1048576
+            ) → result ≡ pos 1)
+        }
+    {
+        if vocab < 1 || vocab > 262144 { return 0; }
+        if seq_len < 1 || seq_len > 2048 { return 0; }
+        if group_size < 1 || group_size > 64 { return 0; }
+        if chunk_v < 1 || chunk_v > 16384 || chunk_v > vocab { return 0; }
+        if vram_budget_mb < 1 || vram_budget_mb > 65536 { return 0; }
+        if chunk_v * 8 > vram_budget_mb * 1048576 { return 0; }
+        1
+    }
+
+Each also says that what it gives is valid at its type, and that it doesn't exit unless it is unconfined.
+No theorem covers the executable. It also trusts the backend, the link, libc and all other code in the image.
