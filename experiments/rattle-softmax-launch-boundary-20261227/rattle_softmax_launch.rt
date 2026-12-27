@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Bounded host launch predicates for the direct sm_75 softmax family.
+//!
+//! These functions validate integer descriptors. They do not establish that an
+//! address belongs to a CUDA allocation, that a context is live, or that the
+//! driver's physical execution implements the cubin. The caller supplies and
+//! retains independently checked allocations and the immutable cubin binding.
+//! Every invalid descriptor returns -1; Boolean classification returns 0 or 1.
+
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+
+ghost { from RattleIntegers.Integer use negative, ◌/ℤ◌, ◌%ℤ◌ };
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_launch_elements(rows: i64, cols: i64) -> i64
+    ensures exact_checked_product {
+        (negative 1 ≤ℤ result)
+        × (pos 0 ≤ℤ result →
+            (pos 0 ≤ℤ rows × rows ≤ℤ pos 2147483647
+             × pos 1 ≤ℤ cols × cols ≤ℤ pos 4096
+             × result ≡ rows *ℤ cols
+             × result ≤ℤ pos 4294967295))
+        × ((pos 0 ≤ℤ rows × rows ≤ℤ pos 2147483647
+            × pos 1 ≤ℤ cols × cols ≤ℤ pos 4096
+            × rows *ℤ cols ≤ℤ pos 4294967295)
+            → (result ≡ rows *ℤ cols))
+    }
+{
+    if rows < 0          { return -1; }
+    if rows > 2147483647 { return -1; }
+    if cols < 1          { return -1; }
+    if cols > 4096       { return -1; }
+    let elements: i64 = rows * cols;
+    if elements > 4294967295 { return -1; }
+    elements
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_launch_grid(rows: i64, rows_per_cta: i64) -> i64
+    ensures exact_checked_ceiling {
+        (negative 1 ≤ℤ result)
+        × (pos 0 ≤ℤ result →
+            (pos 0 ≤ℤ rows × rows ≤ℤ pos 2147483647
+             × (rows_per_cta -ℤ pos 1) *ℤ (rows_per_cta -ℤ pos 8) ≡ pos 0
+             × result ≡ (rows +ℤ rows_per_cta -ℤ pos 1) /ℤ rows_per_cta
+             × rows ≤ℤ result *ℤ rows_per_cta
+             × result *ℤ rows_per_cta ≤ℤ rows +ℤ rows_per_cta -ℤ pos 1))
+        × ((pos 0 ≤ℤ rows × rows ≤ℤ pos 2147483647 × rows_per_cta ≡ pos 1)
+            → (result ≡ rows))
+        × ((pos 0 ≤ℤ rows × rows ≤ℤ pos 2147483647 × rows_per_cta ≡ pos 8)
+            → (result ≡ (rows +ℤ pos 7) /ℤ pos 8))
+    }
+{
+    if rows < 0          { return -1; }
+    if rows > 2147483647 { return -1; }
+    if rows_per_cta == 1 { return rows; }
+    if rows_per_cta != 8 { return -1; }
+    (rows + 7) / 8
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_launch_span_end(
+    base: i64, capacity: i64, required: i64, alignment: i64
+) -> i64
+    ensures exact_checked_span {
+        (negative 1 ≤ℤ result)
+        × (pos 0 ≤ℤ result →
+            (pos 0 ≤ℤ base × pos 0 ≤ℤ capacity × pos 0 ≤ℤ required
+             × required ≤ℤ capacity
+             × base +ℤ capacity ≤ℤ pos 9223372036854775807
+             × (alignment -ℤ pos 4) *ℤ (alignment -ℤ pos 16) ≡ pos 0
+             × base %ℤ alignment ≡ pos 0
+             × result ≡ base +ℤ required))
+        × ((pos 0 ≤ℤ base × pos 0 ≤ℤ capacity × pos 0 ≤ℤ required
+            × required ≤ℤ capacity
+            × base +ℤ capacity ≤ℤ pos 9223372036854775807
+            × alignment ≡ pos 4 × base %ℤ pos 4 ≡ pos 0)
+            → (result ≡ base +ℤ required))
+        × ((pos 0 ≤ℤ base × pos 0 ≤ℤ capacity × pos 0 ≤ℤ required
+            × required ≤ℤ capacity
+            × base +ℤ capacity ≤ℤ pos 9223372036854775807
+            × alignment ≡ pos 16 × base %ℤ pos 16 ≡ pos 0)
+            → (result ≡ base +ℤ required))
+    }
+{
+    if base < 0     { return -1; }
+    if capacity < 0 { return -1; }
+    if required < 0 { return -1; }
+    if required > capacity { return -1; }
+    if capacity > 9223372036854775807 - base { return -1; }
+    if alignment != 4 {
+        if alignment != 16 { return -1; }
+    }
+    if base % alignment != 0 { return -1; }
+    base + required
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_launch_disjoint(
+    a: i64, a_bytes: i64, b: i64, b_bytes: i64
+) -> i64
+    ensures exact_half_open_overlap {
+        (negative 1 ≤ℤ result × result ≤ℤ pos 1)
+        × (pos 0 ≤ℤ result →
+            (pos 0 ≤ℤ a × pos 0 ≤ℤ b
+             × pos 0 ≤ℤ a_bytes × pos 0 ≤ℤ b_bytes
+             × a +ℤ a_bytes ≤ℤ pos 9223372036854775807
+             × b +ℤ b_bytes ≤ℤ pos 9223372036854775807))
+        × ((pos 0 ≤ℤ a × pos 0 ≤ℤ b
+            × pos 0 ≤ℤ a_bytes × pos 0 ≤ℤ b_bytes
+            × a +ℤ a_bytes ≤ℤ pos 9223372036854775807
+            × b +ℤ b_bytes ≤ℤ pos 9223372036854775807)
+            → (pos 0 ≤ℤ result))
+        × (result ≡ pos 0 →
+            (pos 1 ≤ℤ a_bytes × pos 1 ≤ℤ b_bytes
+             × a +ℤ pos 1 ≤ℤ b +ℤ b_bytes
+             × b +ℤ pos 1 ≤ℤ a +ℤ a_bytes))
+        × ((pos 0 ≤ℤ a × pos 0 ≤ℤ b
+            × pos 1 ≤ℤ a_bytes × pos 1 ≤ℤ b_bytes
+            × a +ℤ a_bytes ≤ℤ pos 9223372036854775807
+            × b +ℤ b_bytes ≤ℤ pos 9223372036854775807
+            × a +ℤ pos 1 ≤ℤ b +ℤ b_bytes
+            × b +ℤ pos 1 ≤ℤ a +ℤ a_bytes)
+            → (result ≡ pos 0))
+    }
+{
+    if a < 0       { return -1; }
+    if b < 0       { return -1; }
+    if a_bytes < 0 { return -1; }
+    if b_bytes < 0 { return -1; }
+    if a_bytes > 9223372036854775807 - a { return -1; }
+    if b_bytes > 9223372036854775807 - b { return -1; }
+    if a_bytes == 0 { return 1; }
+    if b_bytes == 0 { return 1; }
+    if a + a_bytes <= b { return 1; }
+    if b + b_bytes <= a { return 1; }
+    0
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_launch_vector4(cols: i64, base: i64) -> i64
+    ensures exact_vector_alignment {
+        (negative 1 ≤ℤ result × result ≤ℤ pos 1)
+        × (pos 0 ≤ℤ result →
+            (pos 1 ≤ℤ cols × cols ≤ℤ pos 4096 × pos 0 ≤ℤ base))
+        × ((pos 1 ≤ℤ cols × cols ≤ℤ pos 4096 × pos 0 ≤ℤ base)
+            → (pos 0 ≤ℤ result))
+        × (result ≡ pos 1 →
+            (cols %ℤ pos 4 ≡ pos 0 × base %ℤ pos 16 ≡ pos 0))
+        × ((pos 1 ≤ℤ cols × cols ≤ℤ pos 4096 × pos 0 ≤ℤ base
+            × cols %ℤ pos 4 ≡ pos 0 × base %ℤ pos 16 ≡ pos 0)
+            → (result ≡ pos 1))
+    }
+{
+    if cols < 1    { return -1; }
+    if cols > 4096 { return -1; }
+    if base < 0    { return -1; }
+    if cols % 4 != 0  { return 0; }
+    if base % 16 != 0 { return 0; }
+    1
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_launch_small_row(
+    block: i64, warp: i64, rows: i64
+) -> i64
+    ensures exact_partial_cta_row {
+        (negative 1 ≤ℤ result)
+        × (pos 0 ≤ℤ result →
+            (pos 0 ≤ℤ block × block ≤ℤ pos 268435455
+             × pos 0 ≤ℤ warp × warp ≤ℤ pos 7
+             × pos 0 ≤ℤ rows × rows ≤ℤ pos 2147483647
+             × result ≡ pos 8 *ℤ block +ℤ warp
+             × result +ℤ pos 1 ≤ℤ rows))
+        × ((pos 0 ≤ℤ block × block ≤ℤ pos 268435455
+            × pos 0 ≤ℤ warp × warp ≤ℤ pos 7
+            × pos 0 ≤ℤ rows × rows ≤ℤ pos 2147483647
+            × pos 8 *ℤ block +ℤ warp +ℤ pos 1 ≤ℤ rows)
+            → (result ≡ pos 8 *ℤ block +ℤ warp))
+    }
+{
+    if block < 0         { return -1; }
+    if block > 268435455 { return -1; }
+    if warp < 0          { return -1; }
+    if warp > 7          { return -1; }
+    if rows < 0          { return -1; }
+    if rows > 2147483647 { return -1; }
+    let row: i64 = 8 * block + warp;
+    if row >= rows { return -1; }
+    row
+}
+
+// The existing cdylib verdict driver also requires a Program/main claim.
+#[total]
+pub fn main() {}
