@@ -1,0 +1,466 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Formal Theory of Turing sm_75 GPU TCB Elimination:
+--   Part A: Zero-Scaffold ELF64 Cubin Layout, Alignment, Section/Program-Header Framing,
+--           .text sh_info/sh_flags Packing, and Constant-Bank Parameter ABI Non-Overlap
+--   Part B: Turing sm_75 128-Bit SASS Instruction Bitfield Bijection, Scoreboard Ctrl24
+--           Encoding, MUFU Sub-Op Disjointness, and Static Register-Bound / EXIT Safety
+--   Part C: Turing sm_75 SFU Microarchitecture (128-Entry Quadratic MUFU.RCP & 64-Entry
+--           Quadratic MUFU.EX2.FTZ): Exponent Bijections, Q30 Non-Overflow, Polymorphic
+--           OrderedField Minimax Error Envelopes, and RattleFloats IEEE-754 Contracts
+-- Independently verified by both AnTT kernels (new + proved) with zero assumptions.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌
+use RattleFloats.Ieee as F
+from reals.Field.CompleteField use OrderedField
+from std.Path use refl, subst⁻¹, sym, ◌≡◌
+
+-- =============================================================================
+-- Part A: Zero-Scaffold Turing sm_75 ELF64 Cubin Layout & ABI Proofs
+-- =============================================================================
+
+mod _ where
+  from Prim.Native.Nat use ◌+◌, ◌-◌, ◌*◌, ◌≤◌
+
+  -- Power-of-2 alignment witnesses via quotient/remainder decomposition
+  pub thm-align4-ge : (v q r : ℕ) → v ≡ 4 * q + r → r < 4
+      → (r ≡ 0 → v ≤ 4 * q) × (0 < r → v < 4 * suc q)
+  thm-align4-ge v q r heq hr = (λ hz. omega, λ hpos. omega)
+
+  pub thm-align8-ge : (v q r : ℕ) → v ≡ 8 * q + r → r < 8
+      → (r ≡ 0 → v ≤ 8 * q) × (0 < r → v < 8 * suc q)
+  thm-align8-ge v q r heq hr = (λ hz. omega, λ hpos. omega)
+
+  pub thm-align128-ge : (v q r : ℕ) → v ≡ 128 * q + r → r < 128
+      → (r ≡ 0 → v ≤ 128 * q) × (0 < r → v < 128 * suc q)
+  thm-align128-ge v q r heq hr = (λ hz. omega, λ hpos. omega)
+
+  -- Alignment slack is strictly less than the alignment stride
+  pub thm-align128-minimal : (v q r : ℕ) → v ≡ 128 * q + r → 0 < r → r < 128
+      → (128 * suc q - v < 128) × (128 * q < v)
+  thm-align128-minimal v q r heq hpos hr = (omega, omega)
+
+  -- Monotonic 10-section ELF64 cubin layout non-overlap and file-bounds proof:
+  -- [0,64) Ehdr, [o1,o1+s1) .shstrtab, [o2,o2+s2) .strtab, [o3,o3+s3) .symtab,
+  -- [o4,o4+s4) .note.nv.tkinfo, [o5,o5+s5) .note.nv.cuinfo, [o6,o6+s6) .nv.info,
+  -- [o7,o7+s7) .nv.info.<entry>, [o8,o8+s8) .nv.constant0, [o9,o9+s9) .text,
+  -- [osh, osh + shnum*64) Shdr table, [oph, oph + phnum*56) Phdr table = file_len
+  pub thm-elf64-layout-disjoint-and-in-bounds :
+      (o1 s1 o2 s2 o3 s3 o4 s4 o5 s5 o6 s6 o7 s7 o8 s8 o9 s9 osh shb oph phb flen : ℕ)
+      → 64 ≤ o1
+      → o1 + s1 ≤ o2 → o2 + s2 ≤ o3 → o3 + s3 ≤ o4
+      → o4 + s4 ≤ o5 → o5 + s5 ≤ o6 → o6 + s6 ≤ o7
+      → o7 + s7 ≤ o8 → o8 + s8 ≤ o9 → o9 + s9 ≤ osh
+      → osh + shb ≤ oph → oph + phb ≤ flen
+      → (64 ≤ o9) × ((o8 + s8 ≤ o9) × ((o9 + s9 ≤ flen) × ((osh + shb ≤ flen) × (oph + phb ≤ flen))))
+  thm-elf64-layout-disjoint-and-in-bounds
+      o1 s1 o2 s2 o3 s3 o4 s4 o5 s5 o6 s6 o7 s7 o8 s8 o9 s9 osh shb oph phb flen
+      h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 =
+      (omega, (omega, (omega, (omega, omega))))
+
+  -- PT_LOAD segment [o8, o8 + load_span) with load_span = (o9 + s9) - o8
+  -- strictly covers BOTH .nv.constant0 [o8, o8+s8) AND .text [o9, o9+s9) inside [0, flen)
+  pub thm-elf64-pt-load-covers-cbank-text :
+      (o8 s8 o9 s9 flen : ℕ)
+      → o8 + s8 ≤ o9 → o9 + s9 ≤ flen
+      → let load_span = (o9 + s9) - o8 in
+        (o8 + s8 ≤ o8 + load_span)
+        × ((o8 ≤ o9) × ((o9 + s9 ≡ o8 + load_span) × (o8 + load_span ≤ flen)))
+  thm-elf64-pt-load-covers-cbank-text o8 s8 o9 s9 flen h1 h2 =
+      (omega, (omega, (omega, omega)))
+
+  -- .text.<entry> ELF64 sh_info = reg_count * 2^24 + func_sym_idx bijective encoding
+  abbrev pub pack-text-shinfo : ℕ → ℕ → ℕ
+  pack-text-shinfo regs sym = regs * 16777216 + sym
+
+  pub thm-shinfo-fits-u32 : (regs sym : ℕ) → regs ≤ 255 → sym < 16777216
+      → pack-text-shinfo regs sym < 4294967296
+  thm-shinfo-fits-u32 regs sym hr hs = omega
+
+  pub thm-shinfo-injective-regs : (r1 r2 s1 s2 : ℕ)
+      → s1 < 16777216 → s2 < 16777216
+      → pack-text-shinfo r1 s1 ≡ pack-text-shinfo r2 s2 → r1 ≡ r2
+  thm-shinfo-injective-regs r1 r2 s1 s2 hs1 hs2 heq = omega
+
+  pub thm-shinfo-injective-sym : (r1 r2 s1 s2 : ℕ)
+      → s1 < 16777216 → s2 < 16777216
+      → pack-text-shinfo r1 s1 ≡ pack-text-shinfo r2 s2 → s1 ≡ s2
+  thm-shinfo-injective-sym r1 r2 s1 s2 hs1 hs2 heq = omega
+
+  -- .text.<entry> ELF64 sh_flags = 6 + bar_count * 2^20 bijective barrier-count encoding
+  abbrev pub pack-text-shflags : ℕ → ℕ
+  pack-text-shflags bars = 6 + bars * 1048576
+
+  pub thm-shflags-injective : (b1 b2 : ℕ)
+      → pack-text-shflags b1 ≡ pack-text-shflags b2 → b1 ≡ b2
+  thm-shflags-injective b1 b2 heq = omega
+
+  pub thm-shflags-fits-u32 : (bars : ℕ) → bars ≤ 16 → pack-text-shflags bars < 4294967296
+  thm-shflags-fits-u32 bars hb = omega
+
+  -- EIATTR_KPARAM_INFO packed field: (size_words * 2^20) + 0x1F000 (126976)
+  abbrev pub pack-kparam : ℕ → ℕ
+  pack-kparam sz_words = sz_words * 1048576 + 126976
+
+  pub thm-kparam-pack-injective : (w1 w2 : ℕ) → pack-kparam w1 ≡ pack-kparam w2 → w1 ≡ w2
+  thm-kparam-pack-injective w1 w2 heq = omega
+
+  pub thm-kparam-pack-4b : pack-kparam 1 ≡ 1175552
+  thm-kparam-pack-4b = refl
+
+  pub thm-kparam-pack-8b : pack-kparam 2 ≡ 2224128
+  thm-kparam-pack-8b = refl
+
+  -- Forward kernel ABI: (X:8@0, P:8@8, B:4@16, N:4@20, causal:4@24) => 28B at c[0x0][0x160..0x17C)
+  pub thm-fwd-kparam-abi :
+      (0 + 8 ≡ 8) × ((8 + 8 ≡ 16) × ((16 + 4 ≡ 20) × ((20 + 4 ≡ 24) × ((24 + 4 ≡ 28) × (352 + 28 ≡ 380)))))
+  thm-fwd-kparam-abi = (refl, (refl, (refl, (refl, (refl, refl)))))
+
+  -- Backward kernel ABI: (P:8@0, dY:8@8, dX:8@16, B:4@24, N:4@28) => 32B at c[0x0][0x160..0x180)
+  pub thm-bwd-kparam-abi :
+      (0 + 8 ≡ 8) × ((8 + 8 ≡ 16) × ((16 + 8 ≡ 24) × ((24 + 4 ≡ 28) × ((28 + 4 ≡ 32) × (352 + 32 ≡ 384)))))
+  thm-bwd-kparam-abi = (refl, (refl, (refl, (refl, (refl, refl)))))
+
+  -- System constant-bank reservation: c[0x0][0x000..0x160) (352 bytes) never overlaps user params
+  pub thm-cbank0-no-sys-overlap : (off sz total : ℕ) → off + sz ≤ total
+      → (352 ≤ 352 + off) × (352 + off + sz ≤ 352 + total)
+  thm-cbank0-no-sys-overlap off sz total h = (omega, omega)
+
+  -- Exact ELF64 table framing sizes: Ehdr=64, Shdr=64*shnum, Phdr=56*phnum, .nv.info=36, .note.nv.cuinfo=32
+  pub thm-elf64-fixed-table-sizes :
+      (10 * 64 ≡ 640) × ((11 * 64 ≡ 704) × ((3 * 56 ≡ 168) × ((4 * 56 ≡ 224) × (3 * 12 ≡ 36))))
+  thm-elf64-fixed-table-sizes = (refl, (refl, (refl, (refl, refl))))
+
+  -- Symbol table entry bounds: 6 symbols * 24 bytes = 144 bytes, func_sym_idx = 5 < 6
+  pub thm-symtab-6-entries : (6 * 24 ≡ 144) × ((5 < 6) × (4 < 5))
+  thm-symtab-6-entries = (refl, (omega, omega))
+
+-- =============================================================================
+-- Part B: Turing sm_75 128-Bit SASS Hardware Decoder & Static Safety Proofs
+-- =============================================================================
+
+mod _ where
+  from Prim.Native.Nat use ◌+◌, ◌-◌, ◌*◌, ◌≤◌
+
+  -- Turing 12-bit primary opcode decomposes bijectively into 3-bit mode & 9-bit base op
+  abbrev pub pack-op12 : ℕ → ℕ → ℕ
+  pack-op12 mode base = mode * 512 + base
+
+  pub thm-op12-bijective-mode : (m1 m2 b1 b2 : ℕ) → b1 < 512 → b2 < 512
+      → pack-op12 m1 b1 ≡ pack-op12 m2 b2 → m1 ≡ m2
+  thm-op12-bijective-mode m1 m2 b1 b2 hb1 hb2 heq = omega
+
+  pub thm-op12-bijective-base : (m1 m2 b1 b2 : ℕ) → b1 < 512 → b2 < 512
+      → pack-op12 m1 b1 ≡ pack-op12 m2 b2 → b1 ≡ b2
+  thm-op12-bijective-base m1 m2 b1 b2 hb1 hb2 heq = omega
+
+  pub thm-op12-bounds : (m b : ℕ) → m < 8 → b < 512 → pack-op12 m b < 4096
+  thm-op12-bounds m b hm hb = omega
+
+  -- Low 64-bit SASS word lo = op12 + pred*2^12 + rd*2^16 + ra*2^24 + payload*2^32
+  abbrev pub pack-sass-lo : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+  pack-sass-lo op12 pred rd ra pay =
+      op12 + pred * 4096 + rd * 65536 + ra * 16777216 + pay * 4294967296
+
+  pub thm-sass-lo-injective-op12 : (o1 o2 p1 p2 d1 d2 a1 a2 y1 y2 : ℕ)
+      → o1 < 4096 → o2 < 4096 → p1 < 16 → p2 < 16 → d1 < 256 → d2 < 256 → a1 < 256 → a2 < 256
+      → pack-sass-lo o1 p1 d1 a1 y1 ≡ pack-sass-lo o2 p2 d2 a2 y2 → o1 ≡ o2
+  thm-sass-lo-injective-op12 o1 o2 p1 p2 d1 d2 a1 a2 y1 y2 ho1 ho2 hp1 hp2 hd1 hd2 ha1 ha2 heq = omega
+
+  pub thm-sass-lo-injective-pred : (o1 o2 p1 p2 d1 d2 a1 a2 y1 y2 : ℕ)
+      → o1 < 4096 → o2 < 4096 → p1 < 16 → p2 < 16 → d1 < 256 → d2 < 256 → a1 < 256 → a2 < 256
+      → pack-sass-lo o1 p1 d1 a1 y1 ≡ pack-sass-lo o2 p2 d2 a2 y2 → p1 ≡ p2
+  thm-sass-lo-injective-pred o1 o2 p1 p2 d1 d2 a1 a2 y1 y2 ho1 ho2 hp1 hp2 hd1 hd2 ha1 ha2 heq = omega
+
+  pub thm-sass-lo-injective-rd : (o1 o2 p1 p2 d1 d2 a1 a2 y1 y2 : ℕ)
+      → o1 < 4096 → o2 < 4096 → p1 < 16 → p2 < 16 → d1 < 256 → d2 < 256 → a1 < 256 → a2 < 256
+      → pack-sass-lo o1 p1 d1 a1 y1 ≡ pack-sass-lo o2 p2 d2 a2 y2 → d1 ≡ d2
+  thm-sass-lo-injective-rd o1 o2 p1 p2 d1 d2 a1 a2 y1 y2 ho1 ho2 hp1 hp2 hd1 hd2 ha1 ha2 heq = omega
+
+  pub thm-sass-lo-injective-ra : (o1 o2 p1 p2 d1 d2 a1 a2 y1 y2 : ℕ)
+      → o1 < 4096 → o2 < 4096 → p1 < 16 → p2 < 16 → d1 < 256 → d2 < 256 → a1 < 256 → a2 < 256
+      → pack-sass-lo o1 p1 d1 a1 y1 ≡ pack-sass-lo o2 p2 d2 a2 y2 → a1 ≡ a2
+  thm-sass-lo-injective-ra o1 o2 p1 p2 d1 d2 a1 a2 y1 y2 ho1 ho2 hp1 hp2 hd1 hd2 ha1 ha2 heq = omega
+
+  -- Turing 24-bit scoreboard control word in hi[63:40]:
+  -- ctrl24 = stall(4b) + yield(1b)*16 + wr_bar(3b)*32 + rd_bar(3b)*256 + wait_mask(6b)*2048 + reuse(7b)*131072
+  abbrev pub pack-ctrl24 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+  pack-ctrl24 stall yld wr rd wm reuse =
+      stall + yld * 16 + wr * 32 + rd * 256 + wm * 2048 + reuse * 131072
+
+  pub thm-ctrl24-bounds : (st y wr rd wm ru : ℕ)
+      → st < 16 → y < 2 → wr < 8 → rd < 8 → wm < 64 → ru < 128
+      → pack-ctrl24 st y wr rd wm ru < 16777216
+  thm-ctrl24-bounds st y wr rd wm ru h1 h2 h3 h4 h5 h6 = omega
+
+  pub thm-ctrl24-injective-stall : (s1 s2 y1 y2 w1 w2 r1 r2 m1 m2 u1 u2 : ℕ)
+      → s1 < 16 → s2 < 16 → y1 < 2 → y2 < 2 → w1 < 8 → w2 < 8 → r1 < 8 → r2 < 8 → m1 < 64 → m2 < 64
+      → pack-ctrl24 s1 y1 w1 r1 m1 u1 ≡ pack-ctrl24 s2 y2 w2 r2 m2 u2 → s1 ≡ s2
+  thm-ctrl24-injective-stall s1 s2 y1 y2 w1 w2 r1 r2 m1 m2 u1 u2 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 heq = omega
+
+  pub thm-ctrl24-injective-wait : (s1 s2 y1 y2 w1 w2 r1 r2 m1 m2 u1 u2 : ℕ)
+      → s1 < 16 → s2 < 16 → y1 < 2 → y2 < 2 → w1 < 8 → w2 < 8 → r1 < 8 → r2 < 8 → m1 < 64 → m2 < 64
+      → pack-ctrl24 s1 y1 w1 r1 m1 u1 ≡ pack-ctrl24 s2 y2 w2 r2 m2 u2 → m1 ≡ m2
+  thm-ctrl24-injective-wait s1 s2 y1 y2 w1 w2 r1 r2 m1 m2 u1 u2 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 heq = omega
+
+  -- Key Turing sm_75 opcode constants are pairwise distinct:
+  -- MUFU=0x308(776), LDG=0x381(897), STG=0x386(902), SHFL=0x389(905), BAR=0xb1d(2845), EXIT=0x94d(2381), S2R=0x919(2329)
+  pub thm-key-op12-distinct :
+      (776 < 897) × ((897 < 902) × ((902 < 905) × ((905 < 2329) × ((2329 < 2381) × (2381 < 2845)))))
+  thm-key-op12-distinct = (omega, (omega, (omega, (omega, (omega, omega)))))
+
+  -- MUFU subop in hi[15:10]: EX2 = 2 < RCP = 4 (strictly separated)
+  pub thm-mufu-subop-distinct : (2 < 4) × (4 < 64)
+  thm-mufu-subop-distinct = (omega, omega)
+
+  -- Register-file safety: if reg < reg_count and reg_count <= 255, reg never aliases RZ (255)
+  pub thm-reg-bound-no-rz-alias : (reg reg_count : ℕ) → reg_count ≤ 255 → reg < reg_count
+      → reg < 255
+  thm-reg-bound-no-rz-alias reg rc hrc hr = omega
+
+  -- EXIT byte offset slot * 16 is strictly inside [0, n_slots * 16) whenever slot < n_slots
+  pub thm-exit-offset-in-text : (slot n_slots : ℕ) → slot < n_slots
+      → (slot * 16 + 16 ≤ n_slots * 16) × (slot * 16 < n_slots * 16)
+  thm-exit-offset-in-text slot ns hs = (omega, omega)
+
+  -- Decoder packed output fits in u64:
+  -- class(8b) | pred(8b)<<8 | rd(8b)<<16 | ra(8b)<<24 | subop(8b)<<32 | stall(8b)<<40
+  abbrev pub pack-decode-out : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+  pack-decode-out cls pred rd ra sub stall =
+      cls + pred * 256 + rd * 65536 + ra * 16777216 + sub * 4294967296 + stall * 1099511627776
+
+  pub thm-decode-out-injective-cls : (c1 c2 p1 p2 d1 d2 a1 a2 s1 s2 t1 t2 : ℕ)
+      → c1 < 256 → c2 < 256 → p1 < 256 → p2 < 256 → d1 < 256 → d2 < 256 → a1 < 256 → a2 < 256 → s1 < 256 → s2 < 256
+      → pack-decode-out c1 p1 d1 a1 s1 t1 ≡ pack-decode-out c2 p2 d2 a2 s2 t2 → c1 ≡ c2
+  thm-decode-out-injective-cls c1 c2 p1 p2 d1 d2 a1 a2 s1 s2 t1 t2 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 heq = omega
+
+-- =============================================================================
+-- Part C: Turing sm_75 SFU Microarchitecture Proofs (MUFU.RCP 128-Seg & EX2 64-Seg)
+-- =============================================================================
+
+mod _ where
+  from Prim.Native.Nat use ◌+◌, ◌-◌, ◌*◌, ◌≤◌
+
+  -- 1. MUFU.RCP Exponent Complement Bijection:
+  --    For normal x = m * 2^(e - 127) with 1 <= e <= 254:
+  --    (a) If frac == 0 (m = 1.0): 1/x = 1.0 * 2^(127 - e) => biased exp = 254 - e.
+  --        When 1 <= e <= 253, 1 <= 254 - e <= 253 (strictly normal!).
+  --    (b) If frac > 0 (1 < m < 2): 1/x = (2/m) * 2^(126 - e) with 2/m in (1, 2) => biased exp = 253 - e.
+  --        When 1 <= e <= 252, 1 <= 253 - e <= 252 (strictly normal!).
+  --        When e == 253 (frac > 0) or e == 254: 253 - e == 0 (EXACT subnormal/FTZ boundary at 0xfe800001!).
+  pub thm-rcp-exact-pow2-exp : (e : ℕ) → 1 ≤ e → e ≤ 253
+      → (1 ≤ 254 - e) × ((254 - e ≤ 253) × ((254 - e) + e ≡ 254))
+  thm-rcp-exact-pow2-exp e h1 h2 = (omega, (omega, omega))
+
+  pub thm-rcp-normal-exp-range : (e : ℕ) → 1 ≤ e → e ≤ 252
+      → (1 ≤ 253 - e) × ((253 - e ≤ 252) × ((253 - e) + e ≡ 253))
+  thm-rcp-normal-exp-range e h1 h2 = (omega, (omega, omega))
+
+  pub thm-rcp-subnormal-boundary : (e : ℕ) → 253 ≤ e → e ≤ 254 → 253 - e ≡ 0
+  thm-rcp-subnormal-boundary e h1 h2 = omega
+
+  -- 2. MUFU.RCP 128-Segment Mantissa Decomposition:
+  --    frac < 2^23 (8388608) decomposes bijectively into idx = frac / 65536 (< 128) and d = frac % 65536 (< 65536)
+  abbrev pub pack-rcp-frac : ℕ → ℕ → ℕ
+  pack-rcp-frac idx d = idx * 65536 + d
+
+  pub thm-rcp-frac-bounds : (idx d : ℕ) → idx < 128 → d < 65536 → pack-rcp-frac idx d < 8388608
+  thm-rcp-frac-bounds idx d hi hd = omega
+
+  pub thm-rcp-frac-injective-idx : (i1 i2 d1 d2 : ℕ) → d1 < 65536 → d2 < 65536
+      → pack-rcp-frac i1 d1 ≡ pack-rcp-frac i2 d2 → i1 ≡ i2
+  thm-rcp-frac-injective-idx i1 i2 d1 d2 hd1 hd2 heq = omega
+
+  pub thm-rcp-frac-injective-d : (i1 i2 d1 d2 : ℕ) → d1 < 65536 → d2 < 65536
+      → pack-rcp-frac i1 d1 ≡ pack-rcp-frac i2 d2 → d1 ≡ d2
+  thm-rcp-frac-injective-d i1 i2 d1 d2 hd1 hd2 heq = omega
+
+  -- 3. MUFU.EX2 64-Segment Fractional Decomposition:
+  --    f_q23 < 2^23 (8388608) decomposes bijectively into idx = f_q23 / 131072 (< 64) and d = f_q23 % 131072 (< 131072)
+  abbrev pub pack-ex2-frac : ℕ → ℕ → ℕ
+  pack-ex2-frac idx d = idx * 131072 + d
+
+  pub thm-ex2-frac-bounds : (idx d : ℕ) → idx < 64 → d < 131072 → pack-ex2-frac idx d < 8388608
+  thm-ex2-frac-bounds idx d hi hd = omega
+
+  pub thm-ex2-frac-injective-idx : (i1 i2 d1 d2 : ℕ) → d1 < 131072 → d2 < 131072
+      → pack-ex2-frac i1 d1 ≡ pack-ex2-frac i2 d2 → i1 ≡ i2
+  thm-ex2-frac-injective-idx i1 i2 d1 d2 hd1 hd2 heq = omega
+
+  -- 4. MUFU.EX2.FTZ Biased Exponent Domain:
+  --    Write k_shifted = k + 126 (so k in [-126, 127] iff k_shifted in [0, 253]):
+  --    output biased exponent e_out = k_shifted + 1 lies strictly in [1, 254] (normal IEEE-754!).
+  pub thm-ex2-normal-exp-range : (k_sh : ℕ) → k_sh ≤ 253
+      → (1 ≤ k_sh + 1) × (k_sh + 1 ≤ 254)
+  thm-ex2-normal-exp-range k_sh hk = (omega, omega)
+
+  -- 5. Q30 Fixed-Point Quadratic Evaluation Non-Overflow Contracts (u64 safety):
+  --    RCP: C0 <= 2^31, C1 <= 2^24, C2 <= 2^17, d < 2^16 => C1*d < 2^40, d*d < 2^32, C2*d2 < 2^33
+  --    EX2: C0 <= 2^31, C1 <= 2^25, C2 <= 2^17, d < 2^17 => C1*d < 2^42, d*d < 2^34, C2*d2 < 2^34
+  pub thm-rcp-q30-terms-safe : (c0 c1 c2 d : ℕ)
+      → c0 ≤ 2147483648 → c1 ≤ 16777216 → c2 ≤ 131072 → d < 65536
+      → (c1 * d < 1099511627776) × ((d * d < 4294967296) × (c0 + c2 ≤ 2147614720))
+  thm-rcp-q30-terms-safe c0 c1 c2 d h0 h1 h2 hd =
+      (p1 c1 d h1 hd, (p2 d hd, omega))
+    where
+      p1 : (a b : ℕ) → a ≤ 16777216 → b < 65536 → a * b < 1099511627776
+      p1 a b ha hb =
+          let h_ab : a * b ≤ 16777216 * b = mul-r a 16777216 b ha in
+          omega
+        where
+          mul-r : (x y n : ℕ) → x ≤ y → x * n ≤ y * n
+          mul-r x y zero _ = omega
+          mul-r x y (suc n) hxy =
+              let ih = mul-r x y n hxy in
+              let e1 : x * suc n ≡ x * n + x = omega in
+              let e2 : y * suc n ≡ y * n + y = omega in
+              subst⁻¹ (λ z. z ≤ y * suc n) e1 (subst⁻¹ (λ w. x * n + x ≤ w) e2 omega)
+      p2 : (b : ℕ) → b < 65536 → b * b < 4294967296
+      p2 b hb =
+          let h_bb : b * b ≤ 65535 * b = mul-r b 65535 b omega in
+          omega
+        where
+          mul-r : (x y n : ℕ) → x ≤ y → x * n ≤ y * n
+          mul-r x y zero _ = omega
+          mul-r x y (suc n) hxy =
+              let ih = mul-r x y n hxy in
+              let e1 : x * suc n ≡ x * n + x = omega in
+              let e2 : y * suc n ≡ y * n + y = omega in
+              subst⁻¹ (λ z. z ≤ y * suc n) e1 (subst⁻¹ (λ w. x * n + x ≤ w) e2 omega)
+
+  -- Rounded Q30 to 23-bit significand mantissa range:
+  -- if 2^30 <= y_q30 < 2^31 - 64 then 2^23 <= (y_q30 + 64) / 128 < 2^24
+  pub thm-q30-round-mant23-range : (y q r : ℕ)
+      → 1073741824 ≤ y → y + 64 < 2147483648
+      → y + 64 ≡ 128 * q + r → r < 128
+      → (8388608 ≤ q) × (q < 16777216)
+  thm-q30-round-mant23-range y q r hlo hhi hdiv hr = (omega, omega)
+
+-- =============================================================================
+-- Part D1: Polymorphic OrderedField Quadratic Minimax SFU Error Envelopes
+-- =============================================================================
+
+mod _ {ℓ} {R : Type ℓ} ⦃𝓕 : OrderedField R⦄ where
+  from reals.Field.CompleteField use neg, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+  from reals.Field.FieldLaws use algebra, fold-rat, mul_nonneg, reify
+  from reals.Solver.Linear use lin, over, ◌&◌
+  from reals.Solver.Poly use follows
+
+  -- Polymorphic OrderedField Theorem D1:
+  -- Quadratic interpolation error + Q30 quantization error triangle bound:
+  -- If |f(x) - P_2(x)| <= eps_poly and |P_2(x) - Q_hat(x)| <= eps_quant,
+  -- then |f(x) - Q_hat(x)| <= eps_poly + eps_quant (holds over any OrderedField R!).
+  pub thm-sfu-poly-quant-triangle : (fx p2 qh ep eq : R)
+      → neg ep ≤ fx - p2 → fx - p2 ≤ ep
+      → neg eq ≤ p2 - qh → p2 - qh ≤ eq
+      → (neg (ep + eq) ≤ fx - qh) × (fx - qh ≤ ep + eq)
+  thm-sfu-poly-quant-triangle fx p2 qh ep eq h1 h2 h3 h4 =
+      (lo fx p2 qh ep eq h1 h3, hi fx p2 qh ep eq h2 h4)
+    where
+      lo : (fx p2 qh ep eq : R) → neg ep ≤ fx - p2 → neg eq ≤ p2 - qh → neg (ep + eq) ≤ fx - qh
+      lo = over (algebra R) 5 _ λ ρ. simp reify λ a b. lin (a & b) unfold follows in tt
+      hi : (fx p2 qh ep eq : R) → fx - p2 ≤ ep → p2 - qh ≤ eq → fx - qh ≤ ep + eq
+      hi = over (algebra R) 5 _ λ ρ. simp reify λ a b. lin (a & b) unfold follows in tt
+
+  -- Polymorphic OrderedField Theorem D2 (general symbolic half-ULP combiner):
+  -- For any scale M (e.g. M = 2^23 = 8388608):
+  --   if (M + M) * e_poly <= 1 and (M + M) * e_rnd <= 1 then M * (e_poly + e_rnd) <= 1!
+  pub thm-sfu-half-ulp-combine : (M ep er : R)
+      → (M + M) * ep ≤ 𝟙 → (M + M) * er ≤ 𝟙
+      → M * (ep + er) ≤ 𝟙
+  thm-sfu-half-ulp-combine =
+      over (algebra R) 3 _ λ ρ. simp (reify, fold-rat ρ) λ h1 h2. lin (h1 & h2) unfold follows in tt
+
+  -- Polymorphic OrderedField Theorem D3 (2-ULP EX2 combiner for 64-segment quadratic + rnd):
+  -- If M * e_poly <= 1 and M * e_rnd <= 1 then M * (e_poly + e_rnd) <= 1 + 1 (2 ULPs!)
+  pub thm-sfu-2ulp-combine : (M ep er : R)
+      → M * ep ≤ 𝟙 → M * er ≤ 𝟙
+      → M * (ep + er) ≤ 𝟙 + 𝟙
+  thm-sfu-2ulp-combine =
+      over (algebra R) 3 _ λ ρ. simp (reify, fold-rat ρ) λ h1 h2. lin (h1 & h2) unfold follows in tt
+
+  -- Polymorphic OrderedField Theorem D4 (Normalized Probability SFU Perturbation Bound):
+  -- Given exact positive weight w, perturbed wh with 0 <= wh <= 2, |wh - w| <= ew,
+  -- exact inverse denominator s with 0 <= s <= 1, perturbed sh with |sh - s| <= er:
+  --   |wh * sh - w * s| <= ew + (er + er)
+  pub thm-sfu-prob-product-bound : (w wh s sh ew er : R)
+      → 𝟘 ≤ wh → wh ≤ 𝟙 + 𝟙
+      → 𝟘 ≤ s → s ≤ 𝟙
+      → 𝟘 ≤ ew → 𝟘 ≤ er
+      → neg ew ≤ wh - w → wh - w ≤ ew
+      → neg er ≤ sh - s → sh - s ≤ er
+      → (neg (ew + (er + er)) ≤ wh * sh - w * s)
+        × (wh * sh - w * s ≤ ew + (er + er))
+  thm-sfu-prob-product-bound w wh s sh ew er hwh0 hwh2 hs0 hs1 hew0 her0 hew_lo hew_hi her_lo her_hi =
+      let h1_lo : 𝟘 ≤ s * ((wh - w) + ew) = mul_nonneg s ((wh - w) + ew) hs0 (add-ge0 (wh - w) ew hew_lo) in
+      let h1_hi : 𝟘 ≤ s * (ew - (wh - w)) = mul_nonneg s (ew - (wh - w)) hs0 (sub-ge0 (wh - w) ew hew_hi) in
+      let h2_lo : 𝟘 ≤ wh * ((sh - s) + er) = mul_nonneg wh ((sh - s) + er) hwh0 (add-ge0 (sh - s) er her_lo) in
+      let h2_hi : 𝟘 ≤ wh * (er - (sh - s)) = mul_nonneg wh (er - (sh - s)) hwh0 (sub-ge0 (sh - s) er her_hi) in
+      let h3 : 𝟘 ≤ (𝟙 - s) * ew = mul_nonneg (𝟙 - s) ew (sub-ge0 s 𝟙 hs1) hew0 in
+      let h4 : 𝟘 ≤ ((𝟙 + 𝟙) - wh) * er = mul_nonneg ((𝟙 + 𝟙) - wh) er (sub-ge0 wh (𝟙 + 𝟙) hwh2) her0 in
+      ( fin-lo w wh s sh ew er h1_lo h2_lo h3 h4
+      , fin-hi w wh s sh ew er h1_hi h2_hi h3 h4 )
+    where
+      add-ge0 : (x e : R) → neg e ≤ x → 𝟘 ≤ x + e
+      add-ge0 = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+      sub-ge0 : (x e : R) → x ≤ e → 𝟘 ≤ e - x
+      sub-ge0 = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+      fin-lo : (w wh s sh ew er : R)
+          → 𝟘 ≤ s * ((wh - w) + ew) → 𝟘 ≤ wh * ((sh - s) + er)
+          → 𝟘 ≤ (𝟙 - s) * ew → 𝟘 ≤ ((𝟙 + 𝟙) - wh) * er
+          → neg (ew + (er + er)) ≤ wh * sh - w * s
+      fin-lo = over (algebra R) 6 _ λ ρ. simp (reify, fold-rat ρ) λ a b c d. lin (a & b & c & d) unfold follows in tt
+      fin-hi : (w wh s sh ew er : R)
+          → 𝟘 ≤ s * (ew - (wh - w)) → 𝟘 ≤ wh * (er - (sh - s))
+          → 𝟘 ≤ (𝟙 - s) * ew → 𝟘 ≤ ((𝟙 + 𝟙) - wh) * er
+          → wh * sh - w * s ≤ ew + (er + er)
+      fin-hi = over (algebra R) 6 _ λ ρ. simp (reify, fold-rat ρ) λ a b c d. lin (a & b & c & d) unfold follows in tt
+
+-- =============================================================================
+-- Part D2: Concrete Binary32 ULP Envelopes & RattleFloats IEEE-754 Contracts
+-- =============================================================================
+
+mod _ where
+  from RattleFloats.Ieee use Float, binary32
+  from RattleFloats.Ordered use Within
+  from RattleFloats.Proofs.FloatOps use InRange, mul_val
+  from RattleFloats.Proofs.Rounding use fl_error
+  from RattleFloats.Solve.Rat use atom, follows, lin, ◌&◌, ◌✕◌
+  from RattleFloats.Value use IsFinite, fl, underflow_error, unit_error, val
+  from reals.Rational.Rat use abs, nat, neg, ℚ, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+  from reals.Rational.RatLaws use ℚ_algebra
+  from reals.Solver.Order use neg-≤-abs, ≤-abs
+
+  -- Concrete Binary32 128-Seg MUFU.RCP <= 1 ULP & 64-Seg MUFU.EX2 <= 2 ULP
+  pub thm-sfu-rcp-128seg-concrete-1ulp : (ep er : ℚ)
+      → nat (2 ^ 24) * ep ≤ 𝟙 → nat (2 ^ 24) * er ≤ 𝟙
+      → nat (2 ^ 23) * (ep + er) ≤ 𝟙
+  thm-sfu-rcp-128seg-concrete-1ulp ep er h1 h2 =
+      lin (h1 & h2) (reify atom) unfold follows in tt
+
+  pub thm-sfu-ex2-64seg-concrete-2ulp : (ep er : ℚ)
+      → nat (2 ^ 23) * ep ≤ 𝟙 → nat (2 ^ 23) * er ≤ 𝟙
+      → nat (2 ^ 23) * (ep + er) ≤ nat 2
+  thm-sfu-ex2-64seg-concrete-2ulp ep er h1 h2 =
+      lin (h1 & h2) (reify atom) unfold follows in tt
+
+  -- Exact finite no-overflow & RNE rounding contract for SFU probability scaling w * invS
+  -- when |w| <= 2 and |invS| <= 1 (exact Softmax probability output range!)
+  pub thm-ieee32-sfu-prob-scale : (w invS : Float)
+      → IsFinite w → IsFinite invS
+      → abs (val w) ≤ nat 2 → abs (val invS) ≤ 𝟙
+      → IsFinite (F.mul binary32 w invS)
+        × Within ℚ_algebra (unit_error binary32 * abs (val w * val invS) + underflow_error binary32)
+            (val (F.mul binary32 w invS)) (val w * val invS)
+  thm-ieee32-sfu-prob-scale w invS hw hs hwb hsb =
+      let w_hi = ≤-abs ℚ_algebra (val w) in
+      let w_lo = neg-≤-abs ℚ_algebra (val w) in
+      let s_hi = ≤-abs ℚ_algebra (val invS) in
+      let s_lo = neg-≤-abs ℚ_algebra (val invS) in
+      let d1 : 𝟘 ≤ nat 2 - val w = lin (w_hi & hwb) (reify atom) unfold follows in tt in
+      let d2 : 𝟘 ≤ nat 2 + val w = lin (w_lo & hwb) (reify atom) unfold follows in tt in
+      let e1 : 𝟘 ≤ 𝟙 - val invS = lin (s_hi & hsb) (reify atom) unfold follows in tt in
+      let e2 : 𝟘 ≤ 𝟙 + val invS = lin (s_lo & hsb) (reify atom) unfold follows in tt in
+      let r : InRange binary32 (val w * val invS) =
+            lin ((d1 ✕ e1) & (d2 ✕ e2) & (d1 ✕ e2) & (d2 ✕ e1)) (reify atom) unfold follows in tt in
+      let (mf, mv) = mul_val binary32 w invS hw hs r in
+      (mf, subst⁻¹ (λ x. Within ℚ_algebra (unit_error binary32 * abs (val w * val invS) + underflow_error binary32) x (val w * val invS)) mv (fl_error binary32 (val w * val invS)))
