@@ -1,0 +1,649 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Polymorphic Formal Theory of GPU IEEE-754 FP32 Multi-Regime Softmax v2 & Backward VJP
+-- over any OrderedField R (Q or Dedekind R) + Real IEEE-754 binary32 (RattleFloats):
+--   Part A: Multi-Warp Tile Coverage, 5-Stage SHFL.SYNC.BFLY Butterfly Geometry,
+--           and 3-Phase BAR.SYNC Reuse-Barrier Scoreboard Separation
+--   Part B: Polymorphic OrderedField Exact Softmax Shift-Invariance,
+--           Milakov-Gimelshein / FlashAttention Online Softmax Exact Associative Merge,
+--           All-Masked Row Guard, and Exact VJP Zero-Sum & Upstream Gauge Invariance
+--   Part C: End-to-End Turing sm_75 SFU (MUFU.EX2 + FTZ + MUFU.RCP) Perturbation
+--           & Backward VJP Error-Propagation Bounds (arbitrary n, parameterized by ε_e, δ_ftz, ε_r)
+--   Part D: Real IEEE-754 binary32 (RattleFloats) Exact Finite No-Overflow & Rounding Contracts
+--           for Softmax Shifted Logit Subtraction, Probability Scaling, and VJP Multiply-Sub
+-- ZERO global axioms; independently verified by both AnTT kernels (new + proved).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌
+use RattleFloats.Ieee as F
+from reals.Field.CompleteField use OrderedField
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- =============================================================================
+-- Part A: Exact Natural-Number Multi-Warp Tiling & Scoreboard Barrier Geometry
+--         (arbitrary row length N >= 1, block width 256 = 8 warps * 32 lanes)
+-- =============================================================================
+
+mod _ where
+  from Prim.Native.Nat use ◌+◌, ◌-◌, ◌*◌, ◌≤◌
+
+  abbrev pub lane-idx : ℕ → ℕ → ℕ
+  lane-idx warp lane = warp * 32 + lane
+
+  -- Every (warp < 8, lane < 32) maps into [0, 256)
+  pub thm-warp-lane-in-block : (w l : ℕ) → w < 8 → l < 32 → lane-idx w l < 256
+  thm-warp-lane-in-block w l hw hl = omega
+
+  -- Distinct warps or distinct lanes never collide inside a 256-thread CTA
+  pub thm-warp-lane-injective-w : (w1 w2 l1 l2 : ℕ)
+      → l1 < 32 → l2 < 32 → lane-idx w1 l1 ≡ lane-idx w2 l2 → w1 ≡ w2
+  thm-warp-lane-injective-w w1 w2 l1 l2 hl1 hl2 heq = omega
+
+  pub thm-warp-lane-injective-l : (w1 w2 l1 l2 : ℕ)
+      → l1 < 32 → l2 < 32 → lane-idx w1 l1 ≡ lane-idx w2 l2 → l1 ≡ l2
+  thm-warp-lane-injective-l w1 w2 l1 l2 hl1 hl2 heq = omega
+
+  -- Strided tile indexing for arbitrary row length N: tile t, thread tid -> col = t * 256 + tid
+  abbrev pub tile-col : ℕ → ℕ → ℕ
+  tile-col t tid = t * 256 + tid
+
+  pub thm-tile-col-disjoint-t : (t1 t2 tid1 tid2 : ℕ)
+      → tid1 < 256 → tid2 < 256 → tile-col t1 tid1 ≡ tile-col t2 tid2 → t1 ≡ t2
+  thm-tile-col-disjoint-t t1 t2 tid1 tid2 h1 h2 heq = omega
+
+  pub thm-tile-col-disjoint-tid : (t1 t2 tid1 tid2 : ℕ)
+      → tid1 < 256 → tid2 < 256 → tile-col t1 tid1 ≡ tile-col t2 tid2 → tid1 ≡ tid2
+  thm-tile-col-disjoint-tid t1 t2 tid1 tid2 h1 h2 heq = omega
+
+  pub thm-tile-coverage-bound : (N T c : ℕ) → N ≤ T * 256 → c < N → c < T * 256
+  thm-tile-coverage-bound N T c hNT hc = omega
+
+  mul-mono-l : (a b n : ℕ) → a ≤ b → a * n ≤ b * n
+  mul-mono-l a b zero _ = omega
+  mul-mono-l a b (suc n) hab =
+      let ih = mul-mono-l a b n hab in
+      step a b n hab ih
+    where
+      step : (a b n : ℕ) → a ≤ b → a * n ≤ b * n → a * suc n ≤ b * suc n
+      step a b n h1 h2 =
+          let ea : a * suc n ≡ a * n + a = omega in
+          let eb : b * suc n ≡ b * n + b = omega in
+          subst⁻¹ (λ x. x ≤ b * suc n) ea
+            (subst⁻¹ (λ y. a * n + a ≤ y) eb omega)
+
+  -- Batch row linear offset: row b < B, col c < N -> offset = b * N + c < B * N
+  pub thm-batch-offset-in-bounds : (B N b c : ℕ) → b < B → c < N → b * N + c < B * N
+  thm-batch-offset-in-bounds B N b c hb hc =
+      let h1 : suc b * N ≤ B * N = mul-mono-l (suc b) B N omega in
+      let h2 : suc b * N ≡ b * N + N = omega in
+      let h3 : b * N + N ≤ B * N = subst (λ x. x ≤ B * N) h2 h1 in
+      omega
+
+  -- 5-stage warp butterfly reduction masks {16, 8, 4, 2, 1} cover all 31 partner offsets
+  pub thm-bfly-halving-sum : 16 + 8 + 4 + 2 + 1 ≡ 31
+  thm-bfly-halving-sum = refl
+
+  -- 3-phase shared-memory CTA reuse barrier ordering:
+  -- Phase 1 (max): write smem[0..7] -> BAR1 -> warp0 reduce -> write smem[0] -> BAR2
+  -- Phase 2 (sum): write smem[0..7] -> BAR3 -> warp0 reduce -> write smem[0] -> BAR4
+  -- Phase 3 (dot): write smem[0..7] -> BAR5 -> warp0 reduce -> write smem[0] -> BAR6
+  pub thm-barrier-phase-separation : (w1 b1 r1 b2 w2 b3 r2 b4 w3 b5 r3 b6 : ℕ)
+      → w1 < b1 → b1 < r1 → r1 < b2
+      → b2 < w2 → w2 < b3 → b3 < r2 → r2 < b4
+      → b4 < w3 → w3 < b5 → b5 < r3 → r3 < b6
+      → (w1 < w2) × ((r1 < w2) × ((w2 < w3) × ((r2 < w3) × (w1 < b6))))
+  thm-barrier-phase-separation w1 b1 r1 b2 w2 b3 r2 b4 w3 b5 r3 b6
+      h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 =
+      (omega, (omega, (omega, (omega, omega))))
+
+  -- -------------------------------------------------------------------------
+  -- Part A2 (v2 Multi-Regime): Sub-Warp / Warp / Block Vectorized float4
+  --         Geometry, 16-Byte Alignment, Butterfly Isolation & Grid Coverage
+  -- -------------------------------------------------------------------------
+
+  -- Regime 0: 8-lane sub-warp x float4 (16 rows/CTA in 128 threads, N <= 32)
+  pub thm-subwarp8-in-cta : (sub slane : ℕ) → sub < 16 → slane < 8 → sub * 8 + slane < 128
+  thm-subwarp8-in-cta sub slane hs hl = omega
+
+  pub thm-subwarp8-injective-sub : (s1 s2 l1 l2 : ℕ)
+      → l1 < 8 → l2 < 8 → s1 * 8 + l1 ≡ s2 * 8 + l2 → s1 ≡ s2
+  thm-subwarp8-injective-sub s1 s2 l1 l2 h1 h2 heq = omega
+
+  pub thm-subwarp8-col-coverage : (slane k : ℕ) → slane < 8 → k < 4 → slane * 4 + k < 32
+  thm-subwarp8-col-coverage slane k hl hk = omega
+
+  pub thm-subwarp8-col-injective : (l1 l2 k1 k2 : ℕ)
+      → k1 < 4 → k2 < 4 → l1 * 4 + k1 ≡ l2 * 4 + k2 → (l1 ≡ l2) × (k1 ≡ k2)
+  thm-subwarp8-col-injective l1 l2 k1 k2 h1 h2 heq = (omega, omega)
+
+  pub thm-subwarp8-bfly-sum : 4 + 2 + 1 ≡ 7
+  thm-subwarp8-bfly-sum = refl
+
+  -- Regime 1: 16-lane sub-warp x 2 float4 (8 rows/CTA in 128 threads, N <= 128)
+  pub thm-subwarp16-in-cta : (sub slane : ℕ) → sub < 8 → slane < 16 → sub * 16 + slane < 128
+  thm-subwarp16-in-cta sub slane hs hl = omega
+
+  pub thm-subwarp16-col-coverage : (t slane k : ℕ)
+      → t < 2 → slane < 16 → k < 4 → t * 64 + slane * 4 + k < 128
+  thm-subwarp16-col-coverage t slane k ht hl hk = omega
+
+  pub thm-subwarp16-col-injective : (t1 t2 l1 l2 k1 k2 : ℕ)
+      → l1 < 16 → l2 < 16 → k1 < 4 → k2 < 4
+      → t1 * 64 + l1 * 4 + k1 ≡ t2 * 64 + l2 * 4 + k2
+      → (t1 ≡ t2) × ((l1 ≡ l2) × (k1 ≡ k2))
+  thm-subwarp16-col-injective t1 t2 l1 l2 k1 k2 hl1 hl2 hk1 hk2 heq = (omega, (omega, omega))
+
+  pub thm-subwarp16-bfly-sum : 8 + 4 + 2 + 1 ≡ 15
+  thm-subwarp16-bfly-sum = refl
+
+  -- Regimes 2 & 3: 32-lane warp x 2 or 4 float4 (4 rows/CTA in 128 threads, N <= 256 / 512)
+  pub thm-warp32-v4-256-coverage : (t lane k : ℕ)
+      → t < 2 → lane < 32 → k < 4 → t * 128 + lane * 4 + k < 256
+  thm-warp32-v4-256-coverage t lane k ht hl hk = omega
+
+  pub thm-warp32-v4-512-coverage : (t lane k : ℕ)
+      → t < 4 → lane < 32 → k < 4 → t * 128 + lane * 4 + k < 512
+  thm-warp32-v4-512-coverage t lane k ht hl hk = omega
+
+  pub thm-warp32-v4-injective : (t1 t2 l1 l2 k1 k2 : ℕ)
+      → l1 < 32 → l2 < 32 → k1 < 4 → k2 < 4
+      → t1 * 128 + l1 * 4 + k1 ≡ t2 * 128 + l2 * 4 + k2
+      → (t1 ≡ t2) × ((l1 ≡ l2) × (k1 ≡ k2))
+  thm-warp32-v4-injective t1 t2 l1 l2 k1 k2 hl1 hl2 hk1 hk2 heq = (omega, (omega, omega))
+
+  -- Regime 4: 256-thread CTA x 4 float4 (1 row/CTA, N <= 4096 100% register-cached!)
+  pub thm-blk256-v4-4096-coverage : (t tid k : ℕ)
+      → t < 4 → tid < 256 → k < 4 → t * 1024 + tid * 4 + k < 4096
+  thm-blk256-v4-4096-coverage t tid k ht htid hk = omega
+
+  -- Isolated exact N8192 candidate: eight float4 vectors per thread.
+  pub thm-blk256-v4-8192-coverage : (t tid k : ℕ)
+      → t < 8 → tid < 256 → k < 4 → t * 1024 + tid * 4 + k < 8192
+  thm-blk256-v4-8192-coverage t tid k ht htid hk = omega
+
+  -- Admission caps B at128: row-element arithmetic stays below2^20,
+  -- and byte offsets below2^22; both fit the PTX u32 row arithmetic.
+  pub thm-n8192-admitted-element-offset : (b c : ℕ)
+      → b < 128 → c < 8192 → b * 8192 + c < 1048576
+  thm-n8192-admitted-element-offset b c hb hc = omega
+
+  pub thm-n8192-admitted-byte-offset : (b c : ℕ)
+      → b < 128 → c < 8192 → 4 * (b * 8192 + c) < 4194304
+  thm-n8192-admitted-byte-offset b c hb hc = omega
+
+  pub thm-blk256-v4-4096-injective : (t1 t2 d1 d2 k1 k2 : ℕ)
+      → d1 < 256 → d2 < 256 → k1 < 4 → k2 < 4
+      → t1 * 1024 + d1 * 4 + k1 ≡ t2 * 1024 + d2 * 4 + k2
+      → (t1 ≡ t2) × ((d1 ≡ d2) × (k1 ≡ k2))
+  thm-blk256-v4-4096-injective t1 t2 d1 d2 k1 k2 hd1 hd2 hk1 hk2 heq = (omega, (omega, omega))
+
+  -- Exact 16-byte alignment for LDG.E.128 / STG.E.128 when base is 16B-aligned and N = 4 * nq
+  mul4-pull : (row nq : ℕ) → row * (4 * nq) ≡ 4 * (row * nq)
+  mul4-pull zero nq = omega
+  mul4-pull (suc r) nq =
+      let ih : r * (4 * nq) ≡ 4 * (r * nq) = mul4-pull r nq in
+      let e1 : suc r * (4 * nq) ≡ r * (4 * nq) + 4 * nq = omega in
+      let e2 : suc r * nq ≡ r * nq + nq = omega in
+      let e3 : r * (4 * nq) + 4 * nq ≡ 4 * (r * nq) + 4 * nq = ap (λ x. x + 4 * nq) ih in
+      let e4 : 4 * (r * nq) + 4 * nq ≡ 4 * (r * nq + nq) = omega in
+      let e5 : 4 * (r * nq + nq) ≡ 4 * (suc r * nq) = ap (λ x. 4 * x) (sym e2) in
+      e1 ∙ e3 ∙ e4 ∙ e5
+
+  pub thm-vec4-16byte-aligned : (base_q row nq vec_idx : ℕ)
+      → 16 * base_q + 4 * (row * (4 * nq) + 4 * vec_idx) ≡ 16 * (base_q + row * nq + vec_idx)
+  thm-vec4-16byte-aligned base_q row nq vec_idx =
+      let h1 = ap (λ t. 16 * base_q + 4 * (t + 4 * vec_idx)) (mul4-pull row nq) in
+      h1 ∙ omega
+
+  -- Minimal CTA grid coverage for multi-row CTAs (r in {16, 8, 4})
+  pub thm-grid-cover-r16 : (B g : ℕ) → 1 ≤ B → B ≤ g * 16 → (g - 1) * 16 < B
+      → (b : ℕ) → b < B → b < g * 16
+  thm-grid-cover-r16 B g hB hhi hlo b hb = omega
+
+  pub thm-grid-cover-r8 : (B g : ℕ) → 1 ≤ B → B ≤ g * 8 → (g - 1) * 8 < B
+      → (b : ℕ) → b < B → b < g * 8
+  thm-grid-cover-r8 B g hB hhi hlo b hb = omega
+
+  pub thm-grid-cover-r4 : (B g : ℕ) → 1 ≤ B → B ≤ g * 4 → (g - 1) * 4 < B
+      → (b : ℕ) → b < B → b < g * 4
+  thm-grid-cover-r4 B g hB hhi hlo b hb = omega
+
+-- =============================================================================
+-- Part B & C: Polymorphic OrderedField Theory of Online Softmax, VJP,
+--             and Turing sm_75 SFU Perturbation Bounds (ZERO global axioms)
+-- =============================================================================
+
+mod _ {ℓ} {R : Type ℓ} ⦃𝓕 : OrderedField R⦄ where
+  from reals.Field.CompleteField use neg, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+  from reals.Field.FieldLaws use
+      add-neg, add-zero, add_assoc, algebra, fold-rat,
+      mul-one, mul-zero, mul_assoc, mul_comm, mul_nonneg, one-mul,
+      reify, zero-add, zero-mul, ≤_refl, ≤_trans
+  from reals.Field.Size use add_nonneg, square_nonneg
+  from reals.Field.Sum use sum, sum-add, sum-scale, sum_nonneg
+  from reals.Solver.Linear use lin, over, ◌&◌
+  from reals.Solver.Poly use alike, follows
+  from reals.Solver.Ring use ring
+
+  le-mul-left : (c a b : R) → 𝟘 ≤ c → a ≤ b → c * a ≤ c * b
+  le-mul-left c a b hc hab =
+      rw (sym (step c a b)) (add-le-right (c * a) (c * (b - a)) (mul_nonneg c (b - a) hc (sub-nonneg a b hab)))
+    where
+      sub-nonneg : (x y : R) → x ≤ y → 𝟘 ≤ y - x
+      sub-nonneg = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+      add-le-right : (x d : R) → 𝟘 ≤ d → x ≤ x + d
+      add-le-right = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+      step : (c a b : R) → c * a + c * (b - a) ≡ c * b
+      step = over (algebra R) 3 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  add-le-both : (a b c d : R) → a ≤ b → c ≤ d → a + c ≤ b + d
+  add-le-both = over (algebra R) 4 _ λ ρ. simp (reify, fold-rat ρ) λ h1 h2. lin (h1 & h2) unfold follows in tt
+
+  abbrev pub natR : ℕ → R
+  natR zero = 𝟘
+  natR (suc n) = natR n + 𝟙
+
+  pub natR-nonneg : (n : ℕ) → 𝟘 ≤ natR n
+  natR-nonneg zero = ≤_refl 𝟘
+  natR-nonneg (suc n) = add_nonneg (natR n) 𝟙 (natR-nonneg n) zero-le-one
+    where
+      zero-le-one : 𝟘 {R = R} ≤ 𝟙
+      zero-le-one = rw (sym (mul-one (𝟙 {R = R}))) (square_nonneg (𝟙 {R = R}))
+
+  pub sum-cong : (f g : ℕ → R) (n : ℕ) → ((i : ℕ) → i < n → f i ≡ g i) → sum f n ≡ sum g n
+  unfolding sum
+  sum-cong f g zero _ = refl
+  sum-cong f g (suc n) h =
+      ap (λ x. x + f n) (sum-cong f g n λ i hi. h i omega)
+      ∙ ap (λ y. sum g n + y) (h n omega)
+
+  pub sum-const : (c : R) (n : ℕ) → sum (λ _. c) n ≡ natR n * c
+  unfolding sum
+  sum-const c zero = sym (zero-mul c)
+  sum-const c (suc n) =
+      ap (λ s. s + c) (sum-const c n) ∙ step (natR n) c
+    where
+      step : (k x : R) → k * x + x ≡ (k + 𝟙) * x
+      step = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+
+  pub sum-scale-r : (f : ℕ → R) (c : R) (n : ℕ) → sum (λ i. f i * c) n ≡ sum f n * c
+  sum-scale-r f c n =
+      sum-cong (λ i. f i * c) (λ i. c * f i) n (λ i _. mul_comm (f i) c)
+      ∙ sum-scale c f n
+      ∙ mul_comm c (sum f n)
+
+  pub sum-sub : (f g : ℕ → R) (n : ℕ) → sum (λ i. f i - g i) n ≡ sum f n - sum g n
+  unfolding sum
+  sum-sub f g zero = sym (add-neg 𝟘)
+  sum-sub f g (suc n) =
+      ap (λ s. s + (f n - g n)) (sum-sub f g n)
+      ∙ step (sum f n) (sum g n) (f n) (g n)
+    where
+      step : (a b c d : R) → (a - b) + (c - d) ≡ (a + c) - (b + d)
+      step = over (algebra R) 4 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  pub sum-mono : (f g : ℕ → R) (n : ℕ) → ((i : ℕ) → i < n → f i ≤ g i) → sum f n ≤ sum g n
+  unfolding sum
+  sum-mono f g zero _ = ≤_refl 𝟘
+  sum-mono f g (suc n) h =
+      add-le-both (sum f n) (sum g n) (f n) (g n)
+        (sum-mono f g n λ i hi. h i omega)
+        (h n omega)
+
+  -- -------------------------------------------------------------------------
+  -- B1. Exact Softmax Normalization & Shift/Gauge Invariance (arbitrary n)
+  -- -------------------------------------------------------------------------
+  pub thm-softmax-sum-one : (w : ℕ → R) (invS : R) (n : ℕ)
+      → sum w n * invS ≡ 𝟙
+      → sum (λ i. w i * invS) n ≡ 𝟙
+  thm-softmax-sum-one w invS n hinv =
+      sum-scale-r w invS n ∙ hinv
+
+  pub thm-softmax-prob-nonneg : (w_i invS : R) → 𝟘 ≤ w_i → 𝟘 ≤ invS → 𝟘 ≤ w_i * invS
+  thm-softmax-prob-nonneg w_i invS hw hinv = mul_nonneg w_i invS hw hinv
+
+  pub thm-softmax-shift-invariance : (w : ℕ → R) (c invC invS : R)
+      → c * invC ≡ 𝟙
+      → (i : ℕ)
+      → (c * w i) * (invC * invS) ≡ w i * invS
+  thm-softmax-shift-invariance w c invC invS hcinv i =
+      reassoc c (w i) invC invS
+      ∙ ap (λ t. t * (w i * invS)) hcinv
+      ∙ one-mul (w i * invS)
+    where
+      reassoc : (a b d e : R) → (a * b) * (d * e) ≡ (a * d) * (b * e)
+      reassoc = over (algebra R) 4 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  pub thm-softmax-shifted-sum-inv : (w : ℕ → R) (c invC invS : R) (n : ℕ)
+      → c * invC ≡ 𝟙
+      → sum w n * invS ≡ 𝟙
+      → sum (λ i. c * w i) n * (invC * invS) ≡ 𝟙
+  thm-softmax-shifted-sum-inv w c invC invS n hcinv hsinv =
+      ap (λ s. s * (invC * invS)) (sum-scale c w n)
+      ∙ reassoc c (sum w n) invC invS
+      ∙ ap (λ t. t * (sum w n * invS)) hcinv
+      ∙ one-mul (sum w n * invS)
+      ∙ hsinv
+    where
+      reassoc : (a b d e : R) → (a * b) * (d * e) ≡ (a * d) * (b * e)
+      reassoc = over (algebra R) 4 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  -- -------------------------------------------------------------------------
+  -- B2. Milakov-Gimelshein / FlashAttention Online Softmax Exact Merge Theorem
+  -- -------------------------------------------------------------------------
+  pub thm-online-softmax-merge-exact : (w1 w2 : ℕ → R) (n1 n2 : ℕ) (alpha1 alpha2 : R)
+      → sum (λ i. alpha1 * w1 i) n1 + sum (λ j. alpha2 * w2 j) n2
+        ≡ alpha1 * sum w1 n1 + alpha2 * sum w2 n2
+  thm-online-softmax-merge-exact w1 w2 n1 n2 alpha1 alpha2 =
+      ap (λ s. s + sum (λ j. alpha2 * w2 j) n2) (sum-scale alpha1 w1 n1)
+      ∙ ap (λ s. alpha1 * sum w1 n1 + s) (sum-scale alpha2 w2 n2)
+
+  pub thm-online-softmax-merge-assoc : (d1 d2 d3 a12_1 a12_2 b12 b3 c1 c23 a23_2 a23_3 : R)
+      → b12 * a12_1 ≡ c1
+      → b12 * a12_2 ≡ c23 * a23_2
+      → b3 ≡ c23 * a23_3
+      → b12 * (a12_1 * d1 + a12_2 * d2) + b3 * d3
+        ≡ c1 * d1 + c23 * (a23_2 * d2 + a23_3 * d3)
+  thm-online-softmax-merge-assoc d1 d2 d3 a12_1 a12_2 b12 b3 c1 c23 a23_2 a23_3 h1 h2 h3 =
+      lhs-exp b12 a12_1 a12_2 b3 d1 d2 d3
+      ∙ ap (λ t. t * d1 + ((b12 * a12_2) * d2 + b3 * d3)) h1
+      ∙ ap (λ t. c1 * d1 + (t * d2 + b3 * d3)) h2
+      ∙ ap (λ t. c1 * d1 + ((c23 * a23_2) * d2 + t * d3)) h3
+      ∙ rhs-fold c1 c23 a23_2 a23_3 d1 d2 d3
+    where
+      lhs-exp : (b12 a1 a2 b3 d1 d2 d3 : R)
+          → b12 * (a1 * d1 + a2 * d2) + b3 * d3 ≡ (b12 * a1) * d1 + ((b12 * a2) * d2 + b3 * d3)
+      lhs-exp = over (algebra R) 7 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+      rhs-fold : (c1 c23 a2 a3 d1 d2 d3 : R)
+          → c1 * d1 + ((c23 * a2) * d2 + (c23 * a3) * d3) ≡ c1 * d1 + c23 * (a2 * d2 + a3 * d3)
+      rhs-fold = over (algebra R) 7 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  -- Denominator >= 1 whenever at least one max-attaining lane contributes 1 and rest >= 0
+  pub thm-online-denom-ge-one : (rest : R) → 𝟘 ≤ rest → 𝟙 ≤ 𝟙 + rest
+  thm-online-denom-ge-one =
+      over (algebra R) 1 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+
+  -- All-masked row guard: setting invS = 0 forces p_i = 0 and v_i = 0 (zero NaN)
+  pub thm-all-masked-zero-safe : (w_i g_i D : R)
+      → (w_i * 𝟘 ≡ 𝟘) × ((w_i * 𝟘) * (g_i - D) ≡ 𝟘)
+  thm-all-masked-zero-safe w_i g_i D =
+      (mul-zero w_i, ap (λ t. t * (g_i - D)) (mul-zero w_i) ∙ zero-mul (g_i - D))
+
+  -- -------------------------------------------------------------------------
+  -- B3. Exact Softmax Backward VJP Identities (arbitrary n)
+  --     v_i = p_i * (g_i - D),  where D = sum (p_j * g_j) n
+  -- -------------------------------------------------------------------------
+  pub thm-vjp-zero-sum : (p g : ℕ → R) (n : ℕ)
+      → sum p n ≡ 𝟙
+      → sum (λ i. p i * (g i - sum (λ j. p j * g j) n)) n ≡ 𝟘
+  thm-vjp-zero-sum p g n hsum1 =
+      let D = sum (λ j. p j * g j) n in
+      sum-cong (λ i. p i * (g i - D)) (λ i. p i * g i - p i * D) n (λ i _. dist (p i) (g i) D)
+      ∙ sum-sub (λ i. p i * g i) (λ i. p i * D) n
+      ∙ ap (λ s. D - s) (sum-scale-r p D n ∙ ap (λ t. t * D) hsum1 ∙ one-mul D)
+      ∙ add-neg D
+    where
+      dist : (a b c : R) → a * (b - c) ≡ a * b - a * c
+      dist = over (algebra R) 3 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  pub thm-vjp-upstream-gauge-invariance : (p g : ℕ → R) (c : R) (n : ℕ)
+      → sum p n ≡ 𝟙
+      → (i : ℕ)
+      → p i * ((g i + c) - sum (λ j. p j * (g j + c)) n)
+        ≡ p i * (g i - sum (λ j. p j * g j) n)
+  thm-vjp-upstream-gauge-invariance p g c n hsum1 i =
+      let D = sum (λ j. p j * g j) n in
+      let hD : sum (λ j. p j * (g j + c)) n ≡ D + c =
+            sum-cong (λ j. p j * (g j + c)) (λ j. p j * g j + p j * c) n (λ j _. dista (p j) (g j) c)
+            ∙ sum-add (λ j. p j * g j) (λ j. p j * c) n
+            ∙ ap (λ s. D + s) (sum-scale-r p c n ∙ ap (λ t. t * c) hsum1 ∙ one-mul c) in
+      ap (λ d. p i * ((g i + c) - d)) hD ∙ cancel (p i) (g i) c D
+    where
+      dista : (a b d : R) → a * (b + d) ≡ a * b + a * d
+      dista = over (algebra R) 3 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+      cancel : (a b d e : R) → a * ((b + d) - (e + d)) ≡ a * (b - e)
+      cancel = over (algebra R) 4 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+
+  -- -------------------------------------------------------------------------
+  -- B4 (v2). Branchless MUFU.EX2(-inf) = 0 Mask Invariance & Zero-Padding
+  -- -------------------------------------------------------------------------
+  pub thm-masked-zero-lane-invariant : (w_vis : ℕ → R) (invS : R) (n : ℕ)
+      → sum w_vis n * invS ≡ 𝟙
+      → (sum w_vis n + 𝟘) * invS ≡ 𝟙 × (𝟘 * invS ≡ 𝟘)
+  thm-masked-zero-lane-invariant w_vis invS n hinv =
+      (ap (λ t. t * invS) (add-zero (sum w_vis n)) ∙ hinv, zero-mul invS)
+
+  -- -------------------------------------------------------------------------
+  -- C. End-to-End Turing sm_75 SFU (MUFU.EX2 + FTZ + MUFU.RCP) Perturbation
+  --    & Backward VJP Error-Propagation Bounds (arbitrary n)
+  -- -------------------------------------------------------------------------
+  pub thm-sfu-sum-upper : (w w_hat : ℕ → R) (eps_e delta : R) (n : ℕ)
+      → ((i : ℕ) → i < n → w_hat i ≤ (𝟙 + eps_e) * w i + delta)
+      → sum w_hat n ≤ (𝟙 + eps_e) * sum w n + natR n * delta
+  thm-sfu-sum-upper w w_hat eps_e delta n h =
+      let h1 = sum-mono w_hat (λ i. (𝟙 + eps_e) * w i + delta) n h in
+      let heq : sum (λ i. (𝟙 + eps_e) * w i + delta) n
+                ≡ (𝟙 + eps_e) * sum w n + natR n * delta =
+            sum-add (λ i. (𝟙 + eps_e) * w i) (λ _. delta) n
+            ∙ ap (λ s. s + sum (λ _. delta) n) (sum-scale (𝟙 + eps_e) w n)
+            ∙ ap (λ s. (𝟙 + eps_e) * sum w n + s) (sum-const delta n) in
+      subst (λ rhs. sum w_hat n ≤ rhs) heq h1
+
+  pub thm-sfu-sum-lower : (w w_hat : ℕ → R) (eps_e delta : R) (n : ℕ)
+      → ((i : ℕ) → i < n → (𝟙 - eps_e) * w i - delta ≤ w_hat i)
+      → (𝟙 - eps_e) * sum w n - natR n * delta ≤ sum w_hat n
+  thm-sfu-sum-lower w w_hat eps_e delta n h =
+      let h1 = sum-mono (λ i. (𝟙 - eps_e) * w i - delta) w_hat n h in
+      let heq : sum (λ i. (𝟙 - eps_e) * w i - delta) n
+                ≡ (𝟙 - eps_e) * sum w n - natR n * delta =
+            sum-sub (λ i. (𝟙 - eps_e) * w i) (λ _. delta) n
+            ∙ ap (λ s. s - sum (λ _. delta) n) (sum-scale (𝟙 - eps_e) w n)
+            ∙ ap (λ s. (𝟙 - eps_e) * sum w n - s) (sum-const delta n) in
+      subst (λ lhs. lhs ≤ sum w_hat n) heq h1
+
+  -- MUFU.RCP sum-to-1 conservation bound: 1 - eps_r <= sum (w_hat_i * r_hat) <= 1 + eps_r
+  pub thm-sfu-prob-sum-conservation : (w_hat : ℕ → R) (invS_hat r_hat eps_r : R) (n : ℕ)
+      → 𝟘 ≤ sum w_hat n
+      → sum w_hat n * invS_hat ≡ 𝟙
+      → (𝟙 - eps_r) * invS_hat ≤ r_hat
+      → r_hat ≤ (𝟙 + eps_r) * invS_hat
+      → ((𝟙 - eps_r) ≤ sum (λ i. w_hat i * r_hat) n)
+      × (sum (λ i. w_hat i * r_hat) n ≤ (𝟙 + eps_r))
+  thm-sfu-prob-sum-conservation w_hat invS_hat r_hat eps_r n hSnn hSinv hlo hhi =
+      let S = sum w_hat n in
+      let hloS = le-mul-left S ((𝟙 - eps_r) * invS_hat) r_hat hSnn hlo in
+      let hhiS = le-mul-left S r_hat ((𝟙 + eps_r) * invS_hat) hSnn hhi in
+      let hloEq : S * ((𝟙 - eps_r) * invS_hat) ≡ 𝟙 - eps_r =
+            reassoc S (𝟙 - eps_r) invS_hat ∙ ap (λ t. (𝟙 - eps_r) * t) hSinv ∙ mul-one (𝟙 - eps_r) in
+      let hhiEq : S * ((𝟙 + eps_r) * invS_hat) ≡ 𝟙 + eps_r =
+            reassoc S (𝟙 + eps_r) invS_hat ∙ ap (λ t. (𝟙 + eps_r) * t) hSinv ∙ mul-one (𝟙 + eps_r) in
+      let hsum = sum-scale-r w_hat r_hat n in
+      ( subst (λ lhs. lhs ≤ sum (λ i. w_hat i * r_hat) n) hloEq
+          (subst (λ rhs. S * ((𝟙 - eps_r) * invS_hat) ≤ rhs) (sym hsum) hloS)
+      , subst (λ rhs. sum (λ i. w_hat i * r_hat) n ≤ rhs) hhiEq
+          (subst (λ lhs. lhs ≤ S * ((𝟙 + eps_r) * invS_hat)) (sym hsum) hhiS) )
+    where
+      reassoc : (a b c : R) → a * (b * c) ≡ b * (a * c)
+      reassoc = over (algebra R) 3 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  -- VJP perturbation algebraic decomposition
+  pub thm-vjp-error-decomposition : (p_hat p g D_hat D : R)
+      → p_hat * (g - D_hat) - p * (g - D)
+        ≡ (p_hat - p) * (g - D) - p_hat * (D_hat - D)
+  thm-vjp-error-decomposition =
+      over (algebra R) 5 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+  -- Bilinear interval bound: -A <= a <= A and -B <= b <= B -> -(A*B) <= a*b <= A*B
+  pub thm-bilinear-interval-bound : (a b A B : R)
+      → (neg A ≤ a) → (a ≤ A)
+      → (neg B ≤ b) → (b ≤ B)
+      → (neg (A * B) ≤ a * b) × (a * b ≤ A * B)
+  thm-bilinear-interval-bound a b A B ha_lo ha_hi hb_lo hb_hi =
+      let p1 = mul_nonneg (A - a) (B - b) (sub-nn a A ha_hi) (sub-nn b B hb_hi) in
+      let p2 = mul_nonneg (A + a) (B + b) (add-nn A a ha_lo) (add-nn B b hb_lo) in
+      let p3 = mul_nonneg (A - a) (B + b) (sub-nn a A ha_hi) (add-nn B b hb_lo) in
+      let p4 = mul_nonneg (A + a) (B - b) (add-nn A a ha_lo) (sub-nn b B hb_hi) in
+      let s_lo = subst (λ x. 𝟘 ≤ x) (id-lo a b A B) (add_nonneg ((A - a) * (B - b)) ((A + a) * (B + b)) p1 p2) in
+      let s_hi = subst (λ x. 𝟘 ≤ x) (id-hi a b A B) (add_nonneg ((A - a) * (B + b)) ((A + a) * (B - b)) p3 p4) in
+      (from-dbl-lo (A * B) (a * b) s_lo, from-dbl-hi (A * B) (a * b) s_hi)
+    where
+      sub-nn : (x y : R) → x ≤ y → 𝟘 ≤ y - x
+      sub-nn = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+      add-nn : (y x : R) → neg y ≤ x → 𝟘 ≤ y + x
+      add-nn = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+      id-lo : (a b A B : R) → (A - a) * (B - b) + (A + a) * (B + b) ≡ (A * B + a * b) + (A * B + a * b)
+      id-lo = over (algebra R) 4 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+      id-hi : (a b A B : R) → (A - a) * (B + b) + (A + a) * (B - b) ≡ (A * B - a * b) + (A * B - a * b)
+      id-hi = over (algebra R) 4 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+      from-dbl-lo : (X Y : R) → 𝟘 ≤ (X + Y) + (X + Y) → neg X ≤ Y
+      from-dbl-lo = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+      from-dbl-hi : (X Y : R) → 𝟘 ≤ (X - Y) + (X - Y) → Y ≤ X
+      from-dbl-hi = over (algebra R) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+
+  -- Complete propagated VJP lane error bound over any OrderedField R
+  pub thm-sfu-vjp-lane-error-bound : (p_hat p g D_hat D G e_p e_D : R)
+      → (neg G ≤ g) → (g ≤ G)
+      → (neg G ≤ D) → (D ≤ G)
+      → (neg e_p ≤ p_hat - p) → (p_hat - p ≤ e_p)
+      → (neg e_D ≤ D_hat - D) → (D_hat - D ≤ e_D)
+      → (neg 𝟙 ≤ p_hat) → (p_hat ≤ 𝟙)
+      → (neg ((G + G) * e_p + e_D) ≤ p_hat * (g - D_hat) - p * (g - D))
+      × (p_hat * (g - D_hat) - p * (g - D) ≤ (G + G) * e_p + e_D)
+  thm-sfu-vjp-lane-error-bound p_hat p g D_hat D G e_p e_D
+      hg_lo hg_hi hD_lo hD_hi hep_lo hep_hi heD_lo heD_hi hp_lo hp_hi =
+      let (t1_lo, t1_hi) = thm-bilinear-interval-bound (p_hat - p) (g - D) e_p (G + G)
+                              hep_lo hep_hi (diff-lo g D G hg_lo hD_hi) (diff-hi g D G hg_hi hD_lo) in
+      let (t2_lo, t2_hi) = thm-bilinear-interval-bound p_hat (D_hat - D) 𝟙 e_D
+                              hp_lo hp_hi heD_lo heD_hi in
+      let eq = thm-vjp-error-decomposition p_hat p g D_hat D in
+      let t1_lo' = subst (λ x. neg x ≤ (p_hat - p) * (g - D)) (comm1 e_p G) t1_lo in
+      let t1_hi' = subst (λ x. (p_hat - p) * (g - D) ≤ x) (comm1 e_p G) t1_hi in
+      let t2_lo' = subst (λ x. neg x ≤ p_hat * (D_hat - D)) (one-mul e_D) t2_lo in
+      let t2_hi' = subst (λ x. p_hat * (D_hat - D) ≤ x) (one-mul e_D) t2_hi in
+      let b_lo = comb-lo ((p_hat - p) * (g - D)) (p_hat * (D_hat - D)) ((G + G) * e_p) e_D t1_lo' t2_hi' in
+      let b_hi = comb-hi ((p_hat - p) * (g - D)) (p_hat * (D_hat - D)) ((G + G) * e_p) e_D t1_hi' t2_lo' in
+      ( subst (λ x. neg ((G + G) * e_p + e_D) ≤ x) (sym eq) b_lo
+      , subst (λ x. x ≤ (G + G) * e_p + e_D) (sym eq) b_hi )
+    where
+      diff-lo : (g D G : R) → neg G ≤ g → D ≤ G → neg (G + G) ≤ g - D
+      diff-lo = over (algebra R) 3 _ λ ρ. simp (reify, fold-rat ρ) λ h1 h2. lin (h1 & h2) unfold follows in tt
+      diff-hi : (g D G : R) → g ≤ G → neg G ≤ D → g - D ≤ G + G
+      diff-hi = over (algebra R) 3 _ λ ρ. simp (reify, fold-rat ρ) λ h1 h2. lin (h1 & h2) unfold follows in tt
+      comm1 : (e G : R) → e * (G + G) ≡ (G + G) * e
+      comm1 = over (algebra R) 2 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+      comb-lo : (u v A B : R) → neg A ≤ u → v ≤ B → neg (A + B) ≤ u - v
+      comb-lo = over (algebra R) 4 _ λ ρ. simp (reify, fold-rat ρ) λ h1 h2. lin (h1 & h2) unfold follows in tt
+      comb-hi : (u v A B : R) → u ≤ A → neg B ≤ v → u - v ≤ A + B
+      comb-hi = over (algebra R) 4 _ λ ρ. simp (reify, fold-rat ρ) λ h1 h2. lin (h1 & h2) unfold follows in tt
+
+-- =============================================================================
+-- Part D: Real IEEE-754 binary32 (RattleFloats) Exact Finite No-Overflow
+--         & Rounding Contracts for Softmax Sub / Prob Mul / VJP Mul-Sub
+-- =============================================================================
+
+mod _ where
+  from RattleFloats.Ieee use Float, binary32
+  from RattleFloats.Ordered use Within
+  from RattleFloats.Proofs.FloatOps use InRange, mul_val, sub_val
+  from RattleFloats.Proofs.Held use abs_cases
+  from RattleFloats.Proofs.Rounding use fl_error
+  from RattleFloats.Solve.Rat use atom, follows, lin, ◌&◌, ◌✕◌
+  from RattleFloats.Value use IsFinite, fl, underflow_error, unit_error, val
+  from reals.Rational.Rat use abs, nat, neg, ℚ, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+  from reals.Rational.RatLaws use ℚ_algebra
+  from reals.Solver.Order use neg-≤-abs, ≤-abs
+  from std.Logic use inl, inr
+
+  abbrev pub u32 : ℚ
+  u32 = unit_error binary32
+
+  abbrev pub eta32 : ℚ
+  eta32 = underflow_error binary32
+
+  abbrev pub logit_box : ℚ
+  logit_box = nat (2 ^ 20)
+
+  sizes : (x : ℚ) → (x ≤ abs x) × (neg x ≤ abs x)
+  sizes x = (≤-abs ℚ_algebra x, neg-≤-abs ℚ_algebra x)
+
+  fl32-within : (r : Float) (q : ℚ) → val r ≡ fl binary32 q
+      → Within ℚ_algebra (u32 * abs q + eta32) (val r) q
+  fl32-within r q h =
+      let w = fl_error binary32 q in
+      subst⁻¹ (λ x. Within ℚ_algebra (u32 * abs q + eta32) x q) h w
+
+  -- Pure rational bilinear box product bound via RattleFloats nonlinear solver (◌✕◌)
+  rat-prod-box : (a b A B : ℚ)
+      → neg A ≤ a → a ≤ A → neg B ≤ b → b ≤ B
+      → (neg (A * B) ≤ a * b) × (a * b ≤ A * B)
+  rat-prod-box a b A B ha_lo ha_hi hb_lo hb_hi =
+      let d1 : 𝟘 ≤ A - a = lin ha_hi (reify atom) unfold follows in tt in
+      let d2 : 𝟘 ≤ A + a = lin ha_lo (reify atom) unfold follows in tt in
+      let e1 : 𝟘 ≤ B - b = lin hb_hi (reify atom) unfold follows in tt in
+      let e2 : 𝟘 ≤ B + b = lin hb_lo (reify atom) unfold follows in tt in
+      ( lin ((d1 ✕ e1) & (d2 ✕ e2)) (reify atom) unfold follows in tt
+      , lin ((d1 ✕ e2) & (d2 ✕ e1)) (reify atom) unfold follows in tt )
+
+  -- Theorem D1: IEEE-754 binary32 shifted-logit subtraction (x - m) for |x|,|m| <= 2^20
+  -- NEVER overflows and obeys exact RNE error |fl(x - m) - (x - m)| <= u32*|x-m| + eta32
+  pub thm-ieee32-shift-sub : (x m : Float)
+      → IsFinite x → IsFinite m
+      → abs (val x) ≤ logit_box → abs (val m) ≤ logit_box
+      → IsFinite (F.sub binary32 x m)
+        × Within ℚ_algebra (u32 * abs (val x - val m) + eta32)
+            (val (F.sub binary32 x m)) (val x - val m)
+  thm-ieee32-shift-sub x m hx hm hxb hmb =
+      let r : InRange binary32 (val x - val m) =
+            lin (hxb & hmb & sizes (val x) & sizes (val m)) (reify atom) unfold follows in tt in
+      let (rf, rv) = sub_val binary32 x m hx hm r in
+      (rf, fl32-within (F.sub binary32 x m) (val x - val m) rv)
+
+  -- Theorem D2: IEEE-754 binary32 probability normalization multiply (w * invS)
+  -- for |w| <= 2^20, |invS| <= 2^20 NEVER overflows and obeys exact RNE error
+  pub thm-ieee32-prob-mul : (w invS : Float)
+      → IsFinite w → IsFinite invS
+      → abs (val w) ≤ logit_box → abs (val invS) ≤ logit_box
+      → IsFinite (F.mul binary32 w invS)
+        × Within ℚ_algebra (u32 * abs (val w * val invS) + eta32)
+            (val (F.mul binary32 w invS)) (val w * val invS)
+  thm-ieee32-prob-mul w invS hw hinv hwb hinvb =
+      let (w_hi, w_lo) = sizes (val w) in
+      let (i_hi, i_lo) = sizes (val invS) in
+      let b1 : val w ≤ logit_box = lin (w_hi & hwb) (reify atom) unfold follows in tt in
+      let b2 : neg logit_box ≤ val w = lin (w_lo & hwb) (reify atom) unfold follows in tt in
+      let b3 : val invS ≤ logit_box = lin (i_hi & hinvb) (reify atom) unfold follows in tt in
+      let b4 : neg logit_box ≤ val invS = lin (i_lo & hinvb) (reify atom) unfold follows in tt in
+      let (lo, hi) = rat-prod-box (val w) (val invS) logit_box logit_box b2 b1 b4 b3 in
+      let r : InRange binary32 (val w * val invS) =
+            lin (lo & hi) (reify atom) unfold follows in tt in
+      let (rf, rv) = mul_val binary32 w invS hw hinv r in
+      (rf, fl32-within (F.mul binary32 w invS) (val w * val invS) rv)
+
+  -- Theorem D3: IEEE-754 binary32 VJP lane step p * (g - D) for |p|,|g|,|D| <= 2^20
+  -- produces finite binary32 output with exact RNE inner subtraction + outer multiplication bounds!
+  pub thm-ieee32-vjp-step : (p g D : Float)
+      → IsFinite p → IsFinite g → IsFinite D
+      → abs (val p) ≤ logit_box → abs (val g) ≤ logit_box → abs (val D) ≤ logit_box
+      → let gd = F.sub binary32 g D in
+        IsFinite gd
+        × IsFinite (F.mul binary32 p gd)
+        × Within ℚ_algebra (u32 * abs (val g - val D) + eta32) (val gd) (val g - val D)
+        × Within ℚ_algebra (u32 * abs (val p * val gd) + eta32) (val (F.mul binary32 p gd)) (val p * val gd)
+  thm-ieee32-vjp-step p g D hp hg hD hpb hgb hDb =
+      let (gdf, gdw) = thm-ieee32-shift-sub g D hg hD hgb hDb in
+      let gd = F.sub binary32 g D in
+      let habs_gd : abs (val g - val D) ≤ nat (2 ^ 21) =
+            elim (abs_cases (val g - val D)) [
+              | inl (_, eq) ↦ lin (eq & hgb & hDb & sizes (val g) & sizes (val D)) (reify atom) unfold follows in tt
+              | inr (_, eq) ↦ lin (eq & hgb & hDb & sizes (val g) & sizes (val D)) (reify atom) unfold follows in tt
+            ] in
+      let gd_hi : val gd ≤ nat (2 ^ 22) =
+            lin (gdw.0 & habs_gd & hgb & hDb & sizes (val g) & sizes (val D)) (reify atom) unfold follows in tt in
+      let gd_lo : neg (nat (2 ^ 22)) ≤ val gd =
+            lin (gdw.1 & habs_gd & hgb & hDb & sizes (val g) & sizes (val D)) (reify atom) unfold follows in tt in
+      let p_hi : val p ≤ logit_box = lin ((sizes (val p)).0 & hpb) (reify atom) unfold follows in tt in
+      let p_lo : neg logit_box ≤ val p = lin ((sizes (val p)).1 & hpb) (reify atom) unfold follows in tt in
+      let (lo, hi) = rat-prod-box (val p) (val gd) logit_box (nat (2 ^ 22)) p_lo p_hi gd_lo gd_hi in
+      let r_mul : InRange binary32 (val p * val gd) =
+            lin (lo & hi) (reify atom) unfold follows in tt in
+      let (mf, mv) = mul_val binary32 p gd hp gdf r_mul in
+      (gdf, mf, gdw, fl32-within (F.mul binary32 p gd) (val p * val gd) mv)

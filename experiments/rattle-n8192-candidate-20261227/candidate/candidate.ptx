@@ -1,0 +1,314 @@
+.version 8.0
+.target sm_75
+.address_size 64
+.visible .entry rattle_softmax_fwd_n8192_candidate(
+    .param .u64 p_x, .param .u64 p_out, .param .u32 p_B, .param .u32 p_N, .param .u32 p_causal
+) {
+    .shared .align 4 .f32 smem[8];
+    .reg .u32 %rtid, %warp, %lane, %bid, %B, %N, %causal, %effN, %qpos, %row_off, %s_off, %s_base, %s_ptr;
+    .reg .u64 %x_base, %o_base, %row_bytes, %addr;
+    .reg .f32 %m, %mo, %s, %so, %invd, %diff, %y, %ninf, %log2e;
+    .reg .pred %p_oob, %p_c, %p_am, %p_l0, %p_w0, %p_wk, %pcb, %pcc, %pcd;
+    .reg .u32 %c0; .reg .u64 %bo0; .reg .pred %pin0, %peff0;
+    .reg .f32 %x0a, %x0b, %x0c, %x0d, %e0a, %e0b, %e0c, %e0d;
+    .reg .u32 %c1; .reg .u64 %bo1; .reg .pred %pin1, %peff1;
+    .reg .f32 %x1a, %x1b, %x1c, %x1d, %e1a, %e1b, %e1c, %e1d;
+    .reg .u32 %c2; .reg .u64 %bo2; .reg .pred %pin2, %peff2;
+    .reg .f32 %x2a, %x2b, %x2c, %x2d, %e2a, %e2b, %e2c, %e2d;
+    .reg .u32 %c3; .reg .u64 %bo3; .reg .pred %pin3, %peff3;
+    .reg .f32 %x3a, %x3b, %x3c, %x3d, %e3a, %e3b, %e3c, %e3d;
+    .reg .u32 %c4; .reg .u64 %bo4; .reg .pred %pin4, %peff4;
+    .reg .f32 %x4a, %x4b, %x4c, %x4d, %e4a, %e4b, %e4c, %e4d;
+    .reg .u32 %c5; .reg .u64 %bo5; .reg .pred %pin5, %peff5;
+    .reg .f32 %x5a, %x5b, %x5c, %x5d, %e5a, %e5b, %e5c, %e5d;
+    .reg .u32 %c6; .reg .u64 %bo6; .reg .pred %pin6, %peff6;
+    .reg .f32 %x6a, %x6b, %x6c, %x6d, %e6a, %e6b, %e6c, %e6d;
+    .reg .u32 %c7; .reg .u64 %bo7; .reg .pred %pin7, %peff7;
+    .reg .f32 %x7a, %x7b, %x7c, %x7d, %e7a, %e7b, %e7c, %e7d;
+    mov.u32 %bid, %ctaid.x; ld.param.u32 %B, [p_B]; setp.ge.u32 %p_oob, %bid, %B; @%p_oob bra EXIT;
+    mov.u32 %rtid, %tid.x; shr.u32 %warp, %rtid, 5; and.b32 %lane, %rtid, 31;
+    ld.param.u32 %N, [p_N]; ld.param.u32 %causal, [p_causal];
+    ld.param.u64 %x_base, [p_x]; ld.param.u64 %o_base, [p_out];
+    mov.u32 %effN, %N; setp.ne.u32 %p_c, %causal, 0; @!%p_c bra CDONE;
+    rem.u32 %qpos, %bid, %causal; add.u32 %qpos, %qpos, 1; min.u32 %effN, %N, %qpos;
+CDONE:
+    mov.f32 %ninf, 0fFF800000; mov.f32 %log2e, 0f3FB8AA3B;
+    mul.lo.u32 %row_off, %bid, %N; mul.wide.u32 %row_bytes, %row_off, 4;
+    add.u64 %x_base, %x_base, %row_bytes; add.u64 %o_base, %o_base, %row_bytes;
+    mov.f32 %m, 0fFF800000;
+    shl.b32 %c0, %rtid, 2;
+    mul.wide.u32 %bo0, %c0, 4; setp.lt.u32 %pin0, %c0, %N; setp.lt.u32 %peff0, %c0, %effN;
+    mov.f32 %x0a, 0fFF800000; mov.f32 %x0b, 0fFF800000; mov.f32 %x0c, 0fFF800000; mov.f32 %x0d, 0fFF800000;
+    @!%peff0 bra LD0_END;
+    add.u64 %addr, %x_base, %bo0; ld.global.v4.f32 {%x0a, %x0b, %x0c, %x0d}, [%addr];
+    @!%p_c bra LD0_MAX;
+    add.u32 %qpos, %c0, 1; setp.ge.u32 %pcb, %qpos, %effN; @%pcb mov.f32 %x0b, %ninf;
+    add.u32 %qpos, %c0, 2; setp.ge.u32 %pcc, %qpos, %effN; @%pcc mov.f32 %x0c, %ninf;
+    add.u32 %qpos, %c0, 3; setp.ge.u32 %pcd, %qpos, %effN; @%pcd mov.f32 %x0d, %ninf;
+LD0_MAX:
+    max.f32 %m, %m, %x0a; max.f32 %m, %m, %x0b; max.f32 %m, %m, %x0c; max.f32 %m, %m, %x0d;
+LD0_END:
+    shl.b32 %c1, %rtid, 2;
+    add.u32 %c1, %c1, 1024;
+    mul.wide.u32 %bo1, %c1, 4; setp.lt.u32 %pin1, %c1, %N; setp.lt.u32 %peff1, %c1, %effN;
+    mov.f32 %x1a, 0fFF800000; mov.f32 %x1b, 0fFF800000; mov.f32 %x1c, 0fFF800000; mov.f32 %x1d, 0fFF800000;
+    @!%peff1 bra LD1_END;
+    add.u64 %addr, %x_base, %bo1; ld.global.v4.f32 {%x1a, %x1b, %x1c, %x1d}, [%addr];
+    @!%p_c bra LD1_MAX;
+    add.u32 %qpos, %c1, 1; setp.ge.u32 %pcb, %qpos, %effN; @%pcb mov.f32 %x1b, %ninf;
+    add.u32 %qpos, %c1, 2; setp.ge.u32 %pcc, %qpos, %effN; @%pcc mov.f32 %x1c, %ninf;
+    add.u32 %qpos, %c1, 3; setp.ge.u32 %pcd, %qpos, %effN; @%pcd mov.f32 %x1d, %ninf;
+LD1_MAX:
+    max.f32 %m, %m, %x1a; max.f32 %m, %m, %x1b; max.f32 %m, %m, %x1c; max.f32 %m, %m, %x1d;
+LD1_END:
+    shl.b32 %c2, %rtid, 2;
+    add.u32 %c2, %c2, 2048;
+    mul.wide.u32 %bo2, %c2, 4; setp.lt.u32 %pin2, %c2, %N; setp.lt.u32 %peff2, %c2, %effN;
+    mov.f32 %x2a, 0fFF800000; mov.f32 %x2b, 0fFF800000; mov.f32 %x2c, 0fFF800000; mov.f32 %x2d, 0fFF800000;
+    @!%peff2 bra LD2_END;
+    add.u64 %addr, %x_base, %bo2; ld.global.v4.f32 {%x2a, %x2b, %x2c, %x2d}, [%addr];
+    @!%p_c bra LD2_MAX;
+    add.u32 %qpos, %c2, 1; setp.ge.u32 %pcb, %qpos, %effN; @%pcb mov.f32 %x2b, %ninf;
+    add.u32 %qpos, %c2, 2; setp.ge.u32 %pcc, %qpos, %effN; @%pcc mov.f32 %x2c, %ninf;
+    add.u32 %qpos, %c2, 3; setp.ge.u32 %pcd, %qpos, %effN; @%pcd mov.f32 %x2d, %ninf;
+LD2_MAX:
+    max.f32 %m, %m, %x2a; max.f32 %m, %m, %x2b; max.f32 %m, %m, %x2c; max.f32 %m, %m, %x2d;
+LD2_END:
+    shl.b32 %c3, %rtid, 2;
+    add.u32 %c3, %c3, 3072;
+    mul.wide.u32 %bo3, %c3, 4; setp.lt.u32 %pin3, %c3, %N; setp.lt.u32 %peff3, %c3, %effN;
+    mov.f32 %x3a, 0fFF800000; mov.f32 %x3b, 0fFF800000; mov.f32 %x3c, 0fFF800000; mov.f32 %x3d, 0fFF800000;
+    @!%peff3 bra LD3_END;
+    add.u64 %addr, %x_base, %bo3; ld.global.v4.f32 {%x3a, %x3b, %x3c, %x3d}, [%addr];
+    @!%p_c bra LD3_MAX;
+    add.u32 %qpos, %c3, 1; setp.ge.u32 %pcb, %qpos, %effN; @%pcb mov.f32 %x3b, %ninf;
+    add.u32 %qpos, %c3, 2; setp.ge.u32 %pcc, %qpos, %effN; @%pcc mov.f32 %x3c, %ninf;
+    add.u32 %qpos, %c3, 3; setp.ge.u32 %pcd, %qpos, %effN; @%pcd mov.f32 %x3d, %ninf;
+LD3_MAX:
+    max.f32 %m, %m, %x3a; max.f32 %m, %m, %x3b; max.f32 %m, %m, %x3c; max.f32 %m, %m, %x3d;
+LD3_END:
+    shl.b32 %c4, %rtid, 2;
+    add.u32 %c4, %c4, 4096;
+    mul.wide.u32 %bo4, %c4, 4; setp.lt.u32 %pin4, %c4, %N; setp.lt.u32 %peff4, %c4, %effN;
+    mov.f32 %x4a, 0fFF800000; mov.f32 %x4b, 0fFF800000; mov.f32 %x4c, 0fFF800000; mov.f32 %x4d, 0fFF800000;
+    @!%peff4 bra LD4_END;
+    add.u64 %addr, %x_base, %bo4; ld.global.v4.f32 {%x4a, %x4b, %x4c, %x4d}, [%addr];
+    @!%p_c bra LD4_MAX;
+    add.u32 %qpos, %c4, 1; setp.ge.u32 %pcb, %qpos, %effN; @%pcb mov.f32 %x4b, %ninf;
+    add.u32 %qpos, %c4, 2; setp.ge.u32 %pcc, %qpos, %effN; @%pcc mov.f32 %x4c, %ninf;
+    add.u32 %qpos, %c4, 3; setp.ge.u32 %pcd, %qpos, %effN; @%pcd mov.f32 %x4d, %ninf;
+LD4_MAX:
+    max.f32 %m, %m, %x4a; max.f32 %m, %m, %x4b; max.f32 %m, %m, %x4c; max.f32 %m, %m, %x4d;
+LD4_END:
+    shl.b32 %c5, %rtid, 2;
+    add.u32 %c5, %c5, 5120;
+    mul.wide.u32 %bo5, %c5, 4; setp.lt.u32 %pin5, %c5, %N; setp.lt.u32 %peff5, %c5, %effN;
+    mov.f32 %x5a, 0fFF800000; mov.f32 %x5b, 0fFF800000; mov.f32 %x5c, 0fFF800000; mov.f32 %x5d, 0fFF800000;
+    @!%peff5 bra LD5_END;
+    add.u64 %addr, %x_base, %bo5; ld.global.v4.f32 {%x5a, %x5b, %x5c, %x5d}, [%addr];
+    @!%p_c bra LD5_MAX;
+    add.u32 %qpos, %c5, 1; setp.ge.u32 %pcb, %qpos, %effN; @%pcb mov.f32 %x5b, %ninf;
+    add.u32 %qpos, %c5, 2; setp.ge.u32 %pcc, %qpos, %effN; @%pcc mov.f32 %x5c, %ninf;
+    add.u32 %qpos, %c5, 3; setp.ge.u32 %pcd, %qpos, %effN; @%pcd mov.f32 %x5d, %ninf;
+LD5_MAX:
+    max.f32 %m, %m, %x5a; max.f32 %m, %m, %x5b; max.f32 %m, %m, %x5c; max.f32 %m, %m, %x5d;
+LD5_END:
+    shl.b32 %c6, %rtid, 2;
+    add.u32 %c6, %c6, 6144;
+    mul.wide.u32 %bo6, %c6, 4; setp.lt.u32 %pin6, %c6, %N; setp.lt.u32 %peff6, %c6, %effN;
+    mov.f32 %x6a, 0fFF800000; mov.f32 %x6b, 0fFF800000; mov.f32 %x6c, 0fFF800000; mov.f32 %x6d, 0fFF800000;
+    @!%peff6 bra LD6_END;
+    add.u64 %addr, %x_base, %bo6; ld.global.v4.f32 {%x6a, %x6b, %x6c, %x6d}, [%addr];
+    @!%p_c bra LD6_MAX;
+    add.u32 %qpos, %c6, 1; setp.ge.u32 %pcb, %qpos, %effN; @%pcb mov.f32 %x6b, %ninf;
+    add.u32 %qpos, %c6, 2; setp.ge.u32 %pcc, %qpos, %effN; @%pcc mov.f32 %x6c, %ninf;
+    add.u32 %qpos, %c6, 3; setp.ge.u32 %pcd, %qpos, %effN; @%pcd mov.f32 %x6d, %ninf;
+LD6_MAX:
+    max.f32 %m, %m, %x6a; max.f32 %m, %m, %x6b; max.f32 %m, %m, %x6c; max.f32 %m, %m, %x6d;
+LD6_END:
+    shl.b32 %c7, %rtid, 2;
+    add.u32 %c7, %c7, 7168;
+    mul.wide.u32 %bo7, %c7, 4; setp.lt.u32 %pin7, %c7, %N; setp.lt.u32 %peff7, %c7, %effN;
+    mov.f32 %x7a, 0fFF800000; mov.f32 %x7b, 0fFF800000; mov.f32 %x7c, 0fFF800000; mov.f32 %x7d, 0fFF800000;
+    @!%peff7 bra LD7_END;
+    add.u64 %addr, %x_base, %bo7; ld.global.v4.f32 {%x7a, %x7b, %x7c, %x7d}, [%addr];
+    @!%p_c bra LD7_MAX;
+    add.u32 %qpos, %c7, 1; setp.ge.u32 %pcb, %qpos, %effN; @%pcb mov.f32 %x7b, %ninf;
+    add.u32 %qpos, %c7, 2; setp.ge.u32 %pcc, %qpos, %effN; @%pcc mov.f32 %x7c, %ninf;
+    add.u32 %qpos, %c7, 3; setp.ge.u32 %pcd, %qpos, %effN; @%pcd mov.f32 %x7d, %ninf;
+LD7_MAX:
+    max.f32 %m, %m, %x7a; max.f32 %m, %m, %x7b; max.f32 %m, %m, %x7c; max.f32 %m, %m, %x7d;
+LD7_END:
+    shfl.sync.bfly.b32 %mo, %m, 16, 31, 0xffffffff; max.f32 %m, %m, %mo;
+    shfl.sync.bfly.b32 %mo, %m, 8,  31, 0xffffffff; max.f32 %m, %m, %mo;
+    shfl.sync.bfly.b32 %mo, %m, 4,  31, 0xffffffff; max.f32 %m, %m, %mo;
+    shfl.sync.bfly.b32 %mo, %m, 2,  31, 0xffffffff; max.f32 %m, %m, %mo;
+    shfl.sync.bfly.b32 %mo, %m, 1,  31, 0xffffffff; max.f32 %m, %m, %mo;
+    setp.eq.u32 %p_l0, %lane, 0; @!%p_l0 bra SM1_SKIP;
+    shl.b32 %s_off, %warp, 2; mov.u32 %s_base, smem; add.u32 %s_ptr, %s_base, %s_off; st.shared.f32 [%s_ptr], %m;
+SM1_SKIP: bar.sync 0;
+    setp.eq.u32 %p_w0, %warp, 0; @!%p_w0 bra W0M_SKIP;
+    setp.lt.u32 %p_wk, %lane, 8; mov.f32 %m, 0fFF800000; @!%p_wk bra W0M_R;
+    shl.b32 %s_off, %lane, 2; mov.u32 %s_base, smem; add.u32 %s_ptr, %s_base, %s_off; ld.shared.f32 %m, [%s_ptr];
+W0M_R:
+    shfl.sync.bfly.b32 %mo, %m, 4, 31, 0xffffffff; max.f32 %m, %m, %mo;
+    shfl.sync.bfly.b32 %mo, %m, 2, 31, 0xffffffff; max.f32 %m, %m, %mo;
+    shfl.sync.bfly.b32 %mo, %m, 1, 31, 0xffffffff; max.f32 %m, %m, %mo;
+    @%p_l0 st.shared.f32 [smem], %m;
+W0M_SKIP: bar.sync 0;
+    ld.shared.f32 %m, [smem];
+    setp.eq.f32 %p_am, %m, %ninf; @%p_am bra ALL_MASKED;
+    mov.f32 %s, 0f00000000;
+    mov.f32 %e0a, 0f00000000; mov.f32 %e0b, 0f00000000; mov.f32 %e0c, 0f00000000; mov.f32 %e0d, 0f00000000;
+    @!%peff0 bra EX0_END;
+    sub.rn.f32 %diff, %x0a, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e0a, %y;
+    sub.rn.f32 %diff, %x0b, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e0b, %y;
+    sub.rn.f32 %diff, %x0c, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e0c, %y;
+    sub.rn.f32 %diff, %x0d, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e0d, %y;
+    add.rn.f32 %s, %s, %e0a; add.rn.f32 %s, %s, %e0b; add.rn.f32 %s, %s, %e0c; add.rn.f32 %s, %s, %e0d;
+EX0_END:
+    mov.f32 %e1a, 0f00000000; mov.f32 %e1b, 0f00000000; mov.f32 %e1c, 0f00000000; mov.f32 %e1d, 0f00000000;
+    @!%peff1 bra EX1_END;
+    sub.rn.f32 %diff, %x1a, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e1a, %y;
+    sub.rn.f32 %diff, %x1b, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e1b, %y;
+    sub.rn.f32 %diff, %x1c, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e1c, %y;
+    sub.rn.f32 %diff, %x1d, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e1d, %y;
+    add.rn.f32 %s, %s, %e1a; add.rn.f32 %s, %s, %e1b; add.rn.f32 %s, %s, %e1c; add.rn.f32 %s, %s, %e1d;
+EX1_END:
+    mov.f32 %e2a, 0f00000000; mov.f32 %e2b, 0f00000000; mov.f32 %e2c, 0f00000000; mov.f32 %e2d, 0f00000000;
+    @!%peff2 bra EX2_END;
+    sub.rn.f32 %diff, %x2a, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e2a, %y;
+    sub.rn.f32 %diff, %x2b, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e2b, %y;
+    sub.rn.f32 %diff, %x2c, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e2c, %y;
+    sub.rn.f32 %diff, %x2d, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e2d, %y;
+    add.rn.f32 %s, %s, %e2a; add.rn.f32 %s, %s, %e2b; add.rn.f32 %s, %s, %e2c; add.rn.f32 %s, %s, %e2d;
+EX2_END:
+    mov.f32 %e3a, 0f00000000; mov.f32 %e3b, 0f00000000; mov.f32 %e3c, 0f00000000; mov.f32 %e3d, 0f00000000;
+    @!%peff3 bra EX3_END;
+    sub.rn.f32 %diff, %x3a, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e3a, %y;
+    sub.rn.f32 %diff, %x3b, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e3b, %y;
+    sub.rn.f32 %diff, %x3c, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e3c, %y;
+    sub.rn.f32 %diff, %x3d, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e3d, %y;
+    add.rn.f32 %s, %s, %e3a; add.rn.f32 %s, %s, %e3b; add.rn.f32 %s, %s, %e3c; add.rn.f32 %s, %s, %e3d;
+EX3_END:
+    mov.f32 %e4a, 0f00000000; mov.f32 %e4b, 0f00000000; mov.f32 %e4c, 0f00000000; mov.f32 %e4d, 0f00000000;
+    @!%peff4 bra EX4_END;
+    sub.rn.f32 %diff, %x4a, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e4a, %y;
+    sub.rn.f32 %diff, %x4b, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e4b, %y;
+    sub.rn.f32 %diff, %x4c, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e4c, %y;
+    sub.rn.f32 %diff, %x4d, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e4d, %y;
+    add.rn.f32 %s, %s, %e4a; add.rn.f32 %s, %s, %e4b; add.rn.f32 %s, %s, %e4c; add.rn.f32 %s, %s, %e4d;
+EX4_END:
+    mov.f32 %e5a, 0f00000000; mov.f32 %e5b, 0f00000000; mov.f32 %e5c, 0f00000000; mov.f32 %e5d, 0f00000000;
+    @!%peff5 bra EX5_END;
+    sub.rn.f32 %diff, %x5a, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e5a, %y;
+    sub.rn.f32 %diff, %x5b, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e5b, %y;
+    sub.rn.f32 %diff, %x5c, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e5c, %y;
+    sub.rn.f32 %diff, %x5d, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e5d, %y;
+    add.rn.f32 %s, %s, %e5a; add.rn.f32 %s, %s, %e5b; add.rn.f32 %s, %s, %e5c; add.rn.f32 %s, %s, %e5d;
+EX5_END:
+    mov.f32 %e6a, 0f00000000; mov.f32 %e6b, 0f00000000; mov.f32 %e6c, 0f00000000; mov.f32 %e6d, 0f00000000;
+    @!%peff6 bra EX6_END;
+    sub.rn.f32 %diff, %x6a, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e6a, %y;
+    sub.rn.f32 %diff, %x6b, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e6b, %y;
+    sub.rn.f32 %diff, %x6c, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e6c, %y;
+    sub.rn.f32 %diff, %x6d, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e6d, %y;
+    add.rn.f32 %s, %s, %e6a; add.rn.f32 %s, %s, %e6b; add.rn.f32 %s, %s, %e6c; add.rn.f32 %s, %s, %e6d;
+EX6_END:
+    mov.f32 %e7a, 0f00000000; mov.f32 %e7b, 0f00000000; mov.f32 %e7c, 0f00000000; mov.f32 %e7d, 0f00000000;
+    @!%peff7 bra EX7_END;
+    sub.rn.f32 %diff, %x7a, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e7a, %y;
+    sub.rn.f32 %diff, %x7b, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e7b, %y;
+    sub.rn.f32 %diff, %x7c, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e7c, %y;
+    sub.rn.f32 %diff, %x7d, %m; mul.rn.f32 %y, %diff, %log2e; ex2.approx.ftz.f32 %e7d, %y;
+    add.rn.f32 %s, %s, %e7a; add.rn.f32 %s, %s, %e7b; add.rn.f32 %s, %s, %e7c; add.rn.f32 %s, %s, %e7d;
+EX7_END:
+    shfl.sync.bfly.b32 %so, %s, 16, 31, 0xffffffff; add.rn.f32 %s, %s, %so;
+    shfl.sync.bfly.b32 %so, %s, 8,  31, 0xffffffff; add.rn.f32 %s, %s, %so;
+    shfl.sync.bfly.b32 %so, %s, 4,  31, 0xffffffff; add.rn.f32 %s, %s, %so;
+    shfl.sync.bfly.b32 %so, %s, 2,  31, 0xffffffff; add.rn.f32 %s, %s, %so;
+    shfl.sync.bfly.b32 %so, %s, 1,  31, 0xffffffff; add.rn.f32 %s, %s, %so;
+    @!%p_l0 bra SS1_SKIP;
+    shl.b32 %s_off, %warp, 2; mov.u32 %s_base, smem; add.u32 %s_ptr, %s_base, %s_off; st.shared.f32 [%s_ptr], %s;
+SS1_SKIP: bar.sync 0;
+    @!%p_w0 bra W0S_SKIP;
+    setp.lt.u32 %p_wk, %lane, 8; mov.f32 %s, 0f00000000; @!%p_wk bra W0S_R;
+    shl.b32 %s_off, %lane, 2; mov.u32 %s_base, smem; add.u32 %s_ptr, %s_base, %s_off; ld.shared.f32 %s, [%s_ptr];
+W0S_R:
+    shfl.sync.bfly.b32 %so, %s, 4, 31, 0xffffffff; add.rn.f32 %s, %s, %so;
+    shfl.sync.bfly.b32 %so, %s, 2, 31, 0xffffffff; add.rn.f32 %s, %s, %so;
+    shfl.sync.bfly.b32 %so, %s, 1, 31, 0xffffffff; add.rn.f32 %s, %s, %so;
+    @%p_l0 rcp.approx.ftz.f32 %invd, %s;
+    @%p_l0 st.shared.f32 [smem], %invd;
+W0S_SKIP: bar.sync 0;
+    ld.shared.f32 %invd, [smem];
+    @!%pin0 bra ST0_END;
+    mul.rn.f32 %e0a, %e0a, %invd; mul.rn.f32 %e0b, %e0b, %invd;
+    mul.rn.f32 %e0c, %e0c, %invd; mul.rn.f32 %e0d, %e0d, %invd;
+    add.u64 %addr, %o_base, %bo0; st.global.v4.f32 [%addr], {%e0a, %e0b, %e0c, %e0d};
+ST0_END:
+    @!%pin1 bra ST1_END;
+    mul.rn.f32 %e1a, %e1a, %invd; mul.rn.f32 %e1b, %e1b, %invd;
+    mul.rn.f32 %e1c, %e1c, %invd; mul.rn.f32 %e1d, %e1d, %invd;
+    add.u64 %addr, %o_base, %bo1; st.global.v4.f32 [%addr], {%e1a, %e1b, %e1c, %e1d};
+ST1_END:
+    @!%pin2 bra ST2_END;
+    mul.rn.f32 %e2a, %e2a, %invd; mul.rn.f32 %e2b, %e2b, %invd;
+    mul.rn.f32 %e2c, %e2c, %invd; mul.rn.f32 %e2d, %e2d, %invd;
+    add.u64 %addr, %o_base, %bo2; st.global.v4.f32 [%addr], {%e2a, %e2b, %e2c, %e2d};
+ST2_END:
+    @!%pin3 bra ST3_END;
+    mul.rn.f32 %e3a, %e3a, %invd; mul.rn.f32 %e3b, %e3b, %invd;
+    mul.rn.f32 %e3c, %e3c, %invd; mul.rn.f32 %e3d, %e3d, %invd;
+    add.u64 %addr, %o_base, %bo3; st.global.v4.f32 [%addr], {%e3a, %e3b, %e3c, %e3d};
+ST3_END:
+    @!%pin4 bra ST4_END;
+    mul.rn.f32 %e4a, %e4a, %invd; mul.rn.f32 %e4b, %e4b, %invd;
+    mul.rn.f32 %e4c, %e4c, %invd; mul.rn.f32 %e4d, %e4d, %invd;
+    add.u64 %addr, %o_base, %bo4; st.global.v4.f32 [%addr], {%e4a, %e4b, %e4c, %e4d};
+ST4_END:
+    @!%pin5 bra ST5_END;
+    mul.rn.f32 %e5a, %e5a, %invd; mul.rn.f32 %e5b, %e5b, %invd;
+    mul.rn.f32 %e5c, %e5c, %invd; mul.rn.f32 %e5d, %e5d, %invd;
+    add.u64 %addr, %o_base, %bo5; st.global.v4.f32 [%addr], {%e5a, %e5b, %e5c, %e5d};
+ST5_END:
+    @!%pin6 bra ST6_END;
+    mul.rn.f32 %e6a, %e6a, %invd; mul.rn.f32 %e6b, %e6b, %invd;
+    mul.rn.f32 %e6c, %e6c, %invd; mul.rn.f32 %e6d, %e6d, %invd;
+    add.u64 %addr, %o_base, %bo6; st.global.v4.f32 [%addr], {%e6a, %e6b, %e6c, %e6d};
+ST6_END:
+    @!%pin7 bra ST7_END;
+    mul.rn.f32 %e7a, %e7a, %invd; mul.rn.f32 %e7b, %e7b, %invd;
+    mul.rn.f32 %e7c, %e7c, %invd; mul.rn.f32 %e7d, %e7d, %invd;
+    add.u64 %addr, %o_base, %bo7; st.global.v4.f32 [%addr], {%e7a, %e7b, %e7c, %e7d};
+ST7_END:
+    bra EXIT;
+ALL_MASKED:
+    mov.f32 %invd, 0f00000000;
+    @!%pin0 bra AM0_END;
+    add.u64 %addr, %o_base, %bo0; st.global.v4.f32 [%addr], {%invd, %invd, %invd, %invd};
+AM0_END:
+    @!%pin1 bra AM1_END;
+    add.u64 %addr, %o_base, %bo1; st.global.v4.f32 [%addr], {%invd, %invd, %invd, %invd};
+AM1_END:
+    @!%pin2 bra AM2_END;
+    add.u64 %addr, %o_base, %bo2; st.global.v4.f32 [%addr], {%invd, %invd, %invd, %invd};
+AM2_END:
+    @!%pin3 bra AM3_END;
+    add.u64 %addr, %o_base, %bo3; st.global.v4.f32 [%addr], {%invd, %invd, %invd, %invd};
+AM3_END:
+    @!%pin4 bra AM4_END;
+    add.u64 %addr, %o_base, %bo4; st.global.v4.f32 [%addr], {%invd, %invd, %invd, %invd};
+AM4_END:
+    @!%pin5 bra AM5_END;
+    add.u64 %addr, %o_base, %bo5; st.global.v4.f32 [%addr], {%invd, %invd, %invd, %invd};
+AM5_END:
+    @!%pin6 bra AM6_END;
+    add.u64 %addr, %o_base, %bo6; st.global.v4.f32 [%addr], {%invd, %invd, %invd, %invd};
+AM6_END:
+    @!%pin7 bra AM7_END;
+    add.u64 %addr, %o_base, %bo7; st.global.v4.f32 [%addr], {%invd, %invd, %invd, %invd};
+AM7_END:
+EXIT:
+    ret;
+}
