@@ -316,6 +316,8 @@ class Rattle700mLibrary:
         self.c.rattle_700m_reset_stats.restype = None
         self.c.rattle_700m_get_stats.argtypes = [C.c_void_p, C.c_void_p]
         self.c.rattle_700m_get_stats.restype = None
+        self.c.rattle_700m_get_layer23_tap.argtypes = [C.c_void_p, C.c_int, C.c_void_p, C.c_void_p]
+        self.c.rattle_700m_get_layer23_tap.restype = C.c_int
 
         self.c.rattle_700m_load_layer.argtypes = [C.c_void_p, C.c_int] + [C.c_void_p] * 11
         self.c.rattle_700m_load_layer.restype = C.c_int
@@ -560,6 +562,46 @@ class Rattle700mModel:
         self._v4_edit = ov
         self.reset_kv()
         return ov
+
+    def update_v4_overlay(
+        self,
+        ff2_A: torch.Tensor,
+        ff2_B: torch.Tensor,
+        lm_weight: torch.Tensor,
+        lm_bias: torch.Tensor,
+    ):
+        """Hot-swap Layer-23 AlphaEdit + 496-row LM head tensors in-place (for on-policy RL)."""
+        if self._v4_edit is None:
+            raise RuntimeError("Call load_weight_edit_v4() before update_v4_overlay().")
+        A_c = ff2_A.detach().contiguous().float()
+        B_c = ff2_B.detach().contiguous().float()
+        rc = self._lib.c.rattle_700m_load_ff2_overlay(
+            self._engine,
+            int(A_c.shape[0]),
+            _f32_ptr(A_c),
+            _f32_ptr(B_c),
+        )
+        if rc != 0:
+            raise RuntimeError(f"rattle_700m_load_ff2_overlay failed rc={rc}")
+        self._v4_edit.ff2_A = A_c
+        self._v4_edit.ff2_B = B_c
+        self._v4_edit.rank = int(A_c.shape[0])
+        self._v4_edit.lm_weight = lm_weight.detach().contiguous().float()
+        self._v4_edit.lm_bias = lm_bias.detach().contiguous().float()
+        self.reset_kv()
+
+    def get_layer23_tap(self, B: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Read exact Layer-23 pre-final-LN x [B, 1024] and ReLU(ff.0) [B, 4096] from last backbone call."""
+        x23 = torch.empty((B, 1024), dtype=torch.float32)
+        ff23 = torch.empty((B, 4096), dtype=torch.float32)
+        rc = self._lib.c.rattle_700m_get_layer23_tap(
+            self._engine, int(B),
+            C.c_void_p(x23.data_ptr()),
+            C.c_void_p(ff23.data_ptr()),
+        )
+        if rc != 0:
+            raise RuntimeError(f"rattle_700m_get_layer23_tap(B={B}) failed rc={rc}")
+        return x23, ff23
 
     def set_chat_overlay(self, enabled: bool):
         val = 1 if enabled else 0

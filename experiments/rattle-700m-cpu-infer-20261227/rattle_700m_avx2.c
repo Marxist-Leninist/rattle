@@ -1193,6 +1193,19 @@ void rattle_700m_get_stats(const Rattle700mEngine *e, uint64_t *out4) {
     out4[3] = e->total_prefill_tokens;
 }
 
+int rattle_700m_get_layer23_tap(
+    const Rattle700mEngine *e, int B, float *out_x23, float *out_ff23
+) {
+    if (!e || !g_gates.initialized || B < 1 || B > e->max_seq) return -1;
+    if (out_x23) {
+        memcpy(out_x23, e->buf_x, (size_t)B * R700_D_MODEL * sizeof(float));
+    }
+    if (out_ff23) {
+        memcpy(out_ff23, e->buf_ff, (size_t)B * R700_D_FF * sizeof(float));
+    }
+    return 0;
+}
+
 int rattle_700m_load_layer(
     Rattle700mEngine *e, int layer_idx,
     const float *ln1_w, const float *ln1_b,
