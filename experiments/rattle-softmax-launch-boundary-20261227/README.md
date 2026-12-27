@@ -17,7 +17,7 @@ All results below use the same native shared library, SHA-256 `eda56fef28aadc73c
 | Actual ELF scalar-body equivalence over all 64-bit argument words | 6/6 UNSAT; 358 instruction bytes; 111 instructions | [machine receipt](machine-tv-05.json) |
 | One-byte machine mutations | 6/6 SAT counterexamples, all replayed with differing native returns | [machine queries and disassembly](machine-tv-05/) |
 | Semantically wrong Rattle source variants with unchanged contracts | 4/4 rejected at the theorem stage after successful compilation | [reviewed negative controls](proof_mutants_reviewed.json) |
-| New wrapper on a physical CUDA device | Pending; no physical execution claimed by these receipts | [integration harness](qualify_cuda_integration.py) |
+| New wrapper on a physical GTX 1650 | 16/16 cases; 32 launches; 5/5 invalid launches rejected | [physical receipt](physical-integration-02.json) |
 
 The three runtime suites make **24,203 actual Rattle calls** in total. Their case counts are different units and are not added to the 24,203 figure. The six machine-mutation replays are reported separately. The mock driver suite makes **zero real CUDA calls**.
 
@@ -85,7 +85,9 @@ To rerun source negative controls with that toolchain, run `python3 check_proof_
 
 ## Physical integration gate
 
-`qualify_cuda_integration.py` is prepared for an owned sm_75 GPU window and an installed CUDA-enabled PyTorch. It uses the exact two V1 cubins and checks 16 cases/32 intended launches, all-masked rows, causal masks, tail batches, output canaries, five invalid launches and an empty batch against a float64 reference. Initialization, submission, synchronization and cleanup errors are preserved in its receipt.
+`qualify_cuda_integration.py` ran successfully in an owned sm_75 GPU window on the physical GTX 1650. It used the exact two V1 cubins and passed 16 cases/32 launches, all-masked rows, causal masks, tail batches, output canaries, five invalid launches and an empty batch against a float64 reference. Maximum absolute errors were `1.6363e-7` for forward and `1.5119e-7` for backward; all canaries remained intact. These sampled numerical results do not establish a universal hardware theorem.
+
+The driver reported the expected 20/27 registers and 64/32 shared bytes, zero local memory, architecture 75, and matching parameter layouts for both kernels. The environment used PyTorch `2.14.1+cu132`, CUDA 13.2 and driver `595.91.07`. The initial attempt with system Python failed before any GPU launch because it lacked Torch; [that setup receipt](physical-integration-01.json) is preserved. The successful run used the already installed `/venv/main/bin/python`, without an install or new rental. The [session receipt](physical-session.json) records artifact identity and the released GPU lease. Initialization, submission, synchronization and cleanup errors are preserved by the harness.
 
 ```bash
 python3 qualify_cuda_integration.py \
@@ -94,7 +96,7 @@ python3 qualify_cuda_integration.py \
   --fixtures-dir fixtures --output physical-integration.json
 ```
 
-Do not infer physical success from the presence of this script. No new GPU rental is initiated by any script in this package.
+The successful physical receipt binds the exact native library, registry and harness hashes. No new GPU rental is initiated by any script in this package.
 
 ## Limits and review
 

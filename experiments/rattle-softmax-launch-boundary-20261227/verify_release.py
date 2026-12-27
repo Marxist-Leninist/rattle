@@ -46,10 +46,20 @@ def main():
                 or leaf['mutation']['result']['status'] != 'SAT'
                 or leaf['mutation']['native_counterexample_replay']['difference_observed'] is not True):
             raise ValueError('Incomplete machine evidence: ' + leaf['name'])
+    physical = json.loads((root / 'physical-integration-02.json').read_text())
+    if (manifest['physical_wrapper_status'] != 'passed' or physical['status'] != 'passed'
+            or physical['native_sha256'] != digest
+            or physical['harness_sha256'] != hashlib.sha256((root / 'qualify_cuda_integration.py').read_bytes()).hexdigest()
+            or physical['registry_sha256'] != hashlib.sha256((root / 'kernel_registry.json').read_bytes()).hexdigest()
+            or physical['gpu_launches'] != 32 or physical['completed_launch_pairs'] != 16
+            or physical['invalid_launch_rejections'] != 5 or physical['empty_batch_no_kernel'] is not True
+            or len(physical['cases']) != 16
+            or not all(c['pass'] and c['finite'] and c['canaries_intact'] for c in physical['cases'])):
+        raise ValueError('Incomplete physical integration evidence')
     print(json.dumps({'status': 'passed', 'files_verified': len(manifest['files']),
                       'library_sha256': digest,
                       'native_calls': native['cases_executed'] + comp['native_calls_total'] + mock['actual_native_rattle_calls'],
-                      'physical_gpu_execution_claimed': False}))
+                      'physical_gpu_execution_claimed': True, 'physical_cases': len(physical['cases'])}))
 
 
 if __name__ == '__main__':
