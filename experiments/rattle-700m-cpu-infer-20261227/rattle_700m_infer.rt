@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure-Rattle `-O3 --no-fallback` Verified Runtime Contract & Scheduler for AGILLM-3 700M
+// CPU Inference (Exact FP32, F16C FP16, Saturation-Free AVX2 Q8_0 INT8, ReLU Zero-Skip,
+// Fused QKV, Pre-Allocated KV Cache, Lock-Free Row Sharding, Proof-Guided Self-Opt).
+// ZERO `--unproved`, ZERO `--fallback`, ZERO global axioms.
+
+// Proved GEMV shape, alignment, thread-count, and quantization mode admission gate.
+// mode: 0 = FP32, 1 = F16C FP16, 2 = Saturation-Free AVX2 Q8_0 INT8
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_verify_gemv_shape(
+    rows: i64, cols: i64, n_threads: i64, mode: i64
+) -> i64
+    ensures exact_gemv_shape {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 1 ≤ℤ rows × rows ≤ℤ pos 131072
+            × pos 32 ≤ℤ cols × cols ≤ℤ pos 4096
+            × pos 1 ≤ℤ n_threads × n_threads ≤ℤ pos 32
+            × pos 0 ≤ℤ mode × mode ≤ℤ pos 2
+        ))
+    }
+{
+    if rows < 1 || rows > 131072 { return 0; }
+    if cols < 32 || cols > 4096 || (cols % 32) != 0 { return 0; }
+    if n_threads < 1 || n_threads > 32 { return 0; }
+    if mode < 0 || mode > 2 { return 0; }
+    1
+}
+
+// Proved Saturation-Free & Overflow-Free AVX2 Q8_0 Gate:
+// Enforces K <= 4096, K % 32 == 0, |w| <= 127, |x| <= 127 so that:
+//   2 * (|w| * |x|) <= 32,258 < 32,768 (zero vpmaddubsw i16 saturation)
+//   K * (|w| * |x|) <= 66,056,192 < 2^31 (zero vpmaddwd i32 overflow)
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_verify_q8_bounds(
+    cols: i64, max_abs_w: i64, max_abs_x: i64
+) -> i64
+    ensures exact_q8_bounds {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 32 ≤ℤ cols × cols ≤ℤ pos 4096
+            × pos 0 ≤ℤ max_abs_w × max_abs_w ≤ℤ pos 127
+            × pos 0 ≤ℤ max_abs_x × max_abs_x ≤ℤ pos 127
+        ))
+    }
+{
+    if cols < 32 || cols > 4096 || (cols % 32) != 0 { return 0; }
+    if max_abs_w < 0 || max_abs_w > 127 { return 0; }
+    if max_abs_x < 0 || max_abs_x > 127 { return 0; }
+    1
+}
+
+// Proved Lock-Free Multi-Thread Row-Shard Calculator:
+// Writes [start, end) into out_bounds[0..2] with 0 <= start <= end <= rows.
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_thread_slice(
+    rows: i64, n_threads: i64, tid: i64, out_bounds: &mut [i64; 2]
+) -> i64
+    ensures valid_slice {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 1 ≤ℤ rows × rows ≤ℤ pos 131072
+            × pos 1 ≤ℤ n_threads × n_threads ≤ℤ pos 32
+            × pos 0 ≤ℤ tid × tid <ℤ n_threads
+        ))
+    }
+{
+    if rows < 1 || rows > 131072 { return 0; }
+    if n_threads < 1 || n_threads > 32 { return 0; }
+    if tid < 0 || tid >= n_threads { return 0; }
+    let start: i64 = (tid * rows) / n_threads;
+    let end: i64 = ((tid + 1) * rows) / n_threads;
+    out_bounds[0] = start;
+    out_bounds[1] = end;
+    1
+}
+
+// Proved Pre-Allocated KV-Cache Write Safety Gate:
+// Guarantees 0 <= layer < max_layers <= 28 and 0 <= kv_pos + n_new <= max_seq <= 512.
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_verify_kv_write(
+    layer: i64, kv_pos: i64, n_new: i64, max_seq: i64, max_layers: i64
+) -> i64
+    ensures exact_kv_write {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 1 ≤ℤ max_layers × max_layers ≤ℤ pos 28
+            × pos 0 ≤ℤ layer × layer <ℤ max_layers
+            × pos 1 ≤ℤ max_seq × max_seq ≤ℤ pos 512
+            × pos 0 ≤ℤ kv_pos × pos 1 ≤ℤ n_new
+            × kv_pos +ℤ n_new ≤ℤ max_seq
+        ))
+    }
+{
+    if max_layers < 1 || max_layers > 28 { return 0; }
+    if layer < 0 || layer >= max_layers { return 0; }
+    if max_seq < 1 || max_seq > 512 { return 0; }
+    if kv_pos < 0 || n_new < 1 || n_new > max_seq { return 0; }
+    if kv_pos > max_seq - n_new { return 0; }
+    1
+}
+
+// Proved Buffer Non-Aliasing Gate (output y strictly disjoint from inputs W and x)
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_verify_disjoint(
+    w_ptr: i64, w_bytes: i64,
+    x_ptr: i64, x_bytes: i64,
+    y_ptr: i64, y_bytes: i64
+) -> i64
+    ensures exact_disjoint {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 1 ≤ℤ w_ptr × w_ptr ≤ℤ pos 4611686018427387904
+            × pos 1 ≤ℤ x_ptr × x_ptr ≤ℤ pos 4611686018427387904
+            × pos 1 ≤ℤ y_ptr × y_ptr ≤ℤ pos 4611686018427387904
+            × pos 1 ≤ℤ w_bytes × w_bytes ≤ℤ pos 1073741824
+            × pos 1 ≤ℤ x_bytes × x_bytes ≤ℤ pos 1073741824
+            × pos 1 ≤ℤ y_bytes × y_bytes ≤ℤ pos 1073741824
+            × ((y_ptr +ℤ y_bytes ≤ℤ w_ptr) ⊎ (w_ptr +ℤ w_bytes ≤ℤ y_ptr))
+            × ((y_ptr +ℤ y_bytes ≤ℤ x_ptr) ⊎ (x_ptr +ℤ x_bytes ≤ℤ y_ptr))
+        ))
+    }
+{
+    if w_ptr < 1 || w_ptr > 4611686018427387904 { return 0; }
+    if x_ptr < 1 || x_ptr > 4611686018427387904 { return 0; }
+    if y_ptr < 1 || y_ptr > 4611686018427387904 { return 0; }
+    if w_bytes < 1 || w_bytes > 1073741824 { return 0; }
+    if x_bytes < 1 || x_bytes > 1073741824 { return 0; }
+    if y_bytes < 1 || y_bytes > 1073741824 { return 0; }
+    let w_end: i64 = w_ptr + w_bytes;
+    let x_end: i64 = x_ptr + x_bytes;
+    let y_end: i64 = y_ptr + y_bytes;
+    if !(y_end <= w_ptr || w_end <= y_ptr) { return 0; }
+    if !(y_end <= x_ptr || x_end <= y_ptr) { return 0; }
+    1
+}
+
+// Proved Self-Optimization Backend Selector (rejects any candidate with gate_ok != 1)
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_selfopt_select(
+    n_cands: i64, gate_ok: &[i64; 16], median_ns: &[i64; 16]
+) -> i64
+    ensures valid_choice {
+        (pos 0 ≤ℤ result) × (result ≤ℤ pos 16)
+    }
+{
+    if n_cands < 1 || n_cands > 16 { return 16; }
+    let lim: usize = n_cands as usize;
+    let mut best_idx: i64 = 16;
+    let mut best_ns: i64 = 0;
+    let mut i: usize = 0;
+    'loop_sel: while i < lim {
+        let ok: i64 = gate_ok[i];
+        let ns: i64 = median_ns[i];
+        if ok == 1 && ns > 0 {
+            if best_idx == 16 || ns < best_ns {
+                best_idx = i as i64;
+                best_ns = ns;
+            }
+        }
+        i = i + 1;
+    }
+    best_idx
+}
+
+// Proved Self-Opt Winner Admission Gate (must pass parity + safety gate AND beat baseline_ns)
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_selfopt_admit_winner(
+    winner_idx: i64, winner_gate_ok: i64, winner_ns: i64, baseline_ns: i64
+) -> i64
+    ensures exact_admit {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 0 ≤ℤ winner_idx × winner_idx ≤ℤ pos 15
+            × winner_gate_ok ≡ pos 1
+            × pos 1 ≤ℤ winner_ns
+            × winner_ns <ℤ baseline_ns
+        ))
+        × ((
+            pos 0 ≤ℤ winner_idx × winner_idx ≤ℤ pos 15
+            × winner_gate_ok ≡ pos 1
+            × pos 1 ≤ℤ winner_ns
+            × winner_ns <ℤ baseline_ns
+        ) → result ≡ pos 1)
+    }
+{
+    if winner_idx < 0 || winner_idx > 15 { return 0; }
+    if winner_gate_ok != 1 { return 0; }
+    if winner_ns < 1 { return 0; }
+    if !(winner_ns < baseline_ns) { return 0; }
+    1
+}
+
+#[total]
+pub fn main() {
+    let _g = rattle_700m_verify_gemv_shape(128815, 1024, 8, 2);
+    let _q = rattle_700m_verify_q8_bounds(4096, 127, 127);
+    let _k = rattle_700m_verify_kv_write(24, 32, 1, 288, 28);
+    let _d = rattle_700m_verify_disjoint(4096, 1024, 8192, 1024, 12288, 1024);
+    let _w = rattle_700m_selfopt_admit_winner(2, 1, 1000, 5000);
+}
