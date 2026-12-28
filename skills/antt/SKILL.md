@@ -195,7 +195,7 @@ Each takes a list `(lemma, h x)`. `omega`, `grind`, `grind_qf`, `cc`, `search` a
 | several tries | `first_of (assumption, omega)`, cheap calls first |
 | ring, field, linarith | functions of `lib/solver`; see the last section of `lib/README.md` |
 
-Try `omega`, then `grind`, before a proof by hand. In an induction, split by clauses and list the recursive call. "The goal does not follow" comes with values that break it: look there for the missing fact. `omega` treats `f (i + 1)` and `f (suc i)` as two unknowns; `grind` or `ap f omega` joins them. If `simp` rewrites too much in an induction step, use `rw` with the same list and leave out commutativity. To rewrite one occurrence, write `ap (λ x. …) p`.
+Try `omega`, then `grind`, before a proof by hand. In an induction, split by clauses and list the recursive call. "The goal does not follow" comes with values that break it: look there for the missing fact. `omega` treats `f (i + 1)` and `f (suc i)` as two unknowns; use `grind` or congruence via `ap`. If the endpoints of `ap` are not inferred (for example, with native list `drop` or `take` inside a lambda), prove the arithmetic equality first: `let e : i + 1 ≡ suc i = omega in ap f e`. Use the equality direction of the goal. `ap f omega` can work when the endpoints are inferable, e.g. for a variable `f` or a constructor; it is not a general recipe. If `simp` rewrites too much in an induction step, use `rw` with the same list and leave out commutativity. To rewrite one occurrence, write `ap (λ x. …) p`.
 
 ## Finding a lemma
 
@@ -217,7 +217,7 @@ Names follow Lean's, respelled: snake case, and a dash between two names. So `ad
 | expected `ℕ`, found `std.Nat.ℕ` | the two kinds are mixed: take the function or lemma from `native` |
 | `unsolved ?k` | write what "to decide it" shows: `f {x = e}`, or the term for `_` |
 | `CannotInfer`, `ExpectedRecord`, `ExpectedFunctionType` | a numeral, tuple, `λ`, `elim` or tactic has no type: use a typed `let`, `zero` for `0`, or `◌≡◌ {A = ℕ} 1 1` |
-| a tactic's goal "is not yet determined" | write the `_` or implicit around the call; a tactic never chooses it |
+| a tactic's goal "is not yet determined" | write the `_` or implicit around the call; a tactic never chooses it. For `ap`, give `{x = …} {y = …}` after the function, or supply a typed equality witness in a `let`. |
 | `ImplicitNotDetermined` | make the argument explicit |
 | "(not in scope)" in a context | bind it on the left: `f {A} ⦃m⦄ x = …` |
 | `ConstructorOfWrongType` at `refl` | import `refl` from `std.Path` |
