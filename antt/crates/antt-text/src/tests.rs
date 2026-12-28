@@ -175,6 +175,129 @@ fn front_end_errors_have_kinds_and_positions() {
     );
 }
 
+#[test]
+fn parser_error_spans_end_on_utf8_character_boundaries() {
+    for (src, token) in [
+        ("→ : Type 1\n", '→'),
+        ("é : Type 1\n", 'é'),
+        ("f : Type 1\nf = →\n", '→'),
+    ] {
+        let error = load(src)
+            .err()
+            .expect("a multibyte token must be refused here");
+        assert_eq!(error.kind, FrontErrorKind::Parse, "{src:?}: {error}");
+        let span = error.span.expect("a source span");
+        let at = src.find(token).expect("the token");
+        assert_eq!(span, (at, at + token.len_utf8()), "{src:?}: {error}");
+        assert!(
+            src.is_char_boundary(span.0) && src.is_char_boundary(span.1),
+            "{src:?}: {span:?}"
+        );
+    }
+}
+
+/// EOF has no byte to cover: the half-open span is empty, and the IDE makes it visible.
+#[test]
+fn parser_eof_spans_are_bounded_and_empty() {
+    for (src, multibyte_at_eof) in [
+        ("x : Type 1\nx = ", false),
+        ("x : Type 1\nx = \n", false),
+        ("x : Type 1\nx = λ", true),
+        ("x : Type 1\nx = λ\n", false),
+    ] {
+        let error = load(src)
+            .err()
+            .expect("an incomplete definition must be refused");
+        assert_eq!(error.kind, FrontErrorKind::Parse, "{src:?}: {error}");
+        let span = error.span.expect("a source span");
+        assert_eq!(span, (src.len(), src.len()), "{src:?}: {error}");
+        assert_eq!(
+            error.pos,
+            Some(crate::lexer::line_col(src, src.len())),
+            "{src:?}: {error}"
+        );
+        assert!(
+            src.is_char_boundary(span.0) && src.is_char_boundary(span.1),
+            "{src:?}: {span:?}"
+        );
+        assert_eq!(
+            src.chars().next_back().is_some_and(|c| c.len_utf8() > 1),
+            multibyte_at_eof,
+            "{src:?}"
+        );
+    }
+}
+
+#[test]
+fn data_constructor_error_span_ends_at_the_logical_block_end() {
+    let src = "data D : Type 0 where\n  c : Type 0\n  d :\n";
+    let error = load(src)
+        .err()
+        .expect("the incomplete constructor must be refused");
+    assert_eq!(error.kind, FrontErrorKind::Parse, "{error}");
+    assert_eq!(error.span, Some((40, 40)), "{error}");
+    assert_eq!(error.pos, Some(crate::lexer::line_col(src, 40)), "{error}");
+}
+
+#[test]
+fn definition_error_span_does_not_cover_the_next_declaration() {
+    let src = "x : Type 1\nx = \ny : Type 1\ny = Type 0\n";
+    let error = load(src)
+        .err()
+        .expect("the incomplete definition must be refused");
+    assert_eq!(error.kind, FrontErrorKind::Parse, "{error}");
+    assert!(
+        error
+            .message
+            .contains("expected a term, found the end of the declaration"),
+        "{error}"
+    );
+    assert_eq!(error.span, Some((16, 16)), "{error}");
+    assert_eq!(error.pos, Some(crate::lexer::line_col(src, 16)), "{error}");
+}
+
+#[test]
+fn error_spans_normalize_invalid_offsets() {
+    use crate::parser::{error_span, normalize_offset};
+
+    let src = "aλé";
+    for off in 0..=src.len() + 3 {
+        let expected = (0..=off.min(src.len()))
+            .rev()
+            .find(|&at| src.is_char_boundary(at))
+            .expect("zero is a boundary");
+        assert_eq!(normalize_offset(src, off), expected, "offset {off}");
+
+        let (start, end) = error_span(src, src.len(), off);
+        assert_eq!(start, expected, "offset {off}");
+        assert!(
+            start <= end && end <= src.len(),
+            "offset {off}: {start}..{end}"
+        );
+        assert!(
+            src.is_char_boundary(start) && src.is_char_boundary(end),
+            "offset {off}: {start}..{end}"
+        );
+        let expected_end = match src[start..].chars().next() {
+            Some(c) => start + c.len_utf8(),
+            None => start,
+        };
+        assert_eq!(end, expected_end, "offset {off}");
+    }
+    assert_eq!(normalize_offset(src, usize::MAX), src.len());
+    assert_eq!(
+        error_span(src, src.len(), usize::MAX),
+        (src.len(), src.len())
+    );
+    assert_eq!(error_span("", 0, usize::MAX), (0, 0));
+
+    // A logical end before the next character bounds both the start and the end.
+    assert_eq!(error_span(src, 3, 2), (1, 3));
+    assert_eq!(error_span(src, 3, 3), (3, 3));
+    assert_eq!(error_span(src, 3, 4), (3, 3));
+    assert_eq!(error_span(src, 3, usize::MAX), (3, 3));
+}
+
 /// A system has no trailing bar: after `|` a face must stand. (After the FIRST face's bar the reader
 /// took `]`, by way of the list that may be empty, `[ ]`; after a later one it never did.)
 #[test]
@@ -1261,6 +1384,34 @@ fn a_term_nested_deeper_than_the_stack_is_refused_not_overflowed() {
     assert_eq!(deep_on_big, Ok(()));
 }
 
+#[test]
+fn deep_parser_refusal_span_end_is_utf8_bounded() {
+    const STACK: usize = 4 << 20;
+    let src = format!("f : Type 1\nf = {}Type 0\n", "λ x. ".repeat(20_000));
+    let (error, src) = std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || {
+            let stack = StackBudget::at_thread_entry(STACK);
+            let mut s = session(stack);
+            let error = s.load(&src).expect_err("deep nesting is refused");
+            (error, src)
+        })
+        .unwrap()
+        .join()
+        .expect("the thread ended normally");
+    assert_eq!(error.kind, FrontErrorKind::ResourceLimit, "{error}");
+    let span = error.span.expect("a source span");
+    assert!(
+        src.is_char_boundary(span.0) && src.is_char_boundary(span.1),
+        "{span:?}"
+    );
+    let c = src[span.0..]
+        .chars()
+        .next()
+        .expect("the offending character");
+    assert_eq!(span.1, span.0 + c.len_utf8(), "{span:?}: {c}");
+}
+
 /// A constructor whose type is ONE binder group of n names is read and derived in time linear
 /// in n: the data-signature builder (`data::build_sig`'s `reindex`) and the kernel's derivation
 /// (`data::derive`) must not rebuild, for every field they place, the level map of every
@@ -1542,6 +1693,15 @@ fn the_ide_front_end_classifies_resolves_and_reports() {
         let d = a.diagnostics();
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].kind, "ExpectedFunction");
+        // An unused constructor still answers at the end of its name. The colon is out of range.
+        let text = "data Bit : Type 0 where\n  zero : Bit\n  one : Bit\n";
+        let bits = analyze(text);
+        let start = text.find("one").unwrap();
+        let site = antt_ide::Span::new(start, start + "one".len());
+        assert_eq!(bits.definition(site.start), [DefSite::ThisFile(site)]);
+        assert_eq!(bits.hover(site.end).unwrap().declared, "Bit.one : Bit");
+        assert!(bits.hover(site.end + 1).is_none());
+        assert!(bits.definition(site.end + 1).is_empty());
         // a file that does not even lex still yields the comment and a diagnostic, no panic
         let b = analyze("-- x\n§§§\n");
         assert_eq!(b.diagnostics().len(), 1);

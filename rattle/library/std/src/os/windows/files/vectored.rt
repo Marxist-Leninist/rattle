@@ -1,0 +1,254 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `readv`, `writev`, `preadv`, `pwritev`, `preadv2` and `pwritev2`: a list of buffers in one call.
+//!
+//! Windows has no call for a list of buffers that works on any file (`ReadFileScatter` needs a handle opened with
+//! `FILE_FLAG_NO_BUFFERING` and `FILE_FLAG_OVERLAPPED`, and page-sized buffers). So each call is a loop over the
+//! buffers, in order, with `read` and `write` (`readv`, `writev` and the `2` calls with the offset -1) or with one
+//! second handle of the descriptor's file (`positional.rt`: `preadv`, `pwritev` and the `2` calls with an offset). What
+//! this does about the rules of Linux:
+//!
+//! - The checks are made in this order: an offset below 0 (`EINVAL`; -1 is the file position for the `2` calls), a
+//!   descriptor that is not one (`EBADF`), more than 1024 buffers or lengths that add up to more than the largest
+//!   `isize` (`EINVAL`), a flag of a `2` call (`EOPNOTSUPP`), and then what `pread64` and `pwrite64` check for one
+//!   buffer, for the sum of the lengths.
+//! - The buffers are done in order, and a buffer of length 0 is skipped. A buffer that is read or written short (and a
+//!   read at the end of the file is short, with 0) ends the loop, with the bytes done so far: the next buffer would
+//!   start after a gap.
+//! - A buffer that fails after others have been done gives the bytes done, and no error. If it is the first, the call
+//!   fails with its error.
+//! - Lists that hold no bytes at all answer what `read` or `write` answers for a length of 0: 0, or the error of the
+//!   descriptor.
+//! - `flags` of `preadv2` and `pwritev2` are 0, or `EOPNOTSUPP`. The argument `zero` of those calls is where Linux's
+//!   32-bit systems pass the high half of the offset. On a 64-bit system Linux shifts it out of the offset, and so does
+//!   this: it is not read.
+//! - A read of a pipe, the console or a socket (`readv`, and `preadv2` with the offset -1) stops after the first buffer
+//!   that gave bytes, even if that buffer is full: a second `read` could wait for ever when the peer has nothing more
+//!   to send yet, while Linux waits only while it has no byte at all. So a short answer is normal there, and it is not
+//!   the end of the stream; the caller asks again for the rest. (A disk file and `NUL` go on, as on Linux.)
+//! - `writev` of a pipe is a loop of writes: Linux writes a list of at most `PIPE_BUF` bytes as one piece, and here two
+//!   writers can mix their bytes between two buffers.
+//! - **A socket** (`net::is_socket`, told before `handle_for` sees the number, as `read` and `write` do) is not a file:
+//!   the calls with an offset are `ESPIPE`, as `lseek` says, before the list is looked at; `readv`, `writev` and the
+//!   `2` calls with the offset -1 go to `net/vector.rt`. A stream socket reads into the first buffer that holds bytes
+//!   and stops (a short count, as for a pipe), and writes the buffers one after the other; a datagram socket sends the
+//!   list as one datagram and spreads one received datagram over the buffers (a piece of 65,536 bytes of the call's own
+//!   on the stack, which is more than UDP carries). A closed socket is `EBADF`; a list of no bytes is what `read` and
+//!   `write` of a socket answer for a length of 0.
+//! - The calls with an offset leave the descriptor's position alone, as `pread64` does; `readv`, `writev` and the `2`
+//!   calls with the offset -1 move it, as `read` and `write` do.
+//!
+//! The list is read as Linux's `struct iovec`: `std::io::IoSlice` and `IoSliceMut` are `repr(C)`, a pointer and a
+//! length.
+
+use crate::io::{IoSlice, IoSliceMut};
+
+use crate::os::windows::error::ESPIPE;
+use crate::os::windows::net::{self, Buffer};
+
+use super::positional::pure::{Place, Step, add_length, after, at, at_or_position, check_count, check_flags};
+use super::positional::{Second, is_known, is_stream};
+use super::query::handle_for;
+use super::{read, write};
+
+/// The lengths of the buffers added up, or `EINVAL`.
+unsafe fn total_of(list: *const Buffer, count: usize) -> Result<usize, u16> {
+    let mut total = 0;
+    let mut at = 0;
+    while at < count {
+        total = add_length(total, unsafe { *list.add(at) }.size)?;
+        at += 1;
+    }
+    Ok(total)
+}
+
+/// The checks that come before any byte moves, and then the list's total length.
+#[partial]
+#[unconfined]
+unsafe fn checked(file: u32, list: *const Buffer, count: usize, flags: u32, socket: bool) -> Result<usize, u16> {
+    // A socket is not a handle: `net` knows whether it is open, and says `EBADF` itself.
+    if !socket {
+        is_known(handle_for(file)?)?;
+    }
+    check_count(count)?;
+    let total = unsafe { total_of(list, count)? };
+    check_flags(flags)?;
+    Ok(total)
+}
+
+/// A loop over the buffers with `read` or `write`, which move the position.
+#[partial]
+#[unconfined]
+unsafe fn by_position(file: u32, list: *const Buffer, count: usize, reading: bool) -> isize {
+    // A read of a pipe, the console or a socket waits only while it has no byte, as Linux's does: one that has some
+    // answers with them, and a second `read` for the next buffer could wait for ever.
+    let stream = match handle_for(file) {
+        Ok(handle) => match is_stream(handle) {
+            Ok(stream) => reading && stream,
+            Err(errno) => return -(errno as isize),
+        },
+        Err(errno) => return -(errno as isize),
+    };
+    let mut done = 0usize;
+    let mut index = 0;
+    let mut tried = false;
+    while index < count {
+        let buffer = unsafe { *list.add(index) };
+        index += 1;
+        if buffer.size == 0 {
+            continue;
+        }
+        tried = true;
+        let got = if reading {
+            unsafe { read(file, buffer.start, buffer.size) }
+        } else {
+            unsafe { write(file, buffer.start as *const u8, buffer.size) }
+        };
+        match after(done, got, buffer.size) {
+            Step::Go(total) => done = total,
+            Step::Stop(answer) => return answer,
+        }
+        if stream {
+            return done as isize;
+        }
+    }
+    if !tried {
+        // No byte: the answer is what the descriptor says to a length of 0.
+        return if reading { unsafe { read(file, 0 as *mut u8, 0) } } else { unsafe { write(file, 0 as *const u8, 0) } };
+    }
+    done as isize
+}
+
+/// A loop over the buffers on one second handle, at `offset` and after the bytes done.
+#[partial]
+#[unconfined]
+unsafe fn at_offset(file: u32, list: *const Buffer, count: usize, reading: bool, offset: usize, total: usize) -> isize {
+    let second = match Second::open(file, reading, Place::At(offset), total) {
+        Ok(second) => second,
+        Err(errno) => return -(errno as isize),
+    };
+    let mut done = 0usize;
+    let mut index = 0;
+    let mut answer = 0isize;
+    let mut stopped = false;
+    while index < count && !stopped {
+        let buffer = unsafe { *list.add(index) };
+        index += 1;
+        if buffer.size == 0 {
+            continue;
+        }
+        // `offset + done` is at most the largest offset: `Second::open` refused a total that ends above it.
+        let got = if reading {
+            unsafe { second.read(buffer.start, buffer.size, offset + done) }
+        } else {
+            unsafe { second.write(buffer.start as *const u8, buffer.size, offset + done) }
+        };
+        match after(done, got, buffer.size) {
+            Step::Go(now) => done = now,
+            Step::Stop(result) => {
+                answer = result;
+                stopped = true;
+            }
+        }
+    }
+    second.close();
+    if stopped { answer } else { done as isize }
+}
+
+/// The call that all six share: the list `buffers` of `count` buffers, read or written, at `place`.
+#[partial]
+#[unconfined]
+unsafe fn vector(file: u32, list: *const Buffer, count: usize, reading: bool, place: Place, flags: u32) -> isize {
+    // A socket is told before `handle_for` sees the number (its tag bits would be refused), as `read` and `write` do.
+    // It cannot seek, so a call at an offset is `ESPIPE`, as `lseek` says, before the list is looked at (Linux's
+    // order).
+    let socket = net::is_socket(file);
+    if socket {
+        if let Place::At(_) = place {
+            return -(ESPIPE as isize);
+        }
+    }
+    let total = match unsafe { checked(file, list, count, flags, socket) } {
+        Ok(total) => total,
+        Err(errno) => return -(errno as isize),
+    };
+    match place {
+        Place::Position if socket && reading => unsafe { net::read_vector(file, list, count, total) },
+        Place::Position if socket => unsafe { net::write_vector(file, list, count, total) },
+        Place::Position => unsafe { by_position(file, list, count, reading) },
+        Place::At(offset) => unsafe { at_offset(file, list, count, reading, offset, total) },
+    }
+}
+
+/// `readv(file, buffers, count)`: the bytes read into the buffers in order, or minus an errno.
+#[partial]
+#[unconfined]
+pub unsafe fn readv(file: u32, buffers: *mut IoSliceMut<'_>, count: usize) -> isize {
+    unsafe { vector(file, buffers as *const Buffer, count, true, Place::Position, 0) }
+}
+
+/// `writev(file, buffers, count)`: the bytes written from the buffers in order, or minus an errno.
+#[partial]
+#[unconfined]
+pub unsafe fn writev(file: u32, buffers: *const IoSlice<'_>, count: usize) -> isize {
+    unsafe { vector(file, buffers as *const Buffer, count, false, Place::Position, 0) }
+}
+
+/// `preadv(file, buffers, count, offset)`: as `readv`, at `offset`, and the position stays.
+#[partial]
+#[unconfined]
+pub unsafe fn preadv(file: u32, buffers: *mut IoSliceMut<'_>, count: usize, offset: usize) -> isize {
+    match at(offset) {
+        Ok(place) => unsafe { vector(file, buffers as *const Buffer, count, true, place, 0) },
+        Err(errno) => -(errno as isize),
+    }
+}
+
+/// `pwritev(file, buffers, count, offset)`: as `writev`, at `offset`, and the position stays.
+#[partial]
+#[unconfined]
+pub unsafe fn pwritev(file: u32, buffers: *const IoSlice<'_>, count: usize, offset: usize) -> isize {
+    match at(offset) {
+        Ok(place) => unsafe { vector(file, buffers as *const Buffer, count, false, place, 0) },
+        Err(errno) => -(errno as isize),
+    }
+}
+
+/// `preadv2(file, buffers, count, offset, zero, flags)`: as `preadv`, and `readv` if `offset` is -1. `zero` is not
+/// read.
+#[partial]
+#[unconfined]
+pub unsafe fn preadv2(
+    file: u32,
+    buffers: *mut IoSliceMut<'_>,
+    count: usize,
+    offset: usize,
+    zero: usize,
+    flags: u32,
+) -> isize {
+    let _ = zero;
+    match at_or_position(offset) {
+        Ok(place) => unsafe { vector(file, buffers as *const Buffer, count, true, place, flags) },
+        Err(errno) => -(errno as isize),
+    }
+}
+
+/// `pwritev2(file, buffers, count, offset, zero, flags)`: as `pwritev`, and `writev` if `offset` is -1. `zero` is not
+/// read.
+#[partial]
+#[unconfined]
+pub unsafe fn pwritev2(
+    file: u32,
+    buffers: *const IoSlice<'_>,
+    count: usize,
+    offset: usize,
+    zero: usize,
+    flags: u32,
+) -> isize {
+    let _ = zero;
+    match at_or_position(offset) {
+        Ok(place) => unsafe { vector(file, buffers as *const Buffer, count, false, place, flags) },
+        Err(errno) => -(errno as isize),
+    }
+}

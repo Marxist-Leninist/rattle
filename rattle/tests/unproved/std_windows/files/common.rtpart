@@ -1,0 +1,281 @@
+use std::os::linux;
+use std::os::windows::kernel32::{
+    CloseHandle, CreateDirectoryW, CreateFileW, CreateHardLinkW, CreatePipe, CreateSymbolicLinkW, DuplicateHandle,
+    GetCurrentProcess, GetFileInformationByHandle, SetFileAttributesW, SetFileInformationByHandle,
+};
+use std::os::windows::consts::{
+    DELETE, DUPLICATE_SAME_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FileDispositionInfoEx, OPEN_EXISTING,
+};
+use std::os::windows::types::{ByHandleFileInformation, FileTime};
+
+const AT_FDCWD: u32 = 0xffff_ff9c;
+const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+const AT_EMPTY_PATH: u32 = 0x1000;
+const O_WRONLY: u32 = 0o1;
+const O_RDWR: u32 = 0o2;
+const O_CREAT: u32 = 0o100;
+const O_TRUNC: u32 = 0o1000;
+const O_APPEND: u32 = 0o2000;
+const O_DIRECTORY: u32 = 0o200000;
+const O_CLOEXEC: u32 = 0o2000000;
+const O_NONBLOCK: u32 = 0o4000;
+const S_IFMT: u32 = 0o170000;
+const S_IFREG: u32 = 0o100000;
+const S_IFDIR: u32 = 0o040000;
+const S_IFLNK: u32 = 0o120000;
+const S_IFCHR: u32 = 0o020000;
+const S_IFIFO: u32 = 0o010000;
+
+const ENOENT: isize = 2;
+const EBADF: isize = 9;
+const EAGAIN: isize = 11;
+const EACCES: isize = 13;
+const EINVAL: isize = 22;
+const ESPIPE: isize = 29;
+const EOPNOTSUPP: isize = 95;
+
+#[derive(Drop)]
+struct Report {
+    text: Vec<u8>,
+    first: u8,
+}
+
+impl Report {
+    fn check(&mut self, number: u8, what: &str, ok: bool) {
+        if !ok {
+            self.text.extend_from_slice(b"FAIL ");
+            self.text.extend_from_slice(what.as_bytes());
+            self.text.push(b'\n');
+            if self.first == 0 {
+                self.first = number;
+            }
+        }
+    }
+
+    /// A line that records what Windows answers where Linux answers something else, or a measurement.
+    fn note(&mut self, what: &str, value: isize) {
+        self.text.extend_from_slice(b"note ");
+        self.text.extend_from_slice(what.as_bytes());
+        self.text.extend_from_slice(b" = ");
+        let mut digits = Vec::new();
+        let mut rest = if value < 0 { self.text.push(b'-'); (-value) as u64 } else { value as u64 };
+        if rest == 0 {
+            digits.push(b'0');
+        }
+        while rest > 0 {
+            digits.push(b'0' + (rest % 10) as u8);
+            rest /= 10;
+        }
+        digits.reverse();
+        self.text.extend_from_slice(&digits);
+        self.text.push(b'\n');
+    }
+}
+
+fn zero_ended(name: &str) -> Vec<u8> {
+    let mut bytes = name.as_bytes().to_vec();
+    bytes.push(0);
+    bytes
+}
+
+fn wide(name: &str) -> Vec<u16> {
+    let mut units = Vec::new();
+    for unit in name.encode_utf16() {
+        units.push(unit);
+    }
+    units.push(0);
+    units
+}
+
+fn open(name: &str, flags: u32) -> isize {
+    linux::openat(AT_FDCWD, &zero_ended(name), flags, 0o644)
+}
+
+fn put(descriptor: isize, text: &[u8]) -> isize {
+    linux::write(descriptor as u32, text)
+}
+
+fn text_of(descriptor: isize, room: usize) -> Vec<u8> {
+    let mut buffer = vec![0u8; room];
+    let got = linux::read(descriptor as u32, &mut buffer);
+    if got < 0 {
+        return Vec::new();
+    }
+    buffer.truncate(got as usize);
+    buffer
+}
+
+/// A pipe from `CreatePipe` itself (`pipe2` is another part of the library): the read end and the write end as two
+/// little-endian `u32`, the way `pipe2` gives them.
+fn make_pipe(ends: &mut [u8; 8]) -> bool {
+    let mut read: usize = 0;
+    let mut write: usize = 0;
+    if unsafe { CreatePipe(&mut read as *mut usize, &mut write as *mut usize, 0 as *mut u8, 65536) } == 0 {
+        return false;
+    }
+    let mut at = 0;
+    while at < 4 {
+        ends[at] = ((read as u32) >> (8 * at as u32)) as u8;
+        ends[4 + at] = ((write as u32) >> (8 * at as u32)) as u8;
+        at += 1;
+    }
+    true
+}
+
+/// A copy of a descriptor from `DuplicateHandle` itself (`fcntl_dupfd_cloexec` is another part of the library).
+fn duplicate(descriptor: isize) -> isize {
+    let process = GetCurrentProcess();
+    let mut copy: usize = 0;
+    let made = unsafe {
+        DuplicateHandle(process, descriptor as usize, process, &mut copy as *mut usize, 0, 0, DUPLICATE_SAME_ACCESS)
+    };
+    if made == 0 { -1 } else { copy as isize }
+}
+
+fn shut(descriptor: isize) -> isize {
+    unsafe { linux::close(descriptor as u32) }
+}
+
+fn make(name: &str, text: &[u8]) -> bool {
+    let file = open(name, O_WRONLY | O_CREAT | O_TRUNC);
+    if file < 0 {
+        return false;
+    }
+    let wrote = put(file, text);
+    shut(file);
+    wrote == text.len() as isize
+}
+
+fn contents(name: &str) -> Option<Vec<u8>> {
+    let file = open(name, 0);
+    if file < 0 {
+        return None;
+    }
+    let mut all = Vec::new();
+    loop {
+        let part = text_of(file, 4096);
+        if part.len() == 0 {
+            break;
+        }
+        all.extend_from_slice(&part);
+    }
+    shut(file);
+    Some(all)
+}
+
+/// Takes `name` away from the file (or the empty directory) that is open on it, as a POSIX `unlink` does
+/// (`FileDispositionInfoEx` with `FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS`): descriptors
+/// that are open stay open, and the name is free again at once.
+fn unlink(name: &str) -> bool {
+    let path = wide(name);
+    let handle = unsafe {
+        CreateFileW(path.as_ptr(), DELETE, 7, 0 as *mut u8, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
+    };
+    if handle == usize::MAX {
+        return false;
+    }
+    let mut flags: u32 = 3;
+    let at = &mut flags as *mut u32 as *mut u8;
+    let done = unsafe { SetFileInformationByHandle(handle, FileDispositionInfoEx, at, 4) };
+    unsafe { CloseHandle(handle) };
+    done != 0
+}
+
+fn directory(name: &str) -> bool {
+    let path = wide(name);
+    unsafe { CreateDirectoryW(path.as_ptr(), 0 as *mut u8) != 0 }
+}
+
+/// The 8 bytes at `at` as a little-endian number.
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    let mut value: u64 = 0;
+    let mut index = 0;
+    while index < 8 {
+        value |= (bytes[at + index] as u64) << (8 * index);
+        index += 1;
+    }
+    value
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    (u64_at(bytes, at) & 0xFFFF_FFFF) as u32
+}
+
+/// A `struct stat` as the fields that `std` reads.
+#[derive(Drop)]
+struct Stat {
+    bytes: Vec<u8>,
+    result: isize,
+}
+
+impl Stat {
+    fn mode(&self) -> u32 { u32_at(&self.bytes, 24) }
+    fn kind(&self) -> u32 { self.mode() & S_IFMT }
+    fn permissions(&self) -> u32 { self.mode() & 0o7777 }
+    fn device(&self) -> u64 { u64_at(&self.bytes, 0) }
+    fn inode(&self) -> u64 { u64_at(&self.bytes, 8) }
+    fn links(&self) -> u64 { u64_at(&self.bytes, 16) }
+    fn size(&self) -> u64 { u64_at(&self.bytes, 48) }
+    fn blocks(&self) -> u64 { u64_at(&self.bytes, 64) }
+    fn atime(&self) -> i64 { u64_at(&self.bytes, 72) as i64 }
+    fn atime_nsec(&self) -> i64 { u64_at(&self.bytes, 80) as i64 }
+    fn mtime(&self) -> i64 { u64_at(&self.bytes, 88) as i64 }
+    fn mtime_nsec(&self) -> i64 { u64_at(&self.bytes, 96) as i64 }
+    fn ctime(&self) -> i64 { u64_at(&self.bytes, 104) as i64 }
+}
+
+fn fstat(descriptor: isize) -> Stat {
+    let mut bytes = vec![0xEEu8; 144];
+    let result = linux::fstat(descriptor as u32, &mut bytes);
+    Stat { bytes, result }
+}
+
+fn stat_at(directory: u32, name: &str, flags: u32) -> Stat {
+    let mut bytes = vec![0xEEu8; 144];
+    let result = linux::newfstatat(directory, &zero_ended(name), &mut bytes, flags);
+    Stat { bytes, result }
+}
+
+fn lstat(name: &str) -> Stat {
+    let mut bytes = vec![0xEEu8; 144];
+    let result = linux::lstat(&zero_ended(name), &mut bytes);
+    Stat { bytes, result }
+}
+
+fn statx_at(directory: u32, name: &str, flags: u32) -> (Vec<u8>, isize) {
+    let mut bytes = vec![0xEEu8; 256];
+    let result = linux::statx(directory, &zero_ended(name), flags, 0xfff, &mut bytes);
+    (bytes, result)
+}
+
+/// A `timespec` pair for `utimensat`.
+fn times(a_seconds: i64, a_nanoseconds: i64, m_seconds: i64, m_nanoseconds: i64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&a_seconds.to_le_bytes());
+    bytes.extend_from_slice(&a_nanoseconds.to_le_bytes());
+    bytes.extend_from_slice(&m_seconds.to_le_bytes());
+    bytes.extend_from_slice(&m_nanoseconds.to_le_bytes());
+    bytes
+}
+
+fn set_times(name: &str, stamps: &[u8], flags: u32) -> isize {
+    linux::utimensat(AT_FDCWD, &zero_ended(name), Some(stamps), flags)
+}
+
+fn set_times_of(descriptor: isize, stamps: &[u8]) -> isize {
+    linux::utimensat(descriptor as u32, &[0], Some(stamps), AT_EMPTY_PATH)
+}
+
+fn finish(r: &mut Report, ok_word: &str, file: &str) -> u8 {
+    if r.first == 0 {
+        r.text.extend_from_slice(ok_word.as_bytes());
+        r.text.push(b'\n');
+    }
+    let report = r.text.clone();
+    let out = open(file, O_WRONLY | O_CREAT | O_TRUNC);
+    if out >= 0 {
+        put(out, &report);
+        shut(out);
+    }
+    r.first
+}

@@ -1,0 +1,206 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `fcntl_dupfd_cloexec` (on files, and on a socket) and `pipe2` asked the way `std::os::linux` asks them, and the
+//! answers compared with Linux's.
+//! Run on Windows only. It writes `descriptors.txt` (a line for each check that fails, notes for what Windows answers
+//! differently, and `descriptors ok` if none failed), and exits with the number of the first check that failed.
+
+use std::os::windows::kernel32::GetHandleInformation;
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::os::fd::AsRawFd;
+
+fn main() -> u8 {
+    let mut r = Report { text: Vec::new(), first: 0 };
+    let r = &mut r;
+    copying(r);
+    piping(r);
+    sockets(r);
+    pairs(r);
+    finish(r, "descriptors ok", "descriptors.txt")
+}
+
+fn inheritable(descriptor: isize) -> Option<bool> {
+    let mut flags: u32 = 0;
+    if unsafe { GetHandleInformation(descriptor as usize, &mut flags as *mut u32) } == 0 {
+        return None;
+    }
+    Some(flags & 1 != 0)
+}
+
+/// `socketpair` (`UnixStream::pair`): two connected `AF_UNIX` stream sockets, the way Linux makes them, though Windows has no
+/// such call: they are made through a name in the temporary folder, which is gone when the call returns.
+fn pairs(r: &mut Report) {
+    let (mut one, mut other) = UnixStream::pair().unwrap();
+    r.check(4, "a pair writes", one.write_all(b"pair").is_ok());
+    r.check(4, "and shuts down its writing end", one.shutdown(Shutdown::Write).is_ok());
+    let mut text = String::new();
+    r.check(4, "the other end reads it to the end", other.read_to_string(&mut text).is_ok() && text == "pair");
+    r.check(4, "and its peer has no name, as on Linux", other.peer_addr().map(|address| address.is_unnamed()).ok() == Some(true));
+    let (a, b) = (one.as_raw_fd() as isize, other.as_raw_fd() as isize);
+    r.check(4, "the two are sockets", a & 3 == 1 && b & 3 == 1 && a != b);
+    r.check(4, "neither is inheritable", inheritable(a - 1) == Some(false) && inheritable(b - 1) == Some(false));
+    drop(one);
+    // Linux: `EPIPE` at once. Winsock: the first write is taken, the next is `ECONNRESET`.
+    let _ = other.write(b"x");
+    r.check(4, "a second write after the peer closed is an error", other.write(b"x").is_err());
+    let mut many = Vec::new();
+    for _ in 0..40 {
+        many.push(UnixStream::pair().unwrap());
+    }
+    r.check(4, "forty more pairs", many.len() == 40);
+    let mut left = 0;
+    for entry in std::fs::read_dir(std::env::temp_dir()).unwrap() {
+        let name = entry.unwrap().file_name();
+        if name.to_string_lossy().starts_with("rattle-pair-") {
+            left += 1;
+        }
+    }
+    r.check(4, "no name is left in the temporary folder", left == 0);
+    let mut raw = [0u8; 8];
+    r.check(4, "a datagram pair is EOPNOTSUPP", linux::socketpair(1, 2 | 0o2000000, 0, &mut raw) == -EOPNOTSUPP);
+    r.check(4, "so is another family", linux::socketpair(2, 1 | 0o2000000, 0, &mut raw) == -EOPNOTSUPP);
+    r.check(4, "a protocol is not accepted", linux::socketpair(1, 1 | 0o2000000, 6, &mut raw) == -93);
+    r.check(4, "SOCK_NONBLOCK makes both non-blocking", linux::socketpair(1, 1 | 0o4000 | 0o2000000, 0, &mut raw) == 0 && {
+        let mut one_byte = [0u8; 1];
+        let first = u32_at(&raw, 0) as isize;
+        let second = u32_at(&raw, 4) as isize;
+        let would_block = linux::read(first as u32, &mut one_byte) == -EAGAIN && linux::read(second as u32, &mut one_byte) == -EAGAIN;
+        shut(first);
+        shut(second);
+        would_block
+    });
+}
+
+fn copying(r: &mut Report) {
+    r.check(1, "make c.bin", make("c.bin", b"0123456789"));
+    let a = open("c.bin", 0);
+    let d = linux::fcntl_dupfd_cloexec(a as u32, 1030, 3);
+    r.check(1, "a duplicate", d > 2 && d != a);
+    r.check(1, "its number is a multiple of 4", d % 4 == 0);
+    r.check(1, "it is not inheritable", inheritable(d) == Some(false));
+    r.check(1, "read 3 through the original", text_of(a, 3) == b"012");
+    r.check(1, "the copy has the same file position", text_of(d, 3) == b"345");
+    r.check(1, "and the original follows", text_of(a, 3) == b"678");
+    r.check(1, "lseek on the copy moves the original", linux::lseek(d as u32, 1, 0) == 1 && text_of(a, 2) == b"12");
+    shut(a);
+    r.check(1, "the copy outlives the original", text_of(d, 2) == b"34");
+    r.check(1, "and has the same inode", fstat(d).size() == 10);
+    shut(d);
+    r.check(1, "a closed copy is EBADF", linux::fcntl_dupfd_cloexec(d as u32, 1030, 3) == -EBADF);
+    r.check(1, "so is 3", linux::fcntl_dupfd_cloexec(3, 1030, 3) == -EBADF);
+    // The standard handles can be copied; closing the copy leaves them.
+    let out = linux::fcntl_dupfd_cloexec(1, 1030, 3);
+    r.note("a copy of descriptor 1 (Linux: a number from 3)", out);
+    if out > 2 {
+        r.check(1, "the copy of 1 closes", shut(out) == 0);
+    }
+    let w = open("c.bin", O_WRONLY);
+    let wd = linux::fcntl_dupfd_cloexec(w as u32, 1030, 3);
+    r.check(1, "a copy of a write-only descriptor writes", put(wd, b"Z") == 1);
+    r.check(1, "and cannot read", linux::read(wd as u32, &mut [0u8; 1]) == -EBADF);
+    shut(w);
+    shut(wd);
+    r.check(1, "the write is there", contents("c.bin") == Some(b"Z123456789".to_vec()));
+}
+
+fn piping(r: &mut Report) {
+    let mut ends = [0u8; 8];
+    r.check(2, "pipe2 with O_CLOEXEC", linux::pipe2(&mut ends, O_CLOEXEC) == 0);
+    let reading = u32_at(&ends, 0) as isize;
+    let writing = u32_at(&ends, 4) as isize;
+    r.check(
+        2,
+        "two descriptors, multiples of 4",
+        reading > 2 && writing > 2 && reading != writing && reading % 4 == 0 && writing % 4 == 0,
+    );
+    r.check(2, "neither is inheritable", inheritable(reading) == Some(false) && inheritable(writing) == Some(false));
+    r.check(2, "write", put(writing, b"through the pipe") == 16);
+    r.check(2, "read", text_of(reading, 100) == b"through the pipe");
+    r.check(2, "the read end cannot write", put(reading, b"x") < 0);
+    r.check(2, "the write end cannot read", linux::read(writing as u32, &mut [0u8; 4]) < 0);
+    r.check(2, "lseek on a pipe is ESPIPE", linux::lseek(reading as u32, 0, 0) == -ESPIPE);
+    r.check(2, "ftruncate of a pipe is EINVAL", linux::ftruncate(writing as u32, 0) == -EINVAL);
+    // 64 KiB fit without a reader.
+    r.check(2, "4 KiB can be written before anyone reads", put(writing, &vec![1u8; 4096]) == 4096);
+    r.check(2, "and read back", text_of(reading, 8000).len() == 4096);
+    shut(writing);
+    r.check(2, "a read with no writer is 0", linux::read(reading as u32, &mut [0u8; 4]) == 0);
+    shut(reading);
+    let mut both = [0u8; 8];
+    r.check(2, "pipe2 without O_CLOEXEC", linux::pipe2(&mut both, 0) == 0);
+    let x = u32_at(&both, 0) as isize;
+    let y = u32_at(&both, 4) as isize;
+    r.check(2, "both ends are inheritable", inheritable(x) == Some(true) && inheritable(y) == Some(true));
+    shut(x);
+    shut(y);
+    r.check(2, "O_NONBLOCK is EOPNOTSUPP", linux::pipe2(&mut both, O_NONBLOCK | O_CLOEXEC) == -EOPNOTSUPP);
+    r.check(2, "a flag that does not exist is EINVAL", linux::pipe2(&mut both, 0x4000_0000) == -EINVAL);
+    // Many pipes do not run out.
+    let mut count = 0;
+    let mut all = Vec::new();
+    while count < 200 {
+        let mut e = [0u8; 8];
+        if linux::pipe2(&mut e, O_CLOEXEC) != 0 {
+            break;
+        }
+        all.push(u32_at(&e, 0) as isize);
+        all.push(u32_at(&e, 4) as isize);
+        count += 1;
+    }
+    r.check(2, "200 pipes", count == 200);
+    for one in all {
+        shut(one);
+    }
+}
+
+/// A socket is copied with `WSADuplicateSocketW`, not with `DuplicateHandle` (Microsoft's page says that Winsock may not
+/// know a socket handle that `DuplicateHandle` made): the copy is a second descriptor of the same socket, as `dup` makes
+/// on Linux, and `std`'s `try_clone` of a socket and of a listener is one.
+fn sockets(r: &mut Report) {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(address).unwrap();
+    let (mut server, _) = listener.accept().unwrap();
+    let c = client.as_raw_fd() as isize;
+    let copied = linux::fcntl_dupfd_cloexec(c as u32, 1030, 3);
+    r.check(3, "fcntl_dupfd_cloexec of a socket is a new descriptor", copied > 2 && copied != c);
+    r.check(3, "that is a socket's number (low bits 01)", copied % 4 == 1);
+    r.check(3, "the copy of a socket is not inheritable", inheritable(copied - 1) == Some(false));
+    r.check(3, "it writes to the same connection", put(copied, b"copy") == 4);
+    let mut four = [0u8; 4];
+    r.check(3, "and the peer reads it", server.read_exact(&mut four).is_ok() && &four == b"copy");
+    r.check(3, "the copy closes", shut(copied) == 0);
+    r.check(3, "and the original still writes", client.write_all(b"ok").is_ok());
+    let mut two = [0u8; 2];
+    r.check(3, "and the data arrives", server.read_exact(&mut two).is_ok() && &two == b"ok");
+
+    // The socket stays open until the last descriptor is closed, and a descriptor is the socket's, not a copy of its state.
+    let mut twin = client.try_clone().unwrap();
+    drop(client);
+    r.check(3, "a clone outlives the socket it was made from", twin.write_all(b"more").is_ok());
+    r.check(3, "and its data arrives", server.read_exact(&mut four).is_ok() && &four == b"more");
+    twin.set_nonblocking(true).unwrap();
+    let mut other = twin.try_clone().unwrap();
+    r.check(3, "a mode that one descriptor sets is the socket's: non-blocking", other.read(&mut two).is_err());
+    drop(other);
+    r.check(3, "the last descriptor still works", twin.write_all(b"x").is_ok());
+    drop(twin);
+    let mut rest = Vec::new();
+    r.check(3, "closing the last descriptor ends the connection", server.read_to_end(&mut rest).is_ok() && rest == b"x");
+
+    let copy = listener.try_clone().unwrap();
+    let mut late = TcpStream::connect(address).unwrap();
+    r.check(3, "a clone of a listener accepts", copy.accept().is_ok());
+    r.check(3, "and the connection works", late.write_all(b"hi").is_ok());
+    drop(copy);
+    r.check(3, "the listener still accepts after its clone is closed", TcpStream::connect(address).is_ok() && listener.accept().is_ok());
+
+    let closed = TcpStream::connect(address).unwrap();
+    let number = closed.as_raw_fd();
+    drop(closed);
+    r.check(3, "a socket that is closed is EBADF", linux::fcntl_dupfd_cloexec(number as u32, 1030, 3) == -EBADF);
+    r.check(3, "a socket that is not open is EBADF", linux::fcntl_dupfd_cloexec(0x1235, 1030, 3) == -EBADF);
+}

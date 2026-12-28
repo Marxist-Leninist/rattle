@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
+# Modified by the Open Rattle contributors, 2026.
 
 """Pastes what antt prints back into the text, at the place where antt printed it, and counts what antt then refuses.
 
@@ -5992,12 +5993,13 @@ def stand_in_cases(expect):  # noqa: C901 (a list of cases, each with its stand-
     # A whole run over a small tree, with a script that stands in for antt: first every hole, then two listed ones under two programs.
     script = f"""#!/usr/bin/env python3
 import json, os, sys, time
+sys.dont_write_bytecode = True  # importing paste_back must not alter the source tree
 sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r})
 import paste_back
 name, args = os.path.basename(sys.argv[0]), sys.argv[1:]
 if args[0] == "check":
     open(os.path.join(os.environ["ANTT_CACHE_DIR"], "filled-by-" + name), "w").close()
-elif os.environ.get("NO_REPORT_FROM") == name or "filled-by-" + name not in os.listdir(os.environ["ANTT_CACHE_DIR"]):
+elif os.path.exists(sys.argv[0] + ".silent") or "filled-by-" + name not in os.listdir(os.environ["ANTT_CACHE_DIR"]):
     sys.exit(101)
 else:
     time.sleep(0.05)
@@ -6064,18 +6066,19 @@ else:
             (sorted(os.listdir(out)), sorted(os.listdir(os.path.join(out, "beside"))))
             == (["beside", "rows.jsonl", "summary.txt"], ["rows.jsonl", "summary.txt"]),
         )
-        os.environ["NO_REPORT_FROM"] = "other"
+        # (a file says so, not the environment: a fork server's workers keep the environment that the server started with)
+        open(os.path.join(top, "other.silent"), "w").close()
         with contextlib.redirect_stdout(io.StringIO()):
             status = main(pair)
-        del os.environ["NO_REPORT_FROM"]
+        os.remove(os.path.join(top, "other.silent"))
         expect(
             f"the second program's silence is told by the exit status: {status}",
             status == 3,
         )
-        os.environ["NO_REPORT_FROM"] = "one"
+        open(os.path.join(top, "one.silent"), "w").close()
         with contextlib.redirect_stdout(io.StringIO()):
             status = main(pair)
-        del os.environ["NO_REPORT_FROM"]
+        os.remove(os.path.join(top, "one.silent"))
         expect(f"and so is the first's: {status}", status == 3)
         with contextlib.redirect_stdout(io.StringIO()):
             main([*call, "--alone", "goals"])

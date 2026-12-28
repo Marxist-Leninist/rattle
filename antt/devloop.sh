@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
+# Modified by the Open Rattle contributors, 2026.
 
 # antt devloop — the gate. This script is what "green" means here: run it before every commit and every hand-off.
 #
@@ -106,12 +107,23 @@ fi
 # foreground for its: cargo says "Blocking waiting for file lock", and neither is harmed.
 # If this script ends early, the lanes that still run are ended with it, each with all that it started. They
 # stay in this script's process group, so whatever ends that group (timeout, for one) ends them too.
+# DEVLOOP_SERIAL=1 runs each lane to its end where it starts, one at a time: slower, but within a 16 GB
+# machine such as a free CI runner. The log reads the same either way.
 declare -A LANE_PID=()
+declare -A LANE_STATUS=()
 lane() {
   mkdir -p "$ISOLATED"
   # shellcheck disable=SC2030 # LANE is meant for the lane's shell alone
   ( set -euo pipefail; LANE=$1; "$2" ) >"$ISOLATED/lane-$1.out" 2>&1 </dev/null &
   LANE_PID[$1]=$!
+  if [[ -n "${DEVLOOP_SERIAL:-}" ]]; then
+    # Started and then waited for, never `( … ) || status=$?`: bash ignores `set -e` in all that stands
+    # left of an `||`, so there a step that fails before the lane's last one would be passed over.
+    local status=0
+    wait "${LANE_PID[$1]}" || status=$?
+    unset "LANE_PID[$1]"
+    LANE_STATUS[$1]=$status
+  fi
 }
 # Called first in a lane: gives its cargo directories of its own, so that it waits for no other's lock.
 apart() {
@@ -125,8 +137,13 @@ apart_and_small() {
 }
 join() {
   local status=0
-  wait "${LANE_PID[$1]}" || status=$?
-  unset "LANE_PID[$1]"
+  if [[ -n "${LANE_STATUS[$1]+x}" ]]; then
+    status=${LANE_STATUS[$1]}
+    unset "LANE_STATUS[$1]"
+  else
+    wait "${LANE_PID[$1]}" || status=$?
+    unset "LANE_PID[$1]"
+  fi
   cat "$ISOLATED/lane-$1.out"
   [[ "$status" == 0 ]] || echo "devloop.sh: the step above failed (lane $1, status $status)"
   return "$status"
@@ -390,11 +407,19 @@ echo "== antt-appendvec, antt-judge's raw.rs and the proved kernel's heaps (unsa
 # (the key is of a file without the license lines and the blank line at its top, or behind its `#!` line; under third_party these are its source's)
 below_the_license() {
   [[ $# -gt 0 ]] || { command sha256sum; return; }
-  local it
-  for it; do
-    echo "$(sed -E '1,2{/^(\/\/|#) Copyright /{N;N;/\n(\/\/|#) SPDX-[^\n]*\n$/d}}' "$it" \
-      | sed -zE 's~^(#![^\n]*\n)?((//|#)( [^\n]*)?\n)*(//|#) Modified by Anthropic[^\n]*\n((//|#) See NOTICE[^\n]*\n)?\n~\1~' | command sha256sum | cut -d' ' -f1)  $it"
-  done
+  # (not sed, whose -z and one-line blocks only GNU has)
+  python3 -c '
+import hashlib, re, sys
+for path in sys.argv[1:]:
+    with open(path, "rb") as f:
+        text = f.read()
+    text = re.sub(rb"\A([^\n]*\n)?(?://|#) Copyright [^\n]*\n(?://|#) SPDX-[^\n]*\n\n", rb"\1", text)
+    text = re.sub(
+        rb"\A(#![^\n]*\n)?(?:(?://|#)(?: [^\n]*)?\n)*(?://|#) Modified by Anthropic[^\n]*\n(?:(?://|#) See NOTICE[^\n]*\n)?\n",
+        rb"\1",
+        text,
+    )
+    print(hashlib.sha256(text).hexdigest() + "  " + path)' "$@"
 }
 for crate in crates/antt-appendvec kernels/judge kernels/proved; do
   MIRI_KEY=$(
@@ -405,8 +430,10 @@ for crate in crates/antt-appendvec kernels/judge kernels/proved; do
     export -f sha256sum xargs below_the_license
     bash "$crate/miri.sh" key
   ) || MIRI_KEY=""
+  # (miri.sh run by itself counts the license lines too, and so does the key of a record that it wrote in this tree)
+  MIRI_OWN_KEY=$(bash "$crate/miri.sh" key) || MIRI_OWN_KEY=""
   MIRI_RECORD=$(head -n 1 "$crate/miri-checked") || MIRI_RECORD=""
-  if [[ ! "$MIRI_KEY" =~ ^[0-9a-f]{64}$ || "$MIRI_KEY" != "$MIRI_RECORD" ]]; then
+  if [[ ! "$MIRI_RECORD" =~ ^[0-9a-f]{64}$ || ("$MIRI_RECORD" != "$MIRI_KEY" && "$MIRI_RECORD" != "$MIRI_OWN_KEY") ]]; then
     echo "THE MIRI RECORD IS STALE — $crate/miri-checked, the record of the last Miri run over that crate, no longer matches this tree."
     echo "It covers: every file under crates/antt-appendvec but what Bazel alone reads (of antt-judge: src/raw.rs, its tests and miri.sh; of antt-proved: what its miri.sh names); the edition, the [profile.*] settings and the libc entry in Cargo.toml; libc's version in Cargo.lock; the compiler's version (rustc --version)."
     echo "If your change touches none of these, nothing is wrong with your change: the toolchain has moved since the record was made."
@@ -460,7 +487,7 @@ echo "   ok"
 
 echo "== antt-bytes, antt-formats and the elaborator's four crates link what their page says, and keep no global state (docs/elaborator/crates.md)"
 while read -r crate may; do
-  DEPS=$(cargo tree -p "$crate" -e normal,build --depth 1 --prefix none --target all | awk 'NR > 1 && NF { print $1 }' | LC_ALL=C sort -u | paste -sd ' ')
+  DEPS=$(cargo tree -p "$crate" -e normal,build --depth 1 --prefix none --target all | awk 'NR > 1 && NF { print $1 }' | LC_ALL=C sort -u | paste -sd ' ' -)
   if [[ "$DEPS" != "$may" ]]; then
     echo "crates/$crate MAY DEPEND ON THESE ALONE: $may. Found: $DEPS. To change that, change this list and docs/elaborator/crates.md."
     exit 1

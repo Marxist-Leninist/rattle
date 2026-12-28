@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Open Rattle contributors, 2026.
 
 //! The core of the elaborator (docs/elaborator/crates.md): from the tree of a group to the parts that the kernel is given, or to a
 //! refusal as data.
@@ -26,7 +27,7 @@ mod ahead;
 mod audit;
 mod block;
 mod call;
-mod con;
+mod constructors;
 mod cube;
 mod cx;
 mod data;
@@ -58,6 +59,7 @@ mod pattern;
 mod record;
 mod record_decl;
 mod reread;
+mod results;
 mod rules;
 mod seal;
 mod section;

@@ -9,12 +9,13 @@ use crate::hash::Map;
 use crate::held::{Held, Span};
 use crate::limit::{Grown, filled};
 use crate::limit::{Limit, Meter, limit};
-use crate::raw::{Cells, Room, commit, prefetch, release};
+use crate::raw::{Cells, LAZY, Room, commit, ensure, prefetch, release};
 use crate::reads::{Read, Reads};
 use crate::shape::Shapes;
 use crate::term::{Level, Levels, Pen, Terms, Tm};
 use crate::value::*;
 use std::cell::Cell;
+use std::ops::Range;
 
 /// What is used beyond so many words is given back once small tasks have made `IDLE` words without it, and
 /// beyond `IDLE` at once.
@@ -65,7 +66,13 @@ impl Table<'_> {
             rows if rows > MAX_ROWS => limit(Limit::Rows),
             rows if rows > self.rows.all().len() => limit(Limit::Memory),
             _ if (self.bits, self.taken) == (bits, 0) => {}
-            rows => self.rows.all()[..rows].iter().for_each(|r| r.set(0)),
+            rows => {
+                // (one row more: where a row is put when all are taken)
+                if LAZY && !ensure(&self.rows.all()[..(rows + 1).min(self.rows.all().len())]) {
+                    limit(Limit::Memory)
+                }
+                self.rows.all()[..rows].iter().for_each(|r| r.set(0))
+            }
         }
         (self.bits, self.taken, self.most) = (bits, 0, self.most.max(bits));
     }
@@ -181,6 +188,20 @@ const FRAME: u64 = 2 * MOST_SLOTS as u64;
 /// The most words of a stack, whose places run.rs keeps in 30 bits. Code has a quarter of that.
 const STACK: usize = 1 << 30;
 
+/// Where memory is committed as it is used (`LAZY`), so many words of the stack are committed past the place that each of its two
+/// parts has come to. A frame lies within twice `MOST_SLOTS` words of its record, and run.rs makes room for it (`frame_room`) before
+/// it writes; the rest of what is written before the part's place is raised is a word at a time.
+const STACK_AHEAD: usize = 8 * MOST_SLOTS as usize;
+
+/// The places of a stack of so many words that are committed at first: the checker's part below `len / 16`, and evaluation's above.
+fn stack_first(len: usize) -> [Range<usize>; 2] {
+    let context = len / 16;
+    [
+        0..STACK_AHEAD.min(context),
+        context..(context + STACK_AHEAD).min(len),
+    ]
+}
+
 /// The limit that is met at the end of an array of so many words, where the largest room has `most`.
 fn end_of(words: usize, most: u64) -> Limit {
     if (words as u64) < most {
@@ -201,13 +222,26 @@ impl Memory {
     /// For a heap of so many words, a power of two from 2¹⁹ to 2³⁶. It reserves 14 bytes a word and 6 MiB at most.
     pub fn new(words: usize) -> Option<Memory> {
         assert!((1 << 19..=1 << PLACE).contains(&(words as u64)));
+        // (where memory is charged when it is committed, the heap, the stack, the tables and the code begin with what they use at
+        // first, and the machine commits the rest as it comes to it: `ensure`)
         let rows = || Cells::new(MAX_ROWS.min(words / 8));
-        Some(Memory {
+        let memory = Memory {
             heap: Cells::new(words)?,
             stack: Cells::new((words / 4).clamp(1 << 18, STACK))?,
             code: Cells::new((words / 16).clamp(1 << 17, STACK / 4))?,
             rows: [rows()?, rows()?, rows()?],
-        })
+        };
+        let first = |cells: &Cells, words: usize| ensure(&cells.room().all()[..words]);
+        // (the heap's first `AHEAD` words and the one after them, which `Machine::new` counts as committed, and the word at its end, which
+        // it sets)
+        let ready = !LAZY
+            || first(&memory.heap, AHEAD + 1)
+                && ensure(&memory.heap.room().all()[words - 2..])
+                && memory.rows.iter().all(|rows| first(rows, (1 << FIRST) + 1))
+                && stack_first(memory.stack.room().all().len())
+                    .iter()
+                    .all(|at| ensure(&memory.stack.room().all()[at.clone()]));
+        ready.then_some(memory)
     }
 }
 
@@ -230,6 +264,8 @@ pub struct Machine<'h> {
     /// up to where heap, stack and conversion's lists are free or paid for
     paid: [usize; 3],
     committed: usize,
+    /// up to where the pages of the stack's two parts (the checker's, then evaluation's) are committed
+    stacked: [usize; 2],
     /// the highest place of the stack so far
     high: usize,
     /// the first free place of evaluation's part of the stack
@@ -348,6 +384,7 @@ impl<'h> Machine<'h> {
             ready: 0,
             paid: [usize::MAX; 3],
             committed: AHEAD,
+            stacked: stack_first(stack.all().len()).map(|at| at.end),
             high: context,
             sp: context,
             cp: 0,
@@ -453,7 +490,9 @@ impl<'h> Machine<'h> {
             table.most = bits.min(table.most);
         }
         if self.entries.capacity() > FEW {
-            release(&self.stack.all()[FEW..self.entries.capacity().min(self.context)]);
+            let end = self.entries.capacity().min(self.context);
+            // (what was never committed was never written)
+            release(&self.stack.all()[FEW..if LAZY { end.min(self.stacked[0]) } else { end }]);
             self.entries = Grown::default();
         }
         release(&self.stack.all()[(self.context + USUAL / 8).min(self.high)..self.high]);
@@ -529,6 +568,13 @@ impl<'h> Machine<'h> {
         }
         if end > self.committed {
             let to = (end + (end / 2).clamp(AHEAD / 16, AHEAD)).min(self.ends[0].0);
+            // (from the place that is committed, so that none between it and `end` is left out, and one word more: `make` writes the
+            // word at `end` itself)
+            if LAZY
+                && !ensure(&self.heap.all()[self.committed..(to + 1).min(self.heap.all().len())])
+            {
+                limit(Limit::Memory)
+            }
             commit(&self.heap.all()[end..to]);
             self.committed = to;
         }
@@ -1041,8 +1087,24 @@ impl<'h> Machine<'h> {
                 limit(self.ends[1].1)
             }
             self.high = to;
+            if LAZY && to + STACK_AHEAD > self.stacked[1] {
+                self.more_stack(1, to);
+            }
             self.pay_rent(1, to);
         }
+    }
+
+    /// Commits more of the stack's part `part` (the checker's, or evaluation's), up to a little past `to`: as much more as is
+    /// committed already, so that the calls are few.
+    #[cold]
+    fn more_stack(&mut self, part: usize, to: usize) {
+        let (from, end) = [(0, self.context), (self.context, self.stack.all().len())][part];
+        let have = self.stacked[part];
+        let want = (to + STACK_AHEAD).max(have + (have - from)).min(end);
+        if LAZY && !ensure(&self.stack.all()[have..want]) {
+            limit(Limit::Memory)
+        }
+        self.stacked[part] = want;
     }
 
     #[inline(always)]
@@ -1074,6 +1136,9 @@ impl<'h> Machine<'h> {
         let at = self.code;
         if at + words.len() > self.text.all().len() {
             limit(end_of(self.text.all().len(), STACK as u64 / 4))
+        }
+        if LAZY && !ensure(&self.text.all()[at..at + words.len()]) {
+            limit(Limit::Memory)
         }
         self.code += words.len();
         (words.iter().zip(at..)).for_each(|(&w, at)| self.text.at(at).set(w));
@@ -1115,6 +1180,9 @@ impl<'h> Machine<'h> {
         assert!(env.top == self.cp);
         if self.cp + 1 >= self.context {
             limit(end_of(self.stack.all().len(), STACK as u64))
+        }
+        if LAZY && self.cp + 1 + STACK_AHEAD > self.stacked[0] {
+            self.more_stack(0, self.cp + 1);
         }
         self.slot(self.cp).set(v.0);
         self.cp += 1;

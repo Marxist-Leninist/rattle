@@ -1,0 +1,798 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `pread64`, `pwrite64`, `readv`, `writev`, `preadv`, `pwritev`, `preadv2` and `pwritev2` of
+//! `std::os::windows::files`, asked the way `std` asks them, and the answers compared with Linux's. Run on Windows only
+//! (it needs `std` built for `--target x86_64-windows` and a compiler that links for it and lets a program import
+//! `ReOpenFile`). It writes one line for each check that fails to `positional.txt` (and `positional ok` if none), and
+//! exits with the number of the group of the first check that failed, 0 if none. It makes its files in the folder that
+//! it runs in, which must be empty at the start; `positional.exe` there, then `type positional.txt`.
+//!
+//! No thread runs here (the Windows runtime has none yet), so no call is made from two threads at once. What a second
+//! thread could do to a descriptor, other calls on the same descriptor between two calls, is what groups 1 and 4 test:
+//! an interleaved order on one descriptor, two descriptors of one file, and two numbers for one file object.
+
+use std::io::{IoSlice, IoSliceMut};
+use std::os::linux;
+use std::os::windows::consts::{FILE_ATTRIBUTE_NORMAL, GENERIC_READ, GENERIC_WRITE, OPEN_EXISTING};
+use std::os::windows::files::{pread64, preadv, preadv2, pwrite64, pwritev, pwritev2, readv, writev};
+use std::os::windows::kernel32::{
+    CloseHandle, CreateFileW, CreatePipe, DuplicateHandle, GetCurrentProcess, MoveFileExW, ReOpenFile,
+};
+
+const AT_FDCWD: u32 = 0xffff_ff9c;
+const O_WRONLY: u32 = 0o1;
+const O_RDWR: u32 = 0o2;
+const O_CREAT: u32 = 0o100;
+const O_TRUNC: u32 = 0o1000;
+const O_APPEND: u32 = 0o2000;
+const O_DIRECTORY: u32 = 0o200000;
+
+const EBADF: isize = 9;
+const EBUSY: isize = 16;
+const EISDIR: isize = 21;
+const EINVAL: isize = 22;
+const ENOSPC: isize = 28;
+const ESPIPE: isize = 29;
+const EOPNOTSUPP: isize = 95;
+
+/// The largest offset and the largest length (`isize::MAX`), and what the `2` calls read as "the position".
+const LARGEST: usize = 0x7FFF_FFFF_FFFF_FFFF;
+const POSITION: usize = 0xFFFF_FFFF_FFFF_FFFF;
+/// The most that one call moves (`MOST` of `positional/pure.rt`).
+const MOST: usize = 0x7FFF_F000;
+const INVALID_HANDLE: usize = 0xFFFF_FFFF_FFFF_FFFF;
+
+#[derive(Drop)]
+struct Report {
+    text: Vec<u8>,
+    first: u8,
+}
+
+impl Report {
+    fn check(&mut self, number: u8, what: &str, ok: bool) {
+        if !ok {
+            self.text.extend_from_slice(b"FAIL ");
+            self.text.extend_from_slice(what.as_bytes());
+            self.text.push(b'\n');
+            if self.first == 0 {
+                self.first = number;
+            }
+        }
+    }
+
+    /// A line that records what Windows answers where Linux answers something else, so that the difference is on
+    /// record.
+    fn note(&mut self, what: &str, value: isize) {
+        self.text.extend_from_slice(b"note ");
+        self.text.extend_from_slice(what.as_bytes());
+        self.text.extend_from_slice(b" = ");
+        let mut digits = Vec::new();
+        let mut rest = if value < 0 { self.text.push(b'-'); (-value) as u64 } else { value as u64 };
+        if rest == 0 {
+            digits.push(b'0');
+        }
+        while rest > 0 {
+            digits.push(b'0' + (rest % 10) as u8);
+            rest /= 10;
+        }
+        digits.reverse();
+        self.text.extend_from_slice(&digits);
+        self.text.push(b'\n');
+    }
+}
+
+/// Linux's `struct iovec`, which `IoSlice` and `IoSliceMut` are the layout of: this program forges lengths that no
+/// slice has.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Forged {
+    start: *mut u8,
+    size: usize,
+}
+
+fn open(name: &str, flags: u32) -> isize {
+    let mut bytes = name.as_bytes().to_vec();
+    bytes.push(0);
+    linux::openat(AT_FDCWD, &bytes, flags, 0o644)
+}
+
+fn shut(descriptor: isize) -> isize {
+    unsafe { linux::close(descriptor as u32) }
+}
+
+/// Makes the file `name` hold `text`.
+fn make(name: &str, text: &[u8]) -> bool {
+    let file = open(name, O_WRONLY | O_CREAT | O_TRUNC);
+    if file < 0 {
+        return false;
+    }
+    let wrote = linux::write(file as u32, text);
+    shut(file);
+    wrote == text.len() as isize
+}
+
+/// What is in the file `name`, or `None`.
+fn contents(name: &str) -> Option<Vec<u8>> {
+    let file = open(name, 0);
+    if file < 0 {
+        return None;
+    }
+    let mut all = Vec::new();
+    loop {
+        let mut buffer = vec![0u8; 4096];
+        let got = linux::read(file as u32, &mut buffer);
+        if got <= 0 {
+            break;
+        }
+        buffer.truncate(got as usize);
+        all.extend_from_slice(&buffer);
+    }
+    shut(file);
+    Some(all)
+}
+
+fn position(file: isize) -> isize {
+    linux::lseek(file as u32, 0, 1)
+}
+
+/// `read(file, size)`: the bytes, or empty.
+fn take(file: isize, size: usize) -> Vec<u8> {
+    let mut buffer = vec![0u8; size];
+    let got = linux::read(file as u32, &mut buffer);
+    if got < 0 {
+        return Vec::new();
+    }
+    buffer.truncate(got as usize);
+    buffer
+}
+
+/// `pread64(file, size, offset)`: what it answered, and the bytes.
+fn pread(file: isize, size: usize, offset: usize) -> (isize, Vec<u8>) {
+    let mut buffer = vec![0u8; size];
+    let got = linux::pread64(file as u32, &mut buffer, offset);
+    if got > 0 {
+        buffer.truncate(got as usize);
+    } else {
+        buffer.truncate(0);
+    }
+    (got, buffer)
+}
+
+fn pwrite(file: isize, bytes: &[u8], offset: usize) -> isize {
+    linux::pwrite64(file as u32, bytes, offset)
+}
+
+fn wide_of(text: &str) -> Vec<u16> {
+    let mut units = Vec::new();
+    for unit in text.encode_utf16() {
+        units.push(unit);
+    }
+    units.push(0);
+    units
+}
+
+fn main() -> u8 {
+    let mut r = Report { text: Vec::new(), first: 0 };
+    let r = &mut r;
+
+    // 1. The position stays: one descriptor, interleaved with `read`, `write` and `lseek`; two descriptors of one file.
+    ok_position(r);
+    // 2. The rights of the descriptor, `O_APPEND`, and what is no file on a disk.
+    ok_rights(r);
+    // 3. Lengths and offsets: the end of the file, empty buffers, big lengths, big offsets, negative ones.
+    ok_ranges(r);
+    // 4. No handle is left behind, a handle that Windows gives again, a copy of a descriptor, and sharing.
+    ok_handles(r);
+    // 5. The vector calls.
+    ok_vectors(r);
+    // 6. The `2` calls, and the orders of the checks.
+    ok_orders(r);
+
+    if r.first == 0 {
+        r.text.extend_from_slice(b"positional ok\n");
+    }
+    let report = r.text.clone();
+    let out = open("positional.txt", O_WRONLY | O_CREAT | O_TRUNC);
+    if out >= 0 {
+        linux::write(out as u32, &report);
+        shut(out);
+    }
+    r.first
+}
+
+fn ok_position(r: &mut Report) {
+    r.check(1, "make a.bin", make("a.bin", b"0123456789"));
+    let f = open("a.bin", O_RDWR);
+    r.check(1, "open a.bin", f > 2);
+    r.check(1, "read 3 bytes", take(f, 3) == b"012");
+    r.check(1, "the position is 3", position(f) == 3);
+    // A read at an offset gives the bytes there, and the position does not move.
+    r.check(1, "pread 2 bytes at 5", pread(f, 2, 5) == (2, b"56".to_vec()));
+    r.check(1, "the position is still 3 after pread64", position(f) == 3);
+    r.check(1, "the next read starts at the position", take(f, 3) == b"345");
+    r.check(1, "the position is 6", position(f) == 6);
+    // A write at an offset: the bytes are there, and the position does not move.
+    r.check(1, "pwrite 2 bytes at 8", pwrite(f, b"XY", 8) == 2);
+    r.check(1, "the position is still 6 after pwrite64", position(f) == 6);
+    r.check(1, "the next read sees the bytes of pwrite64", take(f, 4) == b"67XY");
+    r.check(1, "the file holds them", contents("a.bin") == Some(b"01234567XY".to_vec()));
+    // A write at the position goes where `pwrite64` left the position, not at the offset of the last call.
+    r.check(
+        1,
+        "pwrite at 0, then write at the position",
+        pwrite(f, b"AB", 0) == 2 && linux::write(f as u32, b"Z") == 1,
+    );
+    r.check(1, "write went to the position (10), not to 2", contents("a.bin") == Some(b"AB234567XYZ".to_vec()));
+    // After a seek, an offset call is still independent of it.
+    r.check(1, "seek to 1", linux::lseek(f as u32, 1, 0) == 1);
+    r.check(1, "pread at 9 is 'Y'", pread(f, 1, 9) == (1, b"Y".to_vec()));
+    r.check(1, "the position is 1", position(f) == 1);
+    r.check(1, "seek to the end", linux::lseek(f as u32, 0, 2) == 11);
+    r.check(1, "pread at 0 after a seek to the end", pread(f, 2, 0) == (2, b"AB".to_vec()));
+    r.check(1, "the position is 11", position(f) == 11);
+    // Two descriptors of one file have two positions.
+    let g = open("a.bin", 0);
+    r.check(1, "open a.bin again", g > 2 && g != f);
+    r.check(1, "read 2 bytes on the second descriptor", take(g, 2) == b"AB");
+    r.check(1, "pread on the first leaves the second's position", pread(f, 3, 4).0 == 3 && position(g) == 2);
+    r.check(1, "pwrite on the second descriptor is refused (it is read only)", pwrite(g, b"q", 0) == -EBADF);
+    r.check(1, "pwrite on the first leaves the second's position", pwrite(f, b"-", 0) == 1 && position(g) == 2);
+    r.check(
+        1,
+        "and its reads see the change",
+        take(g, 1) == b"2" && contents("a.bin") == Some(b"-B234567XYZ".to_vec()),
+    );
+    shut(g);
+    shut(f);
+}
+
+fn ok_rights(r: &mut Report) {
+    r.check(2, "make b.bin", make("b.bin", b"abcdefgh"));
+    let mut one = [0u8; 1];
+    // Read only: pread64 works, pwrite64 is EBADF.
+    let ro = open("b.bin", 0);
+    r.check(2, "pread on a read only descriptor", pread(ro, 3, 2) == (3, b"cde".to_vec()));
+    r.check(2, "pwrite on a read only descriptor is EBADF", pwrite(ro, b"x", 0) == -EBADF);
+    r.check(2, "and a pwrite of no bytes is EBADF too", pwrite(ro, b"", 0) == -EBADF);
+    // Write only: the other way round.
+    let wo = open("b.bin", O_WRONLY);
+    r.check(2, "pwrite on a write only descriptor", pwrite(wo, b"ZZ", 0) == 2);
+    r.check(2, "pread on a write only descriptor is EBADF", linux::pread64(wo as u32, &mut one, 0) == -EBADF);
+    r.check(2, "and a pread of no bytes is EBADF too", linux::pread64(wo as u32, &mut one[..0], 0) == -EBADF);
+    r.check(2, "the write is in the file", contents("b.bin") == Some(b"ZZcdefgh".to_vec()));
+    // O_APPEND: pwrite64 appends, whatever the offset is, and the position stays.
+    let ap = open("b.bin", O_WRONLY | O_APPEND);
+    r.check(2, "pwrite at 0 on an O_APPEND descriptor writes the bytes", pwrite(ap, b"!!", 0) == 2);
+    r.check(2, "pwrite at 3 on an O_APPEND descriptor", pwrite(ap, b"??", 3) == 2);
+    r.check(2, "both went to the end", contents("b.bin") == Some(b"ZZcdefgh!!??".to_vec()));
+    r.check(2, "the position of the O_APPEND descriptor is where it was", position(ap) == 0);
+    r.check(2, "pread on a write only O_APPEND descriptor is EBADF", linux::pread64(ap as u32, &mut one, 0) == -EBADF);
+    // O_APPEND with read access: both calls.
+    let ar = open("b.bin", O_RDWR | O_APPEND);
+    r.check(2, "pwrite on an O_RDWR | O_APPEND descriptor appends", pwrite(ar, b"+", 1) == 1);
+    r.check(2, "and pread works", pread(ar, 2, 0) == (2, b"ZZ".to_vec()));
+    r.check(2, "the file", contents("b.bin") == Some(b"ZZcdefgh!!??+".to_vec()));
+    shut(ro);
+    shut(wo);
+    shut(ap);
+    shut(ar);
+
+    // A pipe: ESPIPE for both.
+    let mut read_end: usize = 0;
+    let mut write_end: usize = 0;
+    let made = unsafe { CreatePipe(&mut read_end as *mut usize, &mut write_end as *mut usize, 0 as *mut u8, 0) };
+    r.check(2, "a pipe", made != 0);
+    let (reader, writer) = (read_end as isize, write_end as isize);
+    r.check(2, "pread on a pipe is ESPIPE", linux::pread64(reader as u32, &mut one, 0) == -ESPIPE);
+    r.check(2, "pwrite on a pipe is ESPIPE", pwrite(writer, b"x", 0) == -ESPIPE);
+    shut(reader);
+    shut(writer);
+    // NUL is /dev/null: a read is 0, a write is the whole length.
+    let nul = open("NUL", O_RDWR);
+    r.check(2, "pread on NUL is 0", linux::pread64(nul as u32, &mut one, 5) == 0);
+    r.check(2, "pwrite on NUL is the length", pwrite(nul, b"abc", 5) == 3);
+    r.check(
+        2,
+        "pread on NUL of more than the largest isize is EINVAL",
+        unsafe { pread64(nul as u32, one.as_mut_ptr(), LARGEST + 1, 0) } == -EINVAL,
+    );
+    r.check(2, "pwrite on NUL at a negative offset is EINVAL", pwrite(nul, b"abc", POSITION) == -EINVAL);
+    shut(nul);
+    // A directory: EISDIR to pread (with a length of 0 too), EBADF to pwrite.
+    let dir = open(".", O_DIRECTORY);
+    r.check(2, "open a directory", dir > 2);
+    r.check(2, "pread on a directory is EISDIR", linux::pread64(dir as u32, &mut one, 0) == -EISDIR);
+    r.check(2, "pread of no bytes on a directory is EISDIR", linux::pread64(dir as u32, &mut one[..0], 0) == -EISDIR);
+    r.check(2, "pwrite on a directory is EBADF", pwrite(dir, b"x", 0) == -EBADF);
+    shut(dir);
+    // A descriptor that is closed, and numbers that were never given.
+    let gone = open("b.bin", 0);
+    shut(gone);
+    r.check(2, "pread on a closed descriptor is EBADF", linux::pread64(gone as u32, &mut one, 0) == -EBADF);
+    r.check(2, "pwrite on a closed descriptor is EBADF", pwrite(gone, b"x", 0) == -EBADF);
+    r.check(2, "pread on a number that is not a handle", linux::pread64(0x1234_567A, &mut one, 0) == -EBADF);
+    // A number with the tag of a socket is told by `net` and is `ESPIPE`, as `lseek` of it is, closed or not.
+    r.check(2, "pread on a number with a socket's tag is ESPIPE", linux::pread64(0x1234_5679, &mut one, 0) == -ESPIPE);
+    r.check(2, "pwrite on AT_FDCWD", linux::pwrite64(AT_FDCWD, b"x", 0) == -EBADF);
+    // ReOpenFile does not look at the rights of the handle it is given (this is what `positional.rt` says, and why it
+    // asks for the rights itself): a read only handle is reopened for writing.
+    let h = open("b.bin", 0);
+    let second = unsafe { ReOpenFile(h as usize, GENERIC_WRITE, 7, 0) };
+    r.check(2, "ReOpenFile of a read only handle for writing succeeds", second != INVALID_HANDLE);
+    if second != INVALID_HANDLE {
+        unsafe { CloseHandle(second) };
+    }
+    shut(h);
+}
+
+fn ok_ranges(r: &mut Report) {
+    r.check(3, "make c.bin", make("c.bin", b"0123456789"));
+    let f = open("c.bin", O_RDWR);
+    let mut one = [0u8; 1];
+    // The end of the file.
+    r.check(3, "pread at the size is 0", pread(f, 4, 10) == (0, Vec::new()));
+    r.check(3, "pread past the size is 0", pread(f, 4, 5000) == (0, Vec::new()));
+    r.check(3, "pread across the end is short", pread(f, 6, 7) == (3, b"789".to_vec()));
+    // An empty buffer.
+    r.check(3, "pread of no bytes is 0", linux::pread64(f as u32, &mut one[..0], 3) == 0);
+    r.check(3, "pwrite of no bytes is 0", pwrite(f, b"", 3) == 0);
+    r.check(
+        3,
+        "pwrite of no bytes past the end does not make the file longer",
+        pwrite(f, b"", 100) == 0 && contents("c.bin") == Some(b"0123456789".to_vec()),
+    );
+    // A write past the end makes the file longer, the gap is zeros.
+    r.check(3, "pwrite past the end", pwrite(f, b"AB", 12) == 2);
+    r.check(3, "the gap is zeros", contents("c.bin") == Some(b"0123456789\0\0AB".to_vec()));
+    r.check(3, "the position did not move", position(f) == 0);
+    // A length above 4 GiB: the read gives what the file has (14 bytes), into a buffer that is as long as it is said to
+    // be (Windows probes the whole buffer that it is given).
+    let mut big = vec![0x5Au8; 0x1_0000_0010];
+    let got = unsafe { pread64(f as u32, big.as_mut_ptr(), big.len(), 0) };
+    r.check(
+        3,
+        "pread of 4 GiB + 16 bytes gives the 14 bytes of the file",
+        got == 14 && &big[..10] == b"0123456789" && big[14] == 0x5A,
+    );
+    // Offsets above 2^32.
+    r.check(3, "pwrite at 2^32 + 5", pwrite(f, b"HIGH", 0x1_0000_0005) == 4);
+    r.check(3, "pread at 2^32 + 5", pread(f, 4, 0x1_0000_0005) == (4, b"HIGH".to_vec()));
+    r.check(3, "pread at 2^32 + 4 sees a zero first", pread(f, 3, 0x1_0000_0004) == (3, vec![0, b'H', b'I']));
+    r.check(3, "the size is 2^32 + 9", linux::lseek(f as u32, 0, 2) == 0x1_0000_0009);
+    r.check(3, "pread at 2^32 - 1 is a zero", pread(f, 1, 0xFFFF_FFFF) == (1, vec![0]));
+    // Offsets near 2^63. Linux answers 0 (the end of the file) for a read that ends at or below the largest offset, and
+    // EINVAL for one that ends above it (`pos + count < 0`).
+    r.check(3, "pread at 2^62 is 0", pread(f, 8, 1 << 62) == (0, Vec::new()));
+    r.check(
+        3,
+        "pread at the largest offset, 1 byte, is EINVAL",
+        linux::pread64(f as u32, &mut one, LARGEST) == -EINVAL,
+    );
+    r.check(3, "pread at the largest offset - 9, 10 bytes, is EINVAL", pread(f, 10, LARGEST - 9).0 == -EINVAL);
+    r.check(3, "pread at the largest offset - 9, 9 bytes, is 0", pread(f, 9, LARGEST - 9) == (0, Vec::new()));
+    r.check(3, "pread of no bytes at the largest offset is 0", linux::pread64(f as u32, &mut one[..0], LARGEST) == 0);
+    r.check(3, "pwrite at the largest offset, 1 byte, is EINVAL", pwrite(f, b"x", LARGEST) == -EINVAL);
+    // A negative offset is EINVAL, also where the descriptor is bad (Linux checks it first).
+    r.check(3, "pread at -1 is EINVAL", linux::pread64(f as u32, &mut one, POSITION) == -EINVAL);
+    r.check(3, "pread at 2^63 is EINVAL", linux::pread64(f as u32, &mut one, LARGEST + 1) == -EINVAL);
+    r.check(3, "pwrite at -1 is EINVAL", pwrite(f, b"x", POSITION) == -EINVAL);
+    r.check(3, "pwrite at 2^63 is EINVAL", pwrite(f, b"x", LARGEST + 1) == -EINVAL);
+    r.check(
+        3,
+        "a negative offset on a closed descriptor is EINVAL, not EBADF",
+        linux::pread64(0x1234_5678, &mut one, POSITION) == -EINVAL,
+    );
+    // A length above the largest isize is EINVAL, and nothing is read or written.
+    r.check(
+        3,
+        "pread of 2^63 bytes is EINVAL",
+        unsafe { pread64(f as u32, big.as_mut_ptr(), LARGEST + 1, 0) } == -EINVAL,
+    );
+    r.check(
+        3,
+        "pwrite of usize::MAX bytes is EINVAL",
+        unsafe { pwrite64(f as u32, big.as_ptr(), POSITION, 0) } == -EINVAL,
+    );
+    // What Windows answers for a write that its file system cannot hold: Linux says EFBIG.
+    let far = pwrite(f, b"x", 1 << 62);
+    r.check(3, "pwrite at 2^62 is EINVAL or ENOSPC", far == -EINVAL || far == -ENOSPC);
+    r.note("pwrite at 2^62 (Linux: -27)", far);
+    shut(f);
+    // A write longer than 4 GiB is cut at MOST, and the bytes are there.
+    r.check(3, "make d.bin", make("d.bin", b""));
+    let d = open("d.bin", O_RDWR);
+    let put = unsafe { pwrite64(d as u32, big.as_ptr(), big.len(), 7) };
+    r.check(3, "pwrite of 4 GiB + 16 bytes is cut at MOST", put == MOST as isize);
+    r.check(3, "the file holds MOST bytes after 7 zeros", linux::lseek(d as u32, 0, 2) == (MOST + 7) as isize);
+    r.check(3, "the last bytes are there", pread(d, 2, MOST + 5) == (2, vec![0x5A, 0x5A]));
+    shut(d);
+}
+
+fn ok_handles(r: &mut Report) {
+    r.check(4, "make e.bin", make("e.bin", b"0123456789"));
+    let f = open("e.bin", O_RDWR);
+    let mut one = [0u8; 1];
+    // Every call opens a second handle and closes it again: a number that Windows would hand out stays free. A handle
+    // that is left open makes the next `openat` give a number 4 higher each time.
+    let before = open("e.bin", 0);
+    shut(before);
+    let mut at = 0;
+    while at < 3000 {
+        linux::pread64(f as u32, &mut one, (at % 10) as usize);
+        pwrite(f, b"z", 20);
+        at += 1;
+    }
+    // The failing paths too: a directory, a refusal of the rights, a negative offset.
+    let dir = open(".", O_DIRECTORY);
+    let wo = open("e.bin", O_WRONLY);
+    at = 0;
+    while at < 500 {
+        linux::pread64(dir as u32, &mut one, 0);
+        linux::pread64(wo as u32, &mut one, 0);
+        linux::pread64(f as u32, &mut one, POSITION);
+        at += 1;
+    }
+    shut(dir);
+    shut(wo);
+    let after = open("e.bin", 0);
+    r.check(4, "no handle is left open by 7500 calls", after > 2 && after <= before + 64);
+    shut(after);
+    // A number that Windows gives again: close, open another file, and the new descriptor has its own contents.
+    r.check(4, "make e2.bin", make("e2.bin", b"abcdefghij"));
+    let first = open("e.bin", 0);
+    r.check(4, "pread on the first file", pread(first, 3, 0) == (3, b"012".to_vec()));
+    shut(first);
+    let second = open("e2.bin", 0);
+    r.check(4, "pread on the second file, whatever its number", pread(second, 3, 0) == (3, b"abc".to_vec()));
+    shut(second);
+
+    // A copy of a descriptor (`DuplicateHandle`) shares the position, and an offset call on either leaves it.
+    let mut copy: usize = 0;
+    let me = GetCurrentProcess();
+    let made = unsafe { DuplicateHandle(me, f as usize, me, &mut copy as *mut usize, 0, 0, 2) };
+    r.check(4, "DuplicateHandle", made != 0);
+    let c = copy as isize;
+    r.check(4, "seek to 4 on the original", linux::lseek(f as u32, 4, 0) == 4);
+    r.check(4, "the copy has the same position", position(c) == 4);
+    r.check(4, "pread on the copy", pread(c, 2, 8) == (2, b"89".to_vec()));
+    r.check(4, "the position of both is still 4", position(c) == 4 && position(f) == 4);
+    r.check(4, "pwrite on the original", pwrite(f, b"Q", 0) == 1);
+    r.check(4, "the position of both is still 4 (after pwrite)", position(c) == 4 && position(f) == 4);
+    r.check(4, "and a read on the copy moves both", take(c, 2) == b"45" && position(f) == 6);
+    shut(c);
+    r.check(4, "the original works after the copy is closed", pread(f, 1, 0) == (1, b"Q".to_vec()));
+    shut(f);
+
+    // The second handle comes from the descriptor and not from a name: a file that is renamed while it is open, and
+    // another file that takes its name, are not mixed up.
+    r.check(4, "make r.bin", make("r.bin", b"ORIGINAL"));
+    let held = open("r.bin", O_RDWR);
+    let (old_name, new_name) = (wide_of("r.bin"), wide_of("r2.bin"));
+    r.check(
+        4,
+        "rename r.bin to r2.bin while it is open",
+        unsafe { MoveFileExW(old_name.as_ptr(), new_name.as_ptr(), 0) } != 0,
+    );
+    r.check(4, "make a new r.bin", make("r.bin", b"IMPOSTOR"));
+    r.check(
+        4,
+        "pread on the descriptor reads the renamed file, not the file with the name",
+        pread(held, 4, 0) == (4, b"ORIG".to_vec()),
+    );
+    r.check(4, "pwrite on the descriptor writes the renamed file", pwrite(held, b"og", 1) == 2);
+    r.check(
+        4,
+        "the renamed file has the bytes, the new file has not",
+        contents("r2.bin") == Some(b"OogGINAL".to_vec()) && contents("r.bin") == Some(b"IMPOSTOR".to_vec()),
+    );
+    shut(held);
+
+    // A handle that another part opened without sharing cannot be reopened: EBUSY (`ERROR_SHARING_VIOLATION`).
+    let name = wide_of("e2.bin");
+    let exclusive = unsafe {
+        CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, 0 as *mut u8, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0)
+    };
+    r.check(4, "open e2.bin with no sharing", exclusive != INVALID_HANDLE);
+    let x = exclusive as isize;
+    r.check(4, "pread on a handle opened without sharing is EBUSY", linux::pread64(x as u32, &mut one, 0) == -EBUSY);
+    r.check(4, "pwrite on a handle opened without sharing is EBUSY", pwrite(x, b"x", 0) == -EBUSY);
+    r.check(4, "a plain read of the same handle works", take(x, 2) == b"ab");
+    unsafe { CloseHandle(exclusive) };
+}
+
+fn ok_vectors(r: &mut Report) {
+    r.check(5, "make v.bin", make("v.bin", b"0123456789"));
+    let f = open("v.bin", O_RDWR);
+    // readv at the position, moves it.
+    let (mut a, mut b) = ([0u8; 3], [0u8; 4]);
+    let got = {
+        let mut list = [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)];
+        unsafe { readv(f as u32, list.as_mut_ptr(), 2) }
+    };
+    r.check(5, "readv fills the buffers in order", got == 7 && &a == b"012" && &b == b"3456");
+    r.check(5, "readv moves the position", position(f) == 7);
+    // writev at the position.
+    let wrote = {
+        let list = [IoSlice::new(b"AB"), IoSlice::new(b"C")];
+        unsafe { writev(f as u32, list.as_ptr(), 2) }
+    };
+    r.check(5, "writev writes the buffers in order", wrote == 3 && contents("v.bin") == Some(b"0123456ABC".to_vec()));
+    r.check(5, "writev moves the position", position(f) == 10);
+    r.check(5, "seek to 1", linux::lseek(f as u32, 1, 0) == 1);
+    // preadv at an offset, and the position stays.
+    let (mut c, mut d) = ([0u8; 3], [0u8; 3]);
+    let got = {
+        let mut list = [IoSliceMut::new(&mut c), IoSliceMut::new(&mut d)];
+        unsafe { preadv(f as u32, list.as_mut_ptr(), 2, 2) }
+    };
+    r.check(5, "preadv fills the buffers from the offset", got == 6 && &c == b"234" && &d == b"56A");
+    r.check(5, "preadv leaves the position", position(f) == 1);
+    // pwritev, and the position stays.
+    let wrote = {
+        let list = [IoSlice::new(b"xy"), IoSlice::new(b""), IoSlice::new(b"z")];
+        unsafe { pwritev(f as u32, list.as_ptr(), 3, 4) }
+    };
+    r.check(
+        5,
+        "pwritev writes three buffers, one empty",
+        wrote == 3 && contents("v.bin") == Some(b"0123xyzABC".to_vec()),
+    );
+    r.check(5, "pwritev leaves the position", position(f) == 1);
+    // The loop ends at the first short buffer; the later ones stay as they were.
+    let (mut e, mut g, mut h) = ([0xEEu8; 3], [0xEEu8; 3], [0xEEu8; 3]);
+    let got = {
+        let mut list = [IoSliceMut::new(&mut e), IoSliceMut::new(&mut g), IoSliceMut::new(&mut h)];
+        unsafe { preadv(f as u32, list.as_mut_ptr(), 3, 6) }
+    };
+    r.check(5, "preadv across the end is short: 4 bytes", got == 4);
+    r.check(
+        5,
+        "the first buffer is full, the second has one byte, the third is untouched",
+        &e == b"zAB" && g[0] == b'C' && g[1] == 0xEE && h == [0xEEu8; 3],
+    );
+    // At the end: 0.
+    let mut i = [0u8; 4];
+    let got = {
+        let mut list = [IoSliceMut::new(&mut i)];
+        unsafe { preadv(f as u32, list.as_mut_ptr(), 1, 10) }
+    };
+    r.check(5, "preadv at the end is 0", got == 0);
+    // Lists that hold no byte.
+    let mut none = [0u8; 0];
+    let got = {
+        let mut list = [IoSliceMut::new(&mut none)];
+        unsafe { preadv(f as u32, list.as_mut_ptr(), 1, 0) }
+    };
+    r.check(5, "preadv of one empty buffer is 0", got == 0);
+    r.check(5, "preadv of no buffers is 0", unsafe { preadv(f as u32, 0 as *mut IoSliceMut, 0, 0) } == 0);
+    r.check(5, "readv of no buffers is 0", unsafe { readv(f as u32, 0 as *mut IoSliceMut, 0) } == 0);
+    r.check(5, "writev of no buffers is 0", unsafe { writev(f as u32, 0 as *const IoSlice, 0) } == 0);
+    let wo = open("v.bin", O_WRONLY);
+    let ro = open("v.bin", 0);
+    r.check(
+        5,
+        "readv of no buffers on a write only descriptor is EBADF",
+        unsafe { readv(wo as u32, 0 as *mut IoSliceMut, 0) } == -EBADF,
+    );
+    r.check(
+        5,
+        "writev of no buffers on a read only descriptor is EBADF",
+        unsafe { writev(ro as u32, 0 as *const IoSlice, 0) } == -EBADF,
+    );
+    r.check(
+        5,
+        "preadv of no buffers on a write only descriptor is EBADF",
+        unsafe { preadv(wo as u32, 0 as *mut IoSliceMut, 0, 0) } == -EBADF,
+    );
+    r.check(
+        5,
+        "pwritev of no buffers on a read only descriptor is EBADF",
+        unsafe { pwritev(ro as u32, 0 as *const IoSlice, 0, 0) } == -EBADF,
+    );
+    // Rights, on the vector calls.
+    let list = [IoSlice::new(b"q")];
+    r.check(
+        5,
+        "pwritev on a read only descriptor is EBADF",
+        unsafe { pwritev(ro as u32, list.as_ptr(), 1, 0) } == -EBADF,
+    );
+    r.check(5, "writev on a read only descriptor is EBADF", unsafe { writev(ro as u32, list.as_ptr(), 1) } == -EBADF);
+    let mut q = [0u8; 1];
+    let mut mutable = [IoSliceMut::new(&mut q)];
+    r.check(
+        5,
+        "preadv on a write only descriptor is EBADF",
+        unsafe { preadv(wo as u32, mutable.as_mut_ptr(), 1, 0) } == -EBADF,
+    );
+    r.check(
+        5,
+        "readv on a write only descriptor is EBADF",
+        unsafe { readv(wo as u32, mutable.as_mut_ptr(), 1) } == -EBADF,
+    );
+    shut(wo);
+    shut(ro);
+    // O_APPEND: pwritev appends all its buffers, one after the other.
+    let ap = open("v.bin", O_WRONLY | O_APPEND);
+    let pair = [IoSlice::new(b"<"), IoSlice::new(b">")];
+    r.check(5, "pwritev on an O_APPEND descriptor", unsafe { pwritev(ap as u32, pair.as_ptr(), 2, 0) } == 2);
+    r.check(5, "both buffers are at the end, in order", contents("v.bin") == Some(b"0123xyzABC<>".to_vec()));
+    shut(ap);
+    // A pipe: ESPIPE.
+    let mut read_end: usize = 0;
+    let mut write_end: usize = 0;
+    unsafe { CreatePipe(&mut read_end as *mut usize, &mut write_end as *mut usize, 0 as *mut u8, 0) };
+    // The calls without an offset work on a pipe as `read` and `write` do.
+    let pipe_list = [IoSlice::new(b"ab"), IoSlice::new(b"cde")];
+    r.check(5, "writev to a pipe", unsafe { writev(write_end as u32, pipe_list.as_ptr(), 2) } == 5);
+    let (mut p1, mut p2) = ([0u8; 2], [0u8; 6]);
+    let got = {
+        let mut list = [IoSliceMut::new(&mut p1), IoSliceMut::new(&mut p2)];
+        unsafe { readv(read_end as u32, list.as_mut_ptr(), 2) }
+    };
+    r.check(
+        5,
+        "readv from a pipe gives the first buffer and stops (the second is left for the next call)",
+        got == 2 && &p1 == b"ab" && p2[0] == 0,
+    );
+    r.check(5, "pwritev on a pipe is ESPIPE", unsafe { pwritev(write_end as u32, list.as_ptr(), 1, 0) } == -ESPIPE);
+    r.check(5, "preadv on a pipe is ESPIPE", unsafe { preadv(read_end as u32, mutable.as_mut_ptr(), 1, 0) } == -ESPIPE);
+    shut(read_end as isize);
+    shut(write_end as isize);
+
+    // The list: 1024 buffers are fine, 1025 are EINVAL; the sum of the lengths is checked.
+    let mut empties = Vec::new();
+    let mut at = 0;
+    while at < 1025 {
+        empties.push(Forged { start: 0 as *mut u8, size: 0 });
+        at += 1;
+    }
+    r.check(
+        5,
+        "1024 empty buffers are 0",
+        unsafe { preadv(f as u32, empties.as_mut_ptr() as *mut IoSliceMut, 1024, 0) } == 0,
+    );
+    r.check(
+        5,
+        "1025 buffers are EINVAL",
+        unsafe { preadv(f as u32, empties.as_mut_ptr() as *mut IoSliceMut, 1025, 0) } == -EINVAL,
+    );
+    r.check(
+        5,
+        "1025 buffers are EINVAL for readv",
+        unsafe { readv(f as u32, empties.as_mut_ptr() as *mut IoSliceMut, 1025) } == -EINVAL,
+    );
+    r.check(
+        5,
+        "1025 buffers are EINVAL for pwritev",
+        unsafe { pwritev(f as u32, empties.as_ptr() as *const IoSlice, 1025, 0) } == -EINVAL,
+    );
+    let mut forged = [Forged { start: 0 as *mut u8, size: LARGEST }, Forged { start: 0 as *mut u8, size: 1 }];
+    r.check(
+        5,
+        "lengths that add up above the largest isize are EINVAL (preadv)",
+        unsafe { preadv(f as u32, forged.as_mut_ptr() as *mut IoSliceMut, 2, 0) } == -EINVAL,
+    );
+    r.check(5, "and for writev", unsafe { writev(f as u32, forged.as_ptr() as *const IoSlice, 2) } == -EINVAL);
+    forged[0].size = 0x7FFF_FFFF_FFFF_FF00;
+    forged[1].size = 0x200;
+    r.check(
+        5,
+        "and for pwritev, near the largest isize",
+        unsafe { pwritev(f as u32, forged.as_ptr() as *const IoSlice, 2, 0) } == -EINVAL,
+    );
+    // An offset and a total that end above the largest offset are EINVAL (nothing is read).
+    let mut four = [0u8; 4];
+    let mut one_buffer = [IoSliceMut::new(&mut four)];
+    r.check(
+        5,
+        "preadv at the largest offset - 2, 4 bytes, is EINVAL",
+        unsafe { preadv(f as u32, one_buffer.as_mut_ptr(), 1, LARGEST - 2) } == -EINVAL,
+    );
+    r.check(
+        5,
+        "preadv at the largest offset - 4, 4 bytes, is 0",
+        unsafe { preadv(f as u32, one_buffer.as_mut_ptr(), 1, LARGEST - 4) } == 0,
+    );
+    r.check(5, "preadv at -1 is EINVAL", unsafe { preadv(f as u32, one_buffer.as_mut_ptr(), 1, POSITION) } == -EINVAL);
+    r.check(5, "pwritev at 2^63 is EINVAL", unsafe { pwritev(f as u32, list.as_ptr(), 1, LARGEST + 1) } == -EINVAL);
+    shut(f);
+}
+
+fn ok_orders(r: &mut Report) {
+    r.check(6, "make o.bin", make("o.bin", b"0123456789"));
+    let f = open("o.bin", O_RDWR);
+    let mut four = [0u8; 4];
+    let mut one_buffer = [IoSliceMut::new(&mut four)];
+    let list = [IoSlice::new(b"ab")];
+    // preadv2 and pwritev2 with flags 0 and an offset.
+    r.check(6, "preadv2 at 3, flags 0", unsafe { preadv2(f as u32, one_buffer.as_mut_ptr(), 1, 3, 0, 0) } == 4);
+    r.check(6, "pwritev2 at 8, flags 0", unsafe { pwritev2(f as u32, list.as_ptr(), 1, 8, 0, 0) } == 2);
+    r.check(6, "the file", contents("o.bin") == Some(b"01234567ab".to_vec()));
+    r.check(6, "the position is 0", position(f) == 0);
+    // `zero` is not read: Linux's 64-bit systems shift it out of the offset.
+    let got = unsafe { preadv2(f as u32, one_buffer.as_mut_ptr(), 1, 2, 0xDEAD_BEEF, 0) };
+    r.check(6, "preadv2 with a `zero` that is not 0", got == 4);
+    r.check(
+        6,
+        "pwritev2 with a `zero` that is not 0",
+        unsafe { pwritev2(f as u32, list.as_ptr(), 1, 0, 0x1_0000_0000, 0) } == 2
+            && contents("o.bin") == Some(b"ab234567ab".to_vec()),
+    );
+    // The offset -1 is the position, and moves it.
+    r.check(6, "seek to 2", linux::lseek(f as u32, 2, 0) == 2);
+    r.check(
+        6,
+        "preadv2 at -1 reads at the position",
+        unsafe { preadv2(f as u32, one_buffer.as_mut_ptr(), 1, POSITION, 0, 0) } == 4,
+    );
+    r.check(6, "and moves it", position(f) == 6);
+    r.check(
+        6,
+        "pwritev2 at -1 writes at the position",
+        unsafe { pwritev2(f as u32, list.as_ptr(), 1, POSITION, 0, 0) } == 2,
+    );
+    r.check(6, "and moves it", position(f) == 8 && contents("o.bin") == Some(b"ab2345abab".to_vec()));
+    // A negative offset that is not -1 is EINVAL.
+    r.check(
+        6,
+        "preadv2 at -2 is EINVAL",
+        unsafe { preadv2(f as u32, one_buffer.as_mut_ptr(), 1, POSITION - 1, 0, 0) } == -EINVAL,
+    );
+    r.check(
+        6,
+        "pwritev2 at 2^63 is EINVAL",
+        unsafe { pwritev2(f as u32, list.as_ptr(), 1, LARGEST + 1, 0, 0) } == -EINVAL,
+    );
+    // Flags: Linux has RWF_HIPRI (1), RWF_DSYNC (2), RWF_SYNC (4), RWF_NOWAIT (8) and RWF_APPEND (16). None is kept
+    // here.
+    let mut flag = 1u32;
+    let mut all = true;
+    while flag < 0x200 {
+        all = all
+            && unsafe { preadv2(f as u32, one_buffer.as_mut_ptr(), 1, 0, 0, flag) } == -EOPNOTSUPP
+            && unsafe { pwritev2(f as u32, list.as_ptr(), 1, 0, 0, flag) } == -EOPNOTSUPP
+            && unsafe { preadv2(f as u32, one_buffer.as_mut_ptr(), 1, POSITION, 0, flag) } == -EOPNOTSUPP
+            && unsafe { pwritev2(f as u32, list.as_ptr(), 1, POSITION, 0, flag) } == -EOPNOTSUPP;
+        flag *= 2;
+    }
+    r.check(6, "each flag below 0x200 is EOPNOTSUPP, with and without an offset", all);
+    r.check(
+        6,
+        "and the file and the position were not changed by them",
+        contents("o.bin") == Some(b"ab2345abab".to_vec()) && position(f) == 8,
+    );
+    // The order of the checks.
+    let closed = {
+        let g = open("o.bin", 0);
+        shut(g);
+        g
+    };
+    let mut forged = Vec::new();
+    let mut at = 0;
+    while at < 1025 {
+        forged.push(Forged { start: 0 as *mut u8, size: 0 });
+        at += 1;
+    }
+    let many = forged.as_mut_ptr() as *mut IoSliceMut;
+    r.check(
+        6,
+        "a negative offset comes before a bad descriptor",
+        unsafe { preadv(closed as u32, many, 1025, POSITION) } == -EINVAL,
+    );
+    r.check(
+        6,
+        "a bad descriptor comes before too many buffers",
+        unsafe { preadv(closed as u32, many, 1025, 0) } == -EBADF,
+    );
+    r.check(6, "too many buffers come before a flag", unsafe { preadv2(f as u32, many, 1025, 0, 0, 1) } == -EINVAL);
+    r.check(6, "a bad descriptor comes before a flag", unsafe { preadv2(closed as u32, many, 1, 0, 0, 1) } == -EBADF);
+    let reader = open("o.bin", 0);
+    r.check(
+        6,
+        "a flag comes before the rights",
+        unsafe { pwritev2(reader as u32, list.as_ptr(), 1, 0, 0, 1) } == -EOPNOTSUPP,
+    );
+    shut(reader);
+    shut(f);
+}

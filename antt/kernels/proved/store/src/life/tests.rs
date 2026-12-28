@@ -185,6 +185,7 @@ fn the_limit_unwinds() {
 }
 
 /// If not, it has run the test again in a process of its own, under a limit of 1 GiB.
+#[cfg(unix)]
 fn is_limited(test: &str) -> bool {
     let inner = std::env::var("LIMITED").is_ok();
     for flag in ["-v", "-d"].into_iter().filter(|_| !inner) {
@@ -201,6 +202,7 @@ fn is_limited(test: &str) -> bool {
 }
 
 /// Makes a chain of nodes until there is no room, and reads it back.
+#[cfg(unix)]
 fn fill(h: &mut Heap) -> usize {
     let (mut t, mut count) = (none(), 0);
     let grow = std::panic::AssertUnwindSafe(|| {
@@ -217,8 +219,13 @@ fn fill(h: &mut Heap) -> usize {
     used(h)
 }
 
+#[cfg(unix)]
 #[test]
 #[cfg_attr(miri, ignore = "it starts a process")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "only Linux says through /proc what ulimit leaves"
+)]
 fn heaps_take_what_they_need_and_give_it_back() {
     if is_limited("life::tests::heaps_take_what_they_need_and_give_it_back") {
         // SAFETY: no tree outlives `fill`.

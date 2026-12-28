@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
+# Modified by the Open Rattle contributors, 2026.
 
 """Makes each clause of antt's accept fixtures a hole in turn, and compares two builds of antt on every such sketch.
 
@@ -24,6 +25,7 @@ import argparse
 import concurrent.futures
 import contextlib
 import fnmatch
+import fractions
 import importlib
 import io
 import json
@@ -47,7 +49,8 @@ FIXTURES = "fixtures/surface/accept"
 # A whole sweep that makes fewer sketches than this did not see the fixtures: COULD NOT RUN.
 FLOOR = 6000
 # A sketch counts as dearer (or cheaper) if its steps are a tenth more (or less) and differ by at least SMALL.
-TENTH, SMALL = 1.1, 1000
+# Keep the cutoff exact: 1.1 * 11000 rounds above 12100.
+TENTH, SMALL = fractions.Fraction(11, 10), 1000
 # The last line names at most this many sketches in one list. DIR/out/rows.tsv has them all.
 NAMED = 12
 SCRATCH_PROJECT = '{"name": "scratch", "src": "."}\n'
@@ -228,7 +231,8 @@ def run(program, folder, file, seconds, gigabytes):
         [
             "sh",
             "-c",
-            'ulimit -v %d && exec "$@"' % (gigabytes * 10**9 // 1024),
+            # (macOS refuses a limit on address space, so there the run has none)
+            'if [ "$(uname)" != Darwin ]; then ulimit -v %d || exit 1; fi; exec "$@"' % (gigabytes * 10**9 // 1024),
             "sh",
             program,
             "report",
@@ -456,7 +460,7 @@ class Score:
             self.base_steps,
             self.head_steps,
             self.head_steps / self.base_steps if self.base_steps else 1.0,
-            TENTH,
+            float(TENTH),
             len(self.dearer),
             "x%.2f (%s)" % worst[:2] if worst else "none",
             self.cheaper,
@@ -954,6 +958,26 @@ def cases():
         "base 25080, head 107010 (x4.267); "
         "up by x1.1 or more 1, the worst x17.97 (a:5); down by as much 1",
     )
+
+    def with_steps(total):
+        # fake() adds ten kernel steps.
+        return fake(f=("has-holes", ["T"], [], [], total - 10))
+
+    for low, high, word, cheaper in (
+        (11000, 12099, "SAME", 0),
+        (11000, 12100, "DIFFERS", 1),
+        (11000, 12101, "DIFFERS", 1),
+        (9000, 9999, "SAME", 0),
+        (9000, 10000, "DIFFERS", 1),
+    ):
+        up, down = Score(), Score()
+        up.add("up", with_steps(low), with_steps(high), [])
+        down.add("down", with_steps(high), with_steps(low), [])
+        expect(
+            f"steps from {low} to {high} and back: both thresholds are inclusive",
+            up.word()[0] == word and down.cheaper == cheaper,
+        )
+
     many = Score()
     many.by[ENDS] = ["a:%d" % n for n in range(NAMED + 3)]
     expect(

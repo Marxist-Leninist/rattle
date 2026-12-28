@@ -1,0 +1,155 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The parts of positional and vectored I/O that are only arithmetic: which offsets and lengths Linux refuses, how an
+//! offset is cut into the two halves that Windows takes, which rights the second handle asks for, what a short or
+//! failed step does to a loop. They call no Windows function, so `tests/unproved/std_windows.sh` runs them on Linux.
+//!
+//! Linux's rules are from `fs/read_write.c` (`ksys_pread64`, `do_preadv`, `rw_verify_area`) and the man pages of
+//! `pread(2)` and `preadv2(2)`.
+
+use crate::os::windows::consts::{FILE_GENERIC_WRITE, FILE_WRITE_DATA, GENERIC_READ, GENERIC_WRITE};
+use crate::os::windows::error::{EINVAL, EOPNOTSUPP};
+
+/// The most that one Windows call takes. Windows' count is a `DWORD`, so 4 GiB or more cannot be given at once; Linux
+/// stops at this number too (`MAX_RW_COUNT`, a page below 2 GiB), and a short answer is allowed for both. It is `MOST`
+/// of `io.rt`.
+pub const MOST: usize = 0x7FFF_F000;
+/// The most buffers of one vector call. Linux refuses more (`UIO_MAXIOV`).
+pub const MOST_BUFFERS: usize = 1024;
+/// The largest `isize`, and the largest file offset (`loff_t` is signed).
+pub const LARGEST: usize = 0x7FFF_FFFF_FFFF_FFFF;
+/// The offset that `preadv2` and `pwritev2` read as "use and move the file position" (it is -1 as a signed number).
+pub const POSITION: usize = 0xFFFF_FFFF_FFFF_FFFF;
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`: the second handle shares as every handle of `openat` does,
+/// so that it does not collide with the first one or with another opener.
+pub const SHARE_ALL: u32 = 7;
+
+/// What a positional call does with the file, which says the rights that its second handle asks for.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Way {
+    Read,
+    /// Writes at the offset.
+    Write,
+    /// The descriptor has no right to write at an offset, only to append (`O_APPEND`): Windows ignores the offset then.
+    Append,
+}
+
+/// The rights of the second handle. They are the ones that `openat` asks for the same use (`files/pure.rt`), so that
+/// the second handle can do what the first one can, and no more than this call needs.
+pub fn access_for(way: Way) -> u32 {
+    match way {
+        Way::Read => GENERIC_READ,
+        Way::Write => GENERIC_WRITE,
+        Way::Append => FILE_GENERIC_WRITE & !FILE_WRITE_DATA,
+    }
+}
+
+/// Where a transfer happens: at the file position (and moves it), or at an offset (and leaves it).
+#[derive(Clone, Copy, PartialEq)]
+pub enum Place {
+    Position,
+    At(usize),
+}
+
+/// The place that `pread64`, `pwrite64`, `preadv` and `pwritev` give: the offset is a signed number passed as an
+/// unsigned one, so one at or above 2^63 is negative, which Linux refuses (`EINVAL`) before it looks at the descriptor.
+pub fn at(offset: usize) -> Result<Place, u16> {
+    if offset > LARGEST {
+        return Err(EINVAL);
+    }
+    Ok(Place::At(offset))
+}
+
+/// The place that `preadv2` and `pwritev2` give: -1 is the file position, any other negative offset is `EINVAL`.
+pub fn at_or_position(offset: usize) -> Result<Place, u16> {
+    if offset == POSITION {
+        return Ok(Place::Position);
+    }
+    at(offset)
+}
+
+/// Linux refuses a length above the largest `isize` (`rw_verify_area`: `(ssize_t) count < 0`) and an offset with a
+/// length that takes its end above the largest offset (`pos + count < 0`), both `EINVAL`.
+pub fn check_size(place: Place, size: usize) -> Result<(), u16> {
+    if size > LARGEST {
+        return Err(EINVAL);
+    }
+    match place {
+        Place::Position => Ok(()),
+        Place::At(offset) => {
+            if offset > LARGEST - size {
+                return Err(EINVAL);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// How many bytes one Windows call is given: `size`, or `MOST` if that is more. The answer fits a `DWORD`, as `MOST` is
+/// below 2^31.
+pub fn count_of(size: usize) -> u32 {
+    if size > MOST { MOST as u32 } else { size as u32 }
+}
+
+/// The two halves of an offset, as the fields `Offset` and `OffsetHigh` of an `OVERLAPPED` take them. `offset` is at
+/// most `LARGEST` (`at` and `at_or_position` refuse more), so the high half is below 2^31: neither cast loses a bit.
+pub fn halves_of(offset: usize) -> (u32, u32) {
+    ((offset & 0xFFFF_FFFF) as u32, (offset >> 32) as u32)
+}
+
+/// The sum of the lengths of the buffers of a vector call, one more at a time. Linux refuses a sum above the largest
+/// `isize` (`EINVAL`).
+pub fn add_length(total: usize, length: usize) -> Result<usize, u16> {
+    if length > LARGEST - total {
+        return Err(EINVAL);
+    }
+    Ok(total + length)
+}
+
+/// Linux refuses a list of more than 1024 buffers (`EINVAL`).
+pub fn check_count(count: usize) -> Result<(), u16> {
+    if count > MOST_BUFFERS {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// `preadv2` and `pwritev2` know no flag here: a flag that is set is `EOPNOTSUPP`, which is what Linux answers for a
+/// flag that the file or the kernel does not support (`RWF_HIPRI`, `RWF_DSYNC`, `RWF_SYNC`, `RWF_NOWAIT` and
+/// `RWF_APPEND` are among those that Linux knows).
+pub fn check_flags(flags: u32) -> Result<(), u16> {
+    if flags != 0 {
+        return Err(EOPNOTSUPP);
+    }
+    Ok(())
+}
+
+/// What a vector loop does after one step.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Step {
+    /// Go on to the next buffer, with this many bytes done.
+    Go(usize),
+    /// Stop with this answer.
+    Stop(isize),
+}
+
+/// The loop's rule after a step that asked for `size` bytes and got `got` (a count, or minus an errno), with `total`
+/// bytes done before it. A step that failed is the answer if nothing was done yet, and else the bytes done: Linux
+/// reports progress, and the error comes with the next call. A step that is short (and 0 is the shortest) ends the loop
+/// with the bytes done, since the next buffer would start after a gap.
+pub fn after(total: usize, got: isize, size: usize) -> Step {
+    if got < 0 {
+        if total > 0 {
+            return Step::Stop(total as isize);
+        }
+        return Step::Stop(got);
+    }
+    // `got` is not negative here, so it is a `usize`, and `total + got` is at most the sum of the lengths, which
+    // `add_length` kept at or below the largest `isize`.
+    let done = total + got as usize;
+    if (got as usize) < size {
+        return Step::Stop(done as isize);
+    }
+    Step::Go(done)
+}

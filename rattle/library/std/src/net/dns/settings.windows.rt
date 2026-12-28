@@ -1,0 +1,143 @@
+// Copyright 2026 Anthropic PBC
+// Modified by the Open Rattle contributors, 2026.
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the machine's DNS settings say, on Windows (the twin of `settings.rt`): `of_system` takes the name servers and
+//! suffixes of the adapters that are up from `GetAdaptersAddresses` (`os/windows/net/resolve.rt` says how) where Linux
+//! reads `/etc/resolv.conf`. The rest, `parse` included, is Linux's code.
+
+use core::str;
+use core::time::Duration;
+use crate::io;
+use crate::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, parse};
+use crate::os::windows::net::resolve;
+use crate::slice::ToVec;
+use crate::vec::Vec;
+
+const PORT: u16 = 53;
+const MAX_SERVERS: usize = 3;
+
+pub struct Resolver {
+    pub servers: Vec<SocketAddr>,
+    /// Domains to put after a name.
+    pub search: Vec<Vec<u8>>,
+    /// A name with this many dots is tried alone first.
+    pub dots: usize,
+    /// How long to wait for one server, up to an hour.
+    pub timeout: Duration,
+    /// How many times to go through the servers.
+    pub attempts: u32,
+}
+
+impl Resolver {
+    /// The servers and suffixes of the adapters that are up. With no server, or no answer of Windows, it leaves the
+    /// defaults, which ask this machine; the other settings are the defaults too (Windows has no `options`).
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn of_system() -> io::Result<Resolver> {
+        let found = resolve::dns_settings();
+        let mut resolver = Resolver::parse(&[]);
+        let mut servers = Vec::new();
+        for server in found.servers.iter() {
+            servers.push(resolve::socket_address(server));
+        }
+        if !servers.is_empty() {
+            resolver.servers = servers;
+        }
+        resolver.search = found.suffixes;
+        Ok(resolver)
+    }
+
+    /// It skips a line that it doesn't know. With no server, it asks this machine.
+    /// It asks Linux only for the interfaces that the servers' addresses name.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn parse(text: &[u8]) -> Resolver {
+        let timeout = Duration::from_secs(5);
+        let mut resolver = Resolver { servers: Vec::new(), search: Vec::new(), dots: 1, timeout, attempts: 2 };
+        for line in text.split(|byte| *byte == b'\n') {
+            resolver.read_line(line);
+        }
+        if resolver.servers.is_empty() {
+            resolver.servers.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), PORT));
+        }
+        resolver
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn read_line(&mut self, line: &[u8]) {
+        let mut words = line.split(|byte| byte.is_ascii_whitespace()).filter(|word| !word.is_empty());
+        let Some(keyword) = words.next() else { return };
+        if keyword == "nameserver".as_bytes() {
+            self.add_server(words.next());
+        } else if keyword == "search".as_bytes() || keyword == "domain".as_bytes() {
+            self.search.clear();
+            while let Some(word) = words.next() && !is_comment(word) {
+                self.search.push(word.to_vec());
+            }
+        } else if keyword == "options".as_bytes() {
+            while let Some(word) = words.next() && !is_comment(word) {
+                self.read_option(word);
+            }
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn add_server(&mut self, word: Option<&[u8]>) {
+        if let Some(word) = word && let Some(server) = server(word) && self.servers.len() < MAX_SERVERS {
+            self.servers.push(server);
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    fn read_option(&mut self, word: &[u8]) {
+        if let Some(dots) = number_after(b"ndots:", word) {
+            self.dots = dots.min(15) as usize;
+        } else if let Some(seconds) = number_after(b"timeout:", word) {
+            self.timeout = Duration::from_secs(seconds.clamp(1, 30) as u64);
+        } else if let Some(attempts) = number_after(b"attempts:", word) {
+            self.attempts = attempts.clamp(1, 5);
+        }
+    }
+}
+
+/// A link-local IPv6 address names its interface after a `%`, as in `fe80::1%eth0`.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn server(word: &[u8]) -> Option<SocketAddr> {
+    let text = str::from_utf8(word).ok()?;
+    match text.split_once('%') {
+        Some((address, zone)) => {
+            let scope = interface_index(zone)?;
+            Some(SocketAddr::V6(SocketAddrV6::new(parse::ipv6(address)?, PORT, 0, scope)))
+        }
+        None => Some(SocketAddr::new(parse::ip(text)?, PORT)),
+    }
+}
+
+/// The index of an interface that is given by its name, or else by the index itself. There is no `/sys/class/net` on
+/// Windows, so only the number is understood here (`fe80::1%12`).
+#[partial]
+#[never_panics]
+#[unconfined]
+fn interface_index(zone: &str) -> Option<u32> {
+    if zone.as_bytes().iter().all(|byte| byte.is_ascii_digit()) { zone.parse::<u32>().ok() } else { None }
+}
+
+fn is_comment(word: &[u8]) -> bool {
+    matches!(word.first(), Some(b'#' | b';'))
+}
+
+#[partial]
+#[never_panics]
+fn number_after(name: &[u8], word: &[u8]) -> Option<u32> {
+    str::from_utf8(word.strip_prefix(name)?).ok()?.parse().ok()
+}

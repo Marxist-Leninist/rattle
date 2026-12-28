@@ -1,0 +1,147 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `std::os::unix::fs::FileExt` (`read_at`, `read_exact_at`, `write_at`, `write_all_at`) on `std::fs::File` and
+//! `OpenOptions`, mixed with `read`, `write` and `seek`, through the public interface of `std` only. It shows what
+//! `FileExt` documents: these calls leave the file's position where it is. Run on Windows only (it needs `std` built
+//! for `--target x86_64-windows` and a compiler that links for it). It writes `offsets.txt` (one line for each check
+//! that fails, or `offsets ok`), and exits with the number of the first group that failed, 0 if none. It makes its
+//! files in the folder that it runs in, which can be empty and needs nothing else: `offsets.exe` there, then `type
+//! offsets.txt`.
+
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
+
+#[derive(Drop)]
+struct Report {
+    text: String,
+    first: u8,
+}
+
+impl Report {
+    fn check(&mut self, number: u8, what: &str, ok: bool) {
+        if !ok {
+            self.text.push_str("FAIL ");
+            self.text.push_str(what);
+            self.text.push('\n');
+            if self.first == 0 {
+                self.first = number;
+            }
+        }
+    }
+}
+
+fn code_of<T: Drop>(result: Result<T, std::io::Error>) -> Option<i32> {
+    match result {
+        Ok(_) => None,
+        Err(error) => error.raw_os_error(),
+    }
+}
+
+fn main() -> u8 {
+    let mut report = Report { text: String::new(), first: 0 };
+    let r = &mut report;
+
+    std::fs::write("o.bin", b"0123456789").unwrap();
+
+    // 1. Reads and writes at an offset, between reads, writes and seeks of the same `File`: the position stays.
+    {
+        let mut file = OpenOptions::new().read(true).write(true).open("o.bin").unwrap();
+        let mut three = [0u8; 3];
+        r.check(1, "read 3 bytes", file.read_exact(&mut three).is_ok() && &three == b"012");
+        r.check(1, "stream_position is 3", file.stream_position().unwrap() == 3);
+        let mut two = [0u8; 2];
+        r.check(1, "read_exact_at 2 bytes at 5", file.read_exact_at(&mut two, 5).is_ok() && &two == b"56");
+        r.check(1, "the position is still 3", file.stream_position().unwrap() == 3);
+        let mut more = [0u8; 3];
+        r.check(1, "the next read starts at 3", file.read_exact(&mut more).is_ok() && &more == b"345");
+        r.check(1, "write_all_at 'XY' at 8", file.write_all_at(b"XY", 8).is_ok());
+        r.check(1, "the position is still 6", file.stream_position().unwrap() == 6);
+        let mut rest = Vec::new();
+        file.read_to_end(&mut rest).unwrap();
+        r.check(1, "the rest of the file, with the bytes of write_all_at", rest == b"67XY");
+        r.check(1, "write_at returns the count", file.write_at(b"abc", 0).unwrap() == 3);
+        r.check(1, "the position is 10", file.stream_position().unwrap() == 10);
+        r.check(1, "write went to the position, not to the offset of write_at", file.write_all(b"!").is_ok());
+        let mut all = Vec::new();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_to_end(&mut all).unwrap();
+        r.check(1, "the file", all == b"abc34567XY!");
+        file.seek(SeekFrom::Start(1)).unwrap();
+        let mut one = [0u8; 1];
+        r.check(1, "read_at 9", file.read_at(&mut one, 9).unwrap() == 1 && one[0] == b'Y');
+        r.check(1, "the position is 1 after a seek and read_at", file.stream_position().unwrap() == 1);
+        file.seek(SeekFrom::End(0)).unwrap();
+        r.check(1, "read_exact_at 0 after a seek to the end", file.read_exact_at(&mut two, 0).is_ok() && &two == b"ab");
+        r.check(1, "the position is 11", file.stream_position().unwrap() == 11);
+    }
+
+    // 2. The end of the file, and what is not allowed.
+    {
+        let file = File::open("o.bin").unwrap();
+        let mut buffer = [0u8; 4];
+        r.check(2, "read_at the end is 0", file.read_at(&mut buffer, 11).unwrap() == 0);
+        r.check(2, "read_at past the end is 0", file.read_at(&mut buffer, 5000).unwrap() == 0);
+        r.check(2, "read_at across the end is short", file.read_at(&mut buffer, 9).unwrap() == 2);
+        r.check(2, "read_exact_at across the end fails", file.read_exact_at(&mut buffer, 9).is_err());
+        r.check(2, "write_at on a read only file is EBADF (9)", code_of(file.write_at(b"x", 0)) == Some(9));
+        r.check(2, "write_all_at on a read only file is EBADF (9)", code_of(file.write_all_at(b"x", 0)) == Some(9));
+        let only_write = OpenOptions::new().write(true).open("o.bin").unwrap();
+        r.check(2, "read_at on a write only file is EBADF (9)", code_of(only_write.read_at(&mut buffer, 0)) == Some(9));
+        r.check(2, "write_at on it works", only_write.write_at(b"Z", 0).unwrap() == 1);
+        r.check(2, "an offset above i64::MAX is EINVAL (22)", code_of(file.read_at(&mut buffer, 1 << 63)) == Some(22));
+        r.check(2, "and for a write", code_of(only_write.write_at(b"x", u64::MAX)) == Some(22));
+    }
+
+    // 3. A file opened to append: write_at adds at the end, whatever the offset.
+    {
+        let file = OpenOptions::new().append(true).open("o.bin").unwrap();
+        r.check(3, "write_all_at on an append file", file.write_all_at(b"<>", 0).is_ok());
+        let content = std::fs::read("o.bin").unwrap();
+        r.check(3, "the bytes are at the end", content == b"Zbc34567XY!<>");
+    }
+
+    // 4. A big offset: the file is longer, the gap is zeros, and the bytes are there.
+    {
+        let mut file = OpenOptions::new().read(true).write(true).create(true).open("big.bin").unwrap();
+        r.check(4, "write_all_at at 2^32 + 3", file.write_all_at(b"far", 0x1_0000_0003).is_ok());
+        let mut back = [9u8; 6];
+        r.check(
+            4,
+            "read_exact_at at 2^32",
+            file.read_exact_at(&mut back, 0x1_0000_0000).is_ok() && back == [0, 0, 0, b'f', b'a', b'r'],
+        );
+        r.check(4, "the position is still 0", file.stream_position().unwrap() == 0);
+        r.check(4, "the size is 2^32 + 6", file.seek(SeekFrom::End(0)).unwrap() == 0x1_0000_0006);
+    }
+
+    // 5. A longer list of calls on one file: the position stays at the end of what was written, 1000 calls.
+    {
+        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open("many.bin").unwrap();
+        r.check(5, "write 100 bytes", file.write_all(&[7u8; 100]).is_ok());
+        let mut at = 0u64;
+        let mut ok = true;
+        while at < 1000 {
+            let mut byte = [0u8; 1];
+            ok = ok && file.read_exact_at(&mut byte, at % 100).is_ok() && byte[0] == 7;
+            ok = ok && file.write_at(&[8u8], 200 + at % 10).is_ok();
+            at += 1;
+        }
+        r.check(5, "1000 calls of read_exact_at and write_at", ok);
+        r.check(5, "the position is still 100", file.stream_position().unwrap() == 100);
+        r.check(5, "write_all after them goes to 100", file.write_all(b"end").is_ok());
+        let content = std::fs::read("many.bin").unwrap();
+        r.check(
+            5,
+            "the file has 'end' at 100 and the 8s at 200",
+            &content[100..103] == b"end" && content[200] == 8 && content[209] == 8,
+        );
+    }
+
+    if r.first == 0 {
+        r.text.push_str("offsets ok\n");
+    }
+    let _ = std::fs::write("offsets.txt", r.text.as_bytes());
+    r.first
+}

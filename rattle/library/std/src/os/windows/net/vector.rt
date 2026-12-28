@@ -1,0 +1,148 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `readv` and `writev` of a socket (the part `files` calls these when `is_socket(file)`, and answers `ESPIPE` itself
+//! to the calls with an offset). Winsock has no call for a list of buffers that works on every socket (`WSARecv` and
+//! `WSASend` take one, but are overlapped calls with their own rules), so this is built from `recv` and `send`:
+//!
+//! - **A stream socket.** `readv` reads into the first buffer that is not empty and stops there, as the vector reads of
+//!   `files` do for a pipe: Linux's `recv` waits only while it has no byte, and a second `recv` for the next buffer
+//!   would wait for a peer that has nothing more to say yet. The answer is a short count when the list holds more. A
+//!   non-blocking socket with nothing to read is `EAGAIN`. `writev` is a loop of `send`, one for each buffer; a short
+//!   `send` ends it, and a failure after some bytes gives the bytes (a non-blocking socket that is full after a buffer
+//!   is the count, and `EAGAIN` if it was the first).
+//! - **A datagram socket.** One call is one datagram on Linux, so a loop would send several and cut a received one in
+//!   several. `writev` copies the list into one piece of `DATAGRAM` bytes and sends that once (a list of more bytes is
+//!   `EMSGSIZE`, which is what Linux says for a datagram of more than 65,507 bytes too). `readv` receives one datagram
+//!   into a piece of `DATAGRAM` bytes (or of the list's length, if that is less) and spreads it over the buffers in
+//!   order; what does not fit is cut, as Linux cuts it without `MSG_TRUNC`. A datagram of more than `DATAGRAM` bytes
+//!   does not exist on UDP (the limit of IPv4 is 65,507).
+//! - **A list that holds no bytes** gives what `read` and `write` of a socket give for a length of 0.
+//! - **A closed socket** is `EBADF`, as for `read` and `write`.
+
+use crate::os::windows::error::EMSGSIZE;
+use crate::os::windows::files::positional::pure::{Step, after};
+
+use super::stream::{is_stream, read_socket, write_socket};
+
+/// One buffer of a list, as Linux's `struct iovec` lays it out (`IoSlice` and `IoSliceMut` are `repr(C)` too).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Buffer {
+    pub start: *mut u8,
+    pub size: usize,
+}
+
+/// The size of the piece in which a datagram is gathered or received: the most that UDP can carry, rounded up.
+pub const DATAGRAM: usize = 65_536;
+
+/// The first buffer of the list that holds bytes.
+#[partial]
+#[unconfined]
+unsafe fn first_with_bytes(list: *const Buffer, count: usize) -> Option<Buffer> {
+    let mut index = 0;
+    while index < count {
+        let buffer = unsafe { *list.add(index) };
+        if buffer.size != 0 {
+            return Some(buffer);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// `readv` of a socket: the list of `count` buffers, which hold `total` bytes together.
+#[partial]
+#[unconfined]
+pub unsafe fn read_vector(file: u32, list: *const Buffer, count: usize, total: usize) -> isize {
+    if total == 0 {
+        return unsafe { read_socket(file, 0 as *mut u8, 0) };
+    }
+    if is_stream_descriptor(file) {
+        return match unsafe { first_with_bytes(list, count) } {
+            Some(buffer) => unsafe { read_socket(file, buffer.start, buffer.size) },
+            None => unsafe { read_socket(file, 0 as *mut u8, 0) },
+        };
+    }
+    let mut piece = [0u8; DATAGRAM];
+    let size = if total > DATAGRAM { DATAGRAM } else { total };
+    let got = unsafe { read_socket(file, piece.as_mut_ptr(), size) };
+    if got <= 0 {
+        return got;
+    }
+    // `got` is at most `size`, which is at most `DATAGRAM`.
+    let received = got as usize;
+    let mut done = 0;
+    let mut index = 0;
+    while index < count && done < received {
+        let buffer = unsafe { *list.add(index) };
+        index += 1;
+        let room = received - done;
+        let take = if buffer.size < room { buffer.size } else { room };
+        if take != 0 {
+            let target = unsafe { core::slice::from_raw_parts_mut(buffer.start, take) };
+            target.copy_from_slice(&piece[done..done + take]);
+            done += take;
+        }
+    }
+    got
+}
+
+/// `writev` of a socket: the list of `count` buffers, which hold `total` bytes together.
+#[partial]
+#[unconfined]
+pub unsafe fn write_vector(file: u32, list: *const Buffer, count: usize, total: usize) -> isize {
+    if total == 0 {
+        return unsafe { write_socket(file, 0 as *const u8, 0) };
+    }
+    if is_stream_descriptor(file) {
+        return unsafe { write_each(file, list, count) };
+    }
+    if total > DATAGRAM {
+        return -(EMSGSIZE as isize);
+    }
+    let mut piece = [0u8; DATAGRAM];
+    let mut at = 0;
+    let mut index = 0;
+    while index < count {
+        let buffer = unsafe { *list.add(index) };
+        index += 1;
+        if buffer.size != 0 {
+            let source = unsafe { core::slice::from_raw_parts(buffer.start as *const u8, buffer.size) };
+            piece[at..at + buffer.size].copy_from_slice(source);
+            at += buffer.size;
+        }
+    }
+    unsafe { write_socket(file, piece.as_ptr(), total) }
+}
+
+/// A loop of `send`, one for each buffer that holds bytes.
+#[partial]
+#[unconfined]
+unsafe fn write_each(file: u32, list: *const Buffer, count: usize) -> isize {
+    let mut done = 0usize;
+    let mut index = 0;
+    while index < count {
+        let buffer = unsafe { *list.add(index) };
+        index += 1;
+        if buffer.size == 0 {
+            continue;
+        }
+        let put = unsafe { write_socket(file, buffer.start as *const u8, buffer.size) };
+        match after(done, put, buffer.size) {
+            Step::Go(now) => done = now,
+            Step::Stop(answer) => return answer,
+        }
+    }
+    done as isize
+}
+
+/// Whether the descriptor is a stream socket. A closed one is not (and the call that follows says `EBADF`).
+#[partial]
+#[unconfined]
+fn is_stream_descriptor(file: u32) -> bool {
+    match super::descriptor::socket_of(file) {
+        Some(socket) => is_stream(socket),
+        None => false,
+    }
+}

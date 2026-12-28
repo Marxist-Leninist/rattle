@@ -1,0 +1,899 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// The directory and link calls of `std::os::linux`, run on Windows (this needs a Windows machine: `std_windows_dirs.sh`
+// cannot run it). It calls them as `std::fs` does, through the wrappers, with paths that end in a zero, and checks the
+// answers as numbers: a count, or minus the Linux errno. Files are made and read with Windows' own functions, so that a fault
+// in the files part of `std` cannot hide one in this part. A directory that is listed is opened with `CreateFileW` and its handle, as a number,
+// is the descriptor (`os::windows::handle`).
+//
+// The output goes through `WriteFile`, because the stream calls are another part. Each check that fails prints
+// `FAILED: label`, and the last line is `done N checks, M failed`. The exit code is M (255 at most).
+use std::os::linux;
+use std::os::windows::consts::{
+    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileDispositionInfo, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, STD_OUTPUT_HANDLE,
+};
+use std::os::windows::kernel32::{
+    CloseHandle, CreateFileW, DeviceIoControl, GetFileAttributesW, GetStdHandle, ReadFile, SetFileAttributesW,
+    SetFileInformationByHandle, WriteFile,
+};
+use std::os::windows::dirs::cwd::current_exe_bytes;
+use std::os::windows::paths::{confirm, resolve};
+use std::os::windows::types::Overlapped;
+use std::os::windows::wide::to_wide;
+
+const AT_FDCWD: u32 = 0xFFFF_FF9C;
+const AT_REMOVEDIR: u32 = 0x200;
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const FILE_LIST_DIRECTORY: u32 = 1;
+const SHARE_ALL: u32 = FILE_SHARE_READ + FILE_SHARE_WRITE + FILE_SHARE_DELETE;
+const DELETE: u32 = 0x10000;
+const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+const INVALID: usize = 0xFFFF_FFFF_FFFF_FFFF;
+
+const EPERM: isize = 1;
+const ENOENT: isize = 2;
+const EBADF: isize = 9;
+const EBUSY: isize = 16;
+const EEXIST: isize = 17;
+const ENOTDIR: isize = 20;
+const EISDIR: isize = 21;
+const EINVAL: isize = 22;
+const ERANGE: isize = 34;
+const ENAMETOOLONG: isize = 36;
+const ENOTEMPTY: isize = 39;
+
+fn say(text: &str) {
+    let out = GetStdHandle(STD_OUTPUT_HANDLE);
+    let mut written: u32 = 0;
+    let none: *mut Overlapped = 0 as *mut Overlapped;
+    unsafe { WriteFile(out, text.as_ptr(), text.len() as u32, &mut written as *mut u32, none) };
+}
+
+fn number(value: isize) -> String {
+    let mut text = String::new();
+    let mut digits: Vec<u8> = Vec::new();
+    let mut rest = if value < 0 { text.push('-'); -(value as i64) } else { value as i64 };
+    if rest == 0 { digits.push(b'0'); }
+    while rest > 0 { digits.push(b'0' + (rest % 10) as u8); rest /= 10; }
+    while let Some(digit) = digits.pop() { text.push(digit as char); }
+    text
+}
+
+#[derive(Drop)]
+struct Checks { total: u32, failed: u32 }
+
+impl Checks {
+    fn is(&mut self, ok: bool, label: &str) {
+        self.total += 1;
+        if !ok {
+            say("FAILED: ");
+            say(label);
+            say("\r\n");
+            self.failed += 1;
+        }
+    }
+
+    /// The call answered minus this errno.
+    fn fails(&mut self, got: isize, errno: isize, label: &str) {
+        if got != -errno {
+            say("  (got ");
+            say(number(got).as_str());
+            say(", wanted ");
+            say(number(-errno).as_str());
+            say(")\r\n");
+        }
+        self.is(got == -errno, label);
+    }
+
+    /// The call answered 0 or a count.
+    fn works(&mut self, got: isize, label: &str) -> bool {
+        if got < 0 {
+            say("  (got ");
+            say(number(got).as_str());
+            say(")\r\n");
+        }
+        self.is(got >= 0, label);
+        got >= 0
+    }
+}
+
+/// `text` as bytes with the zero that `std`'s paths end in.
+fn z(text: &str) -> Vec<u8> {
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice(text.as_bytes());
+    bytes.push(0);
+    bytes
+}
+
+/// The UTF-16 text (with a zero) of an absolute path that the helpers hand to Windows' own functions: spelled
+/// `\\?\C:\...` so that no path is too long for them (the calls under test take the paths as they are).
+fn units(text: &str) -> Vec<u16> {
+    let spelled = if text.starts_with("\\\\?\\") || text.len() < 3 || text.as_bytes()[1] != b':' {
+        text.to_string()
+    } else {
+        format!("\\\\?\\{}", text.replace("/", "\\"))
+    };
+    match to_wide(spelled.as_bytes()) {
+        Ok(all) => all,
+        Err(_) => {
+            let mut none: Vec<u16> = Vec::new();
+            none.push(0);
+            none
+        }
+    }
+}
+
+fn mkdir(path: &str) -> isize { linux::mkdir(z(path).as_slice(), 0o777) }
+fn rmdir(path: &str) -> isize { linux::rmdir(z(path).as_slice()) }
+fn unlink(path: &str) -> isize { linux::unlinkat(AT_FDCWD, z(path).as_slice(), 0) }
+fn rename(from: &str, to: &str) -> isize { linux::renameat2(AT_FDCWD, z(from).as_slice(), AT_FDCWD, z(to).as_slice(), 0) }
+fn rename_flags(from: &str, to: &str, flags: u32) -> isize {
+    linux::renameat2(AT_FDCWD, z(from).as_slice(), AT_FDCWD, z(to).as_slice(), flags)
+}
+fn chdir(path: &str) -> isize { linux::chdir(z(path).as_slice()) }
+
+fn cwd() -> String {
+    let mut buffer = [0u8; 4096];
+    let count = linux::getcwd(&mut buffer);
+    if count < 1 { return String::new(); }
+    String::from_utf8_lossy(&buffer[..(count as usize) - 1]).to_string()
+}
+
+/// A file made with Windows' own calls, with `text` in it, replacing what was there.
+fn put(path: &str, text: &str) -> bool {
+    let name = units(path);
+    let none: *mut u8 = 0 as *mut u8;
+    let handle = unsafe { CreateFileW(name.as_ptr(), GENERIC_WRITE, SHARE_ALL, none, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0) };
+    if handle == 0 || handle == INVALID { return false; }
+    let mut written: u32 = 0;
+    let no_overlap: *mut Overlapped = 0 as *mut Overlapped;
+    let ok = unsafe { WriteFile(handle, text.as_ptr(), text.len() as u32, &mut written as *mut u32, no_overlap) };
+    unsafe { CloseHandle(handle) };
+    (ok != 0 || text.is_empty()) && written as usize == text.len()
+}
+
+/// A file held open for reading with these share flags: the handle, or 0.
+fn hold(path: &str, share: u32) -> usize {
+    let name = units(path);
+    let none: *mut u8 = 0 as *mut u8;
+    let handle = unsafe { CreateFileW(name.as_ptr(), GENERIC_READ, share, none, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0) };
+    if handle == INVALID { 0 } else { handle }
+}
+
+fn read_all(handle: usize) -> Option<String> {
+    let mut buffer = [0u8; 256];
+    let mut got: u32 = 0;
+    let no_overlap: *mut Overlapped = 0 as *mut Overlapped;
+    if unsafe { ReadFile(handle, buffer.as_mut_ptr(), 256, &mut got as *mut u32, no_overlap) } == 0 { return None; }
+    Some(String::from_utf8_lossy(&buffer[..got as usize]).to_string())
+}
+
+fn get(path: &str) -> Option<String> {
+    let handle = hold(path, SHARE_ALL);
+    if handle == 0 { return None; }
+    let text = read_all(handle);
+    unsafe { CloseHandle(handle) };
+    text
+}
+
+fn is_get(path: &str, want: &str) -> bool {
+    match get(path) {
+        Some(text) => text == want,
+        None => false,
+    }
+}
+
+fn drop_handle(handle: usize) {
+    if handle != 0 { unsafe { CloseHandle(handle) }; }
+}
+
+/// Whether the name exists, a link counted as itself.
+fn there(path: &str) -> bool {
+    let name = units(path);
+    let none: *mut u8 = 0 as *mut u8;
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            SHARE_ALL,
+            none,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS + FILE_FLAG_OPEN_REPARSE_POINT,
+            0,
+        )
+    };
+    if handle == INVALID { return false; }
+    unsafe { CloseHandle(handle) };
+    true
+}
+
+fn attributes(path: &str) -> u32 {
+    let name = units(path);
+    unsafe { GetFileAttributesW(name.as_ptr()) }
+}
+
+fn make_readonly(path: &str) {
+    let name = units(path);
+    unsafe { SetFileAttributesW(name.as_ptr(), FILE_ATTRIBUTE_READONLY) };
+}
+
+fn make_writable(path: &str) {
+    let name = units(path);
+    unsafe { SetFileAttributesW(name.as_ptr(), FILE_ATTRIBUTE_NORMAL) };
+}
+
+/// A directory open for listing: the handle, or 0.
+fn open_dir(path: &str) -> usize {
+    let name = units(path);
+    let none: *mut u8 = 0 as *mut u8;
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            FILE_LIST_DIRECTORY + FILE_READ_ATTRIBUTES,
+            SHARE_ALL,
+            none,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            0,
+        )
+    };
+    if handle == INVALID { 0 } else { handle }
+}
+
+/// One entry of a listing: its name, its `d_type`, its `d_ino` and its `d_off`.
+#[derive(Drop)]
+struct Entry { name: String, kind: u8, inode: u64, offset: u64 }
+
+/// Lists everything that `getdents64` gives for the open directory, with buffers of `size` bytes, and counts the calls
+/// that gave something. `None` if a call failed with an errno other than the end, or a record is malformed.
+fn list_open(handle: usize, size: u32) -> Option<(Vec<Entry>, u32)> {
+    let mut all: Vec<Entry> = Vec::new();
+    let mut calls = 0;
+    let mut buffer = vec![0u8; size as usize];
+    loop {
+        let count = linux::getdents64(handle as u32, &mut buffer, size);
+        if count < 0 { return None; }
+        if count == 0 { return Some((all, calls)); }
+        calls += 1;
+        let mut at = 0usize;
+        while at < count as usize {
+            if at + 19 > count as usize { return None; }
+            let mut inode = 0u64;
+            let mut offset = 0u64;
+            let mut place = 0;
+            while place < 8 {
+                inode += (buffer[at + place] as u64) << (8 * place);
+                offset += (buffer[at + 8 + place] as u64) << (8 * place);
+                place += 1;
+            }
+            let length = (buffer[at + 16] as usize) + ((buffer[at + 17] as usize) << 8);
+            let kind = buffer[at + 18];
+            if length < 24 || length % 8 != 0 || at + length > count as usize { return None; }
+            let mut end = at + 19;
+            while end < at + length && buffer[end] != 0 { end += 1; }
+            if end == at + length { return None; }
+            let name = String::from_utf8_lossy(&buffer[at + 19..end]).to_string();
+            all.push(Entry { name, kind, inode, offset });
+            at += length;
+        }
+    }
+}
+
+/// The names in a directory other than `.` and `..`, sorted.
+fn names(path: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let handle = open_dir(path);
+    if handle == 0 { return found; }
+    if let Some((all, _)) = list_open(handle, 4096) {
+        for entry in all.iter() {
+            if entry.name != "." && entry.name != ".." { found.push(entry.name.clone()); }
+        }
+    }
+    drop_handle(handle);
+    found.sort();
+    found
+}
+
+fn kind_in(path: &str, name: &str) -> u8 {
+    let handle = open_dir(path);
+    let mut kind = 0;
+    if handle != 0 {
+        if let Some((all, _)) = list_open(handle, 4096) {
+            for entry in all.iter() { if entry.name == name { kind = entry.kind; } }
+        }
+        drop_handle(handle);
+    }
+    kind
+}
+
+/// A reparse point of a kind that is no link, made on an empty directory (`FSCTL_SET_REPARSE_POINT`).
+fn make_odd_reparse(path: &str) -> bool {
+    let name = units(path);
+    let none: *mut u8 = 0 as *mut u8;
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_WRITE,
+            SHARE_ALL,
+            none,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS + FILE_FLAG_OPEN_REPARSE_POINT,
+            0,
+        )
+    };
+    if handle == INVALID { return false; }
+    // REPARSE_DATA_BUFFER with a tag that no driver owns: the tag, the length of the data (4), reserved, the data.
+    let mut buffer = [0u8; 12];
+    buffer[0] = 0x34;
+    buffer[1] = 0x12;
+    buffer[3] = 0x80;
+    buffer[4] = 4;
+    buffer[8] = 1;
+    let mut returned: u32 = 0;
+    let no_overlap: *mut Overlapped = 0 as *mut Overlapped;
+    let out: *mut u8 = 0 as *mut u8;
+    let made = unsafe {
+        DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, buffer.as_mut_ptr(), 12, out, 0, &mut returned as *mut u32, no_overlap)
+    };
+    unsafe { CloseHandle(handle) };
+    made != 0
+}
+
+/// Deletes a file by its UTF-16 name (with a zero), which no path of `std` can spell if it holds an unpaired surrogate.
+fn delete_units(name: &Vec<u16>) -> bool {
+    let none: *mut u8 = 0 as *mut u8;
+    let handle = unsafe {
+        CreateFileW(name.as_ptr(), DELETE, SHARE_ALL, none, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, 0)
+    };
+    if handle == INVALID { return false; }
+    let mut information: u8 = 1;
+    let done = unsafe { SetFileInformationByHandle(handle, FileDispositionInfo, &mut information as *mut u8, 1) };
+    unsafe { CloseHandle(handle) };
+    done != 0
+}
+
+fn contains(all: &Vec<String>, wanted: &str) -> bool {
+    for name in all.iter() { if name == wanted { return true; } }
+    false
+}
+
+/// Removes a tree bottom up with the calls under test, as `fs/tree.rs`'s `remove_dir_all` does: each name from a listing is
+/// handed to `unlinkat` with the descriptor of the directory it was listed in, so a name such as `foo.` or `nul` is the
+/// exact name. The number of names that were removed.
+fn remove_tree(path: &str) -> isize {
+    let verbatim = if path.starts_with("\\\\?\\") { path.to_string() } else { format!("\\\\?\\{}", path.replace("/", "\\")) };
+    let removed = remove_inside(&verbatim);
+    if rmdir(&verbatim) == 0 { removed + 1 } else { removed }
+}
+
+fn remove_inside(path: &str) -> isize {
+    let handle = open_dir(path);
+    if handle == 0 { return 0; }
+    let mut removed = 0;
+    let mut all: Vec<(String, u8)> = Vec::new();
+    if let Some((entries, _)) = list_open(handle, 4096) {
+        for entry in entries.iter() {
+            if entry.name != "." && entry.name != ".." { all.push((entry.name.clone(), entry.kind)); }
+        }
+    }
+    let fd = handle as u32;
+    for (name, kind) in all.iter() {
+        let full = format!("{}\\{}", path, name);
+        if *kind == 4 {
+            removed += remove_inside(&full);
+            if linux::unlinkat(fd, z(name).as_slice(), AT_REMOVEDIR) == 0 { removed += 1; }
+        } else {
+            make_writable(&full);
+            if linux::unlinkat(fd, z(name).as_slice(), 0) == 0 { removed += 1; }
+        }
+    }
+    drop_handle(handle);
+    removed
+}
+
+fn main() -> u8 {
+    let mut c = Checks { total: 0, failed: 0 };
+    let start = cwd();
+    c.is(start.len() > 3 && start.as_bytes()[1] == b':', "getcwd gives a drive path");
+    let base = format!("{}\\wd4-t", start);
+    let _ = remove_tree(&base);
+    match current_exe_bytes() {
+        Ok(path) => {
+            let text = String::from_utf8_lossy(path.as_slice()).to_string();
+            c.is(text.len() > 6 && text.as_bytes()[1] == b':' && text.ends_with(".exe"), "current_exe_bytes is the program's own path, a drive path to an .exe");
+        }
+        Err(_) => c.is(false, "current_exe_bytes"),
+    }
+
+    // ---- mkdir
+    c.works(mkdir(&base), "mkdir");
+    c.fails(mkdir(&base), EEXIST, "mkdir over a directory is EEXIST");
+    c.is(put(&format!("{}/file.txt", base), "x"), "make a file by a path with /");
+    c.fails(mkdir(&format!("{}/file.txt", base)), EEXIST, "mkdir over a file is EEXIST");
+    c.fails(mkdir(&format!("{}/nope/deeper", base)), ENOENT, "mkdir with a missing parent is ENOENT");
+    c.fails(mkdir(&format!("{}/file.txt/deeper", base)), ENOENT, "mkdir below a file is ENOENT (Windows: path not found)");
+    c.works(mkdir(&format!("{}/a", base)), "mkdir a");
+    c.works(mkdir(&format!("{}/a/b", base)), "mkdir a/b with a /");
+    c.works(mkdir(&format!("{}\\a\\b/c", base)), "mkdir with both separators");
+    c.is(attributes(&format!("{}\\a\\b\\c", base)) & 0x10 != 0, "the directory is there under the other spelling");
+    c.fails(linux::mkdir(b"\0", 0o777), ENOENT, "mkdir of an empty path is ENOENT");
+    c.fails(linux::mkdir(b"\xff\xfe\0", 0o777), EINVAL, "a path that is not UTF-8 is EINVAL");
+
+    // ---- paths: the forms
+    // A trailing separator is accepted, and `.` and `..` are resolved by the layer or by Windows.
+    c.works(mkdir(&format!("{}/trail/", base)), "mkdir with a trailing /");
+    c.is(attributes(&format!("{}/trail", base)) & 0x10 != 0, "the directory with a trailing / is there");
+    c.works(mkdir(&format!("{}/a/../via-dotdot", base)), "mkdir through ..");
+    c.is(there(&format!("{}/via-dotdot", base)), "..: the directory is next to a");
+    // A relative path goes through the working directory.
+    c.works(chdir(&base), "chdir to the base");
+    c.works(mkdir("rel-dir"), "mkdir of a relative name");
+    c.works(mkdir(".\\rel-dir\\sub"), "mkdir of a relative name with .");
+    c.is(there(&format!("{}/rel-dir/sub", base)), "relative names were made below the working directory");
+    c.works(mkdir("rel-dir/../rel2"), "mkdir of a relative name with ..");
+    c.is(there(&format!("{}/rel2", base)), "a relative name with .. is resolved");
+    // A trailing dot or space is cut by Windows before the name is made (`GetFullPathNameW` does it), so the name is
+    // the same as without it: a second one is EEXIST.
+    c.works(mkdir(&format!("{}/dotted.", base)), "mkdir of a name with a trailing dot");
+    c.is(there(&format!("{}/dotted", base)), "a trailing dot is cut: the name is dotted");
+    c.fails(mkdir(&format!("{}/dotted", base)), EEXIST, "dotted exists after dotted.");
+    c.works(mkdir("spaced "), "mkdir of a relative name with a trailing space");
+    c.is(there(&format!("{}/spaced", base)), "a trailing space is cut: the name is spaced");
+    // Names that Windows reserves. A relative `NUL` is the device (`GetFullPathNameW` makes `\\.\NUL`, the layer spells it
+    // `\\?\NUL`): `CreateDirectoryW` answers success for it and makes nothing (as Rust's `create_dir` does), and `rmdir`
+    // of it is EINVAL. An absolute path with a drive is taken as written, and Windows 11 makes an ordinary directory
+    // named CON there, which can be listed and removed. (On an older Windows these may answer differently.)
+    c.works(mkdir("NUL"), "mkdir of a relative NUL answers success");
+    c.fails(rmdir("NUL"), EINVAL, "rmdir of a relative NUL is EINVAL");
+    c.works(mkdir(&format!("{}\\CON", base)), "mkdir of an absolute CON");
+    let listed = names(&base);
+    c.is(!contains(&listed, "NUL"), "no directory named NUL appears in the listing");
+    c.is(contains(&listed, "CON"), "the directory CON is there, as an ordinary name");
+    c.works(rmdir(&format!("{}\\CON", base)), "rmdir of the absolute CON");
+    // The verbatim spelling is taken as written: `\\?\C:\...\a.` is a name with the dot.
+    let verbatim_dot = format!("\\\\?\\{}\\verbatim.", base);
+    c.works(mkdir(&verbatim_dot), "mkdir of a verbatim path keeps a trailing dot");
+    c.is(there(&verbatim_dot), "the verbatim name has its dot");
+    c.works(rmdir(&verbatim_dot), "rmdir of the verbatim name with the dot");
+    // Drive-relative: `C:x` is relative to the working directory of drive C:.
+    let drive = format!("{}:", &start[..1]);
+    c.works(mkdir(&format!("{}drive-rel", drive)), "mkdir of a drive-relative name");
+    c.is(there(&format!("{}/drive-rel", base)), "C:name was made in the working directory of the drive");
+    c.works(chdir(&format!("{}rel2", drive)), "chdir to a drive-relative name");
+    c.is(cwd() == format!("{}\\rel2", base), "getcwd after chdir C:rel2");
+    c.works(chdir(&start), "chdir back to the start");
+
+    // ---- a long path (more than 260 units): mkdir, a file, rename, remove, getcwd and chdir
+    let mut deep = base.clone();
+    let mut level = 0;
+    while level < 12 {
+        deep = format!("{}\\directory-number-{}-with-a-long-name", deep, level);
+        c.works(mkdir(&deep), "mkdir at a level of the deep path");
+        level += 1;
+    }
+    c.is(deep.len() > 300, "the deep path is longer than 300 characters");
+    c.is(put(&format!("\\\\?\\{}\\leaf.txt", deep), "leaf"), "a file at the end of it");
+    c.is(is_get(&format!("\\\\?\\{}\\leaf.txt", deep), "leaf"), "the file is there");
+    c.works(rename(&format!("{}\\leaf.txt", deep), &format!("{}\\moved.txt", deep)), "rename of a file with a path of 300 characters");
+    let into = chdir(&deep);
+    if into == 0 {
+        let after = cwd();
+        c.is(after.len() > 300, "chdir into a path of more than 260 characters, and getcwd gives it all");
+        let mut small = [0u8; 100];
+        c.fails(linux::getcwd(&mut small), ERANGE, "getcwd with a buffer that is too small is ERANGE");
+        c.works(mkdir("made-from-the-deep-cwd"), "mkdir of a relative name from a deep working directory");
+        c.is(there(&format!("{}\\made-from-the-deep-cwd", deep)), "it is in the deep directory");
+        c.works(rmdir("made-from-the-deep-cwd"), "rmdir of it");
+        c.works(chdir(&start), "chdir back");
+    } else {
+        say("  (chdir into the deep path answered ");
+        say(number(into).as_str());
+        say(")\r\n");
+        c.fails(into, ENAMETOOLONG, "chdir past the old limit is ENAMETOOLONG when the system does not allow it");
+    }
+    c.is(cwd() == start, "the working directory is the start again");
+    let mut tiny = [0u8; 3];
+    c.fails(linux::getcwd(&mut tiny), ERANGE, "getcwd with 3 bytes is ERANGE");
+    let mut exact = vec![0u8; start.len() + 1];
+    c.is(linux::getcwd(&mut exact) == (start.len() + 1) as isize, "getcwd with room for the zero only");
+    let mut short = vec![0u8; start.len()];
+    c.fails(linux::getcwd(&mut short), ERANGE, "getcwd with room for the text but not the zero is ERANGE");
+    c.fails(linux::chdir(b"\0"), ENOENT, "chdir of an empty path is ENOENT");
+    c.fails(chdir(&format!("{}/nope", base)), ENOENT, "chdir to nothing is ENOENT");
+    c.fails(chdir(&format!("{}/file.txt", base)), ENOTDIR, "chdir to a file is ENOTDIR");
+    c.works(chdir(&format!("{}/a", base)), "chdir with a / path");
+    c.is(cwd() == format!("{}\\a", base), "getcwd after chdir");
+    c.works(chdir(".."), "chdir ..");
+    c.is(cwd() == base, "getcwd after chdir ..");
+    c.works(chdir(&format!("{}\\a\\b", base).replace("\\", "/")), "chdir with all separators /");
+    c.is(cwd() == format!("{}\\a\\b", base), "getcwd gives \\ separators");
+    c.works(chdir(&start), "chdir back to the start");
+
+    // ---- listing
+    let listing = format!("{}/list", base);
+    c.works(mkdir(&listing), "mkdir list");
+    c.is(names(&listing).is_empty(), "an empty directory lists nothing but . and ..");
+    let handle = open_dir(&listing);
+    c.is(handle != 0, "open the empty directory");
+    let fd = handle as u32;
+    match list_open(handle, 4096) {
+        Some((all, _)) => {
+            c.is(all.len() == 2 && all[0].name == "." && all[1].name == "..", ". and .. are listed (as Windows lists them)");
+            c.is(all[0].kind == 4 && all[1].kind == 4, ". and .. are directories");
+            c.is(all[0].offset == 0, "d_off is 0");
+        }
+        None => c.is(false, "list the empty directory"),
+    }
+    // a second read after the end is the end again
+    let mut buffer = vec![0u8; 4096];
+    c.is(linux::getdents64(fd, &mut buffer, 4096) == 0, "a second read after the end gives 0");
+    c.is(linux::getdents64(fd, &mut buffer, 4096) == 0, "and a third");
+    drop_handle(handle);
+
+    c.is(put(&format!("{}/f.txt", listing), "f"), "file");
+    c.works(mkdir(&format!("{}/d", listing)), "dir");
+    c.is(put(&format!("{}/\u{e4}\u{20ac}.txt", listing), "u"), "a name with a euro sign");
+    c.is(put(&format!("{}/\u{1d11e}.txt", listing), "u"), "a name with a surrogate pair");
+    let got = names(&listing);
+    c.is(got.len() == 4, "four entries");
+    c.is(
+        contains(&got, "f.txt") && contains(&got, "d") && contains(&got, "\u{e4}\u{20ac}.txt") && contains(&got, "\u{1d11e}.txt"),
+        "the names come back as UTF-8, as written",
+    );
+    c.is(kind_in(&listing, "f.txt") == 8 && kind_in(&listing, "d") == 4, "d_type of a file is 8 and of a directory is 4");
+    // a buffer smaller than one record, and one that has the least size
+    let handle = open_dir(&listing);
+    let mut small = vec![0u8; 1023];
+    c.fails(linux::getdents64(handle as u32, &mut small, 1023), EINVAL, "a buffer of 1023 bytes is EINVAL");
+    let mut least = vec![0u8; 1024];
+    c.is(linux::getdents64(handle as u32, &mut least, 1024) > 0, "a buffer of 1024 bytes holds records");
+    drop_handle(handle);
+    // a file is not a directory, and a number is not a handle
+    let file_handle = hold(&format!("{}/f.txt", listing), SHARE_ALL);
+    let mut one = vec![0u8; 4096];
+    c.fails(linux::getdents64(file_handle as u32, &mut one, 4096), ENOTDIR, "getdents64 of a file is ENOTDIR");
+    drop_handle(file_handle);
+    c.fails(linux::getdents64(0x7777, &mut one, 4096), EBADF, "getdents64 of a number that is no handle is EBADF");
+    // a socket is a descriptor too: a relative name or a listing through it is ENOTDIR, an absolute name ignores it
+    let sock = linux::socket(2, 0x8_0001, 0);
+    c.is(sock > 2, "a socket can be made");
+    let sock = sock as u32;
+    let one_file = format!("{}\\sk-file.txt", base);
+    let one_dir = format!("{}\\sk-dir", base);
+    c.fails(linux::getdents64(sock, &mut one, 4096), ENOTDIR, "getdents64 of a socket is ENOTDIR");
+    c.fails(linux::unlinkat(sock, z("x").as_slice(), 0), ENOTDIR, "unlinkat of a relative name below a socket is ENOTDIR");
+    c.fails(linux::mkdirat(sock, z("x").as_slice(), 0o777), ENOTDIR, "mkdirat of a relative name below a socket is ENOTDIR");
+    c.fails(
+        linux::renameat2(sock, z("x").as_slice(), AT_FDCWD, z(&one_file).as_slice(), 0),
+        ENOTDIR,
+        "renameat2 with the old name below a socket is ENOTDIR",
+    );
+    c.fails(
+        linux::renameat2(AT_FDCWD, z(&one_file).as_slice(), sock, z("y").as_slice(), 0),
+        ENOTDIR,
+        "renameat2 with the new name below a socket is ENOTDIR",
+    );
+    c.fails(linux::unlinkat(sock, z("").as_slice(), 0), ENOENT, "an empty name is ENOENT before the socket is looked at");
+    c.is(put(&one_file, "abc"), "a file for the socket checks");
+    c.works(linux::mkdirat(sock, z(&one_dir).as_slice(), 0o777), "mkdirat of an absolute name ignores a socket");
+    c.works(
+        linux::renameat2(sock, z(&one_file).as_slice(), sock, z(&format!("{}\\moved", one_dir)).as_slice(), 0),
+        "renameat2 of absolute names ignores a socket",
+    );
+    c.works(
+        linux::unlinkat(sock, z(&format!("{}\\moved", one_dir)).as_slice(), 0),
+        "unlinkat of an absolute name ignores a socket",
+    );
+    c.works(linux::unlinkat(0x7777, z(&one_dir).as_slice(), AT_REMOVEDIR), "an absolute name ignores a number that is no handle");
+    c.fails(linux::unlinkat(0x7777, z("x").as_slice(), 0), EBADF, "a relative name below a number that is no handle is EBADF");
+    c.fails(linux::unlinkat(0x8000_0004, z("x").as_slice(), 0), EBADF, "a relative name below a number with the top bit is EBADF");
+    c.is(unsafe { linux::close(sock) } == 0, "the socket is closed");
+    // three names of 255 units of 3 bytes each (765 bytes), listed with the least buffer
+    let mut more = 0;
+    while more < 3 {
+        let mut name = String::new();
+        name.push(char::from_u32(0x20AC + more).unwrap_or('A'));
+        let mut at = 1;
+        while at < 255 {
+            name.push('\u{20ac}');
+            at += 1;
+        }
+        c.is(put(&format!("{}/{}", listing, name), ""), "a file with a name of 255 units");
+        more += 1;
+    }
+    let handle = open_dir(&listing);
+    match list_open(handle, 1024) {
+        Some((all, calls)) => {
+            let mut found = 0;
+            for entry in all.iter() { if entry.name.len() == 765 { found += 1; } }
+            c.is(found == 3, "three names of 765 bytes come back whole through buffers of 1024");
+            c.is(all.len() == 2 + 4 + 3 && calls > 1, "all entries over more than one call, none lost");
+        }
+        None => c.is(false, "list with buffers of 1024 bytes"),
+    }
+    drop_handle(handle);
+    // a name that is no UTF-16 (an unpaired surrogate) comes back as U+FFFD
+    let mut odd = units(&format!("{}/odd-", listing));
+    odd.pop();
+    odd.push(0xD800);
+    odd.push(0x78);
+    odd.push(0);
+    let none: *mut u8 = 0 as *mut u8;
+    let odd_handle = unsafe { CreateFileW(odd.as_ptr(), GENERIC_WRITE, SHARE_ALL, none, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0) };
+    c.is(odd_handle != INVALID, "a file whose name has an unpaired surrogate");
+    drop_handle(odd_handle);
+    let got = names(&listing);
+    c.is(contains(&got, "odd-\u{fffd}x"), "the unpaired surrogate comes back as U+FFFD");
+    c.is(delete_units(&odd), "the file with the unpaired surrogate is deleted by its UTF-16 name");
+
+    // a big directory: more entries than one buffer holds
+    let big = format!("{}/big", base);
+    c.works(mkdir(&big), "mkdir big");
+    let mut made = 0;
+    while made < 600 {
+        if !put(&format!("{}/entry-with-a-longish-name-{}.dat", big, made), "") { break; }
+        made += 1;
+    }
+    c.is(made == 600, "600 files made");
+    let got = names(&big);
+    c.is(got.len() == 600, "600 entries listed over several buffers");
+    let mut distinct = got.clone();
+    distinct.dedup();
+    c.is(distinct.len() == 600, "no entry twice");
+    // a directory that changes while it is listed: it ends, no name comes twice, and what stayed is found
+    let handle = open_dir(&big);
+    let mut seen: Vec<String> = Vec::new();
+    let mut buffer = vec![0u8; 1024];
+    let mut round = 0;
+    let mut removed = 0;
+    loop {
+        let count = linux::getdents64(handle as u32, &mut buffer, 1024);
+        if count <= 0 { break; }
+        let mut at = 0usize;
+        while at < count as usize {
+            let length = (buffer[at + 16] as usize) + ((buffer[at + 17] as usize) << 8);
+            let mut end = at + 19;
+            while buffer[end] != 0 { end += 1; }
+            seen.push(String::from_utf8_lossy(&buffer[at + 19..end]).to_string());
+            at += length;
+        }
+        if removed < 20 {
+            // remove entries that have not been listed (the high numbers), and add new ones
+            let _ = unlink(&format!("{}/entry-with-a-longish-name-{}.dat", big, 599 - removed));
+            let _ = put(&format!("{}/new-while-listing-{}.dat", big, removed), "");
+            removed += 1;
+        }
+        round += 1;
+        if round > 5000 { break; }
+    }
+    drop_handle(handle);
+    let mut sorted = seen.clone();
+    sorted.sort();
+    sorted.dedup();
+    c.is(round <= 5000 && sorted.len() == seen.len(), "a directory that changes while it is listed ends, and no name comes twice");
+    c.is(seen.len() >= 400, "and finds what stayed");
+
+    // ---- remove: a file that is open elsewhere, a read-only file, a directory
+    let doomed = format!("{}/doomed.txt", base);
+    c.is(put(&doomed, "still here"), "make doomed.txt");
+    let open = hold(&doomed, SHARE_ALL);
+    c.works(unlink(&doomed), "unlinkat of a file that is open elsewhere");
+    c.is(!there(&doomed), "the name is gone at once");
+    c.is(put(&doomed, "second"), "the name can be made again");
+    c.is(is_get(&doomed, "second"), "the new file has the new text");
+    c.is(read_all(open).as_deref() == Some("still here"), "the old handle still reads the old file");
+    drop_handle(open);
+    // a file that is open without FILE_SHARE_DELETE cannot be removed: Windows does not allow it
+    let closed = hold(&doomed, FILE_SHARE_READ + FILE_SHARE_WRITE);
+    c.fails(unlink(&doomed), EBUSY, "unlinkat of a file that is open without FILE_SHARE_DELETE is EBUSY");
+    drop_handle(closed);
+    c.works(unlink(&doomed), "and works once it is closed");
+    let ro = format!("{}/ro.txt", base);
+    c.is(put(&ro, "ro"), "make ro.txt");
+    make_readonly(&ro);
+    c.works(unlink(&ro), "unlinkat of a read-only file");
+    c.is(!there(&ro), "the read-only file is gone");
+    c.fails(unlink(&format!("{}/nope", base)), ENOENT, "unlinkat of nothing is ENOENT");
+    c.fails(unlink(&listing), EISDIR, "unlinkat of a directory is EISDIR");
+    c.fails(rmdir(&format!("{}/f.txt", listing)), ENOTDIR, "rmdir of a file is ENOTDIR");
+    c.fails(rmdir(&format!("{}/nope", base)), ENOENT, "rmdir of nothing is ENOENT");
+    c.fails(rmdir(&listing), ENOTEMPTY, "rmdir of a directory with files is ENOTEMPTY");
+    c.works(rmdir(&format!("{}/d", listing)), "rmdir of an empty directory");
+    c.fails(linux::unlinkat(AT_FDCWD, z(&listing).as_slice(), 0x1), EINVAL, "unlinkat with a flag that is not known is EINVAL");
+    c.works(linux::unlinkat(AT_FDCWD, z(&format!("{}/f.txt", listing)).as_slice(), 0), "unlinkat");
+    c.works(
+        linux::unlinkat(AT_FDCWD, z(&format!("{}/via-dotdot", base)).as_slice(), AT_REMOVEDIR),
+        "unlinkat with AT_REMOVEDIR",
+    );
+    // a directory that another handle has open (listed) can be removed with POSIX semantics
+    let held = format!("{}/held", base);
+    c.works(mkdir(&held), "mkdir held");
+    let holder = open_dir(&held);
+    c.works(rmdir(&held), "rmdir of a directory that is open elsewhere");
+    drop_handle(holder);
+    // a directory with another kind of reparse point is a directory
+    let odd_dir = format!("{}/oddreparse", base);
+    c.works(mkdir(&odd_dir), "mkdir oddreparse");
+    if make_odd_reparse(&odd_dir) {
+        c.fails(unlink(&odd_dir), EISDIR, "unlinkat of a directory that has a reparse point of another kind is EISDIR");
+        c.is(kind_in(&base, "oddreparse") == 4, "it is listed as a directory");
+        c.works(rmdir(&odd_dir), "rmdir of a directory that has a reparse point of another kind");
+        c.is(!there(&odd_dir), "it is gone");
+    } else {
+        say("note: the odd reparse point could not be made\r\n");
+        c.works(rmdir(&odd_dir), "rmdir oddreparse");
+    }
+
+    // ---- rename
+    let (one, two) = (format!("{}/one.txt", base), format!("{}/two.txt", base));
+    c.is(put(&one, "one") && put(&two, "two"), "make one.txt and two.txt");
+    c.works(rename(&one, &two), "rename over an existing file");
+    c.is(!there(&one) && is_get(&two, "one"), "the target has the source's text");
+    c.is(put(&one, "uno"), "make one.txt again");
+    c.fails(rename_flags(&one, &two, 1), EEXIST, "RENAME_NOREPLACE over an existing file is EEXIST");
+    c.is(is_get(&two, "one") && is_get(&one, "uno"), "and nothing moved");
+    let three = format!("{}/three.txt", base);
+    c.works(rename_flags(&one, &three, 1), "RENAME_NOREPLACE to a new name works");
+    c.fails(rename_flags(&three, &one, 2), EINVAL, "RENAME_EXCHANGE is EINVAL");
+    c.fails(rename_flags(&three, &one, 4), EINVAL, "RENAME_WHITEOUT is EINVAL");
+    c.fails(rename_flags(&three, &one, 8), EINVAL, "a flag that is not known is EINVAL");
+    c.works(rename(&three, &three), "rename of a name to itself");
+    c.is(is_get(&three, "uno"), "and the file is as it was");
+    c.works(rename(&three, &one), "rename back");
+    let holder = hold(&two, SHARE_ALL);
+    c.works(rename(&one, &two), "rename over a file that is open elsewhere");
+    c.is(is_get(&two, "uno"), "the new text is under the name");
+    drop_handle(holder);
+    c.is(put(&one, "ein"), "make one.txt once more");
+    make_readonly(&two);
+    c.works(rename(&one, &two), "rename over a read-only file");
+    c.is(is_get(&two, "ein"), "the read-only target was replaced");
+    let moving = hold(&two, SHARE_ALL);
+    let moved = format!("{}/moved.txt", base);
+    c.works(rename(&two, &moved), "rename a file that is open elsewhere");
+    c.is(!there(&two) && there(&moved), "the file is under its new name");
+    drop_handle(moving);
+    let closed = hold(&moved, FILE_SHARE_READ);
+    c.fails(rename(&moved, &two), EBUSY, "rename of a file that is open without FILE_SHARE_DELETE is EBUSY");
+    drop_handle(closed);
+    c.fails(rename(&format!("{}/nope", base), &two), ENOENT, "rename of nothing is ENOENT");
+    c.fails(rename(&moved, &format!("{}/nodir/x", base)), ENOENT, "rename into a missing directory is ENOENT");
+    c.works(mkdir(&format!("{}/d1", base)), "d1");
+    c.works(mkdir(&format!("{}/d2", base)), "d2");
+    c.works(rename(&format!("{}/d1", base), &format!("{}/d2", base)), "rename a directory over an empty directory");
+    c.works(mkdir(&format!("{}/d1", base)), "d1 again");
+    c.is(put(&format!("{}/d2/x", base), "x"), "x in d2");
+    c.fails(rename(&format!("{}/d1", base), &format!("{}/d2", base)), ENOTEMPTY, "rename a directory over a full directory is ENOTEMPTY");
+    c.fails(rename(&moved, &format!("{}/d2", base)), EISDIR, "rename a file over a directory is EISDIR");
+    c.fails(rename(&format!("{}/d1", base), &moved), ENOTDIR, "rename a directory over a file is ENOTDIR");
+    c.works(rename(&format!("{}/d1", base), &format!("{}/d3", base)), "rename a directory to a new name");
+    c.works(rename(&format!("{}/d3", base), &format!("{}/d2/inner", base)), "rename a directory into another");
+    c.fails(rename(&format!("{}/d2", base), &format!("{}/d2/inner/deeper", base)), EINVAL, "rename a directory into itself is EINVAL");
+    c.fails(rename(&format!("{}/d2", base), &format!("{}\\D2\\inner", base)), EINVAL, "rename a directory into itself, with another case, is EINVAL");
+
+    // ---- a tree with read-only files, removed bottom up as remove_dir_all does
+    let tree = format!("{}/tree", base);
+    c.works(mkdir(&tree), "tree");
+    c.works(mkdir(&format!("{}/x", tree)), "tree/x");
+    c.works(mkdir(&format!("{}/x/y", tree)), "tree/x/y");
+    c.is(put(&format!("{}/x/y/deep.txt", tree), "deep") && put(&format!("{}/x/top.txt", tree), "top"), "files in it");
+    make_readonly(&format!("{}/x/y/deep.txt", tree));
+    make_readonly(&format!("{}/x/top.txt", tree));
+    c.works(unlink(&format!("{}/x/y/deep.txt", tree)), "unlinkat of a read-only file in a tree");
+    c.works(unlink(&format!("{}/x/top.txt", tree)), "and another");
+    c.works(rmdir(&format!("{}/x/y", tree)), "rmdir y");
+    c.works(rmdir(&format!("{}/x", tree)), "rmdir x");
+    c.works(rmdir(&tree), "rmdir tree");
+
+    // ---- the *at calls with a directory descriptor: a name is taken from the directory that the handle is open on
+    let anchor = format!("{}/anchor", base);
+    c.works(mkdir(&anchor), "mkdir anchor");
+    let handle = open_dir(&anchor);
+    let fd = handle as u32;
+    c.works(linux::mkdirat(fd, z("child").as_slice(), 0o777), "mkdirat relative to a directory descriptor");
+    c.is(there(&format!("{}/child", anchor)), "the child is in the directory that the descriptor is open on");
+    c.works(
+        linux::mkdirat(fd, z(&format!("{}/abs-ignores-fd", base)).as_slice(), 0o777),
+        "mkdirat with an absolute path ignores the descriptor",
+    );
+    c.works(linux::renameat2(fd, z("child").as_slice(), fd, z("child2").as_slice(), 0), "renameat2 between two names of one descriptor");
+    c.works(linux::unlinkat(fd, z("child2").as_slice(), AT_REMOVEDIR), "unlinkat of a directory by descriptor");
+    c.fails(linux::mkdirat(0x7777, z("child").as_slice(), 0o777), EBADF, "mkdirat with a number that is no handle is EBADF");
+    c.works(rmdir(&format!("{}/abs-ignores-fd", base)), "clean abs-ignores-fd");
+    drop_handle(handle);
+
+    // ---- exact names through a descriptor: a name that a listing gave is handed to `unlinkat`, `mkdirat` and `renameat2`
+    // with the descriptor of its directory, and Windows must not read it as another name (`foo.` is not `foo`, a trailing
+    // space is a part of the name, `nul` is a file name and not the device).
+    let vb = format!("\\\\?\\{}", base);
+    let tree = format!("{}\\exact", vb);
+    c.works(mkdir(&tree), "mkdir exact");
+    c.works(mkdir(&format!("{}\\keep-neighbor", vb)), "a neighbor outside the tree");
+    c.is(put(&format!("{}\\keep-neighbor\\foo", vb), "neighbor"), "a file foo in the neighbor");
+    c.works(mkdir(&format!("{}\\foo", vb)), "a directory foo next to the tree");
+    c.is(put(&format!("{}\\foo\\keep.txt", vb), "k"), "a file in it");
+    let exact_names = ["foo", "foo.", "bar ", "nul"];
+    for name in exact_names.iter() {
+        c.works(mkdir(&format!("{}\\{}", tree, name)), "mkdir of an exact name (verbatim)");
+        c.is(put(&format!("{}\\{}\\inner.txt", tree, name), name), "a file in it");
+    }
+    let listed = names(&tree);
+    c.is(listed.len() == 4, "the tree lists four names");
+    c.is(contains(&listed, "foo") && contains(&listed, "foo.") && contains(&listed, "bar ") && contains(&listed, "nul"), "foo, foo., 'bar ' and nul are four different names");
+    let handle = open_dir(&tree);
+    let fd = handle as u32;
+    c.works(unlink(&format!("{}\\foo.\\inner.txt", tree)), "remove the file inside foo. (the verbatim path, since a two-part name with a trailing dot is cleaned by the shared module)");
+    c.works(linux::unlinkat(fd, z("foo.").as_slice(), AT_REMOVEDIR), "unlinkat of foo. through the descriptor");
+    let listed = names(&tree);
+    c.is(listed.len() == 3 && contains(&listed, "foo") && !contains(&listed, "foo."), "only foo. was removed, foo is still there");
+    c.is(is_get(&format!("{}\\foo\\inner.txt", tree), "foo"), "the file in foo is untouched");
+    c.works(linux::mkdirat(fd, z("baz.").as_slice(), 0o777), "mkdirat of an exact name with a trailing dot");
+    c.works(linux::mkdirat(fd, z("baz").as_slice(), 0o777), "mkdirat of baz is another name");
+    let listed = names(&tree);
+    c.is(contains(&listed, "baz.") && contains(&listed, "baz"), "baz. and baz are two directories");
+    c.works(linux::renameat2(fd, z("baz.").as_slice(), fd, z("moved ").as_slice(), 0), "renameat2 to an exact name with a trailing space");
+    let listed = names(&tree);
+    c.is(contains(&listed, "moved ") && !contains(&listed, "moved") && !contains(&listed, "baz."), "the name is 'moved ' with its space");
+    c.works(linux::renameat2(fd, z("nul").as_slice(), fd, z("nul2").as_slice(), 0), "renameat2 of the directory named nul");
+    c.works(linux::mkdirat(fd, z("nul").as_slice(), 0o777), "mkdirat of a directory named nul");
+    c.is(names(&tree).len() == 6, "the tree has six names");
+    drop_handle(handle);
+    let removed_exact = remove_tree(&tree);
+    c.is(removed_exact == 10, "remove_dir_all of the tree removes every name in it and the tree");
+    c.is(!there(&tree), "the tree is gone");
+    c.is(is_get(&format!("{}\\keep-neighbor\\foo", vb), "neighbor") && is_get(&format!("{}\\foo\\keep.txt", vb), "k"), "the neighbors outside the tree survive");
+    c.works(unlink(&format!("{}\\keep-neighbor\\foo", vb)), "clean the neighbor");
+
+    // ---- a directory that is replaced under a descriptor: the descriptor's directory was moved, so a name joined to the
+    // path that the handle had when it was opened would reach another place. The call looks at where the handle that it
+    // opened really is.
+    let moved_dir = format!("{}\\movable", vb);
+    c.works(mkdir(&moved_dir), "mkdir movable");
+    c.is(put(&format!("{}\\x.txt", moved_dir), "m"), "a file in it");
+    let handle = open_dir(&moved_dir);
+    let fd = handle as u32;
+    c.works(rename(&moved_dir, &format!("{}\\movable2", vb)), "move the directory while it is open");
+    // The handle follows the directory; the answer for a name in it is the file in the moved directory.
+    c.works(linux::unlinkat(fd, z("x.txt").as_slice(), 0), "unlinkat through a descriptor whose directory was moved removes the file in it");
+    c.is(!there(&format!("{}\\movable2\\x.txt", vb)), "the file in the moved directory is gone");
+    drop_handle(handle);
+
+    // `confirm` is the check that a handle that was opened by a joined name is where the descriptor's directory is. The
+    // race that it closes cannot be made to happen on purpose, so the function is asked directly: a name that was
+    // resolved against one directory, and a handle that was opened in another.
+    let one = format!("{}\\one-dir", vb);
+    let other = format!("{}\\other-dir", vb);
+    c.works(mkdir(&one), "mkdir one-dir");
+    c.works(mkdir(&other), "mkdir other-dir");
+    c.is(put(&format!("{}\\f.txt", one), "f") && put(&format!("{}\\f.txt", other), "g"), "a file f.txt in each");
+    let in_one = hold(&format!("{}\\f.txt", one), SHARE_ALL);
+    let in_other = hold(&format!("{}\\f.txt", other), SHARE_ALL);
+    let one_dir = open_dir(&one);
+    match resolve(Some(one_dir), b"f.txt") {
+        Ok(target) => {
+            c.is(matches!(confirm(&target, in_one), Ok(handle) if handle == in_one), "a handle in the directory is where the descriptor puts it");
+            c.is(matches!(confirm(&target, in_other), Err(2)), "a handle in another directory is refused with ENOENT");
+        }
+        Err(_) => c.is(false, "resolve of f.txt against a directory handle"),
+    }
+    drop_handle(in_one);
+    drop_handle(one_dir);
+    // (`confirm` closed `in_other` when it refused it.)
+
+    // ---- clean up
+    let removed_names = remove_tree(&base);
+    c.is(removed_names > 50, "clean up removed the tree");
+    c.is(!there(&base), "clean up done");
+    c.is(cwd() == start, "the working directory is where it began");
+
+    say("done ");
+    say(number(c.total as isize).as_str());
+    say(" checks, ");
+    say(number(c.failed as isize).as_str());
+    say(" failed\r\n");
+    if c.failed > 255 { 255 } else { c.failed as u8 }
+}

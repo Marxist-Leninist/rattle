@@ -1,0 +1,98 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `head` gives for some requests, and what it refuses.
+
+from RattleHttp.Reading use computes, head
+from std.List use [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+from text.TextBytes use bytes
+
+-- RFC 9112, section 2.1
+from_the_rfc :
+    head
+      (bytes "GET /hello.txt HTTP/1.1\r\nUser-Agent: curl/7.64.1\r\nHost: www.example.com\r\n\r\n")
+    ≡ some
+        (record {
+          method = bytes "GET";
+          target = bytes "/hello.txt";
+          major = 1;
+          minor = 1;
+          fields = [
+            record { name = bytes "User-Agent"; value = bytes "curl/7.64.1" },
+            record { name = bytes "Host"; value = bytes "www.example.com" },
+          ];
+        },
+          [])
+unfolding computes
+from_the_rfc = refl
+
+-- The body is not part of the head. Blanks around a value are not part of the value, and it may be empty.
+blanks_and_a_body :
+    head (bytes "PUT * HTTP/1.0\r\nA: \t b  c \t\r\nD:\r\n\r\nbody")
+    ≡ some
+        (record {
+          method = bytes "PUT";
+          target = bytes "*";
+          major = 1;
+          minor = 0;
+          fields = [
+            record { name = bytes "A"; value = bytes "b  c" },
+            record { name = bytes "D"; value = [] },
+          ];
+        },
+          bytes "body")
+unfolding computes
+blanks_and_a_body = refl
+
+-- ---- what two servers could read in two ways
+
+space_before_the_colon : head (bytes "GET / HTTP/1.1\r\nContent-Length : 5\r\n\r\n") ≡ none
+unfolding computes
+space_before_the_colon = refl
+
+folded_line : head (bytes "GET / HTTP/1.1\r\nA: b\r\n c\r\n\r\n") ≡ none
+unfolding computes
+folded_line = refl
+
+space_before_the_first_name : head (bytes "GET / HTTP/1.1\r\n A: b\r\n\r\n") ≡ none
+unfolding computes
+space_before_the_first_name = refl
+
+line_feed_alone : head (bytes "GET / HTTP/1.1\r\nA: b\nC: d\r\n\r\n") ≡ none
+unfolding computes
+line_feed_alone = refl
+
+carriage_return_alone : head (bytes "GET / HTTP/1.1\r\nA: b\rC: d\r\n\r\n") ≡ none
+unfolding computes
+carriage_return_alone = refl
+
+zero_byte : head (bytes "GET / HTTP/1.1\r\nA: b\0c\r\n\r\n") ≡ none
+unfolding computes
+zero_byte = refl
+
+space_in_the_target : head (bytes "GET /a b HTTP/1.1\r\n\r\n") ≡ none
+unfolding computes
+space_in_the_target = refl
+
+-- ---- what is no head
+
+two_spaces : head (bytes "GET  / HTTP/1.1\r\n\r\n") ≡ none
+unfolding computes
+two_spaces = refl
+
+small_letters : head (bytes "GET / http/1.1\r\n\r\n") ≡ none
+unfolding computes
+small_letters = refl
+
+no_version : head (bytes "GET /\r\n\r\n") ≡ none
+unfolding computes
+no_version = refl
+
+no_name : head (bytes "GET / HTTP/1.1\r\n: b\r\n\r\n") ≡ none
+unfolding computes
+no_name = refl
+
+no_empty_line : head (bytes "GET / HTTP/1.1\r\nA: b\r\n") ≡ none
+unfolding computes
+no_empty_line = refl

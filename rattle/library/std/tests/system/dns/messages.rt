@@ -28,6 +28,10 @@ fn main() {
     print!("{:?} {} ", resolver.servers, resolver.search.len());
     println!("{} {:?} {}", resolver.dots, resolver.timeout, resolver.attempts);
     println!("{:?}", Resolver::parse(b"nameserver ::1\nnameserver x\n nameserver\t10.0.0.2\r\n").servers);
+    // A zone is an interface's name or its index. Linux always gives the loopback interface the index 1.
+    let zones = b"nameserver fe80::1%lo\nnameserver fe80::1%no-such\nnameserver fe80::1%\n\
+        nameserver fe80::1%../net/lo\nnameserver 10.0.0.2%lo\nnameserver fe80::2%7\n";
+    println!("{:?}", Resolver::parse(zones).servers);
     println!("{:?}", Name::new(b"a.bc", b"d.").unwrap().question(0x102, IPV6));
     for host in ["", "a..b", ".a", &"a".repeat(64), &"a.".repeat(127)] {
         println!("{}", Name::new(host.as_bytes(), b"b").is_some());
@@ -49,6 +53,17 @@ fn main() {
                 }
             }
         }
+    }
+
+    let question = Name::new(b"both", b"").unwrap().question(7, IPV4);
+    let mut bad_label = replies(&question, false).remove(0);
+    bad_label[question.len()] = 0x80;
+    println!("bad label: {}", describe(answer_to(&question, &bad_label)));
+    // A CNAME target with extra bytes inside its RDATA must not grant an address.
+    for kind in [IPV4, IPV6] {
+        let question = Name::new(b"badalias", b"").unwrap().question(7, kind);
+        let reply = replies(&question, false).remove(0);
+        assert!(matches!(answer_to(&question, &reply), Some(Answer::Failed)));
     }
     println!("{}", accepted > 0);
 }

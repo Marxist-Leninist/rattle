@@ -6,6 +6,8 @@ Everything longer is here, one topic per file.
 | File | What it specifies |
 |---|---|
 | `primer.md` | for an agent that has never seen AnTT and is to write proofs in it. It is short and made to be searched: a first screen with the five commands and where each topic is, then what AnTT lacks, the work loop, how to find a declaration, the language, paths and propositions, pitfalls. Its snippets stand in the files of `primer/`, and `crates/antt/tests/primer.rs` fails when AnTT no longer does what the text says |
+| `first-proof.md` | a first walk-through for a person new to AnTT: a project, a definition, two proofs, and the three messages a beginner meets first, with the real output; the project is in `first-proof/` |
+| [`editor-setup.md`](editor-setup.md) | run `antt lsp` in VS Code and Zed on macOS, with hover and go-to-definition on the first proof |
 | `primer-goals.md`, `primer-language.md`, `primer-tactics.md`, `primer-pitfalls.md` | the primer's fine print, under its section numbers: §2 and §3 (holes, probes, how terms are printed, errors); §4 (the language); §4.9 and §4.10 (the tactics); §6 (pitfalls, with measurements). The same test checks them |
 | `primer-cubes.md` | the cubical notation, which the primer leaves out: squares, dependent paths, higher inductive types; the same test checks it |
 | `slow-checks.md` | for whoever writes AnTT proofs, when a check is slow or stops at a limit: when to stop, four looks that find the costly declaration and show where its steps go, and the questions that lead to ONE of the files under `slow-checks/`, one a cause (symptom, why, a test of one run, cures with code and their price), with `slow-checks/toys/` for the small files whose figures the pages quote |
@@ -37,6 +39,9 @@ Everything longer is here, one topic per file.
 | `debug-only-checks.md` | every `debug_assert!` and `debug_assertions` in the crates, by file and item, and why it may stay; the rule; the gate compares the table with the code |
 | `elaborator/` | the elaborator's specification, one file per chapter (`README.md` indexes them): pipeline, lexing/layout/mixfix, scope checking, the bidirectional rules, metavariables, the compiler of matches (`matches/`, with its own numbering) and the derived definitions, the report and the formatter; these files are kept one sentence per line |
 | `elaborator/crates.md` | the crates of the elaborator: what each is and what it links |
+| `building-on-macos.md` | building and checking AnTT on an Apple silicon Mac, and what was measured |
+| `macos-build-id.md` | why the cache key on macOS (source hash plus the linker's `LC_UUID`) tells builds apart |
+| `windows-build-id.md` | the same for Windows, where the linker's hash of the file tells builds apart, and why the PDB's GUID does not |
 | `packaging.md` | libraries, imports and the build: the grammar of record of a file's header (`from a.b use c, d as e`, `mod B`, `pub`; built), who may name what, the tree of modules under `src/Lib.antt`, libraries under `<root>/src/`, the always-required project file, the per-file interface artifact the Bazel rules will need — what is built (one sentence per line, see `elaborator/`'s row) |
 | `listing.md` | the grammar of what `antt print X.oantt` writes: a checked module's items, the heads of the s-expression notation and the order of their parts, what has no listing; and how a name is spelled, in a listing and in core text alike ("Names") |
 | `core-checker.md` | `antt-core`, a checker with no elaborator: what it reads, what its exit status says and does not say, what it trusts |

@@ -25,9 +25,19 @@ root() {
   ls "${1%:*}"/src/{lib,main}.rt "build/${1%:*}/src/lib.rt" 2> /dev/null || true
 }
 
+# TARGET=x86_64-windows (windows.sh) adds what a crate lists in `windows.deps` beside its BUILD.bazel: one crate a line.
+# TARGET=wasm32-unknown-unknown (../tests/wasm/run.sh) adds `wasm.deps` in the same way.
+# Bazel does not read the files, and a Linux build never sets TARGET.
 dependencies() {
+  local list
   [ "$1" = library/core ] || echo library/core
   sed -En 's|^ *(deps = \[)?"//([^"]*).*|\2|p' "${1%:*}/BUILD.bazel"
+  case "${TARGET:-}" in
+    x86_64-windows) list=windows.deps ;;
+    wasm32-unknown-unknown) list=wasm.deps ;;
+    *) return 0 ;;
+  esac
+  if [ -f "${1%:*}/$list" ]; then cat "${1%:*}/$list"; fi
 }
 
 # Lists a crate and all those below it, each after its dependencies.
@@ -50,15 +60,22 @@ require_same_crates() {
     ../antt/Cargo.lock "$1" >&2 || { echo "error: $1 has crates that antt's lock file lacks" >&2; exit 1; }
 }
 
-# build_antt OPTION... Cargo runs in antt's folder, which chooses the toolchain.
-# Its copy of antt's lock file changes only in the allocator.
+# build_antt PACKAGE OPTION... Cargo runs in antt's folder, which chooses the toolchain.
+# Its copy of antt's lock file changes only in the allocator. Cargo hashes the path of a crate from
+# outside the workspace into its symbols, so the allocator is reached through a link in antt's
+# target/, which Git ignores. With for-musl.sh, the executable then does not depend on where the
+# checkout, Cargo's home or the toolchain lies.
 build_antt() {
+  local antt
+  antt=$(cd ../antt && pwd -P)
   install -D -m 644 ../antt/Cargo.lock build/cargo/antt/Cargo.lock
-  env -C ../antt cargo build --release --package antt --target $musl "$@" \
+  mkdir -p "$antt/target"
+  ln -sfn "$PWD/bootstrap/image/for-antt" "$antt/target/for-antt"
+  env -C ../antt cargo build --release --package "$1" --target $musl "${@:2}" \
     --config "resolver.lockfile-path='$PWD/build/cargo/antt/Cargo.lock'" \
-    --config "patch.crates-io.mimalloc.path='$PWD/bootstrap/image/for-antt'"
+    --config "patch.crates-io.mimalloc.path='$antt/target/for-antt'"
   require_same_crates build/cargo/antt/Cargo.lock
-  install -D build/cargo/$musl/release/antt build/cargo/release/antt
+  install -D build/cargo/$musl/release/"$1" build/cargo/release/"$1"
 }
 
 # Writes the three crates that are computed from other sources. Their build files do the same.
@@ -149,9 +166,9 @@ require_plain_files() {
   done
 }
 
-# step COMPILER FOLDER CRATE STEP ARGUMENT..
+# step COMPILER FOLDER CRATE STEP ARGUMENT.. It is for $TARGET, if that is set.
 step() {
-  ${RUN_UNDER:-} "$1" "$4" --library-crates core,os,access,heap,global,alloc,std \
+  ${RUN_UNDER:-} "$1" "$4" ${TARGET:+--target "$TARGET"} --library-crates core,os,access,heap,global,alloc,std \
     --crate-name "$(name "$3")" --output "$2/$(name "$3").$4" "${@:5}"
 }
 
@@ -180,10 +197,28 @@ compile() {
   for job in "${jobs[@]}"; do wait "$job"; done
 }
 
+# write_shims COMPILER FOLDER. Writes FOLDER/antt.shims, the Rust source that the image's functions come from.
+# The interfaces of compiler/antt and of the crates below it have to be in FOLDER already.
+write_shims() {
+  source_step "$@" compiler/antt shims
+}
+
+# write_shims_alone COMPILER FOLDER. The same, for a host that has no stage 2 and only wants the shims, as a Windows
+# build of the image does. It makes just those interfaces, which is a small part of what stage 2 makes.
+write_shims_alone() {
+  local crate
+  for crate in $(crates compiler/antt); do
+    source_step "$1" "$2" "$crate" interface &
+    source_step "$1" "$2" "$crate" codegen-interface
+    wait $!
+  done
+  write_shims "$@"
+}
+
 # compile_with_prover COMPILER FOLDER. It also writes the two files that the image needs.
 compile_with_prover() {
   compile "$@" compiler/cli/rattle
-  source_step "$@" compiler/antt shims
+  write_shims "$@"
   step "$@" rattle imports "$2"/*.object
 }
 

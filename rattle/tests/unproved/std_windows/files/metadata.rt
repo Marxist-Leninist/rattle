@@ -1,0 +1,226 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What `std::fs` callers read of a file (`Metadata::is_dir`, `is_file`, `is_symlink`, `len`, `modified`, `accessed`,
+//! `created`, `permissions().readonly()`) and the file operations on top of the status and control calls
+//! (`set_permissions`, `set_len`, `sync_all`, `sync_data`, `lock`, `try_lock`, `unlock`, `set_modified`, `set_times`,
+//! `io::pipe`), through the public interface of `std` only. Run on Windows only. It writes `metadata.txt` (a line for
+//! each check that fails, and `metadata ok` if none), and exits with the number of the first check that failed.
+
+use std::fs::{self, File, FileTimes, OpenOptions, TryLockError};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
+use std::os::windows::kernel32::{CreateDirectoryW, CreateSymbolicLinkW};
+use std::time::{Duration, UNIX_EPOCH};
+
+#[derive(Drop)]
+struct Report {
+    text: String,
+    first: u8,
+}
+
+impl Report {
+    fn check(&mut self, number: u8, what: &str, ok: bool) {
+        if !ok {
+            self.text.push_str("FAIL ");
+            self.text.push_str(what);
+            self.text.push('\n');
+            if self.first == 0 {
+                self.first = number;
+            }
+        }
+    }
+}
+
+fn wide(name: &str) -> Vec<u16> {
+    let mut units = Vec::new();
+    for unit in name.encode_utf16() {
+        units.push(unit);
+    }
+    units.push(0);
+    units
+}
+
+fn code_of<T: Drop>(result: Result<T, std::io::Error>) -> Option<i32> {
+    match result {
+        Ok(_) => None,
+        Err(error) => error.raw_os_error(),
+    }
+}
+
+fn seconds_of(time: std::time::SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).unwrap().as_secs()
+}
+
+fn main() -> u8 {
+    let mut report = Report { text: String::new(), first: 0 };
+    let r = &mut report;
+
+    // A file: what a program asks of it.
+    File::create("m.txt").unwrap().write_all(b"twelve bytes").unwrap();
+    let m = fs::metadata("m.txt").unwrap();
+    r.check(1, "is_file", m.is_file());
+    r.check(1, "not is_dir", !m.is_dir());
+    r.check(1, "not is_symlink", !m.is_symlink());
+    r.check(1, "len", m.len() == 12);
+    r.check(1, "not readonly", !m.permissions().readonly());
+    let modified = seconds_of(m.modified().unwrap());
+    r.check(1, "modified is of this century", modified > 1_577_836_800 && modified < 4_102_444_800);
+    r.check(1, "accessed is too", seconds_of(m.accessed().unwrap()) > 1_577_836_800);
+    r.check(
+        1,
+        "nlink, ino and mode",
+        m.nlink() == 1 && m.ino() != 0 && m.mode() & 0o170000 == 0o100000 && m.size() == 12,
+    );
+    let from_file = File::open("m.txt").unwrap().metadata().unwrap();
+    r.check(
+        1,
+        "File::metadata is the same",
+        from_file.len() == 12 && from_file.ino() == m.ino() && from_file.is_file(),
+    );
+    r.check(1, "metadata of a missing file is NotFound (2)", code_of(fs::metadata("none.txt")) == Some(2));
+    r.check(1, "of a missing directory too", code_of(fs::metadata("none/x")) == Some(2));
+
+    // A directory.
+    let made = unsafe { CreateDirectoryW(wide("dir").as_ptr(), 0 as *mut u8) };
+    r.check(2, "make dir", made != 0);
+    let d = fs::metadata("dir").unwrap();
+    r.check(2, "is_dir", d.is_dir() && !d.is_file() && !d.is_symlink());
+    r.check(2, "a directory is not readonly", !d.permissions().readonly());
+    let mut permissions = d.permissions();
+    permissions.set_readonly(true);
+    r.check(2, "set_permissions of a directory", fs::set_permissions("dir", permissions).is_ok());
+    r.check(2, "readonly now", fs::metadata("dir").unwrap().permissions().readonly());
+    let mut permissions = fs::metadata("dir").unwrap().permissions();
+    permissions.set_readonly(false);
+    r.check(
+        2,
+        "and not again",
+        fs::set_permissions("dir", permissions).is_ok() && !fs::metadata("dir").unwrap().permissions().readonly(),
+    );
+
+    // A symbolic link, where the machine allows one.
+    if unsafe { CreateSymbolicLinkW(wide("link.txt").as_ptr(), wide("m.txt").as_ptr(), 2) } != 0 {
+        let l = fs::symlink_metadata("link.txt").unwrap();
+        r.check(3, "symlink_metadata of a link is_symlink", l.is_symlink() && !l.is_file() && !l.is_dir());
+        r.check(3, "created is known (statx)", l.created().is_ok());
+        let followed = fs::metadata("link.txt").unwrap();
+        r.check(3, "metadata follows it", followed.is_file() && !followed.is_symlink() && followed.len() == 12);
+        r.check(3, "symlink_metadata of a file is the file", fs::symlink_metadata("m.txt").unwrap().is_file());
+        let mut text = String::new();
+        r.check(
+            3,
+            "and it reads",
+            File::open("link.txt").unwrap().read_to_string(&mut text).is_ok() && text == "twelve bytes",
+        );
+    }
+
+    // Permissions: the read-only attribute.
+    let mut permissions = fs::metadata("m.txt").unwrap().permissions();
+    permissions.set_readonly(true);
+    r.check(4, "set_permissions", fs::set_permissions("m.txt", permissions).is_ok());
+    r.check(4, "readonly", fs::metadata("m.txt").unwrap().permissions().readonly());
+    r.check(
+        4,
+        "opening it for writing is PermissionDenied (13)",
+        code_of(OpenOptions::new().write(true).open("m.txt")) == Some(13),
+    );
+    r.check(4, "reading is fine", File::open("m.txt").is_ok());
+    {
+        let file = File::open("m.txt").unwrap();
+        let mut writable = file.metadata().unwrap().permissions();
+        writable.set_readonly(false);
+        r.check(4, "File::set_permissions on a file opened to read", file.set_permissions(writable).is_ok());
+    }
+    r.check(4, "not readonly", !fs::metadata("m.txt").unwrap().permissions().readonly());
+    r.check(4, "and writable again", OpenOptions::new().write(true).open("m.txt").is_ok());
+
+    // Size and flushing.
+    {
+        let mut file = OpenOptions::new().read(true).write(true).open("m.txt").unwrap();
+        r.check(5, "set_len shrinks", file.set_len(3).is_ok() && file.metadata().unwrap().len() == 3);
+        let mut text = String::new();
+        r.check(5, "and the data is the start", file.read_to_string(&mut text).is_ok() && text == "twe");
+        r.check(5, "set_len grows", file.set_len(10).is_ok() && fs::metadata("m.txt").unwrap().len() == 10);
+        let mut tail = Vec::new();
+        file.seek(SeekFrom::Start(3)).unwrap();
+        r.check(5, "with zeros", file.read_to_end(&mut tail).is_ok() && tail == vec![0u8; 7]);
+        r.check(
+            5,
+            "set_len past 4 GiB",
+            file.set_len((1u64 << 32) + 5).is_ok() && fs::metadata("m.txt").unwrap().len() == (1u64 << 32) + 5,
+        );
+        r.check(5, "and back", file.set_len(0).is_ok() && fs::metadata("m.txt").unwrap().len() == 0);
+        r.check(5, "sync_all", file.sync_all().is_ok());
+        r.check(5, "sync_data", file.sync_data().is_ok());
+    }
+    r.check(5, "sync_all of a file opened to read", File::open("m.txt").unwrap().sync_all().is_ok());
+    r.check(5, "set_len of a file opened to read is an error", File::open("m.txt").unwrap().set_len(1).is_err());
+
+    // Locks.
+    {
+        let first = OpenOptions::new().read(true).write(true).open("m.txt").unwrap();
+        let second = OpenOptions::new().read(true).write(true).open("m.txt").unwrap();
+        r.check(6, "lock", first.lock().is_ok());
+        r.check(6, "try_lock of another open file is WouldBlock", match second.try_lock() {
+            Err(TryLockError::WouldBlock) => true,
+            _ => false,
+        });
+        r.check(6, "try_lock_shared too", match second.try_lock_shared() {
+            Err(TryLockError::WouldBlock) => true,
+            _ => false,
+        });
+        r.check(6, "unlock", first.unlock().is_ok());
+        r.check(6, "try_lock now", second.try_lock().is_ok());
+        r.check(6, "unlock it", second.unlock().is_ok());
+        r.check(6, "lock_shared by both", first.lock_shared().is_ok() && second.try_lock_shared().is_ok());
+    }
+
+    // Times.
+    {
+        let file = OpenOptions::new().write(true).open("m.txt").unwrap();
+        let when = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        r.check(7, "set_modified", file.set_modified(when).is_ok());
+        r.check(7, "modified reads it back", fs::metadata("m.txt").unwrap().modified().unwrap() == when);
+        let accessed = UNIX_EPOCH + Duration::new(1_100_000_000, 500);
+        let modified = UNIX_EPOCH + Duration::new(1_200_000_000, 999_999_900);
+        r.check(7, "set_times", file.set_times(FileTimes::new().set_accessed(accessed).set_modified(modified)).is_ok());
+        let n = fs::metadata("m.txt").unwrap();
+        r.check(
+            7,
+            "accessed reads back, to 100 ns",
+            n.accessed().unwrap() == UNIX_EPOCH + Duration::new(1_100_000_000, 500),
+        );
+        r.check(7, "modified too", n.modified().unwrap() == modified);
+    }
+    {
+        let only = File::open("m.txt").unwrap();
+        r.check(
+            7,
+            "set_modified on a file opened to read",
+            only.set_modified(UNIX_EPOCH + Duration::from_secs(1_300_000_000)).is_ok(),
+        );
+        r.check(
+            7,
+            "and it is read back",
+            seconds_of(fs::metadata("m.txt").unwrap().modified().unwrap()) == 1_300_000_000,
+        );
+    }
+
+    // A pipe.
+    {
+        let (mut reader, mut writer) = std::io::pipe().unwrap();
+        r.check(8, "pipe write", writer.write_all(b"hello pipe").is_ok());
+        let mut four = [0u8; 5];
+        r.check(8, "pipe read", reader.read_exact(&mut four).is_ok() && &four == b"hello");
+        drop(writer);
+        let mut rest = Vec::new();
+        r.check(8, "end of file once the writer is gone", reader.read_to_end(&mut rest).is_ok() && rest == b" pipe");
+    }
+
+    if r.first == 0 {
+        r.text.push_str("metadata ok\n");
+    }
+    File::create("metadata.txt").unwrap().write_all(r.text.as_bytes()).unwrap();
+    r.first
+}

@@ -66,6 +66,12 @@ fn off(src: &str, ctx: &str, sub: &str) -> u32 {
         .unwrap_or_else(|| panic!("no {sub:?} in {ctx:?}"))) as u32
 }
 
+/// `file` under `dir`, with the system's separators, as a path that the front end makes from the names of modules is written.
+fn under(dir: &std::path::Path, file: &str) -> std::path::PathBuf {
+    file.split('/')
+        .fold(dir.to_path_buf(), |path, part| path.join(part))
+}
+
 fn span(src: &str, ctx: &str, sub: &str) -> Span {
     let s = off(src, ctx, sub);
     Span {
@@ -2135,7 +2141,10 @@ fn imports_resolve_across_files_in_the_editor() {
     let use_ = off(&src, "(double N.two)", "double");
     match a.definition(use_).as_slice() {
         [DefSite::OtherFile { path, .. }] => {
-            assert!(path.ends_with("Data/Nat/Double.antt"), "{path}");
+            assert!(
+                std::path::Path::new(path).ends_with("Data/Nat/Double.antt"),
+                "{path}"
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -2148,7 +2157,7 @@ fn imports_resolve_across_files_in_the_editor() {
     // the alias-qualified `N.two` leads to Data/Nat.antt; the module name in the import is a module
     let two = off(&src, "N.two))", "N.two");
     assert!(
-        matches!(a.definition(two).as_slice(), [DefSite::OtherFile { path, .. }] if path.ends_with("Data/Nat.antt"))
+        matches!(a.definition(two).as_slice(), [DefSite::OtherFile { path, .. }] if std::path::Path::new(path).ends_with("Data/Nat.antt"))
     );
     let modtok = off(&src, "from basic.Data.Nat.Double", "basic.Data.Nat.Double");
     assert_eq!(
@@ -2520,7 +2529,7 @@ fn a_host_says_which_module_a_text_is_and_no_project_file_is_asked() {
     let dir = std::env::temp_dir().join(format!("antt-ide-host-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("host")).expect("a folder is made");
-    let nat = dir.join("host/Nat.antt");
+    let nat = under(&dir, "host/Nat.antt");
     let text = "pub data ℕ : Type 0 where\n  zero : ℕ\n  suc : ℕ → ℕ\n";
     std::fs::write(&nat, text).expect("a file is written");
     std::fs::write(dir.join("host/Lib.antt"), "pub mod Nat\n").expect("a file is written");
@@ -2612,7 +2621,7 @@ fn the_name_on_a_mod_line_is_a_modules_name_and_leads_to_the_childs_file() {
         })
     };
     let whole = |file: &str| DefSite::OtherFile {
-        path: dir.join(file).display().to_string(),
+        path: under(&dir, file).display().to_string(),
         span: Span::new(0, 0),
     };
     let mut lib = analyzed("src/Lib.antt", root);
@@ -2657,7 +2666,7 @@ fn the_name_on_a_mod_line_is_a_modules_name_and_leads_to_the_childs_file() {
     assert_eq!((refused.span, refused.kind.as_str()), (gone, "Scope"));
     assert!(refused.message.contains("it has no file"), "{refused:?}");
     // a writer of lines and columns is told of the children's files, and the analysis rests on none of them
-    let files = ["src/A.antt", "src/B.antt"].map(|file| dir.join(file).display().to_string());
+    let files = ["src/A.antt", "src/B.antt"].map(|file| under(&dir, file).display().to_string());
     assert_eq!(lib.other_files(), files);
     write(
         "src/A.antt",
@@ -2696,7 +2705,7 @@ fn the_name_on_a_mod_line_is_a_modules_name_and_leads_to_the_childs_file() {
             "{line}"
         );
     }
-    let files = ["src/C.antt", "src/a_b.antt"].map(|file| dir.join(file).display().to_string());
+    let files = ["src/C.antt", "src/a_b.antt"].map(|file| under(&dir, file).display().to_string());
     assert_eq!(twice.other_files(), files);
     // a line that is refused though a file lies where the child's would, here the root's own: the session's question decides, not what can be read
     let own = "mod Lib\n";
@@ -2941,7 +2950,9 @@ fn placed_in(
 ) -> DefSite {
     let text = files.iter().find(|(f, _)| *f == file).expect("a file").1;
     DefSite::OtherFile {
-        path: dir.join(format!("src/{file}.antt")).display().to_string(),
+        path: under(dir, &format!("src/{file}.antt"))
+            .display()
+            .to_string(),
         span: span(text, ctx, sub),
     }
 }
@@ -3540,7 +3551,10 @@ fn an_analysis_names_the_imported_files_that_have_changed_on_disk() {
         panic!("the one rewritten module, no other: {changed:?}");
     };
     assert_eq!(name, "basic.Data.Nat.Double", "{changed:?}");
-    assert!(path.ends_with("Data/Nat/Double.antt"), "{changed:?}");
+    assert!(
+        std::path::Path::new(path).ends_with("Data/Nat/Double.antt"),
+        "{changed:?}"
+    );
     assert_eq!(
         import.map(|s| s.start),
         Some(off(
@@ -3574,6 +3588,42 @@ fn an_analysis_names_the_imported_files_that_have_changed_on_disk() {
     );
     std::fs::remove_file(&double).unwrap();
     assert_eq!(a.changed_files().len(), 1, "a removed file is named");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Two open documents can hold different versions of one import. Share its current hash,
+/// never the answer for a particular analysis. A new poll must read the disk again.
+#[test]
+fn a_poll_shares_an_import_across_versions() {
+    let dir = std::env::temp_dir().join(format!("antt-ide-poll-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(dir.join("antt-project.json"), r#"{"name":"p"}"#).unwrap();
+    std::fs::write(src.join("Lib.antt"), "pub mod M\npub mod A\npub mod B\n").unwrap();
+    let module = src.join("M.antt");
+    let analyze = |name: &str| {
+        let path = src.join(name);
+        let text = "from p.M use x\n\nabbrev y : Type 1\ny = x\n";
+        std::fs::write(&path, text).unwrap();
+        let a = antt_terms::with_large_stack(move |stack| {
+            crate::ide::analyze_path(&path, text, stack, None)
+        });
+        assert!(a.diagnostics().is_empty(), "{:?}", a.diagnostics());
+        a
+    };
+    let original = "abbrev pub x : Type 1\nx = Type 0\n-- a\n";
+    std::fs::write(&module, original).unwrap();
+    let mut a = analyze("A.antt");
+    std::fs::write(&module, original.replace("-- a", "-- b")).unwrap();
+    let mut b = analyze("B.antt");
+    let mut poll = antt_ide::FilePoll::default();
+    assert_eq!(a.changed_files_in(&mut poll).len(), 1);
+    std::fs::write(&module, original).unwrap();
+    assert!(b.changed_files_in(&mut poll).is_empty(), "same observation");
+    let mut next = antt_ide::FilePoll::default();
+    assert!(a.changed_files_in(&mut next).is_empty());
+    assert_eq!(b.changed_files_in(&mut next).len(), 1);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -3643,7 +3693,7 @@ fn an_analysis_of_a_file_that_no_mod_line_names_sees_the_line_come() {
     let dir = std::env::temp_dir().join(format!("antt-ide-no-mod-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("src")).unwrap();
-    let (root, path) = (dir.join("src/Lib.antt"), dir.join("src/Extra.antt"));
+    let (root, path) = (under(&dir, "src/Lib.antt"), dir.join("src/Extra.antt"));
     let project = r#"{"name": "p"}"#;
     std::fs::write(dir.join("antt-project.json"), project).unwrap();
     std::fs::write(&root, "").unwrap();
@@ -3723,7 +3773,12 @@ fn an_analysis_sees_a_file_come_or_go_while_it_runs() {
     ];
     for ((file, module), cached) in each.into_iter().flat_map(|it| [(it, false), (it, true)]) {
         let dir = laid_out("meanwhile", "p", &files);
-        std::os::unix::fs::symlink("../Aside.antt", dir.join("src/C/Link.antt")).unwrap();
+        // (`C` names `Link`, a link to `Aside`; where Windows will not make links, the case of `Aside` is left out)
+        let linked = crate::tests::try_link("../Aside.antt", dir.join("src/C/Link.antt"));
+        if !linked && file == "Aside" {
+            std::fs::remove_dir_all(&dir).unwrap();
+            continue;
+        }
         let (path, moved) = (dir.join("src/C.antt"), dir.join(format!("src/{file}.antt")));
         let cache = cached.then(|| crate::session::Cache {
             dir: dir.join("cache"),
@@ -5605,8 +5660,13 @@ fn the_editor_shows_the_same_of_imports_loaded_from_the_cache() {
         };
         let from_source = shown(None);
         for text in expected {
+            // (the one path in the texts is written with the system's separator, which `Debug` doubles)
+            let text = &match cfg!(windows) {
+                true => text.replace("src/Data/Par.antt", r"src\\Data\\Par.antt"),
+                false => text.to_string(),
+            };
             assert!(
-                from_source.iter().any(|l| l.contains(text)),
+                from_source.iter().any(|l| l.contains(text.as_str())),
                 "{}: {text}: {from_source:#?}",
                 path.display()
             );
@@ -6625,6 +6685,32 @@ fn the_alias_of_a_module_leads_to_the_module() {
     assert_eq!(own, alias);
 }
 
+/// A tuple literal's or a nested action's parentheses belong to its node: hovering either one answers
+/// with the term, and highlights it with them.
+#[test]
+fn tuple_parentheses_hover_as_the_tuple() {
+    let src = "\
+data A : Type 0 where
+  a : A
+data B : Type 0 where
+  b : B
+
+p : (A × B) × B
+p = ((a, b), b)
+";
+    let a = analyze(src);
+    assert!(a.diagnostics().is_empty(), "{:?}", a.diagnostics());
+    for (term, ty) in [("(a, b)", "A × B"), ("((a, b), b)", "(A × B) × B")] {
+        let pair = span(src, "p = ((a, b), b)", term);
+        for at in [pair.start, pair.end - 1] {
+            let h = a.hover(at).expect("tuple hover");
+            assert_eq!(h.declared, ty, "{term} at {at}");
+            assert_eq!(h.span, pair);
+        }
+    }
+    assert_eq!(a.hover(off(src, "(a, b)", "b")).unwrap().declared, "b : B");
+}
+
 #[test]
 fn a_nested_action_has_the_type_of_what_it_gave() {
     let src = "data N : Type 0 where\n  z : N\n  s : N → N\ndata Opt : Type 0 where\n  none : Opt\n  some : N → Opt\n\
@@ -6636,6 +6722,12 @@ fn a_nested_action_has_the_type_of_what_it_gave() {
     assert_eq!(chosen("s (← m)", "(← m)"), "N");
     assert_eq!(chosen("(← some x)", "(← some x)"), "N");
     assert_eq!(chosen("(← some x)", "some x"), "Opt");
+    let action = span(src, "s (← m)", "(← m)");
+    for at in [action.start, action.end - 1] {
+        let h = a.hover(at).expect("nested action hover");
+        assert_eq!(h.declared, "N");
+        assert_eq!(h.span, action);
+    }
 }
 
 /// A chosen stretch of the text answers with the type of the term that stands in it ([`Analysis::type_of`]).

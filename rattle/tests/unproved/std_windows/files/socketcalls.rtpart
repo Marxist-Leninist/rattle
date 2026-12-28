@@ -1,0 +1,122 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The status and control calls on a socket, asked the way `std::os::linux` asks them, over a real loopback connection
+//! made with `std::net`: the descriptor of a socket is not a handle, and none of these calls may hand it to Windows.
+//! Run on Windows only. It writes `socketcalls.txt` (a line for each check that fails, and `socketcalls ok` if none
+//! failed),
+//! and exits with the number of the first check that failed.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::AsRawFd;
+
+const S_IFSOCK: u32 = 0o140000;
+const ENOTDIR: isize = 20;
+const LOCK_SH: u32 = 1;
+const LOCK_EX: u32 = 2;
+const LOCK_UN: u32 = 8;
+
+fn main() -> u8 {
+    let mut r = Report { text: Vec::new(), first: 0 };
+    let r = &mut r;
+    connected(r);
+    listening(r);
+    not_open(r);
+    without_a_peer(r);
+    finish(r, "socketcalls ok", "socketcalls.txt")
+}
+
+/// What every call answers for the descriptor `d` of a socket.
+fn every_call(r: &mut Report, base: u8, d: isize, what: &str) {
+    let s = fstat(d);
+    r.check(base, what, s.result == 0 && s.kind() == S_IFSOCK && s.permissions() == 0o777);
+    r.check(base, "one link, no size, no blocks", s.links() == 1 && s.size() == 0 && s.blocks() == 0);
+    r.check(base, "no times", s.atime() == 0 && s.mtime() == 0 && s.ctime() == 0);
+    r.check(base, "no device, no inode", u64_at(&s.bytes, 0) == 0 && s.inode() == 0);
+    let by_path = stat_at(d as u32, "", AT_EMPTY_PATH);
+    r.check(base, "newfstatat with AT_EMPTY_PATH", by_path.result == 0 && by_path.kind() == S_IFSOCK);
+    let (x, done) = statx_at(d as u32, "", AT_EMPTY_PATH);
+    r.check(base, "statx with AT_EMPTY_PATH", done == 0 && u32_at(&x, 28) & 0xFFFF == (S_IFSOCK | 0o777));
+    r.check(base, "and it has no birth time", u32_at(&x, 0) == 0x7FF);
+    r.check(base, "a name below a socket is ENOTDIR", stat_at(d as u32, "x", 0).result == -ENOTDIR);
+    r.check(base, "without AT_EMPTY_PATH the empty name is ENOENT", stat_at(d as u32, "", 0).result == -ENOENT);
+    r.check(base, "fsync is EINVAL", linux::fsync(d as u32) == -EINVAL);
+    r.check(base, "fdatasync is EINVAL", linux::fdatasync(d as u32) == -EINVAL);
+    r.check(base, "ftruncate is EINVAL", linux::ftruncate(d as u32, 0) == -EINVAL);
+    r.check(base, "flock LOCK_SH is EOPNOTSUPP", linux::flock(d as u32, LOCK_SH) == -EOPNOTSUPP);
+    r.check(base, "flock LOCK_EX | LOCK_NB is EOPNOTSUPP", linux::flock(d as u32, LOCK_EX | 4) == -EOPNOTSUPP);
+    r.check(base, "flock LOCK_UN is EOPNOTSUPP", linux::flock(d as u32, LOCK_UN) == -EOPNOTSUPP);
+    r.check(base, "fchmod is EOPNOTSUPP", linux::fchmod(d as u32, 0o644) == -EOPNOTSUPP);
+    r.check(base, "and stat still says 0o777", fstat(d).permissions() == 0o777);
+    r.check(base, "utimensat of the descriptor is EOPNOTSUPP", set_times_of(d, &times(1, 0, 1, 0)) == -EOPNOTSUPP);
+    r.check(
+        base,
+        "utimensat of a name below it is ENOTDIR",
+        linux::utimensat(d as u32, &zero_ended("x"), Some(&times(1, 0, 1, 0)), 0) == -ENOTDIR,
+    );
+    r.check(base, "a name below it for openat is not a handle: ENOTDIR", open_below(d, "x") == -ENOTDIR);
+}
+
+/// `openat(d, name, O_RDONLY)`.
+fn open_below(d: isize, name: &str) -> isize {
+    linux::openat(d as u32, &zero_ended(name), 0, 0)
+}
+
+fn connected(r: &mut Report) {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(address).unwrap();
+    let (mut server, _) = listener.accept().unwrap();
+    let c = client.as_raw_fd() as isize;
+    let s = server.as_raw_fd() as isize;
+    r.check(1, "a socket's number has the tag of a socket", c & 3 == 1 && s & 3 == 1 && c != s);
+    every_call(r, 1, c, "fstat of the connecting socket");
+    every_call(r, 2, s, "fstat of the accepted socket");
+    // Nothing that was asked has touched the connection.
+    r.check(3, "the connection still works", client.write_all(b"ping").is_ok());
+    let mut four = [0u8; 4];
+    r.check(3, "and the data arrives", server.read_exact(&mut four).is_ok() && &four == b"ping");
+    let sent = server.write_all(b"pong").is_ok();
+    r.check(3, "and back", sent && client.read_exact(&mut four).is_ok() && &four == b"pong");
+    // A number that is not a socket is not looked at as one: a file's number has no tag.
+    r.check(3, "make f.bin", make("f.bin", b"abc"));
+    let file = open("f.bin", 0);
+    r.check(3, "a file's number has no tag", file > 2 && file & 3 == 0);
+    r.check(3, "and fstat of it is a file", fstat(file).kind() == S_IFREG);
+    shut(file);
+}
+
+fn listening(r: &mut Report) {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let d = listener.as_raw_fd() as isize;
+    r.check(4, "a listening socket has the tag too", d & 3 == 1);
+    every_call(r, 4, d, "fstat of a listening socket");
+}
+
+fn not_open(r: &mut Report) {
+    // The number of a socket that was closed, and one that never was: `EBADF`, not a socket and not a handle.
+    let closed = {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        listener.as_raw_fd() as isize
+    };
+    r.check(5, "fstat of a closed socket is EBADF", fstat(closed).result == -EBADF);
+    r.check(5, "fsync of a closed socket is EBADF", linux::fsync(closed as u32) == -EBADF);
+    r.check(5, "flock of a closed socket is EBADF", linux::flock(closed as u32, LOCK_SH) == -EBADF);
+    r.check(5, "statx of a closed socket is EBADF", statx_at(closed as u32, "", AT_EMPTY_PATH).1 == -EBADF);
+    let never = 0x1235isize;
+    r.check(5, "fstat of a number with the tag that no socket has is EBADF", fstat(never).result == -EBADF);
+    r.check(5, "ftruncate of it is EBADF", linux::ftruncate(never as u32, 0) == -EBADF);
+    r.check(5, "fchmod of it is EBADF", linux::fchmod(never as u32, 0o644) == -EBADF);
+    r.check(5, "newfstatat from it is EBADF", stat_at(never as u32, "x", 0).result == -EBADF);
+}
+
+fn without_a_peer(r: &mut Report) {
+    // `send` on a datagram socket that was not connected: Linux says `EDESTADDRREQ`, Winsock `WSAENOTCONN`. A stream that
+    // was not connected keeps `ENOTCONN`.
+    let datagram = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    r.check(6, "send on an unconnected datagram socket is EDESTADDRREQ", datagram.send(b"x").err().and_then(|e| e.raw_os_error()) == Some(89));
+    let target = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    r.check(6, "send_to still works", datagram.send_to(b"y", target.local_addr().unwrap()).ok() == Some(1));
+    r.check(6, "and so does a connected send", datagram.connect(target.local_addr().unwrap()).is_ok() && datagram.send(b"z").ok() == Some(1));
+}

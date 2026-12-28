@@ -26,7 +26,10 @@ pub fn load_error(path: &str, error: &LoadError) -> String {
         LoadError::TwoFiles =>
             format!("the module in {path} has a second file, which ends in `.rs`; remove one"),
         LoadError::PathOutside => format!(
-            "a `#[path]` in {path} isn't a plain string, or leaves the folder of the crate's root"
+            "a `#[path]` in {path} isn't a plain string, or leaves the folder of the crate's root, or the one that `--source-folder` gives"
+        ),
+        LoadError::RootOutside => format!(
+            "{path} isn't in the folder that `--source-folder` gives for its crate, as both are written"
         ),
         LoadError::PathToContracts =>
             format!("a `#[path]` can't lead to a `.rt` file, such as {path}"),
@@ -58,6 +61,16 @@ pub fn version_error(error: &link_versions::Error) -> String {
     }
 }
 
+/// `name` is of a crate or a file, and `unwinds` is what the step was given.
+pub fn other_panic(name: &str, unwinds: bool) -> String {
+    let (built, given) = if unwinds {
+        ("abort", "unwind")
+    } else {
+        ("unwind", "abort")
+    };
+    format!("{name} was built with `--panic {built}`, and this step with `--panic {given}`")
+}
+
 pub fn collision(first: &Name, second: &Name) -> String {
     format!(
         "`{}` and `{}` have the same hash, so rename one",
@@ -77,6 +90,17 @@ pub fn allocator_advice(name: &str) -> &'static str {
 
 pub fn undefined(name: &str) -> String {
     format!("no object defines `{name}`{}", allocator_advice(name))
+}
+
+/// `link_error` for a Windows executable. Only `TooLarge` reads differently: the limit is the loader's, not the Linux
+/// one that `link_error` names.
+pub fn windows_link_error(error: &link::Error, main: &str) -> String {
+    match error {
+        link::Error::TooLarge => String::from(
+            "the program, with its `--table-space`, takes 2 GiB or more of memory, which is more than Windows loads an executable of (its statics are the usual cause)",
+        ),
+        _ => link_error(error, main),
+    }
 }
 
 pub fn link_error(error: &link::Error, main: &str) -> String {
@@ -160,6 +184,13 @@ pub fn image_error(path: &str, error: &hosted::Error) -> String {
             "exactly one of the crate and the foreign code in {path} must have a `main`, so link it again with this program's imports"
         ),
         Error::TooLarge => format!("{path} takes more than {} bytes", limits::MAX_IMAGE_BYTES),
+        Error::NoLibrary => String::from(
+            "a static library's crate exports a function to C and has no `main`",
+        ),
+        Error::TooLargeToArchive => format!(
+            "a static library takes at most {} bytes in memory",
+            hosted::MAX_ARCHIVED_BYTES
+        ),
         Error::MayBeUnloaded => format!(
             "{path} is a shared object that has to stay loaded, so link it again with `-z nodelete`"
         ),

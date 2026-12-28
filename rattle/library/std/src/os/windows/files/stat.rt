@@ -1,0 +1,274 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `fstat`, `newfstatat`, `lstat` and `statx`: what Windows knows of a file, in the bytes of Linux's `struct stat` and
+//! `struct statx` (the layouts and the arithmetic are in `status.rt`).
+//!
+//! Where each field comes from:
+//!
+//! | Field | From |
+//! |---|---|
+//! | `st_mode`, type bits | `BY_HANDLE_FILE_INFORMATION.dwFileAttributes` (directory), and for a reparse point the tag of `FileAttributeTagInfo`: a tag with the name surrogate bit (symbolic link, junction) is a link, only if the handle was opened without following it |
+//! | `st_mode`, permission bits | the read-only attribute: 0o444 or 0o666 for a file, 0o555 or 0o777 for a directory, 0o777 for a link |
+//! | `st_dev` | the volume serial number (32 bits) |
+//! | `st_ino` | the file index (64 bits). On ReFS (128 bits, `FileIdInfo`) it is not unique, and two volumes can share a serial number |
+//! | `st_nlink` | `nNumberOfLinks` |
+//! | `st_size` | `nFileSizeHigh` and `nFileSizeLow` (0 for a directory) |
+//! | `st_blocks` | `FileStandardInfo.AllocationSize` in 512-byte units (a sparse or compressed file shows what it takes), else the size rounded up |
+//! | `st_atime`, `st_mtime` | `ftLastAccessTime`, `ftLastWriteTime` (NTFS may delay the access time by an hour: the `SetFileTime` page) |
+//! | `st_ctime` | `FileBasicInfo.ChangeTime`, which changes with any change of data or attributes, as Linux's ctime; else the write time |
+//! | `stx_btime` | `ftCreationTime` |
+//! | `st_uid`, `st_gid`, `st_rdev` | 0: Windows has no users, and a file has no device number |
+//! | `st_blksize` | 4096 |
+//! | a socket (`net::is_socket`) | made here, as for a pipe: the type of a socket and 0o777, one link, times 0, no size. The number is not a handle and is never given to Windows; it must be an open socket (`getsockopt(SO_TYPE)`), else `EBADF`. A name looked up from it is `ENOTDIR` |
+//! | a pipe or console | `GetFileType`: the type and 0o600 or 0o620, one link, times 0 (`GetFileInformationByHandle` "should not be a pipe handle") |
+//!
+//! Comparison with Rust's `std::sys::fs::windows` (`File::file_attr`, `FileAttr`): the same calls for the attributes,
+//! size, times, volume serial and file index (`GetFileInformationByHandle`), the same test for a link
+//! (`FILE_ATTRIBUTE_REPARSE_POINT` and the name surrogate bit of the tag), the same follow rule (a file opened with
+//! `FILE_FLAG_BACKUP_SEMANTICS`, and `FILE_FLAG_OPEN_REPARSE_POINT` for `lstat`), the same read-only test for
+//! `permissions`, including on a directory. Not the same: Rust opens with access 0 and this opens with
+//! `FILE_READ_ATTRIBUTES`; Rust has no ctime or block count (this adds `FileBasicInfo` and `FileStandardInfo`); Rust
+//! falls back to `FindFirstFile` for a file that cannot be opened (`pagefile.sys`) and this answers `EBUSY` or
+//! `EACCES`; and Rust's `FileType` is three kinds where this has the five of `st_mode`. The code is written from
+//! Microsoft's pages, not from Rust's source.
+//!
+//! Pages: `win32/api/fileapi/nf-fileapi-getfileinformationbyhandle`,
+//! `win32/api/winbase/nf-winbase-getfileinformationbyhandleex` (classes `FileBasicInfo`, `FileStandardInfo`,
+//! `FileAttributeTagInfo`), `win32/api/fileapi/nf-fileapi-getfiletype`.
+
+use crate::os::windows::consts::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_TYPE_CHAR, FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN, FileBasicInfo as BASIC_CLASS, FileStandardInfo as STANDARD_CLASS,
+    OPEN_EXISTING,
+};
+use crate::os::windows::error::{EACCES, EFAULT, EINVAL, ENOENT, errno_of};
+use crate::os::windows::handle::is_invalid;
+use crate::os::windows::kernel32::{
+    CloseHandle, CreateFileW, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, GetLastError,
+};
+use crate::os::windows::types::{
+    ByHandleFileInformation, FileBasicInfo, FileStandardInfo, FileTime, Handle,
+};
+
+use crate::os::windows::paths::{AT_FDCWD, c_string, confirm, resolve};
+use super::query::{base_of, handle_for, open_socket, reopen, tag_of};
+use crate::os::windows::net;
+use super::status::{
+    S_IFCHR, S_IFIFO, S_IFSOCK, Status, blocks_of, mode_of, moment_of, moment_of_ticks, put_stat, put_statx, synthetic,
+};
+
+const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+const AT_NO_AUTOMOUNT: u32 = 0x800;
+const AT_EMPTY_PATH: u32 = 0x1000;
+/// `AT_STATX_SYNC_TYPE`: the two bits that say how fresh the answer must be. A local file system has only one kind.
+const AT_STATX_SYNC_TYPE: u32 = 0x6000;
+
+/// The status of a descriptor, or an errno. A socket (`net::is_socket`) is not a handle that Windows can be asked
+/// about (`GetFileType` is not for a `SOCKET`), and its answer is made here: a socket, mode 0o777, one link, no size,
+/// no times, as a pipe's is; Linux says the same for the fields that it has, and for the others Windows has nothing.
+#[partial]
+#[unconfined]
+fn status_of_descriptor(file: u32) -> Result<Status, u16> {
+    if net::is_socket(file) {
+        open_socket(file)?;
+        return Ok(synthetic(S_IFSOCK | 0o777));
+    }
+    status_of(handle_for(file)?)
+}
+
+/// The status of an open handle, or an errno.
+#[partial]
+#[unconfined]
+pub(super) fn status_of(handle: Handle) -> Result<Status, u16> {
+    let kind = unsafe { GetFileType(handle) };
+    if kind == FILE_TYPE_CHAR {
+        return Ok(synthetic(S_IFCHR | 0o620));
+    }
+    if kind == FILE_TYPE_PIPE {
+        return Ok(synthetic(S_IFIFO | 0o600));
+    }
+    if kind == FILE_TYPE_UNKNOWN {
+        let code = unsafe { GetLastError() };
+        if code != 0 {
+            return Err(errno_of(code));
+        }
+        return Ok(synthetic(S_IFCHR | 0o620));
+    }
+    match read_status(handle) {
+        // A handle that was opened without `FILE_READ_ATTRIBUTES` (`GENERIC_WRITE` has `FILE_WRITE_ATTRIBUTES` only).
+        Err(EACCES) => {
+            let second = reopen(handle, FILE_READ_ATTRIBUTES)?;
+            let answer = read_status(second);
+            unsafe { CloseHandle(second) };
+            answer
+        }
+        other => other,
+    }
+}
+
+/// The questions to Windows, one handle, no retry.
+#[partial]
+#[unconfined]
+fn read_status(handle: Handle) -> Result<Status, u16> {
+    let nothing = FileTime { low: 0, high: 0 };
+    let mut information = ByHandleFileInformation {
+        attributes: 0,
+        creation_time: nothing,
+        last_access_time: nothing,
+        last_write_time: nothing,
+        volume_serial_number: 0,
+        file_size_high: 0,
+        file_size_low: 0,
+        number_of_links: 0,
+        file_index_high: 0,
+        file_index_low: 0,
+    };
+    if unsafe { GetFileInformationByHandle(handle, &mut information as *mut ByHandleFileInformation) } == 0 {
+        return Err(errno_of(unsafe { GetLastError() }));
+    }
+    let modified = moment_of(information.last_write_time.low, information.last_write_time.high);
+
+    // The change time is only in `FileBasicInfo`. A file system that does not keep it gives 0, and the write time
+    // stands in.
+    let mut basic =
+        FileBasicInfo { creation_time: 0, last_access_time: 0, last_write_time: 0, change_time: 0, attributes: 0 };
+    let basic_size = core::mem::size_of::<FileBasicInfo>() as u32;
+    let basic_at = &mut basic as *mut FileBasicInfo as *mut u8;
+    let have_basic = unsafe { GetFileInformationByHandleEx(handle, BASIC_CLASS, basic_at, basic_size) };
+    let changed = if have_basic != 0 && basic.change_time != 0 { moment_of_ticks(basic.change_time) } else { modified };
+
+    let size = ((information.file_size_high as u64) << 32) | (information.file_size_low as u64);
+    // What the file takes on the disk. Without the answer, the size rounded up.
+    let mut standard =
+        FileStandardInfo { allocation_size: 0, end_of_file: 0, number_of_links: 0, delete_pending: 0, directory: 0 };
+    let standard_size = core::mem::size_of::<FileStandardInfo>() as u32;
+    let standard_at = &mut standard as *mut FileStandardInfo as *mut u8;
+    let have_standard = unsafe { GetFileInformationByHandleEx(handle, STANDARD_CLASS, standard_at, standard_size) };
+    let blocks = if have_standard != 0 { blocks_of(standard.allocation_size) } else { (size + 511) / 512 };
+
+    // The tag is asked for a reparse point only: it is 0 for anything else.
+    let mut tag = 0;
+    if information.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if let Ok(answer) = tag_of(handle) {
+            tag = answer.reparse_tag;
+        }
+    }
+
+    Ok(Status {
+        device: information.volume_serial_number as u64,
+        inode: ((information.file_index_high as u64) << 32) | (information.file_index_low as u64),
+        links: information.number_of_links as u64,
+        mode: mode_of(information.attributes, tag),
+        size,
+        blocks,
+        accessed: moment_of(information.last_access_time.low, information.last_access_time.high),
+        modified,
+        changed,
+        created: moment_of(information.creation_time.low, information.creation_time.high),
+        has_created: true,
+    })
+}
+
+/// The status of what `path` names (`size` bytes, ending with its zero), looked up from `directory`. With
+/// `AT_EMPTY_PATH` and an empty path it is `directory` itself. Without `AT_SYMLINK_NOFOLLOW` a link is followed.
+#[partial]
+#[unconfined]
+fn status_at(directory: u32, path: *const u8, size: usize, flags: u32, allowed: u32) -> Result<Status, u16> {
+    if flags & !allowed != 0 {
+        return Err(EINVAL);
+    }
+    let bytes = unsafe { c_string(path, size) };
+    // An empty name with `AT_EMPTY_PATH` and `AT_FDCWD` is the working directory, which is the name `.`.
+    let here = bytes.len() == 0 && flags & AT_EMPTY_PATH != 0 && directory == AT_FDCWD;
+    let bytes: &[u8] = if here { &b"."[..] } else { bytes };
+    if bytes.len() == 0 && flags & AT_EMPTY_PATH != 0 {
+        return status_of_descriptor(directory);
+    }
+    // Linux looks at an empty name before it looks at the descriptor: `ENOENT`, not `ENOTDIR` for a socket.
+    if bytes.len() == 0 && net::is_socket(directory) {
+        return Err(ENOENT);
+    }
+    let base = base_of(directory)?;
+    let target = resolve(base, bytes)?;
+    let name = &target.name;
+    let reparse = if flags & AT_SYMLINK_NOFOLLOW != 0 { FILE_FLAG_OPEN_REPARSE_POINT } else { 0 };
+    // Only the attributes are wanted: `FILE_READ_ATTRIBUTES` does not conflict with any sharing mode (the page of
+    // `CreateFileW`).
+    let attributes = FILE_FLAG_BACKUP_SEMANTICS | reparse;
+    let handle =
+        unsafe { CreateFileW(name.as_ptr(), FILE_READ_ATTRIBUTES, 7, 0 as *mut u8, OPEN_EXISTING, attributes, 0) };
+    if is_invalid(handle) {
+        return Err(errno_of(unsafe { GetLastError() }));
+    }
+    // The file has to be where the directory descriptor puts it (`paths.rt`): else the handle is closed, `ENOENT`.
+    let handle = confirm(&target, handle)?;
+    let answer = status_of(handle);
+    unsafe { CloseHandle(handle) };
+    answer
+}
+
+/// `fstat(file, out)`: `out` is 144 bytes.
+#[partial]
+#[unconfined]
+pub unsafe fn fstat(file: u32, buffer: *mut u8) -> isize {
+    if buffer.is_null() {
+        return -(EFAULT as isize);
+    }
+    match status_of_descriptor(file) {
+        Ok(status) => {
+            unsafe { put_stat(buffer, &status) };
+            0
+        }
+        Err(errno) => -(errno as isize),
+    }
+}
+
+/// `newfstatat(directory, path, out, flags)`: `out` is 144 bytes.
+#[partial]
+#[unconfined]
+pub unsafe fn newfstatat(directory: u32, path: *const u8, buffer: *mut u8, flags: u32, path_size: usize) -> isize {
+    if buffer.is_null() {
+        return -(EFAULT as isize);
+    }
+    match status_at(directory, path, path_size, flags, AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH) {
+        Ok(status) => {
+            unsafe { put_stat(buffer, &status) };
+            0
+        }
+        Err(errno) => -(errno as isize),
+    }
+}
+
+/// `lstat(path, out)`: `newfstatat` from the working directory, without following a link at the end.
+#[partial]
+#[unconfined]
+pub unsafe fn lstat(path: *const u8, buffer: *mut u8, path_size: usize) -> isize {
+    unsafe { newfstatat(AT_FDCWD, path, buffer, AT_SYMLINK_NOFOLLOW, path_size) }
+}
+
+/// `statx(directory, path, flags, mask, out)`: `out` is 256 bytes. `mask` is not looked at: every field that Windows
+/// has is given, and `stx_mask` says which (Linux may give more than was asked for).
+#[partial]
+#[unconfined]
+pub unsafe fn statx(
+    directory: u32,
+    path: *const u8,
+    flags: u32,
+    mask: u32,
+    buffer: *mut u8,
+    path_size: usize,
+) -> isize {
+    if buffer.is_null() {
+        return -(EFAULT as isize);
+    }
+    let _ = mask;
+    let allowed = AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE;
+    match status_at(directory, path, path_size, flags, allowed) {
+        Ok(status) => {
+            unsafe { put_statx(buffer, &status) };
+            0
+        }
+        Err(errno) => -(errno as isize),
+    }
+}

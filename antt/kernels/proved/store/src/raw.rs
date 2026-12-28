@@ -56,11 +56,180 @@ pub struct Cells {
     clean: usize,
 }
 
-#[cfg(not(miri))]
+#[cfg(all(not(miri), not(windows), not(target_os = "macos")))]
 unsafe extern "C" {
     fn mmap(at: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> usize;
     fn munmap(at: usize, len: usize) -> i32;
     fn madvise(at: usize, len: usize, advice: i32) -> i32;
+}
+
+#[cfg(all(target_os = "macos", not(miri)))]
+use macos::{madvise, mmap, munmap};
+
+/// macOS has these three, with numbers of its own, and its MADV_DONTNEED may leave the bytes as they were.
+/// A cell that a past task wrote must read as zero, or it could serve a new task's key, so those pages are mapped afresh.
+#[cfg(all(target_os = "macos", not(miri)))]
+mod macos {
+    unsafe extern "C" {
+        #[link_name = "mmap"]
+        fn system_mmap(at: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64)
+        -> usize;
+        pub fn munmap(at: usize, len: usize) -> i32;
+    }
+
+    /// MAP_PRIVATE | MAP_ANON
+    const PRIVATE_ANON: i32 = 0x1002;
+    /// MAP_FIXED: replaces the pages that are there.
+    const FIXED: i32 = 0x10;
+    /// Linux's MADV_DONTNEED, which `reset` asks for: the pages read as zero from here on.
+    const DONTNEED: i32 = 4;
+
+    /// Linux's flags are taken as private and anonymous, which is all that `map` asks; the address stays a hint.
+    pub unsafe fn mmap(at: usize, len: usize, prot: i32, _: i32, fd: i32, offset: i64) -> usize {
+        // SAFETY: without MAP_FIXED nothing that is mapped moves.
+        unsafe { system_mmap(at, len, prot, PRIVATE_ANON, fd, offset) }
+    }
+
+    /// DONTNEED maps the range afresh, so it reads as zero as on Linux. Other advice, such as for large pages, changes no
+    /// byte, and is not taken.
+    pub unsafe fn madvise(at: usize, len: usize, advice: i32) -> i32 {
+        if advice != DONTNEED || len == 0 {
+            return 0;
+        }
+        // SAFETY: the range is within the caller's mapping, which it replaces in place, and the caller reads none of it
+        // until it is written.
+        let made = unsafe { system_mmap(at, len, 3, PRIVATE_ANON | FIXED, -1, 0) };
+        -i32::from(made != at)
+    }
+}
+
+#[cfg(all(windows, not(miri)))]
+pub use windows::room;
+#[cfg(all(windows, not(miri)))]
+use windows::{madvise, mmap, munmap};
+
+/// Windows has not these three: what this file asks of them is done here with its own, as in the judge's `raw.rs`.
+/// Memory is committed when it is mapped, so `map`'s mappings are counted at once, not as they are touched. So `hint::room` is
+/// always limited, and a heap begins small and grows in place, as under `ulimit`.
+#[cfg(all(windows, not(miri)))]
+mod windows {
+    use std::ffi::c_void;
+
+    const COMMIT: u32 = 0x1000;
+    const RESERVE: u32 = 0x2000;
+    const DECOMMIT: u32 = 0x4000;
+    const RELEASE: u32 = 0x8000;
+    const READWRITE: u32 = 4;
+    /// MADV_DONTNEED: the pages read as zero from here on.
+    const DONTNEED: i32 = 4;
+    /// What lies at an address is made of one allocation for each step, so that `reset` can give back all past `KEPT`.
+    const STEP: usize = 1 << 21;
+
+    /// MEMORY_BASIC_INFORMATION, at 64 bits
+    #[repr(C)]
+    struct Pages {
+        base: *mut c_void,
+        allocation: *mut c_void,
+        first_access: u32,
+        partition: u16,
+        len: usize,
+        state: u32,
+        access: u32,
+        kind: u32,
+    }
+
+    /// MEMORYSTATUSEX
+    #[repr(C)]
+    #[derive(Default)]
+    struct Status {
+        size: u32,
+        load: u32,
+        physical: [u64; 2],
+        /// the most that may be committed, and what is left of it
+        commit: [u64; 2],
+        addresses: [u64; 3],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(at: *mut c_void, len: usize, how: u32, access: u32) -> *mut c_void;
+        fn VirtualFree(at: *mut c_void, len: usize, how: u32) -> i32;
+        fn VirtualQuery(at: *const c_void, to: *mut Pages, size: usize) -> usize;
+        fn GlobalMemoryStatusEx(to: *mut Status) -> i32;
+    }
+
+    /// At that address or nowhere, unless it is 0; `usize::MAX` if it fails. `map`'s addresses and lengths are whole
+    /// numbers of 64 KiB, the granularity that Windows asks of an address.
+    pub unsafe fn mmap(at: usize, len: usize, _: i32, _: i32, _: i32, _: i64) -> usize {
+        // SAFETY: it takes addresses that are free, or fails.
+        let take = |at: usize, len| unsafe {
+            VirtualAlloc(at as *mut c_void, len, RESERVE | COMMIT, READWRITE) as usize
+        };
+        if at == 0 {
+            return Some(take(0, len)).filter(|&p| p != 0).unwrap_or(usize::MAX);
+        }
+        for made in (0..len).step_by(STEP) {
+            if take(at + made, STEP.min(len - made)) == 0 {
+                // SAFETY: these steps were made just now.
+                unsafe { munmap(at, made) };
+                return usize::MAX;
+            }
+        }
+        at
+    }
+
+    /// What was mapped in several steps is given back in as many: an allocation goes whole or not at all, and
+    /// nothing goes unless `at` begins one. All of it is looked at first, since a heap keeps what is not given back.
+    pub unsafe fn munmap(at: usize, len: usize) -> i32 {
+        for free in [false, true] {
+            let mut seen = 0;
+            while seen < len {
+                let mut pages = std::mem::MaybeUninit::<Pages>::uninit();
+                let from = (at + seen) as *mut c_void;
+                // SAFETY: it writes to `pages` alone, and says how much; the caller's range is mapped.
+                seen += unsafe {
+                    if VirtualQuery(from, pages.as_mut_ptr(), size_of::<Pages>()) == 0 {
+                        return -1;
+                    }
+                    let pages = pages.assume_init();
+                    if pages.allocation != from || free && VirtualFree(from, 0, RELEASE) == 0 {
+                        return -1;
+                    }
+                    pages.len
+                };
+            }
+        }
+        0
+    }
+
+    /// DONTNEED gives the pages back and takes them again, so they read as zero as on Linux. Other advice, such as
+    /// for large pages, changes no byte, and is not taken.
+    pub unsafe fn madvise(at: usize, len: usize, advice: i32) -> i32 {
+        if advice != DONTNEED || len == 0 {
+            return 0;
+        }
+        // SAFETY: the range is within the caller's mapping, and the caller reads none of it until it is written.
+        let ok = unsafe {
+            VirtualFree(at as *mut c_void, len, DECOMMIT) != 0
+                && !VirtualAlloc(at as *mut c_void, len, COMMIT, READWRITE).is_null()
+        };
+        -i32::from(!ok)
+    }
+
+    /// The bytes that the process may still commit.
+    pub fn room() -> usize {
+        let mut status = Status {
+            size: size_of::<Status>() as u32,
+            ..Status::default()
+        };
+        // SAFETY: it writes to `status` alone, whose size it is told.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+        if ok {
+            status.commit[1] as usize
+        } else {
+            usize::MAX
+        }
+    }
 }
 
 /// Fresh memory at that address, or anywhere if it is 0. It replaces no mapping.

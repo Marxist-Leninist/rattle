@@ -6,6 +6,7 @@
 use super::Stretch;
 use crate::Error;
 use crate::conditions::Conditions;
+use crate::fragment::is_literal;
 use crate::token::{Group, Tokens};
 use syntax::{Input, Kind, TokenKind};
 
@@ -137,7 +138,7 @@ pub(super) fn role_of(name: &str, next: &str, third: &str) -> Role {
         "cfg" => Role::Condition,
         "cfg_attr" => Role::Conditional,
         "test" => Role::Test,
-        // There are no lints.
+        // The `lint` step reads its own from the text, before this erases them.
         "allow" | "automatically_derived" | "deny" | "deprecated" | "expect" | "forbid" | "warn" =>
             Role::Inert,
         // The build sets the limits.
@@ -182,21 +183,21 @@ fn split_at_commas(tokens: &Tokens, list: Stretch) -> Vec<Stretch> {
 }
 
 /// Whether it is a path, and then arguments, a value or nothing. Erasing it can then hide no other
-/// attribute. A value is a literal or a macro's call.
+/// attribute. A value is a single literal or a macro's call.
 fn is_alone(tokens: &Tokens, part: Stretch) -> bool {
     let mut index = next_plain(tokens, part.start);
-    let (mut is_joined, mut is_value, mut is_call) = (true, false, false);
+    let (mut is_joined, mut is_call) = (true, false);
+    let mut value_start = None;
     while index < part.end {
         let token = tokens.at(index);
         let next = next_plain(tokens, token.after);
+        let is_value = value_start.is_some();
         match token.kind {
             Kind::Plain(TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) =>
                 return is_call == is_value && next >= part.end,
-            Kind::Plain(TokenKind::Quoted | TokenKind::Number) => return is_value
-                && is_joined
-                && next >= part.end,
+            kind if is_literal(kind) => return value_start == Some(index) && next >= part.end,
             Kind::Plain(TokenKind::Bang) if is_value => is_call = true,
-            Kind::Plain(TokenKind::Eq) if !is_value => (is_value, is_joined) = (true, true),
+            Kind::Plain(TokenKind::Eq) if !is_value => (value_start, is_joined) = (Some(next), true),
             Kind::Plain(TokenKind::ColonColon) => is_joined = true,
             Kind::Plain(TokenKind::Comma) => return false,
             _ if is_joined && !is_call => is_joined = false,
@@ -204,7 +205,7 @@ fn is_alone(tokens: &Tokens, part: Stretch) -> bool {
         }
         index = next;
     }
-    !is_value
+    value_start.is_none()
 }
 
 /// What is in the parentheses that open at this token. Nothing may follow them before `end`.

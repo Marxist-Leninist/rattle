@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Open Rattle contributors, 2026.
 
 //! Names and applications; implicit and level arguments (s4 §4.2, §4.5, §4.11).
 
@@ -45,7 +46,7 @@ pub struct State {
     pub most_missed: usize,
     pub met_again: usize,
     pub heads: crate::head::State,
-    pub cons: crate::con::State,
+    pub cons: crate::constructors::State,
     /// for words: text is being read again
     reads_anew: bool,
     /// the place of the refusal that last came of such a reading

@@ -4,23 +4,67 @@
 //! Byte offsets ↔ the protocol's positions (zero-based line, UTF-16 code-unit column).
 
 use serde_json::{Value, json};
+use std::borrow::Cow;
+use std::sync::OnceLock;
+
+const STEP: usize = 1024;
 
 /// Line starts of one text, for converting both ways.
 pub struct LineIndex<'a> {
-    text: &'a str,
+    text: Cow<'a, str>,
     /// Byte offset of the first character of each line (line 0 starts at 0).
     starts: Vec<usize>,
+    /// Byte offset and UTF-16 column at character boundaries within long lines.
+    /// As in antt_bytes::span::LineMap, avoid recounting the whole prefix for every range.
+    marks: OnceLock<Vec<(usize, usize)>>,
 }
 
 impl<'a> LineIndex<'a> {
     pub fn new(text: &'a str) -> LineIndex<'a> {
+        Self::build(Cow::Borrowed(text))
+    }
+
+    pub(crate) fn owned(text: String) -> LineIndex<'static> {
+        LineIndex::build(Cow::Owned(text))
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    fn build(text: Cow<'a, str>) -> Self {
         let mut starts = vec![0];
-        for (i, b) in text.bytes().enumerate() {
-            if b == b'\n' {
+        let bytes = text.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\n' || (b == b'\r' && bytes.get(i + 1) != Some(&b'\n')) {
                 starts.push(i + 1);
             }
         }
-        LineIndex { text, starts }
+        Self {
+            text,
+            starts,
+            marks: OnceLock::new(),
+        }
+    }
+
+    fn marks(&self) -> &[(usize, usize)] {
+        self.marks.get_or_init(|| {
+            let mut marks = Vec::new();
+            let ends = self.starts.iter().copied().skip(1).chain([self.text.len()]);
+            for (&start, end) in self.starts.iter().zip(ends) {
+                let (mut at, mut units) = (start, 0);
+                while end - at > STEP {
+                    let next = self.text.floor_char_boundary(at + STEP);
+                    units += self.text[at..next]
+                        .chars()
+                        .map(char::len_utf16)
+                        .sum::<usize>();
+                    marks.push((next, units));
+                    at = next;
+                }
+            }
+            marks
+        })
     }
 
     /// The line a byte offset is on (clamped into the text).
@@ -40,10 +84,22 @@ impl<'a> LineIndex<'a> {
             offset -= 1;
         }
         let line = self.line_of(offset);
-        let col: usize = self.text[self.starts[line]..offset]
+        let (start, end) = self.line_span(line);
+        let offset = offset.min(end);
+        let (mut from, mut col) = (start, 0);
+        if offset - start > STEP {
+            let marks = self.marks();
+            let n = marks.partition_point(|&(at, _)| at <= offset);
+            if let Some(&(at, units)) = marks[..n].last()
+                && at >= start
+            {
+                (from, col) = (at, units);
+            }
+        }
+        col += self.text[from..offset]
             .chars()
             .map(char::len_utf16)
-            .sum();
+            .sum::<usize>();
         (line as u32, col as u32)
     }
 
@@ -62,14 +118,24 @@ impl<'a> LineIndex<'a> {
         if line >= self.starts.len() {
             return self.text.len();
         }
-        let start = self.starts[line];
-        let end = self.starts.get(line + 1).map_or(self.text.len(), |&e| e);
-        let mut units = 0u32;
-        for (i, c) in self.text[start..end].char_indices() {
-            if units >= character || c == '\n' {
-                return start + i;
+        let (start, end) = self.line_span(line);
+        let (mut from, mut units) = (start, 0);
+        if end - start > STEP {
+            let marks = self.marks();
+            let n = marks.partition_point(|&(at, col)| {
+                at < start || (at < end && col <= character as usize)
+            });
+            if let Some(&(at, col)) = marks[..n].last()
+                && at >= start
+            {
+                (from, units) = (at, col);
             }
-            units += c.len_utf16() as u32;
+        }
+        for (i, c) in self.text[from..end].char_indices() {
+            if units >= character as usize {
+                return from + i;
+            }
+            units += c.len_utf16();
         }
         end
     }

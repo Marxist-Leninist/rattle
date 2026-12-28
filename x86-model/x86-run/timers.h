@@ -15,3 +15,6 @@ int withdrawn_timer(siginfo_t *found);
 
 // The guest took a signal with this count.
 void note_overrun(unsigned timer, int count);
+
+// A forked runner has no timers, so it drops the ones it copied, and any withdrawal not yet heard.
+void forget_timers(void);

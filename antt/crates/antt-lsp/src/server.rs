@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Open Rattle contributors, 2026.
 
 //! The request loop and the open-document store.
 
@@ -31,7 +32,8 @@ enum Cause {
 
 /// One open document: the editor's text and what the front end made of it.
 struct Document {
-    text: String,
+    /// Own the text and positions together so replacing a document invalidates its index.
+    index: LineIndex<'static>,
     analysis: Option<Box<dyn Analysis>>,
     /// The analysis that was made for the last hover or jump which `analysis` could not answer.
     asked: Option<Box<dyn Analysis>>,
@@ -48,6 +50,7 @@ pub struct Server<'f> {
     front_ends: &'f [&'f dyn FrontEnd],
     docs: HashMap<String, Document>,
     initialized: bool,
+    plain_hover: bool,
     shutdown: bool,
     /// When the files the open documents' analyses read were last checked for changes on disk.
     looked: Option<std::time::Instant>,
@@ -151,6 +154,7 @@ impl<'f> Server<'f> {
             front_ends,
             docs: HashMap::new(),
             initialized: false,
+            plain_hover: false,
             shutdown: false,
             looked: None,
             look_every: std::time::Duration::from_secs(1),
@@ -203,6 +207,18 @@ impl<'f> Server<'f> {
             )),
             "initialize" => {
                 self.initialized = true;
+                // The client lists formats in order of preference. Keep Markdown as the default.
+                let formats = &params["capabilities"]["textDocument"]["hover"]["contentFormat"];
+                self.plain_hover = formats
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find_map(|format| match format.as_str()? {
+                        "plaintext" => Some(true),
+                        "markdown" => Some(false),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
                 Ok(self.capabilities())
             }
             "shutdown" => {
@@ -222,8 +238,8 @@ impl<'f> Server<'f> {
     }
 
     fn notification(&mut self, method: &str, params: Value) -> Vec<Value> {
-        // the protocol: notifications before `initialize` are dropped
-        if !self.initialized {
+        // Ignore notifications outside the session. The run loop handles `exit` separately.
+        if !self.initialized || self.shutdown {
             return Vec::new();
         }
         match method {
@@ -249,10 +265,10 @@ impl<'f> Server<'f> {
             "textDocument/didSave" => {
                 let uri = params["textDocument"]["uri"].as_str();
                 // with includeText the editor sends the saved text; otherwise re-run on ours
-                let text = params["text"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .or_else(|| uri.and_then(|u| self.docs.get(u)).map(|d| d.text.clone()));
+                let text = params["text"].as_str().map(str::to_owned).or_else(|| {
+                    uri.and_then(|u| self.docs.get(u))
+                        .map(|d| d.index.text().to_owned())
+                });
                 match (uri, text) {
                     (Some(uri), Some(text)) => self.update(uri, text, Cause::Saved),
                     _ => Vec::new(),
@@ -295,8 +311,8 @@ impl<'f> Server<'f> {
     fn update(&mut self, uri: &str, text: String, cause: Cause) -> Vec<Value> {
         // the same text as last analyzed: nothing to do, unless this is a save that reloads (of an
         // unedited document, or of one that read a file which has changed on disk since)
-        if let Some(d) = self.docs.get_mut(uri)
-            && d.text == text
+        let reuse = if let Some(d) = self.docs.get_mut(uri)
+            && d.index.text() == text
         {
             let reload = cause == Cause::Saved
                 && (!d.edited
@@ -307,7 +323,10 @@ impl<'f> Server<'f> {
             if !reload {
                 return Vec::new();
             }
-        }
+            true
+        } else {
+            false
+        };
         let path = uri_to_path(uri);
         let front_end = self.front_ends.iter().find(|f| f.handles(&path, &text));
         if !self.docs.contains_key(uri) {
@@ -320,24 +339,40 @@ impl<'f> Server<'f> {
                 )),
             }
         }
-        let before = self.docs.get(uri).map_or("", |it| &it.text);
-        let edited = before.bytes().zip(text.bytes()).take_while(|(a, b)| a == b);
-        let near = (edited.count() as u32, false);
+        let at = if reuse {
+            text.len()
+        } else {
+            let before = self.docs.get(uri).map_or("", |it| it.index.text());
+            before
+                .bytes()
+                .zip(text.bytes())
+                .take_while(|(a, b)| a == b)
+                .count()
+        };
         let last = self.docs.get(uri).and_then(|it| it.analysis.as_deref());
-        let analysis = front_end.map(|f| analyzed(*f, (&path, &text), near, last));
-        // no changed files to report yet: one written while the analysis ran is found by a later
-        // check (`stale_imports`)
-        let out = match &analysis {
+        let analysis = front_end.map(|f| analyzed(*f, (&path, &text), (at as u32, false), last));
+        // Prepare diagnostics before replacing the document: the front end can panic here.
+        let publish = |index: &LineIndex<'_>| match &analysis {
             Some(a) => vec![publish_diagnostics(
                 uri,
-                diagnostics_json(uri, &text, a.as_ref(), &[]),
+                diagnostics_json(uri, index, a.as_ref(), &[]),
             )],
             None => Vec::new(),
         };
+        if reuse {
+            let doc = self.docs.get_mut(uri).expect("reloading an open document");
+            let out = publish(&doc.index);
+            doc.analysis = analysis;
+            doc.asked = None;
+            doc.said_changed.clear();
+            return out;
+        }
+        let index = LineIndex::owned(text);
+        let out = publish(&index);
         self.docs.insert(
             uri.to_owned(),
             Document {
-                text,
+                index,
                 analysis,
                 asked: None,
                 said_changed: Vec::new(),
@@ -359,17 +394,19 @@ impl<'f> Server<'f> {
             return Vec::new();
         }
         let mut out = Vec::new();
+        let mut poll = antt_ide::FilePoll::default();
         for (uri, doc) in &mut self.docs {
-            doc.asked.take_if(|it| !it.changed_files().is_empty());
+            doc.asked
+                .take_if(|it| !it.changed_files_in(&mut poll).is_empty());
             let Some(a) = &mut doc.analysis else { continue };
-            let changed = a.changed_files();
+            let changed = a.changed_files_in(&mut poll);
             // compared in the message's own words, so a changed file that is then deleted, or comes
             // back, is reported again
             let paths: Vec<String> = changed.iter().map(describe).collect();
             if paths != doc.said_changed {
                 out.push(publish_diagnostics(
                     uri,
-                    diagnostics_json(uri, &doc.text, a.as_ref(), &changed),
+                    diagnostics_json(uri, &doc.index, a.as_ref(), &changed),
                 ));
                 doc.said_changed = paths;
             }
@@ -379,22 +416,8 @@ impl<'f> Server<'f> {
         out
     }
 
-    fn doc(&self, params: &Value) -> Result<(&Document, &dyn Analysis), RpcError> {
-        let uri = params["textDocument"]["uri"]
-            .as_str()
-            .ok_or((INVALID_PARAMS, "missing textDocument.uri".to_owned()))?;
-        let doc = self
-            .docs
-            .get(uri)
-            .ok_or((INVALID_REQUEST, format!("{uri} is not open")))?;
-        match &doc.analysis {
-            Some(a) => Ok((doc, a.as_ref())),
-            None => Err((INVALID_REQUEST, format!("no antt front end reads {uri}"))),
-        }
-    }
-
-    /// As [`Server::doc`], but a document that is open and merely not analyzed (no front end reads
-    /// it) is `None` — "no answer" — rather than a failed request the editor would report.
+    /// A document that is open and merely not analyzed (no front end reads it) is `None` —
+    /// "no answer" — rather than a failed request the editor would report.
     fn doc_or_none(&self, params: &Value) -> Result<Option<(&Document, &dyn Analysis)>, RpcError> {
         let uri = params["textDocument"]["uri"]
             .as_str()
@@ -406,6 +429,7 @@ impl<'f> Server<'f> {
     }
 
     /// As [`Server::doc_or_none`], with the request's place and an analysis that has the answers there.
+    /// A place that the text does not have is `None` too.
     fn doc_at(
         &mut self,
         params: &Value,
@@ -413,26 +437,35 @@ impl<'f> Server<'f> {
         let Some((doc, analysis)) = self.doc_or_none(params)? else {
             return Ok(None);
         };
-        let at = Self::offset(doc, params)?;
+        let Some(at) = Self::offset(doc, params)? else {
+            return Ok(None);
+        };
         let far = !analysis.answers_at(at);
         let uri = params["textDocument"]["uri"].as_str().expect("it is open");
         let doc = self.docs.get_mut(uri).expect("it is open");
         if far && !doc.asked.as_ref().is_some_and(|it| it.answers_at(at)) {
             let path = uri_to_path(uri);
-            let f = (self.front_ends.iter()).find(|f| f.handles(&path, &doc.text));
+            let f = (self.front_ends.iter()).find(|f| f.handles(&path, doc.index.text()));
             let last = doc.analysis.as_deref();
-            doc.asked = f.map(|f| analyzed(*f, (&path, &doc.text), (at, true), last));
+            doc.asked = f.map(|f| analyzed(*f, (&path, doc.index.text()), (at, true), last));
         }
         let analysis = if far { &doc.asked } else { &doc.analysis };
         Ok(analysis.as_deref().map(|it| (&*doc, it, at)))
     }
 
-    fn offset(doc: &Document, params: &Value) -> Result<u32, RpcError> {
+    /// The byte offset of the request's position. `None` if the text has no such line, or a number does not fit in 32 bits,
+    /// which the protocol never sends. A character past the line's end is that end, as the protocol has it.
+    fn offset(doc: &Document, params: &Value) -> Result<Option<u32>, RpcError> {
         let p = &params["position"];
-        match (p["line"].as_u64(), p["character"].as_u64()) {
-            (Some(l), Some(c)) => Ok(LineIndex::new(&doc.text).offset(l as u32, c as u32) as u32),
-            _ => Err((INVALID_PARAMS, "missing position".to_owned())),
-        }
+        let (Some(line), Some(character)) = (p["line"].as_u64(), p["character"].as_u64()) else {
+            return Err((INVALID_PARAMS, "missing position".to_owned()));
+        };
+        let (Ok(line), Ok(character)) = (u32::try_from(line), u32::try_from(character)) else {
+            return Ok(None);
+        };
+        let idx = &doc.index;
+        let last = idx.line_of(idx.text().len());
+        Ok((line as usize <= last).then(|| idx.offset(line, character) as u32))
     }
 
     /// The tokens, in the protocol's relative encoding: five integers per token (line delta,
@@ -440,14 +473,13 @@ impl<'f> Server<'f> {
     /// bits), lengths in UTF-16 units. A token spanning lines (a block comment) is split per
     /// line, since clients need not support multi-line tokens.
     fn semantic_tokens(&self, params: &Value) -> Result<Value, RpcError> {
-        let (doc, analysis) = match self.doc(params) {
-            Ok(x) => x,
+        let (doc, analysis) = match self.doc_or_none(params)? {
+            Some(x) => x,
             // a document nobody analyzes has no tokens rather than an error
-            Err((INVALID_REQUEST, _)) => return Ok(json!({"data": []})),
-            Err(e) => return Err(e),
+            None => return Ok(json!({"data": []})),
         };
-        let idx = LineIndex::new(&doc.text);
-        let text = doc.text.as_str();
+        let idx = &doc.index;
+        let text = idx.text();
         let mut data: Vec<u32> = Vec::new();
         let (mut prev_line, mut prev_col) = (0u32, 0u32);
         // a cursor so that columns are counted incrementally along a line, not from its start
@@ -502,26 +534,31 @@ impl<'f> Server<'f> {
     }
 
     fn hover(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let (kind, open, close) = if self.plain_hover {
+            ("plaintext", "", "")
+        } else {
+            ("markdown", "```antt\n", "\n```")
+        };
         let Some((doc, analysis, offset)) = self.doc_at(params)? else {
             return Ok(Value::Null);
         };
         let Some(h) = analysis.hover(offset) else {
             return Ok(Value::Null);
         };
-        let idx = LineIndex::new(&doc.text);
+        let idx = &doc.index;
         let (declared, instantiated) = h.shown();
-        let mut md = format!("```antt\n{declared}\n```");
+        let mut value = format!("{open}{declared}{close}");
         if let Some(inst) = &instantiated {
-            md += &format!("\n\nat this use:\n```antt\n{inst}\n```");
+            value += &format!("\n\nat this use:\n{open}{inst}{close}");
         }
         if let Some(cx) = &h.context {
-            md += &format!("\n\ncontext:\n```antt\n{cx}\n```");
+            value += &format!("\n\ncontext:\n{open}{cx}{close}");
         }
         if let Some(doc) = &h.doc {
-            md += &format!("\n\n{doc}");
+            value += &format!("\n\n{doc}");
         }
         Ok(json!({
-            "contents": {"kind": "markdown", "value": md},
+            "contents": {"kind": kind, "value": value},
             "range": idx.range_json(h.span.start as usize, h.span.end as usize),
         }))
     }
@@ -532,10 +569,10 @@ impl<'f> Server<'f> {
         };
         let uri = params["textDocument"]["uri"]
             .as_str()
-            .expect("checked by doc()");
+            .expect("checked by doc_at()");
         // Location[]: one per candidate site (an overloaded constructor has several until the
         // elaborator picks one); null when there is none
-        let idx = LineIndex::new(&doc.text);
+        let idx = &doc.index;
         let locations: Vec<Value> = (analysis.definition(offset).into_iter())
             .filter_map(|site| match site {
                 DefSite::ThisFile(span) => Some(
@@ -577,17 +614,17 @@ impl<'f> Server<'f> {
             .get(uri)
             .ok_or((INVALID_REQUEST, format!("{uri} is not open")))?;
         let path = uri_to_path(uri);
-        let Some(front_end) = self.front_ends.iter().find(|f| f.handles(&path, &doc.text)) else {
+        let text = doc.index.text();
+        let Some(front_end) = self.front_ends.iter().find(|f| f.handles(&path, text)) else {
             return Ok(Value::Null);
         };
-        let formatted = (front_end.format(&path, &doc.text))
+        let formatted = (front_end.format(&path, text))
             .map_err(|why| (REQUEST_FAILED, format!("not formatted: {why}")))?;
         Ok(match formatted {
             None => Value::Null,
-            Some(out) if out == doc.text => json!([]),
+            Some(out) if out == text => json!([]),
             Some(out) => {
-                let idx = LineIndex::new(&doc.text);
-                json!([{"range": idx.range_json(0, doc.text.len()), "newText": out}])
+                json!([{"range": doc.index.range_json(0, text.len()), "newText": out}])
             }
         })
     }
@@ -599,11 +636,10 @@ impl<'f> Server<'f> {
 /// modules with no import there. `ProjectChanged`: the project file.
 fn diagnostics_json(
     uri: &str,
-    text: &str,
+    idx: &LineIndex<'_>,
     analysis: &dyn Analysis,
     changed: &[ReadFile],
 ) -> Vec<Value> {
-    let idx = LineIndex::new(text);
     let mut diags: Vec<Value> = analysis
         .diagnostics()
         .into_iter()
@@ -649,7 +685,7 @@ fn diagnostics_json(
             "message": message,
         })
     };
-    let top = antt_ide::Span::visible(text, 0, 0);
+    let top = antt_ide::Span::visible(idx.text(), 0, 0);
     for c in analysis.caught() {
         let mut caught = entry(
             top,
@@ -786,11 +822,27 @@ pub fn token_type_name(k: TokenKind) -> &'static str {
     }
 }
 
-/// `file:///a/b%20c.antt` → `/a/b c.antt`; anything else is returned unchanged (the front end
-/// only looks at the extension).
+/// `file:///a/b%20c.antt` → `/a/b c.antt`, and the same for its other spellings, `file:/a/b%20c.antt` and
+/// `file://localhost/a/b%20c.antt` (RFC 8089 §2); anything else, a file on another host too, is
+/// returned unchanged (the front end only looks at the extension).
 pub fn uri_to_path(uri: &str) -> String {
-    let Some(rest) = uri.strip_prefix("file://") else {
+    let Some((scheme, rest)) = uri.split_once(':') else {
         return uri.to_owned();
+    };
+    if !scheme.eq_ignore_ascii_case("file") || !rest.starts_with('/') {
+        return uri.to_owned();
+    }
+    let rest = if let Some(authority) = rest.strip_prefix("//") {
+        let Some(end) = authority.find('/') else {
+            return uri.to_owned();
+        };
+        let (host, path) = authority.split_at(end);
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            return uri.to_owned();
+        }
+        path
+    } else {
+        rest
     };
     let bytes = rest.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -798,6 +850,8 @@ pub fn uri_to_path(uri: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
             && let Ok(h) = u8::from_str_radix(
                 std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("zz"),
                 16,
@@ -810,12 +864,43 @@ pub fn uri_to_path(uri: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|_| rest.to_owned())
+    let path = String::from_utf8(out).unwrap_or_else(|_| rest.to_owned());
+    // (on Windows the path of `file:///C:/dir/f.antt` is `C:/dir/f.antt`)
+    match path.as_bytes() {
+        [b'/', d, b':', b'/', ..] | [b'/', d, b':'] if cfg!(windows) && d.is_ascii_alphabetic() => {
+            path[1..].to_owned()
+        }
+        _ => path,
+    }
 }
 
+/// An editor knows a file by the text of its URI, so an absolute path loses its `.`, `..` and empty segments (RFC 3986,
+/// section 5.2.4). The file system is not asked: `/tmp` stays `/tmp` where it is a link.
 pub fn path_to_uri(path: &str) -> String {
+    // (a Windows path `C:\dir\f.antt` is `/C:/dir/f.antt` in a URI)
+    let drive = cfg!(windows)
+        && matches!(path.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic());
+    let path = &(if drive {
+        format!("/{}", path.replace('\\', "/"))
+    } else {
+        path.to_owned()
+    });
+    let mut plain = path.to_owned();
+    if path.starts_with('/') {
+        // Keep the drive and its root slash out of reach of parent segments.
+        let (root, rest) = path.split_at(if drive { 4 } else { 1 });
+        let mut segments = Vec::new();
+        for segment in rest.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => _ = segments.pop(),
+                _ => segments.push(segment),
+            }
+        }
+        plain = format!("{root}{}", segments.join("/"));
+    }
     let mut s = String::from("file://");
-    for b in path.bytes() {
+    for b in plain.bytes() {
         if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
             s.push(b as char);
         } else {

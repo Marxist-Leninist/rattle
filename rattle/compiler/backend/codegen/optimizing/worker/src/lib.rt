@@ -3,7 +3,7 @@
 
 //! What one thread needs in order to run O3.
 
-#![targets("x86_64-linux")]
+#![targets("x86_64-linux", "x86_64-windows")]
 #![total(derives)]
 #![never_panics]
 
@@ -69,9 +69,14 @@ impl Worker {
 
     /// As many workers as are wanted, or as the limits on addresses leave room for beside the heap.
     pub fn several(wanted: usize) -> Vec<Worker> {
+        Worker::several_for(wanted, false)
+    }
+
+    /// As `several`, for the code of the Windows target if `is_windows`.
+    pub fn several_for(wanted: usize, is_windows: bool) -> Vec<Worker> {
         let mut workers = Vec::new();
         while workers.len() < wanted && has_room() {
-            let Some(worker) = Worker::fresh() else {
+            let Some(worker) = Worker::fresh_for(is_windows) else {
                 break;
             };
             workers.push(worker);
@@ -81,7 +86,17 @@ impl Worker {
 
     /// `None` if there is no room for its tables.
     pub fn fresh() -> Option<Worker> {
-        Some(Worker::new(zeroed::tables()?, Options::usual()))
+        Worker::fresh_for(false)
+    }
+
+    /// As `fresh`, for the code of the Windows target if `is_windows`.
+    pub fn fresh_for(is_windows: bool) -> Option<Worker> {
+        Some(Worker::new(zeroed::tables()?, options_for(is_windows)))
+    }
+
+    /// How many bytes below the stack pointer the code that this worker makes may use.
+    pub fn red_zone(&self) -> u32 {
+        self.options.red_zone
     }
 
     pub fn compile<'a, level l>(
@@ -145,4 +160,17 @@ fn can_hold(parts: usize, bytes: usize) -> bool {
         held.push(part);
     }
     true
+}
+
+/// Windows has no red zone: the system may use the stack below `rsp` at any moment.
+fn options_for(is_windows: bool) -> Options {
+    let usual = Options::usual();
+    if is_windows {
+        Options {
+            red_zone: 0,
+            ..usual
+        }
+    } else {
+        usual
+    }
 }

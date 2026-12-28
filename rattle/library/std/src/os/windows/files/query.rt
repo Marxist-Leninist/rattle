@@ -1,0 +1,215 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the other parts of `files` ask of a descriptor: its handle, and what kind of file it is.
+
+use crate::os::windows::consts::{
+    ERROR_ACCESS_DENIED, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_TYPE_DISK, FILE_TYPE_UNKNOWN,
+    FileAttributeTagInfo as CLASS, OPEN_EXISTING, SOL_SOCKET, SO_TYPE,
+};
+use crate::os::windows::error::{EBADF, EINVAL, ENOENT, ENOTDIR, errno_of};
+use crate::os::windows::handle::{handle_of, is_invalid};
+use crate::os::windows::net;
+use crate::os::windows::ws2_32::getsockopt;
+use crate::os::windows::kernel32::{
+    CloseHandle, CreateFileW, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, GetLastError,
+    ReOpenFile,
+};
+use crate::os::windows::paths::{AT_FDCWD, final_path_of};
+use crate::os::windows::types::{ByHandleFileInformation, FileAttributeTagInfo, FileTime, Handle};
+
+/// The handle of a directory descriptor for `paths::resolve`: `None` for `AT_FDCWD`, else the handle that `file` stands
+/// for, or `EBADF`. A socket is a descriptor that is not a directory: `ENOTDIR`, as Linux has it for a name looked up
+/// from the descriptor of anything that is not a directory.
+#[partial]
+#[unconfined]
+pub(super) fn base_of(file: u32) -> Result<Option<Handle>, u16> {
+    if file == AT_FDCWD {
+        return Ok(None);
+    }
+    if net::is_socket(file) {
+        open_socket(file)?;
+        return Err(ENOTDIR);
+    }
+    Ok(Some(handle_for(file)?))
+}
+
+/// The handle that `file` stands for, for a call that has no meaning on a socket: a socket is `errno` (each call says
+/// which, and why), and anything else is `handle_for`. A descriptor with the tag bit of a socket is never given to
+/// Windows: it is not a handle (`net/descriptor.rt`).
+#[partial]
+#[unconfined]
+pub(super) fn handle_unless_socket(file: u32, errno: u16) -> Result<Handle, u16> {
+    if net::is_socket(file) {
+        open_socket(file)?;
+        return Err(errno);
+    }
+    handle_for(file)
+}
+
+/// `Ok` if `file`, which carries the tag of a socket (`net::is_socket`), is an open socket, else `EBADF`: any number
+/// whose two low bits are 01 looks like one, and Linux answers `EBADF` for a descriptor that is not open. Winsock is
+/// asked what the type of the socket is (`getsockopt(SO_TYPE)`, as `net/poll.rt` does to find a closed socket): a
+/// closed one fails with `WSAENOTSOCK`, and so does any number before the first `WSAStartup`, when no socket exists.
+/// The `SOCKET` is the descriptor less 1, and only that goes to Windows, never the descriptor itself.
+#[partial]
+#[unconfined]
+pub(super) fn open_socket(file: u32) -> Result<(), u16> {
+    if !net::is_socket(file) {
+        return Err(EBADF);
+    }
+    // `is_socket` says that the two low bits are 01 and `file` is above 2, so the subtraction cannot go below 0.
+    let socket = (file - 1) as usize;
+    let mut kind: u32 = 0;
+    let mut length: i32 = 4;
+    let value = &mut kind as *mut u32 as *mut u8;
+    if unsafe { getsockopt(socket, SOL_SOCKET, SO_TYPE, value, &mut length as *mut i32) } != 0 {
+        return Err(EBADF);
+    }
+    Ok(())
+}
+
+/// The handle that `file` stands for, or `EBADF`.
+///
+/// 0 to 2 are the standard streams. Any other descriptor is a handle that `openat` gave, and `handle.rt` explains why
+/// that is the handle itself. Two kinds of number are refused before Windows sees them, because Windows would take
+/// them:
+///
+/// - A number that is not a multiple of 4. Windows ignores the two low bits of a handle (they are for the program's own
+///   use), so `close(d + 1)` would otherwise close the file `d`.
+/// - A number with the top bit set. `handle_of` sign-extends, and a handle with the top bits set is one of the pseudo
+///   handles (`GetCurrentProcess()` is -1) or not a handle at all. `AT_FDCWD`, -100, is one of these. A real handle is
+///   below 2^26 (Windows keeps at most 2^24 handles per process, each 4 apart).
+#[partial]
+#[unconfined]
+pub fn handle_for(file: u32) -> Result<Handle, u16> {
+    if file > 2 && file & 0x8000_0003 != 0 {
+        return Err(EBADF);
+    }
+    let handle = handle_of(file);
+    if handle == 0 || is_invalid(handle) {
+        return Err(EBADF);
+    }
+    Ok(handle)
+}
+
+/// The attributes and the reparse tag of the file that `handle` is open on.
+#[partial]
+#[unconfined]
+pub(super) fn tag_of(handle: Handle) -> Result<FileAttributeTagInfo, u16> {
+    let mut tag = FileAttributeTagInfo { attributes: 0, reparse_tag: 0 };
+    let size = core::mem::size_of::<FileAttributeTagInfo>() as u32;
+    let at = &mut tag as *mut FileAttributeTagInfo as *mut u8;
+    let ok = unsafe { GetFileInformationByHandleEx(handle, CLASS, at, size) };
+    if ok == 0 {
+        return Err(errno_of(unsafe { GetLastError() }));
+    }
+    Ok(tag)
+}
+
+/// Whether `handle` is open on a directory.
+#[partial]
+#[unconfined]
+pub(super) fn is_directory(handle: Handle) -> Result<bool, u16> {
+    let tag = tag_of(handle)?;
+    Ok(tag.attributes & FILE_ATTRIBUTE_DIRECTORY != 0)
+}
+
+/// `EINVAL` unless `handle` is a file on a disk (or a directory). A pipe, a console and a device are not: Linux refuses
+/// `fsync` and `ftruncate` on them with `EINVAL`, and Windows' `FlushFileBuffers` on a pipe would wait until the other
+/// end has read everything.
+#[partial]
+#[unconfined]
+pub(super) fn require_disk(handle: Handle) -> Result<(), u16> {
+    let kind = unsafe { GetFileType(handle) };
+    if kind == FILE_TYPE_DISK {
+        return Ok(());
+    }
+    if kind == FILE_TYPE_UNKNOWN {
+        // `FILE_TYPE_UNKNOWN` is also the answer of a failure (a closed handle).
+        let code = unsafe { GetLastError() };
+        if code != 0 {
+            return Err(errno_of(code));
+        }
+    }
+    Err(EINVAL)
+}
+
+/// A second handle on the file that `handle` is open on, with `access`. The caller closes it. `ReOpenFile` makes it
+/// from the handle itself, in one call, so it is the same file whatever has happened to its name since: renamed,
+/// deleted, or another file given its old name. (Opening the handle's name again would find that other file, and the
+/// call would cut, change or flush it.) What `kernel32.rt` says of `ReOpenFile` holds here:
+///
+/// - It has its own file object, so its own file pointer, which nothing here reads or moves.
+/// - The sharing is all three, as `openat` gives, so it conflicts with no other handle of this part; a handle that
+///   another process opened with less sharing makes it fail with `EBUSY`.
+/// - It does not look at the rights of `handle`: a handle that was opened to read is reopened to write, if the file's
+///   own permissions allow it (`EACCES` if not).
+/// - A pipe cannot be reopened (the calls that reach this refuse a pipe before).
+/// - A directory cannot (`ERROR_ACCESS_DENIED`, measured with and without `FILE_FLAG_BACKUP_SEMANTICS`). The way left
+///   is the name of the directory, `GetFinalPathNameByHandleW` and `CreateFileW`; and then nothing is changed before
+///   the two handles are compared: the volume serial number and the file index must be the same, else the second handle
+///   is closed and the answer is `ENOENT` (the directory that `handle` is open on has no name any more, or another
+///   directory has it). Measured on Windows 11: a directory that was deleted and whose name was taken is refused
+///   already by Windows, with `EACCES`; either way nothing is changed. A directory has no such answer from the first
+///   call, so this is the last way, not the first.
+#[partial]
+#[unconfined]
+pub(super) fn reopen(handle: Handle, access: u32) -> Result<Handle, u16> {
+    let second = unsafe { ReOpenFile(handle, access, 7, 0) };
+    if !is_invalid(second) {
+        return Ok(second);
+    }
+    let code = unsafe { GetLastError() };
+    let directory = match is_directory(handle) {
+        Ok(directory) => directory,
+        Err(_) => false,
+    };
+    if code != ERROR_ACCESS_DENIED || !directory {
+        return Err(errno_of(code));
+    }
+    let wanted = identity_of(handle)?;
+    // The name is asked for with the bounded loop of `paths` (it ends at 32,767 units), and zero-ended here.
+    let mut name = final_path_of(handle)?;
+    name.push(0);
+    let second =
+        unsafe { CreateFileW(name.as_ptr(), access, 7, 0 as *mut u8, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0) };
+    if is_invalid(second) {
+        return Err(errno_of(unsafe { GetLastError() }));
+    }
+    match identity_of(second) {
+        Ok(found) if found == wanted => Ok(second),
+        Ok(_) => {
+            unsafe { CloseHandle(second) };
+            Err(ENOENT)
+        }
+        Err(errno) => {
+            unsafe { CloseHandle(second) };
+            Err(errno)
+        }
+    }
+}
+
+/// The volume serial number and the file index (high and low halves) of the file that `handle` is open on: what says
+/// that two handles are the same file.
+#[partial]
+#[unconfined]
+fn identity_of(handle: Handle) -> Result<(u32, u32, u32), u16> {
+    let nothing = FileTime { low: 0, high: 0 };
+    let mut information = ByHandleFileInformation {
+        attributes: 0,
+        creation_time: nothing,
+        last_access_time: nothing,
+        last_write_time: nothing,
+        volume_serial_number: 0,
+        file_size_high: 0,
+        file_size_low: 0,
+        number_of_links: 0,
+        file_index_high: 0,
+        file_index_low: 0,
+    };
+    if unsafe { GetFileInformationByHandle(handle, &mut information as *mut ByHandleFileInformation) } == 0 {
+        return Err(errno_of(unsafe { GetLastError() }));
+    }
+    Ok((information.volume_serial_number, information.file_index_high, information.file_index_low))
+}

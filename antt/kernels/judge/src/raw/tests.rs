@@ -116,6 +116,7 @@ fn a_window_reaches_past_the_last_cell() {
     let cells = Cells::new(1 << 10).expect("room");
     let room = cells.room();
     let (last, all) = (room.from(1023), room.all());
+    assert!(ensure(all) && ensure(&last[..]));
     last[0].set(5);
     last[0xffff].set(6);
     room.at(usize::MAX - 1).set(7);
@@ -136,6 +137,7 @@ fn a_window_begins_in_its_room() {
 fn what_is_released_is_zero_and_no_more() {
     let cells = Cells::new(4 * page()).expect("room");
     let all = cells.room().all();
+    assert!(ensure(all));
     let marks = || {
         (0..all.len())
             .step_by(61)
@@ -192,4 +194,27 @@ fn words_grow_in_place_under_readers() {
         }
     });
     assert_eq!(words.mask() + 1, 32 * FEW);
+}
+
+/// Where memory is charged when it is committed, cells commit the pages that `ensure` names, and keep what they
+/// hold when more is named; their address space goes back whole, committed in part or not.
+#[cfg(all(windows, not(miri)))]
+#[test]
+fn cells_commit_what_is_named_and_go_back_whole() {
+    let page = page();
+    let cells = Cells::new(1 << 19).expect("room");
+    let all = cells.room().all();
+    assert_eq!(committed_in(all), 0);
+    assert!(ensure(&all[..10]));
+    assert_eq!(committed_in(all), page);
+    all[5].set(7);
+    assert!(ensure(&all[..3 * page / 8 + 1]));
+    assert_eq!((committed_in(all), all[5].get()), (4 * page, 7));
+    assert!(ensure(&all[all.len() - 2..]));
+    assert_eq!(committed_in(all), 5 * page);
+    assert!(ensure(&all[..0]));
+    assert_eq!(committed_in(all), 5 * page);
+    let at = all.as_ptr();
+    drop(cells);
+    assert!(freed(at));
 }

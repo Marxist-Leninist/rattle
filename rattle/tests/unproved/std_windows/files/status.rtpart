@@ -1,0 +1,290 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The status calls (`fstat`, `newfstatat`, `lstat`, `statx`) asked the way `std::os::linux` asks them, and the bytes
+//! compared with what Linux makes of the same file. Run on Windows only. It writes `status.txt` (a line for each check
+//! that fails, notes for what Windows answers differently, and `status ok` if none failed), and exits with the number
+//! of the first check that failed.
+
+fn main() -> u8 {
+    let mut r = Report { text: Vec::new(), first: 0 };
+    let r = &mut r;
+    kinds(r);
+    hard_links(r);
+    names(r);
+    links(r);
+    permissions(r);
+    devices(r);
+    extended(r);
+    finish(r, "status ok", "status.txt")
+}
+
+/// The link count, the file index and the volume serial number, against what Windows says of the same handle.
+fn hard_links(r: &mut Report) {
+    r.check(1, "make h.bin", make("h.bin", b"abc"));
+    let alias = wide("h2.bin");
+    let original = wide("h.bin");
+    r.check(1, "a hard link", unsafe { CreateHardLinkW(alias.as_ptr(), original.as_ptr(), 0 as *mut u8) } != 0);
+    let file = open("h.bin", 0);
+    let s = fstat(file);
+    let other = stat_at(AT_FDCWD, "h2.bin", 0);
+    r.check(1, "two links to one file", s.links() == 2 && other.links() == 2 && s.inode() == other.inode());
+    let mut direct = ByHandleFileInformation {
+        attributes: 0,
+        creation_time: FileTime { low: 0, high: 0 },
+        last_access_time: FileTime { low: 0, high: 0 },
+        last_write_time: FileTime { low: 0, high: 0 },
+        volume_serial_number: 0,
+        file_size_high: 0,
+        file_size_low: 0,
+        number_of_links: 0,
+        file_index_high: 0,
+        file_index_low: 0,
+    };
+    let asked = unsafe { GetFileInformationByHandle(file as usize, &mut direct) };
+    r.check(1, "the same handle, asked of Windows", asked != 0);
+    let index = ((direct.file_index_high as u64) << 32) | (direct.file_index_low as u64);
+    r.check(1, "the inode is the file index, both halves", s.inode() == index);
+    r.check(1, "the device is the volume serial number", s.device() == direct.volume_serial_number as u64);
+    r.check(1, "the links are the count of Windows", s.links() == direct.number_of_links as u64);
+    shut(file);
+}
+
+/// A new file, a directory, and what `fstat` says of each.
+fn kinds(r: &mut Report) {
+    r.check(1, "make a.bin", make("a.bin", b"0123456789"));
+    let file = open("a.bin", 0);
+    let s = fstat(file);
+    r.check(1, "fstat", s.result == 0);
+    r.check(1, "a regular file", s.kind() == S_IFREG);
+    r.check(1, "mode 0o666", s.permissions() == 0o666);
+    r.check(1, "size 10", s.size() == 10);
+    r.check(1, "one link", s.links() == 1);
+    r.check(
+        1,
+        "the times are of this century (after 2020, before 2100)",
+        s.mtime() > 1_577_836_800 && s.mtime() < 4_102_444_800,
+    );
+    r.check(1, "access and change times too", s.atime() > 1_577_836_800 && s.ctime() > 1_577_836_800);
+    r.check(
+        1,
+        "the nanoseconds are below 10^9 and in 100 ns steps",
+        s.mtime_nsec() >= 0 && s.mtime_nsec() < 1_000_000_000 && s.mtime_nsec() % 100 == 0,
+    );
+    r.check(
+        1,
+        "uid, gid and rdev are 0",
+        u32_at(&s.bytes, 28) == 0 && u32_at(&s.bytes, 32) == 0 && u64_at(&s.bytes, 40) == 0,
+    );
+    r.check(1, "the block size is 4096", u64_at(&s.bytes, 56) == 4096);
+    r.check(
+        1,
+        "the unused tail is 0",
+        u64_at(&s.bytes, 120) == 0 && u64_at(&s.bytes, 128) == 0 && u64_at(&s.bytes, 136) == 0,
+    );
+    r.note("blocks of a 10-byte file (NTFS keeps it in the file record: 0)", s.blocks() as isize);
+    let same = open("a.bin", 0);
+    let t = fstat(same);
+    r.check(
+        1,
+        "two descriptors of one file have one device and one inode",
+        t.device() == s.device() && t.inode() == s.inode() && s.inode() != 0,
+    );
+    r.check(1, "the device is a volume serial number (32 bits)", s.device() != 0 && s.device() < 0x1_0000_0000);
+    shut(same);
+    shut(file);
+    r.check(
+        1,
+        "another file has another inode",
+        make("b.bin", b"x") && stat_at(AT_FDCWD, "b.bin", 0).inode() != s.inode(),
+    );
+    // A write-only descriptor has no `FILE_READ_ATTRIBUTES`; the answer is the same.
+    let only = open("a.bin", O_WRONLY);
+    let w = fstat(only);
+    r.check(1, "fstat of a write-only descriptor", w.result == 0 && w.size() == 10 && w.inode() == s.inode());
+    shut(only);
+    // A big file takes blocks: 1 MiB is at least 2048 of 512 bytes.
+    let big = open("big.bin", O_RDWR | O_CREAT | O_TRUNC);
+    put(big, &vec![7u8; 1 << 20]);
+    let b = fstat(big);
+    r.check(1, "a file of 1 MiB", b.size() == 1 << 20);
+    r.check(1, "takes at least 2048 blocks", b.blocks() >= 2048 && b.blocks() <= 4096);
+    shut(big);
+    // A directory.
+    r.check(1, "mkdir d", directory("d"));
+    let dir = open("d", O_DIRECTORY);
+    let d = fstat(dir);
+    r.check(1, "fstat of a directory", d.result == 0 && d.kind() == S_IFDIR && d.permissions() == 0o777);
+    r.check(1, "a directory has links and a size of its own", d.links() >= 1 && d.size() < 1 << 20);
+    r.note("size of a directory (Linux: 4096)", d.size() as isize);
+    shut(dir);
+    r.check(1, "fstat of a closed descriptor is EBADF", fstat(dir).result == -EBADF);
+    r.check(1, "and of 3", fstat(3).result == -EBADF);
+}
+
+fn names(r: &mut Report) {
+    r.check(2, "make d/f.bin", make("d/f.bin", b"abc"));
+    let s = stat_at(AT_FDCWD, "d/f.bin", 0);
+    r.check(2, "newfstatat of a path", s.result == 0 && s.kind() == S_IFREG && s.size() == 3);
+    let dir = open("d", O_DIRECTORY);
+    let relative = stat_at(dir as u32, "f.bin", 0);
+    r.check(2, "newfstatat from a directory descriptor", relative.result == 0 && relative.inode() == s.inode());
+    let empty = stat_at(dir as u32, "", AT_EMPTY_PATH);
+    r.check(2, "AT_EMPTY_PATH is the descriptor itself", empty.result == 0 && empty.kind() == S_IFDIR);
+    let file = open("d/f.bin", 0);
+    r.check(2, "AT_EMPTY_PATH on a file descriptor", stat_at(file as u32, "", AT_EMPTY_PATH).size() == 3);
+    shut(file);
+    r.check(2, "an empty path without AT_EMPTY_PATH is ENOENT", stat_at(AT_FDCWD, "", 0).result == -ENOENT);
+    r.check(2, "a missing name is ENOENT", stat_at(AT_FDCWD, "none.bin", 0).result == -ENOENT);
+    r.check(2, "a missing directory is ENOENT", stat_at(AT_FDCWD, "none/x", 0).result == -ENOENT);
+    r.check(2, "a flag that does not exist is EINVAL", stat_at(AT_FDCWD, "a.bin", 0x4000_0000).result == -EINVAL);
+    r.check(2, "a closed directory descriptor is EBADF", {
+        let gone = open("d", O_DIRECTORY);
+        shut(gone);
+        stat_at(gone as u32, "f.bin", 0).result == -EBADF
+    });
+    r.check(2, "a file as the directory is ENOTDIR", {
+        let f = open("a.bin", 0);
+        let answer = stat_at(f as u32, "x", 0).result;
+        shut(f);
+        answer == -20
+    });
+    r.check(2, "lstat of a file is the same as stat", lstat("d/f.bin").inode() == s.inode());
+    shut(dir);
+    r.check(2, "an absolute path", {
+        let mut buffer = vec![0u16; 300];
+        let got = unsafe { std::os::windows::kernel32::GetCurrentDirectoryW(300, buffer.as_mut_ptr()) } as usize;
+        let mut here = String::from_utf8(std::os::windows::wide::from_wide_lossy(&buffer[..got])).unwrap();
+        here.push_str("\\a.bin");
+        stat_at(AT_FDCWD, &here, 0).size() == 10
+    });
+    r.check(2, "forward slashes", stat_at(AT_FDCWD, "./d/./f.bin", 0).size() == 3);
+}
+
+fn links(r: &mut Report) {
+    let target = wide("a.bin");
+    let link = wide("link.bin");
+    let made = unsafe { CreateSymbolicLinkW(link.as_ptr(), target.as_ptr(), 2) };
+    if made == 0 {
+        r.note("symbolic links are not allowed here", 0);
+        return;
+    }
+    let dangling = wide("dangling.bin");
+    let nothing = wide("nothing.bin");
+    unsafe { CreateSymbolicLinkW(dangling.as_ptr(), nothing.as_ptr(), 2) };
+    let l = lstat("link.bin");
+    r.check(3, "lstat of a symbolic link is a link", l.result == 0 && l.kind() == S_IFLNK && l.permissions() == 0o777);
+    r.note("size of a symbolic link (Linux: the length of its target, 5)", l.size() as isize);
+    let s = stat_at(AT_FDCWD, "link.bin", 0);
+    r.check(3, "stat follows it", s.result == 0 && s.kind() == S_IFREG && s.size() == 10);
+    r.check(
+        3,
+        "newfstatat with AT_SYMLINK_NOFOLLOW does not",
+        stat_at(AT_FDCWD, "link.bin", AT_SYMLINK_NOFOLLOW).kind() == S_IFLNK,
+    );
+    r.check(3, "a link has its own inode", l.inode() != s.inode());
+    r.check(3, "a dangling link: lstat works", lstat("dangling.bin").kind() == S_IFLNK);
+    r.check(3, "a dangling link: stat is ENOENT", stat_at(AT_FDCWD, "dangling.bin", 0).result == -ENOENT);
+    // A directory link.
+    let dir_link = wide("dlink");
+    let dir_target = wide("d");
+    let made = unsafe { CreateSymbolicLinkW(dir_link.as_ptr(), dir_target.as_ptr(), 3) };
+    if made != 0 {
+        r.check(3, "a link to a directory is a link", lstat("dlink").kind() == S_IFLNK);
+        r.check(3, "and stat follows it to a directory", stat_at(AT_FDCWD, "dlink", 0).kind() == S_IFDIR);
+        r.check(3, "through it, a file", stat_at(AT_FDCWD, "dlink/f.bin", 0).size() == 3);
+    }
+}
+
+fn permissions(r: &mut Report) {
+    r.check(4, "make ro.bin", make("ro.bin", b"data"));
+    let path = wide("ro.bin");
+    unsafe { SetFileAttributesW(path.as_ptr(), 1) };
+    let s = stat_at(AT_FDCWD, "ro.bin", 0);
+    r.check(4, "a read-only file is 0o444", s.permissions() == 0o444 && s.kind() == S_IFREG);
+    r.check(4, "a read-only file is not opened for writing (EACCES)", open("ro.bin", O_WRONLY) == -EACCES);
+    unsafe { SetFileAttributesW(path.as_ptr(), 0x80) };
+    r.check(4, "and normal again is 0o666", stat_at(AT_FDCWD, "ro.bin", 0).permissions() == 0o666);
+    let dir = wide("d");
+    unsafe { SetFileAttributesW(dir.as_ptr(), 0x11) };
+    r.check(4, "a read-only directory is 0o555", stat_at(AT_FDCWD, "d", 0).permissions() == 0o555);
+    unsafe { SetFileAttributesW(dir.as_ptr(), 0x10) };
+    r.check(4, "a directory again 0o777", stat_at(AT_FDCWD, "d", 0).permissions() == 0o777);
+}
+
+fn devices(r: &mut Report) {
+    let null = open("/dev/null", O_RDWR);
+    let s = fstat(null);
+    r.check(5, "/dev/null is a character device", s.result == 0 && s.kind() == S_IFCHR);
+    r.check(5, "with one link and no size", s.links() == 1 && s.size() == 0);
+    shut(null);
+    let mut ends = [0u8; 8];
+    r.check(5, "a pipe", make_pipe(&mut ends));
+    let reading = u32_at(&ends, 0) as isize;
+    let writing = u32_at(&ends, 4) as isize;
+    let p = fstat(reading);
+    r.check(5, "a pipe is a FIFO", p.result == 0 && p.kind() == S_IFIFO && p.permissions() == 0o600);
+    r.check(5, "and so is its other end", fstat(writing).kind() == S_IFIFO);
+    shut(reading);
+    shut(writing);
+}
+
+fn extended(r: &mut Report) {
+    let s = stat_at(AT_FDCWD, "a.bin", 0);
+    let (x, result) = statx_at(AT_FDCWD, "a.bin", 0);
+    r.check(6, "statx", result == 0);
+    r.check(6, "the mask has the basic fields and the birth time", u32_at(&x, 0) == 0xfff);
+    r.check(6, "the block size", u32_at(&x, 4) == 4096);
+    r.check(6, "the link count", u32_at(&x, 16) == 1);
+    r.check(6, "the mode", u32_at(&x, 28) & 0xffff == s.mode());
+    r.check(6, "the inode", u64_at(&x, 32) == s.inode());
+    r.check(6, "the size", u64_at(&x, 40) == 10);
+    r.check(6, "the blocks", u64_at(&x, 48) == s.blocks());
+    r.check(6, "the access time", u64_at(&x, 64) as i64 == s.atime());
+    r.check(6, "the change time", u64_at(&x, 96) as i64 == s.ctime());
+    r.check(
+        6,
+        "the write time, with its nanoseconds",
+        u64_at(&x, 112) as i64 == s.mtime() && u32_at(&x, 120) as i64 == s.mtime_nsec(),
+    );
+    r.check(6, "the creation time is a time of this century and not after the write time", {
+        let created = u64_at(&x, 80) as i64;
+        created > 1_577_836_800 && created <= s.mtime()
+    });
+    let device = {
+        let (major, minor) = (u32_at(&x, 136) as u64, u32_at(&x, 140) as u64);
+        major >> 12 << 44 | minor >> 8 << 20 | (major & 0xfff) << 8 | minor & 0xff
+    };
+    r.check(6, "the device, as std puts it together, is st_dev", device == s.device());
+    r.check(
+        6,
+        "the rest is 0",
+        u64_at(&x, 56) == 0 && u32_at(&x, 20) == 0 && u32_at(&x, 24) == 0 && u64_at(&x, 144) == 0,
+    );
+    r.check(6, "statx of a missing name is ENOENT", statx_at(AT_FDCWD, "none.bin", 0).1 == -ENOENT);
+    r.check(
+        6,
+        "with the sync flags",
+        statx_at(AT_FDCWD, "a.bin", 0x2000).1 == 0 && statx_at(AT_FDCWD, "a.bin", 0x4000).1 == 0,
+    );
+    r.check(6, "a flag that does not exist is EINVAL", statx_at(AT_FDCWD, "a.bin", 0x0001_0000).1 == -EINVAL);
+    let file = open("a.bin", 0);
+    let (y, again) = statx_at(file as u32, "", AT_EMPTY_PATH);
+    r.check(6, "statx with AT_EMPTY_PATH", again == 0 && u64_at(&y, 40) == 10);
+    shut(file);
+    r.check(6, "statx of a pipe has no birth time", {
+        let mut ends = [0u8; 8];
+        make_pipe(&mut ends);
+        let reading = u32_at(&ends, 0) as isize;
+        let (z, done) = statx_at(reading as u32, "", AT_EMPTY_PATH);
+        let ok = done == 0 && u32_at(&z, 0) == 0x7ff;
+        shut(reading);
+        shut(u32_at(&ends, 4) as isize);
+        ok
+    });
+    let link = lstat("link.bin");
+    if link.result == 0 {
+        let (l, done) = statx_at(AT_FDCWD, "link.bin", AT_SYMLINK_NOFOLLOW);
+        r.check(6, "statx of a link with AT_SYMLINK_NOFOLLOW", done == 0 && u32_at(&l, 28) & 0xf000 == S_IFLNK);
+    }
+}

@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the expander erases from inert attributes and what a derive can still read.
+
+use base::Span;
+use expansion::{Conditions, Configuration, ErasedFile, Error, Tests, erase_in_file};
+use syntax::Input;
+
+fn erase(source: &str, allows_any: bool) -> Result<Option<ErasedFile>, Vec<(Span, Error)>> {
+    let configuration = Configuration::without_features(Tests::Erased);
+    let conditions = Conditions {
+        configuration: &configuration,
+        allows_any,
+        edition: Configuration::NEWEST_EDITION,
+    };
+    erase_in_file(conditions, Input::source(source))
+}
+
+#[test]
+fn a_literal_or_macro_call_leaves_the_item_intact() {
+    for attribute in [
+        "#[diagnostic::foo = true]",
+        "#[doc = false]",
+        "#[diagnostic::foo = 1]",
+        "#[doc = \"text\"]",
+        "#[doc = text::make!(true)]",
+    ] {
+        let source = format!("{attribute} fn f() {{}}");
+        for allows_any in [false, true] {
+            let file = erase(&source, allows_any).unwrap().unwrap();
+            assert_eq!(file.text.trim(), "fn f() {}");
+        }
+    }
+}
+
+#[test]
+fn only_quoted_field_docs_stay_for_a_derive() {
+    let source = "struct S { #[cfg_attr(unix, doc = false, doc = \"kept\")] field: u8 }";
+    let file = erase(source, true).unwrap().unwrap();
+    assert!(file.text.contains("doc = \"kept\""));
+    assert!(!file.text.contains("false"));
+}
+
+#[test]
+fn a_literal_must_be_the_entire_value() {
+    for attribute in [
+        "#[doc = true trailing]",
+        "#[doc = true, total]",
+        "#[doc = !true]",
+        "#[diagnostic::foo = path::false]",
+        "#[doc = !1]",
+        "#[doc = path::\"text\"]",
+    ] {
+        let source = format!("{attribute} fn f() {{}}");
+        let span = Span::new(0, attribute.len() as u32);
+        assert_eq!(erase(&source, true).err(), Some(vec![(span, Error::MalformedAttribute)]));
+    }
+}

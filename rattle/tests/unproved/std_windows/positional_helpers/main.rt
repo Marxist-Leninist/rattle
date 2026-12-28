@@ -1,0 +1,493 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Runs the plain code of positional and vectored I/O (`std::os::windows::files::positional::pure`): which offsets and
+//! lengths Linux refuses, how an offset is cut into the halves that Windows takes, the rights of the second handle, and
+//! what a vector loop does after a short or a failed step. The test script copies the files to `os/windows/`, so that
+//! they are modules of this program as they are in `std`. It returns the number of the first check that fails, and 0 if
+//! all pass, and says how many checks it ran, so that a check that is added and not counted is found.
+
+mod os;
+
+use os::windows::consts::{
+    FILE_APPEND_DATA, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, GENERIC_READ,
+    GENERIC_WRITE,
+};
+use os::windows::error::{EINVAL, EOPNOTSUPP};
+use os::windows::files::positional::pure::{
+    LARGEST, MOST, MOST_BUFFERS, POSITION, Place, SHARE_ALL, Step, Way, access_for, add_length, after, at, at_or_position,
+    check_count, check_flags, check_size, count_of, halves_of,
+};
+
+/// The number of the last check of `checks`.
+const LAST: u8 = 77;
+
+fn is_place(answer: Result<Place, u16>, expected: Place) -> bool {
+    match answer {
+        Ok(place) => place == expected,
+        Err(_) => false,
+    }
+}
+
+fn is_error(answer: Result<Place, u16>, errno: u16) -> bool {
+    match answer {
+        Ok(_) => false,
+        Err(found) => found == errno,
+    }
+}
+
+fn is_fine(answer: Result<(), u16>) -> bool {
+    match answer {
+        Ok(()) => true,
+        Err(_) => false,
+    }
+}
+
+fn is_refused(answer: Result<(), u16>, errno: u16) -> bool {
+    match answer {
+        Ok(()) => false,
+        Err(found) => found == errno,
+    }
+}
+
+fn is_sum(answer: Result<usize, u16>, expected: usize) -> bool {
+    match answer {
+        Ok(sum) => sum == expected,
+        Err(_) => false,
+    }
+}
+
+fn is_too_long(answer: Result<usize, u16>) -> bool {
+    match answer {
+        Ok(_) => false,
+        Err(found) => found == EINVAL,
+    }
+}
+
+fn main() -> u8 {
+    let failed = checks();
+    if failed != 0 {
+        return failed;
+    }
+    println!("positional_helpers: {} checks passed", LAST);
+    0
+}
+
+fn checks() -> u8 {
+    // The constants: the most that one call moves, the longest list, the largest offset and the position.
+    if MOST != 0x7FFF_F000 || MOST_BUFFERS != 1024 || LARGEST != 0x7FFF_FFFF_FFFF_FFFF || POSITION != 0xFFFF_FFFF_FFFF_FFFF {
+        return 1;
+    }
+    // The share mode is the three flags together.
+    if SHARE_ALL != FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE {
+        return 2;
+    }
+    // The rights of the second handle. Reading: generic read. Writing: generic write. Appending: the rights that
+    // `openat` gives to an `O_APPEND` descriptor, which can append and not write at an offset.
+    if access_for(Way::Read) != GENERIC_READ || access_for(Way::Write) != GENERIC_WRITE {
+        return 3;
+    }
+    if access_for(Way::Append) != FILE_GENERIC_WRITE & !FILE_WRITE_DATA {
+        return 4;
+    }
+    if access_for(Way::Append) & FILE_WRITE_DATA != 0 || access_for(Way::Append) & FILE_APPEND_DATA == 0 {
+        return 5;
+    }
+    // `at`: any offset up to the largest is a place, a negative one (2^63 and above) is EINVAL.
+    if !is_place(at(0), Place::At(0)) || !is_place(at(5), Place::At(5)) || !is_place(at(LARGEST), Place::At(LARGEST)) {
+        return 6;
+    }
+    if !is_place(at(0x1_0000_0000), Place::At(0x1_0000_0000)) {
+        return 7;
+    }
+    if !is_error(at(LARGEST + 1), EINVAL) || !is_error(at(POSITION), EINVAL) || !is_error(at(POSITION - 1), EINVAL) {
+        return 8;
+    }
+    // `at_or_position`: -1 is the position, any other negative offset is EINVAL.
+    if !is_place(at_or_position(POSITION), Place::Position) {
+        return 9;
+    }
+    if !is_error(at_or_position(POSITION - 1), EINVAL) || !is_error(at_or_position(LARGEST + 1), EINVAL) {
+        return 10;
+    }
+    if !is_place(at_or_position(7), Place::At(7)) || !is_place(at_or_position(LARGEST), Place::At(LARGEST)) {
+        return 11;
+    }
+    // `check_size`: a length above the largest isize is EINVAL; an offset and a length that end above the largest
+    // offset are.
+    if !is_fine(check_size(Place::At(0), 0)) || !is_fine(check_size(Place::At(LARGEST), 0)) {
+        return 12;
+    }
+    if !is_refused(check_size(Place::At(LARGEST), 1), EINVAL) {
+        return 13;
+    }
+    if !is_refused(check_size(Place::At(LARGEST - 9), 10), EINVAL) || !is_fine(check_size(Place::At(LARGEST - 9), 9)) {
+        return 14;
+    }
+    if !is_fine(check_size(Place::At(0), LARGEST)) || !is_refused(check_size(Place::At(1), LARGEST), EINVAL) {
+        return 15;
+    }
+    if !is_fine(check_size(Place::Position, LARGEST)) || !is_refused(check_size(Place::Position, LARGEST + 1), EINVAL) {
+        return 16;
+    }
+    if !is_refused(check_size(Place::At(0), POSITION), EINVAL) {
+        return 17;
+    }
+    // `count_of`: at most `MOST`, which fits a `DWORD`.
+    if count_of(0) != 0 || count_of(4096) != 4096 || count_of(MOST) != 0x7FFF_F000 {
+        return 18;
+    }
+    if count_of(MOST + 1) != 0x7FFF_F000 || count_of(0x1_0000_0000) != 0x7FFF_F000 || count_of(POSITION) != 0x7FFF_F000 {
+        return 19;
+    }
+    if count_of(MOST - 1) != 0x7FFF_EFFF {
+        return 20;
+    }
+    // `halves_of`: the low and the high 32 bits.
+    if halves_of(0) != (0, 0) || halves_of(0xFFFF_FFFF) != (0xFFFF_FFFF, 0) {
+        return 21;
+    }
+    if halves_of(0x1_0000_0000) != (0, 1) || halves_of(0x1_0000_0005) != (5, 1) {
+        return 22;
+    }
+    if halves_of(LARGEST) != (0xFFFF_FFFF, 0x7FFF_FFFF) {
+        return 23;
+    }
+    if halves_of(0x1234_5678_9ABC_DEF0) != (0x9ABC_DEF0, 0x1234_5678) {
+        return 24;
+    }
+    // `add_length`: the sum of the lengths of a list, EINVAL above the largest isize.
+    if !is_sum(add_length(0, 0), 0) || !is_sum(add_length(3, 4), 7) || !is_sum(add_length(LARGEST - 1, 1), LARGEST) {
+        return 25;
+    }
+    if !is_too_long(add_length(LARGEST, 1)) || !is_too_long(add_length(5, LARGEST)) || !is_too_long(add_length(1, LARGEST)) {
+        return 26;
+    }
+    if !is_sum(add_length(0, LARGEST), LARGEST) || !is_too_long(add_length(0, LARGEST + 1)) || !is_too_long(add_length(0, POSITION)) {
+        return 27;
+    }
+    // `check_count`: 1024 buffers at most.
+    if !is_fine(check_count(0)) || !is_fine(check_count(1)) || !is_fine(check_count(1024)) {
+        return 28;
+    }
+    if !is_refused(check_count(1025), EINVAL) || !is_refused(check_count(POSITION), EINVAL) {
+        return 29;
+    }
+    // `check_flags`: none is kept.
+    if !is_fine(check_flags(0)) {
+        return 30;
+    }
+    let mut flag = 1u32;
+    while flag <= 0x100 {
+        if !is_refused(check_flags(flag), EOPNOTSUPP) {
+            return 31;
+        }
+        flag *= 2;
+    }
+    if !is_refused(check_flags(0x8000_0000), EOPNOTSUPP) || !is_refused(check_flags(0xFFFF_FFFF), EOPNOTSUPP) || !is_refused(check_flags(3), EOPNOTSUPP) {
+        return 32;
+    }
+    // `after`: the rule of a vector loop. A step that failed with nothing done before is the answer.
+    if after(0, -9, 4) != Step::Stop(-9) || after(0, -22, 4096) != Step::Stop(-22) {
+        return 33;
+    }
+    // A step that failed after bytes were done gives the bytes done.
+    if after(5, -9, 4) != Step::Stop(5) || after(1, -22, 4) != Step::Stop(1) {
+        return 34;
+    }
+    // A full step goes on, with the sum.
+    if after(0, 4, 4) != Step::Go(4) || after(3, 4, 4) != Step::Go(7) {
+        return 35;
+    }
+    // A short step stops, with the sum including it.
+    if after(3, 2, 4) != Step::Stop(5) || after(0, 1, 4) != Step::Stop(1) {
+        return 36;
+    }
+    // 0 is the shortest step: it stops, with what was done.
+    if after(3, 0, 4) != Step::Stop(3) || after(0, 0, 4) != Step::Stop(0) {
+        return 37;
+    }
+    // A step that moved more than it asked for cannot happen, and counts as full.
+    if after(0, 5, 4) != Step::Go(5) {
+        return 38;
+    }
+    // Large sums.
+    if after(LARGEST - 4, 4, 4) != Step::Go(LARGEST) || after(LARGEST - 4, 3, 4) != Step::Stop((LARGEST - 1) as isize) {
+        return 39;
+    }
+    // The error codes are Linux's.
+    if EINVAL != 22 || EOPNOTSUPP != 95 {
+        return 40;
+    }
+    // The distinctions that the places have: a position is not an offset, and offsets are equal when their numbers are.
+    if Place::Position == Place::At(0) || Place::At(1) == Place::At(2) || Place::At(3) != Place::At(3) {
+        return 41;
+    }
+    if Way::Read == Way::Write || Way::Write == Way::Append || Way::Read == Way::Append {
+        return 42;
+    }
+    // Windows takes the offset in two halves; put back together they are the offset, for a sample of offsets.
+    let samples: [usize; 9] = [0, 1, 0xFFFF_FFFF, 0x1_0000_0000, 0x1_0000_0001, 0xDEAD_BEEF_CAFE, 1 << 62, LARGEST - 1, LARGEST];
+    let mut at = 0;
+    while at < samples.len() {
+        let (low, high) = halves_of(samples[at]);
+        if ((high as usize) << 32) | (low as usize) != samples[at] || high >= 0x8000_0000 {
+            return 43;
+        }
+        at += 1;
+    }
+    // Sums of a list of lengths: one at a time, as the loop adds them.
+    let lengths: [usize; 4] = [10, 0, 20, 5];
+    let mut total = 0;
+    let mut next = 0;
+    while next < lengths.len() {
+        match add_length(total, lengths[next]) {
+            Ok(sum) => total = sum,
+            Err(_) => return 44,
+        }
+        next += 1;
+    }
+    if total != 35 {
+        return 45;
+    }
+    // A loop run over steps [4, 4, 2, 4] of size 4 each: the third is short, so the answer is 10 and the fourth is not
+    // asked.
+    let steps: [isize; 4] = [4, 4, 2, 4];
+    let mut done = 0;
+    let mut asked = 0;
+    let mut answer = -1isize;
+    let mut index = 0;
+    while index < steps.len() && answer < 0 {
+        asked += 1;
+        match after(done, steps[index], 4) {
+            Step::Go(sum) => done = sum,
+            Step::Stop(result) => answer = result,
+        }
+        index += 1;
+    }
+    if answer != 10 || asked != 3 {
+        return 46;
+    }
+    // The same with an error in the third: the answer is 8, the bytes done, and not the error.
+    let steps: [isize; 4] = [4, 4, -5, 4];
+    let mut done = 0;
+    let mut answer = -1isize;
+    let mut index = 0;
+    while index < steps.len() && answer < 0 {
+        match after(done, steps[index], 4) {
+            Step::Go(sum) => done = sum,
+            Step::Stop(result) => answer = result,
+        }
+        index += 1;
+    }
+    if answer != 8 {
+        return 47;
+    }
+    // And with an error in the first: the error.
+    let steps: [isize; 2] = [-5, 4];
+    if after(0, steps[0], 4) != Step::Stop(-5) {
+        return 48;
+    }
+    checks_more()
+}
+
+/// More checks of `check_size`, `at` and `halves_of` on edges.
+fn checks_more() -> u8 {
+    // The edges of `check_size` for each place, either side of `LARGEST - size`.
+    let sizes: [usize; 5] = [1, 4096, MOST, 0x1_0000_0000, 1 << 62];
+    let mut at = 0;
+    while at < sizes.len() {
+        let size = sizes[at];
+        if !is_fine(check_size(Place::At(LARGEST - size), size)) {
+            return 49;
+        }
+        if !is_refused(check_size(Place::At(LARGEST - size + 1), size), EINVAL) {
+            return 50;
+        }
+        at += 1;
+    }
+    // A place that `at` makes is checked by `check_size` with the same offset: the largest offset takes no byte.
+    match at_pair(LARGEST) {
+        Some(true) => {}
+        _ => return 51,
+    }
+    // Offsets just under and over 2^32 are cut right.
+    if halves_of(0xFFFF_FFFF) != (u32::MAX, 0) || halves_of(0x1_0000_0000 - 1) != (u32::MAX, 0) {
+        return 52;
+    }
+    // `access_for` has the generic bit for a read and for a write, and the append rights have no generic bit.
+    if access_for(Way::Read) & 0x8000_0000 == 0 || access_for(Way::Write) & 0x4000_0000 == 0 {
+        return 53;
+    }
+    if access_for(Way::Append) & 0xF000_0000 != 0 {
+        return 54;
+    }
+    // `count_of` never gives 0 for a length above 0, and never more than `MOST`.
+    let lengths: [usize; 6] = [1, 2, 4095, MOST - 1, MOST, MOST + 1];
+    let mut at = 0;
+    while at < lengths.len() {
+        let count = count_of(lengths[at]) as usize;
+        if count == 0 || count > MOST || count > lengths[at] {
+            return 55;
+        }
+        at += 1;
+    }
+    // The flags that are not set in any call of `std` (it passes flags below 0x200) are the ones tested; one more bit.
+    if !is_refused(check_flags(0x200), EOPNOTSUPP) || !is_refused(check_flags(1 << 31), EOPNOTSUPP) {
+        return 56;
+    }
+    more_edges()
+}
+
+/// Whether `at` and `check_size` agree for an offset: a place that `at` gives passes `check_size` with no bytes.
+fn at_pair(offset: usize) -> Option<bool> {
+    match at(offset) {
+        Ok(place) => Some(is_fine(check_size(place, 0))),
+        Err(_) => None,
+    }
+}
+
+/// The last checks.
+fn more_edges() -> u8 {
+    // `at_or_position` and `at` agree on everything but -1.
+    let offsets: [usize; 6] = [0, 1, 4096, 0x1_0000_0000, LARGEST, LARGEST + 1];
+    let mut index = 0;
+    while index < offsets.len() {
+        let offset = offsets[index];
+        let same = match (at(offset), at_or_position(offset)) {
+            (Ok(first), Ok(second)) => first == second,
+            (Err(first), Err(second)) => first == second,
+            _ => false,
+        };
+        if !same {
+            return 57;
+        }
+        index += 1;
+    }
+    // The sum of lengths is at most the largest isize, so a count that `after` gets fits an `isize`.
+    if after(0, LARGEST as isize, LARGEST) != Step::Go(LARGEST) {
+        return 58;
+    }
+    // A failed step never reports a count above what was done.
+    let mut total = 0;
+    while total < 100 {
+        if after(total, -1, 7) != Step::Stop(if total > 0 { total as isize } else { -1 }) {
+            return 59;
+        }
+        total += 11;
+    }
+    // Each step that is full keeps going, whatever the sum.
+    let mut total = 0;
+    while total < 1000 {
+        if after(total, 16, 16) != Step::Go(total + 16) {
+            return 60;
+        }
+        total += 37;
+    }
+    // Each short step stops with `total + got`.
+    let mut got = 0isize;
+    while got < 16 {
+        if after(100, got, 16) != Step::Stop(100 + got) {
+            return 61;
+        }
+        got += 1;
+    }
+    // A result that is an errno but small must not be taken for a count: -1 and -4095 are failures.
+    if after(0, -1, 16) != Step::Stop(-1) || after(0, -4095, 16) != Step::Stop(-4095) || after(2, -4095, 16) != Step::Stop(2) {
+        return 62;
+    }
+    // `check_count` and `add_length` together: 1024 buffers of 2^53 bytes are 2^63, which is above the largest isize.
+    let mut total = 0;
+    let mut buffer = 0;
+    let mut refused = false;
+    while buffer < 1024 {
+        match add_length(total, 1 << 53) {
+            Ok(sum) => total = sum,
+            Err(_) => refused = true,
+        }
+        buffer += 1;
+    }
+    if !refused || total != LARGEST - ((1 << 53) - 1) {
+        return 63;
+    }
+    // The rights for each way differ in exactly the way that matters to Windows: a write at an offset asks for
+    // `GENERIC_WRITE`, which includes `FILE_WRITE_DATA`; an append asks for `FILE_APPEND_DATA` without it.
+    if access_for(Way::Write) == access_for(Way::Append) || access_for(Way::Read) == access_for(Way::Write) {
+        return 64;
+    }
+    last_edges()
+}
+
+/// The checks that pin the numbers of the table of errors that these calls use.
+fn last_edges() -> u8 {
+    let refused = [at(LARGEST + 1), at_or_position(POSITION - 1)];
+    let mut index = 0;
+    while index < refused.len() {
+        if !is_error(refused[index], EINVAL) {
+            return 65;
+        }
+        index += 1;
+    }
+    // An offset that is a place stays the place that it names.
+    let mut offset = 0usize;
+    while offset < 0x4000 {
+        if !is_place(at(offset), Place::At(offset)) || !is_place(at_or_position(offset), Place::At(offset)) {
+            return 66;
+        }
+        offset += 0x555;
+    }
+    // Lengths of one buffer, as `check_size` sees them at the offset 0 and at the position.
+    let lengths: [usize; 4] = [0, 1, MOST, LARGEST];
+    let mut index = 0;
+    while index < lengths.len() {
+        if !is_fine(check_size(Place::At(0), lengths[index])) || !is_fine(check_size(Place::Position, lengths[index])) {
+            return 67;
+        }
+        index += 1;
+    }
+    // The first byte after the largest offset is refused with any length.
+    let lengths: [usize; 3] = [1, MOST, LARGEST];
+    let mut index = 0;
+    while index < lengths.len() {
+        if !is_refused(check_size(Place::At(LARGEST), lengths[index]), EINVAL) {
+            return 68;
+        }
+        index += 1;
+    }
+    // A list of 1024 buffers is the most, and the sum of 1024 buffers of `MOST` bytes is below the largest isize.
+    let mut total = 0;
+    let mut buffer = 0;
+    while buffer < MOST_BUFFERS {
+        match add_length(total, MOST) {
+            Ok(sum) => total = sum,
+            Err(_) => return 69,
+        }
+        buffer += 1;
+    }
+    if total != 1024 * MOST {
+        return 70;
+    }
+    // Four quick distinctions of the three ways and two kinds of place, so that a swapped match arm is seen.
+    if access_for(Way::Read) & FILE_WRITE_DATA != 0 || access_for(Way::Write) & FILE_WRITE_DATA != 0 {
+        return 71;
+    }
+    if access_for(Way::Read) != 0x8000_0000 || access_for(Way::Write) != 0x4000_0000 {
+        return 72;
+    }
+    if access_for(Way::Append) != 0x0012_0114 {
+        return 73;
+    }
+    if !is_place(at(0x7FFF_FFFF), Place::At(0x7FFF_FFFF)) || !is_place(at(0x8000_0000), Place::At(0x8000_0000)) {
+        return 74;
+    }
+    if halves_of(0x8000_0000) != (0x8000_0000, 0) || halves_of(0x7FFF_FFFF) != (0x7FFF_FFFF, 0) {
+        return 75;
+    }
+    if count_of(0x7FFF_FFFF) != 0x7FFF_F000 || count_of(0x8000_0000) != 0x7FFF_F000 || count_of(0xFFFF_FFFF) != 0x7FFF_F000 {
+        return 76;
+    }
+    if !is_sum(add_length(0x7FFF_FFFF, 0x8000_0000), 0xFFFF_FFFF) {
+        return 77;
+    }
+    0
+}

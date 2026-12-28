@@ -233,7 +233,8 @@ fn run_with(words: &[&str], tag: &str, files: &[(&str, &str)]) -> std::process::
     let dir = tmp.join(format!("grind-{tag}-{}", common::unique()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let at = |p: &str| root.join(p).display().to_string();
+    // (slashes: a backslash is no letter of a JSON string)
+    let at = |p: &str| root.join(p).display().to_string().replace('\\', "/");
     let project = format!(
         r#"{{ "name": "scratch", "src": ".", "native-extensions": ["nat"],
   "mounts": {{ "native": "{}", "std": "{}" }} }}"#,
@@ -2026,6 +2027,64 @@ v x y a b h k q = search (arith, base, step, lift) steps 4700
     }
 }
 
+/// The guard is the only difference between the two functions. Keep its value
+/// in both the text and the structured refusal even when the list is cut.
+#[test]
+fn a_refusal_keeps_the_fields_before_their_combinations() {
+    let source = r#"from std.Bool use Bool, false, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+
+record Flags : Type 0 where
+  a : Bool
+  b : Bool
+  c : Bool
+  d : Bool
+  e : Bool
+  f : Bool
+  enabled : Bool
+
+active : Flags → Bool
+active s = (s.a && not s.b) || (s.c && not s.d) || (s.e && not s.f)
+
+guarded : Flags → Bool
+guarded s = active s && s.enabled
+
+same : (s : Flags) → guarded s ≡ false → active s ≡ false
+unfolding active guarded
+same s h = grind_qf
+"#;
+    let out = run("guard", &[("Lib.antt", source)]);
+    assert_eq!(out.status.code(), Some(1));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("a report");
+    let last = doc["declarations"].as_array().unwrap().last().unwrap();
+    let err = &last["errors"][0];
+    assert_eq!(err["matter"]["code"], "grind-goal-fails");
+    let at = &err["matter"]["found"]["at"];
+    let rows = at["values"].as_array().unwrap();
+    // (the report has every value, and the words below name the first twelve)
+    assert_eq!(rows.len(), 16);
+    let text = |part: &serde_json::Value| {
+        let i = part["term"].as_u64().unwrap() as usize;
+        err["terms"][i]["text"].as_str().unwrap()
+    };
+    let values: BTreeMap<_, _> = rows
+        .iter()
+        .map(|pair| (text(&pair["term"]), text(&pair["value"])))
+        .collect();
+    assert_eq!(values.get("s.enabled"), Some(&"false"), "{values:?}");
+    for name in ["s.a", "s.b", "s.c", "s.d", "s.e", "s.f"] {
+        assert!(values.contains_key(name), "{values:?}");
+    }
+    let message = err["message"].as_str().unwrap();
+    assert!(message.contains("`s.enabled` = `false`"), "{message}");
+    assert_eq!(message.matches("` = `").count(), 12, "{message}");
+    let left = rows.len() - 12 + at["more"].as_u64().unwrap() as usize;
+    assert!(
+        message.contains(&format!("and {left} more terms")),
+        "{message}"
+    );
+}
+
 #[test]
 fn a_refusal_gives_the_goals_own_terms_first_and_counts_long_ones() {
     let far: String = (0..14).map(|i| format!("f {i} ≤ 3 → ")).collect();
@@ -2044,6 +2103,47 @@ u : (f : ℕ → ℕ) ({names} : ℕ) → 5 ≤ x13 → f ({sum}) + x0 ≡ {sum}
         words.contains(" at `f (") && words.contains("`x13` = `"),
         "{words}"
     );
+}
+
+/// A refusal's words name twelve of the values at which the goal fails; the report has every one that the tactic handed over, so the one that decides is not lost with the rest.
+#[test]
+fn the_report_has_every_value_that_the_words_leave_out() {
+    let text = "record Request : Type 0 where
+  force : Bool
+  dry : Bool
+  mirror : Bool
+  hard : Bool
+  unread : Bool
+  skip : Bool
+  amend : Bool
+  pushed : Bool
+
+abbrev one_of : Bool → Bool → Bool
+one_of a b = not (not a && not b)
+
+abbrev old : Request → Bool
+old r = one_of (one_of (one_of (one_of (r.force && not r.dry) (r.mirror && not r.dry)) r.unread) r.skip) (r.amend && r.pushed)
+
+abbrev new : Request → Bool
+new r = one_of (one_of (one_of (one_of (r.force && not r.dry && r.hard) (r.mirror && not r.dry)) r.unread) r.skip) (r.amend && r.pushed)
+
+same : (r : Request) → new r ≡ false → old r ≡ false
+same r h = grind_qf
+";
+    let out = run("every-value", &[("Lib.antt", &format!("{HEAD}{text}"))]);
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+    let declarations = doc["declarations"].as_array().expect("declarations");
+    let same = (declarations.iter())
+        .find(|d| d["name"] == "same")
+        .expect("same");
+    let (first, words) = (&same["errors"][0], same["errors"][0]["message"].to_string());
+    let at = &first["matter"]["found"]["at"];
+    let values = at["values"].as_array().expect("values").len();
+    let more = at["more"].as_u64().expect("more") as usize;
+    assert!(values > 13, "{values}: {words}");
+    let named = words.matches("` = `").count();
+    let left = common::num_before(&words, " more terms").expect("more terms");
+    assert_eq!((named, named + left), (12, values + more), "{words}");
 }
 
 /// A shut definition in the goal or in a hypothesis is tried on an `unfolding` line; in a signature, where no line serves, it is named.
@@ -10331,6 +10431,28 @@ fails = cc
 
 in-a-hypothesis : (g : ℕ → Option) (a b c d e f w : ℕ) → g a ≡ some b → g b ≡ some c → g c ≡ some d → g d ≡ some e → g e ≡ some f → five g a ≡ some w → Path ℕ w f
 in-a-hypothesis = cc
+"#,
+    );
+}
+
+/// `cc` looks again, with the steps of its last try, at a pair whose earlier look was broken off. Here the goal's two lines convert in about 23,000
+/// steps: more than the look of the late means is given, and less than the last try's.
+#[test]
+fn cc_looks_again_with_more_steps_at_a_pair_that_was_broken_off() {
+    passes(
+        "looked-at-again",
+        r#"from Prim.Native.Nat use ℕ, zero, suc
+from std.Path use ◌≡◌
+
+abbrev lp : ℕ → ℕ → ℕ
+lp zero acc = acc
+lp (suc n) acc = lp n (suc acc)
+
+H : (𝕀 → ℕ) → ℕ
+H l = zero
+
+lines : (a b : ℕ) (p : a ≡ b) → H (λ j. lp 300000 (lp 8000 (p j))) ≡ H (λ j. lp 300000 (lp 4000 (lp 4000 (p j))))
+lines a b p = cc
 "#,
     );
 }

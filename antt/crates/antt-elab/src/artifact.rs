@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Open Rattle contributors, 2026.
 
 //! A module's CHECKED ARTIFACT: its admitted kernel items in their binary form plus the
 //! elaborator's interface for its names, written after the module is elaborated and read by an
@@ -421,9 +422,9 @@ const SOURCE_STAMP: &str = env!("ANTT_SOURCE_STAMP");
 const SOURCE_STAMP: &str = antt_source_stamp::SOURCE_STAMP;
 
 /// The crates whose sources [`SOURCE_STAMP`] covers.
-#[cfg(all(test, not(bazel_build)))]
+#[cfg(all(test, not(bazel_build), any(target_os = "linux", target_os = "macos")))]
 const SOURCE_STAMP_CRATES: &str = env!("ANTT_SOURCE_STAMP_CRATES");
-#[cfg(all(test, bazel_build))]
+#[cfg(all(test, bazel_build, any(target_os = "linux", target_os = "macos")))]
 const SOURCE_STAMP_CRATES: &str = antt_source_stamp::SOURCE_STAMP_CRATES;
 
 /// Which build this process is, for the cache, and why it could not be told if it could not: a
@@ -452,6 +453,7 @@ fn build_stamp() -> &'static (String, Option<String>) {
 /// a note inside the file ([`build_id_of`]). Read from the file the process was started from:
 /// `/proc/self/exe` opens that file even after a rebuild has put another at its path. `Err`: why
 /// there is none to read, and what to do about it.
+#[cfg(not(any(target_os = "macos", windows)))]
 fn linker_build_id() -> Result<String, String> {
     let mut exe = std::fs::File::open("/proc/self/exe").map_err(|e| {
         format!("it cannot open its own executable to read the build id (/proc/self/exe: {e}). antt finds its executable through /proc, as on Linux: on a system without it there is no cache")
@@ -461,10 +463,109 @@ fn linker_build_id() -> Result<String, String> {
     })
 }
 
+/// The running executable's build id on macOS, in hex: the UUID that the linker writes
+/// into the executable's `LC_UUID` load command ([`uuid_among`]). Read from the image the loader
+/// mapped, so it is the one of the file the process was started from, even after a rebuild has put
+/// another at its path. `Err`: why there is none to read, and what to do about it.
+#[cfg(target_os = "macos")]
+fn linker_build_id() -> Result<String, String> {
+    let commands = antt_process_sys::own_load_commands().ok_or_else(|| {
+        "the loader gives no 64-bit Mach-O header for its executable, where antt reads the build id on macOS: there is no cache".to_string()
+    })?;
+    uuid_among(commands).ok_or_else(|| {
+        "its executable has no build id that antt can read, which is the UUID that Apple's linker writes into an LC_UUID load command. The linker writes one unless it is told -no_uuid: link without that flag".to_string()
+    })
+}
+
+/// The UUID of an `LC_UUID` command among the 64-bit Mach-O load commands `commands`, in hex;
+/// `None` when there is none, when it is all zeros, or when the commands do not hold together.
+/// Each command begins with its kind and its size, four little-endian bytes each; the size counts
+/// those eight bytes, and `LC_UUID`'s sixteen bytes follow them.
+#[cfg(any(target_os = "macos", test))]
+fn uuid_among(commands: &[u8]) -> Option<String> {
+    const LC_UUID: u32 = 0x1b;
+    let u32_at = |at: usize| {
+        Some(u32::from_le_bytes(
+            commands.get(at..at.checked_add(4)?)?.try_into().ok()?,
+        ))
+    };
+    let mut p = 0;
+    while p < commands.len() {
+        let (kind, size) = (u32_at(p)?, usize::try_from(u32_at(p + 4)?).ok()?);
+        let end = p
+            .checked_add(size)
+            .filter(|end| size >= 8 && *end <= commands.len())?;
+        if kind == LC_UUID {
+            let uuid = commands.get(p + 8..p + 24).filter(|_| size >= 24)?;
+            if uuid.iter().all(|b| *b == 0) {
+                return None;
+            }
+            return Some(uuid.iter().map(|b| format!("{b:02x}")).collect());
+        }
+        p = end;
+    }
+    None
+}
+
+/// The running executable's build id on Windows, in hex: the hash of the file that the linker writes into the debug
+/// directory under `/Brepro` ([`repro_hash_of`]). Read from the image the loader mapped, so it is the one of the file the
+/// process was started from, even after a rebuild has put another at its path. `Err`: why there is none to read, and what
+/// to do about it.
+#[cfg(windows)]
+fn linker_build_id() -> Result<String, String> {
+    repro_hash_of(antt_process_sys::own_image).ok_or_else(|| {
+        "its executable has no build id that antt can read, which is the hash that Microsoft's linker writes into a 64-bit program under /Brepro. antt's cargo build asks for it (crates/antt/build.rs); under another build system, pass /Brepro to link.exe".to_string()
+    })
+}
+
+/// The hash in the debug directory of a 64-bit PE image, in hex; `None` when there is none, when it is all zeros, or when
+/// the headers do not hold together. `image` gives so many bytes from a place of the image on, if they are there.
+///
+/// The directory's entry of type 16 (`IMAGE_DEBUG_TYPE_REPRO`) names a length, four little-endian bytes, and so many bytes
+/// of hash. The GUID and age of the PDB in the entry beside it would not do: linked over copies of one PDB, two programs
+/// have the same.
+#[cfg(any(windows, test))]
+fn repro_hash_of(image: impl Fn(u32, usize) -> Option<Vec<u8>>) -> Option<String> {
+    const REPRO: u32 = 16;
+    const ENTRY: usize = 28;
+    let word = |of: &[u8], at: usize| {
+        Some(u32::from_le_bytes(
+            of.get(at..at.checked_add(4)?)?.try_into().ok()?,
+        ))
+    };
+    if image(0, 2)? != b"MZ" {
+        return None;
+    }
+    // (the signature, 20 bytes of file header, then the optional header, whose seventh directory is the debug directory)
+    let headers = image(word(&image(0x3c, 4)?, 0)?, 24 + 112 + 7 * 8)?;
+    if !headers.starts_with(b"PE\0\0")
+        || headers[24..26] != [0x0b, 0x02]
+        || word(&headers, 24 + 108)? < 7
+    {
+        return None;
+    }
+    let (at, size) = (
+        word(&headers, 24 + 160)?,
+        word(&headers, 24 + 164)? as usize,
+    );
+    // (a linker writes a handful)
+    let directory = (size <= 64 * ENTRY).then(|| image(at, size))??;
+    let (entries, _) = directory.as_chunks::<ENTRY>();
+    let entry = (entries.iter()).find(|entry| word(entry.as_slice(), 12) == Some(REPRO))?;
+    let size = word(entry, 16).filter(|size| (4 + 16..=4 + 64).contains(size))? as usize;
+    let found = image(word(entry, 20)?, size)?;
+    let hash = &found[4..];
+    if word(&found, 0)? as usize != hash.len() || hash.iter().all(|b| *b == 0) {
+        return None;
+    }
+    Some(hash.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// The GNU build id of a 64-bit little-endian ELF file, in hex; `None` for any other file, for one
 /// linked without a build id, and for one whose headers do not hold together. It is the note
 /// named `GNU` of type 3 in a `PT_NOTE` segment. Three reads where the first such segment holds it:
 /// the file header, the table of program headers, the segment.
+#[cfg(any(not(any(target_os = "macos", windows)), test))]
 fn build_id_of(file: &mut (impl std::io::Read + std::io::Seek)) -> Option<String> {
     use std::io::SeekFrom;
     let u16_at =
@@ -519,6 +620,7 @@ fn build_id_of(file: &mut (impl std::io::Read + std::io::Seek)) -> Option<String
 
 /// The build id among `notes`. Each note has the lengths of its name and its contents and its type, four bytes each,
 /// then the name and the contents, each followed by padding up to an offset that is a multiple of `to`.
+#[cfg(any(not(any(target_os = "macos", windows)), test))]
 fn build_id_among(notes: &[u8], to: usize) -> Option<String> {
     const NT_GNU_BUILD_ID: usize = 3;
     let u32_at =
@@ -4522,9 +4624,17 @@ fn derived_answers(g: &Globals, sd: &crate::elab::derived::SortDerived) -> Resul
             }
         }
     }
+    // (no sort of a signature with an index has the two `by_fields`)
+    let indexed = decl.sorts.iter().any(|it| it.nindices > 0);
     match (sd.is_set, sd.no_confusion) {
+        _ if indexed && (sd.is_set.is_some() || sd.discrete.is_some()) => {
+            return Err(format!(
+                "`set_by_fields` or `discrete_by_fields` is given for `{sort}`, whose signature has an index"
+            ));
+        }
         (Some(d), Some(_)) => named(d, "set_by_fields".to_string())?,
         (None, None) => {}
+        (None, Some(_)) if indexed => {}
         _ => {
             return Err(format!(
                 "of `{sort}`, `set_by_fields` and `NoConfusion` are not both given"
@@ -4901,8 +5011,9 @@ pub enum Refused {
 /// of a valid artifact, and of a valid record, are admitted on the verdict of the run that wrote
 /// them, with no kernel check. Whoever checks with a cache has asked for that
 /// ([`crate::session::CheckOptions::cache`]; the module doc,
-/// TRUST). Under `crates/`, tests aside, the grant is made here and nowhere else:
-/// `devloop.sh` fails otherwise. It is private to this file, where [`take_on_trust`], [`take_on_trust_unnoted`], [`take_some_on_trust`] and [`give_on_trust`] ask for it.
+/// TRUST). Under `crates/`, tests aside, this is the only grant for what the cache holds. The
+/// same grant is made in two other places, `session/kernel.rs` and `antt-core`'s `lib.rs`, to put
+/// a kernel behind a session; `devloop.sh` fails at a fourth. It is private to this file, where [`take_on_trust`], [`take_on_trust_unnoted`], [`take_some_on_trust`] and [`give_on_trust`] ask for it.
 fn cache_grant() -> antt_terms::trust::TrustedAdmission {
     antt_terms::trust::TrustedAdmission::granted_by_the_user()
 }
@@ -6198,7 +6309,7 @@ pub(crate) fn enter_tables(
         let whole = made(block, &blocks)?;
         blocks.push([whole.outside().into(), whole.into()]);
     }
-    let exports = made((String::new(), iface.takes, Vec::new()), &blocks)?.with_blocks(blocks);
+    let exports = made((String::new(), iface.takes?, Vec::new()), &blocks)?.with_blocks(blocks);
     table.table_made(&exports);
     Ok(if from_outside {
         // (of a block to which no `pub` row leads, not all was looked up)
@@ -6488,10 +6599,121 @@ mod header_tests {
         assert_eq!(read(b"#!/bin/sh\n".to_vec()), None);
     }
 
+    /// The build id on macOS is the UUID of the `LC_UUID` load command, wherever among
+    /// the commands it stands; commands that do not hold together, an all-zero UUID, or no such
+    /// command give none.
+    #[test]
+    fn a_build_id_is_read_from_an_lc_uuid_command_and_from_nothing_else() {
+        let command = |kind: u32, body: &[u8]| {
+            let mut c = kind.to_le_bytes().to_vec();
+            c.extend((8 + body.len() as u32).to_le_bytes());
+            c.extend(body);
+            c
+        };
+        let uuid: Vec<u8> = (1..=16).collect();
+        let hex = "0102030405060708090a0b0c0d0e0f10";
+        let lc_uuid = command(0x1b, &uuid);
+        // alone, and after another command
+        assert_eq!(uuid_among(&lc_uuid).as_deref(), Some(hex));
+        let mut after = command(0x19, &[0; 64]);
+        after.extend(&lc_uuid);
+        assert_eq!(uuid_among(&after).as_deref(), Some(hex));
+        // no commands, none of that kind, an all-zero UUID, one cut short
+        assert_eq!(uuid_among(&[]), None);
+        assert_eq!(uuid_among(&command(0x19, &[0; 16])), None);
+        assert_eq!(uuid_among(&command(0x1b, &[0; 16])), None);
+        assert_eq!(uuid_among(&command(0x1b, &uuid[..8])), None);
+        assert_eq!(uuid_among(&lc_uuid[..20]), None);
+        // a size under eight, or past the end, before the UUID: no further reading
+        let mut zero = command(0x19, &[]);
+        zero[4..8].copy_from_slice(&0u32.to_le_bytes());
+        zero.extend(&lc_uuid);
+        assert_eq!(uuid_among(&zero), None);
+        let mut long = command(0x19, &[]);
+        long[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        long.extend(&lc_uuid);
+        assert_eq!(uuid_among(&long), None);
+    }
+
+    /// The build id on Windows is the hash in the debug directory's entry of type 16, wherever among the entries it stands;
+    /// an entry without one, an all-zero hash, or headers that do not hold together give none.
+    #[test]
+    fn a_build_id_is_read_from_a_repro_entry_and_from_nothing_else() {
+        // an image with these entries, each a kind and its data
+        let image = |entries: &[(u32, &[u8])]| {
+            let mut it = vec![0; 0x400];
+            let mut put = |at: usize, bytes: &[u8]| it[at..at + bytes.len()].copy_from_slice(bytes);
+            put(0, b"MZ");
+            put(0x3c, &0x80u32.to_le_bytes());
+            put(0x80, b"PE\0\0");
+            put(0x98, &[0x0b, 0x02]);
+            put(0x98 + 108, &16u32.to_le_bytes());
+            put(0x98 + 160, &0x200u32.to_le_bytes());
+            put(0x98 + 164, &(28 * entries.len() as u32).to_le_bytes());
+            let mut data = 0x300;
+            for (k, (kind, bytes)) in entries.iter().enumerate() {
+                let entry = 0x200 + 28 * k;
+                put(entry + 12, &kind.to_le_bytes());
+                put(entry + 16, &(bytes.len() as u32).to_le_bytes());
+                put(entry + 20, &(data as u32).to_le_bytes());
+                put(data, bytes);
+                data += bytes.len();
+            }
+            it
+        };
+        let read = |it: &[u8]| {
+            repro_hash_of(|at, len| {
+                Some(
+                    it.get(at as usize..(at as usize).checked_add(len)?)?
+                        .to_vec(),
+                )
+            })
+        };
+        let with_length = |hash: &[u8]| [&(hash.len() as u32).to_le_bytes(), hash].concat();
+        let hash: Vec<u8> = (1..=32).collect();
+        let hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+        let (repro, pdb) = (with_length(&hash), [b"RSDS".as_slice(), &[7; 20]].concat());
+        // alone, and after the entry that names the PDB
+        assert_eq!(read(&image(&[(16, &repro)])).as_deref(), Some(hex));
+        let good = image(&[(2, &pdb), (16, &repro)]);
+        assert_eq!(read(&good).as_deref(), Some(hex));
+        // no entry, the PDB's alone, one with no data, one of zeros, one shorter than any such hash
+        assert_eq!(read(&image(&[])), None);
+        assert_eq!(read(&image(&[(2, &pdb)])), None);
+        for data in [
+            vec![],
+            with_length(&[0; 32]),
+            with_length(&[1; 8]),
+            // a length that is not the hash's
+            [&9u32.to_le_bytes(), hash.as_slice()].concat(),
+        ] {
+            assert_eq!(read(&image(&[(2, &pdb), (16, &data)])), None, "{data:?}");
+        }
+        // another kind of file, a 32-bit one, one with six directories, and places past the end
+        for (at, bytes) in [
+            (0, b"ZM".to_vec()),
+            (0x80, b"NE\0\0".to_vec()),
+            (0x98, vec![0x0b, 0x01]),
+            (0x98 + 108, 6u32.to_le_bytes().to_vec()),
+            (0x3c, u32::MAX.to_le_bytes().to_vec()),
+            (0x98 + 160, u32::MAX.to_le_bytes().to_vec()),
+            (0x98 + 164, u32::MAX.to_le_bytes().to_vec()),
+            (0x200 + 28 + 16, u32::MAX.to_le_bytes().to_vec()),
+            (0x200 + 28 + 20, u32::MAX.to_le_bytes().to_vec()),
+        ] {
+            let mut bad = good.clone();
+            bad[at..at + bytes.len()].copy_from_slice(&bytes);
+            assert_eq!(read(&bad), None, "{at:#x}");
+        }
+        for cut in [0, 1, 0x3e, 0x98, 0x200, good.len() - 0x100] {
+            assert_eq!(read(&good[..cut]), None, "{cut:#x}");
+        }
+    }
+
     /// The build's stamp joins a hash of the sources with the executable's build id, and
     /// the hash covers this crate and the workspace crates it depends on, as `build.rs` reads
     /// them off the manifests: a new one changes this list, to be renewed knowingly.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_build_stamp_names_sources_and_executable() {
         let (stamp, unidentified) = build_stamp();
@@ -6507,9 +6729,17 @@ mod header_tests {
             "{stamp}"
         );
         assert!(kernel_id().ends_with(stamp.as_str()));
+        // (on macOS the build id is read through antt-process-sys, so the crate depends on it there)
+        let sys = if cfg!(target_os = "macos") {
+            "antt-process-sys,"
+        } else {
+            ""
+        };
         assert_eq!(
             SOURCE_STAMP_CRATES,
-            "antt-appendvec,antt-bytes,antt-elab,antt-formats,antt-ide,antt-judge,antt-matches,antt-refiner,antt-tactics,antt-terms,antt-text,antt-tree,antt-values",
+            format!(
+                "antt-appendvec,antt-bytes,antt-elab,antt-formats,antt-ide,antt-judge,antt-matches,{sys}antt-refiner,antt-tactics,antt-terms,antt-text,antt-tree,antt-values"
+            ),
             "the crates build.rs hashed: this crate and its workspace dependencies, transitively, by the manifests"
         );
     }

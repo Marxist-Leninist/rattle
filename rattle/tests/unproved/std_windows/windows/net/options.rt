@@ -1,0 +1,579 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The socket options of `std::os::windows::net` (`net/options.rt`), asked the way `std::os::linux` asks them and
+//! through `std::net`, on real sockets: each value set and read back, the timeouts (their values, and that a read or
+//! write that runs out of one gives the errno that Linux gives, 11), `SO_LINGER`, `IPV6_V6ONLY`, multicast, the
+//! options that Windows does not have (`ENOPROTOOPT`), and that none of the 56 calls answers `ENOSYS`. Run on Windows
+//! only (it needs `std` built for `--target x86_64-windows` and a compiler that links for it). It prints one line for
+//! each check that fails (and `options ok` if none), and exits with the number of the first check that failed, 0 if
+//! none. Everything is on the loopback or on no wire: no check needs the internet.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::os::linux;
+use std::time::{Duration, Instant};
+
+const SOCK_STREAM_CLOEXEC: u32 = 0x8_0001;
+const SOCK_DGRAM_CLOEXEC: u32 = 0x8_0002;
+
+const EBADF: isize = 9;
+const EFAULT: isize = 14;
+const EINVAL: isize = 22;
+const EDOM: isize = 33;
+const ENOSYS: isize = 38;
+const ENOTSOCK: isize = 88;
+const ENOPROTOOPT: isize = 92;
+const ECONNRESET: isize = 104;
+
+const POLLIN: u8 = 1;
+
+#[derive(Drop)]
+struct Report {
+    text: Vec<u8>,
+    first: u8,
+}
+
+impl Report {
+    fn check(&mut self, number: u8, what: &str, ok: bool) {
+        if !ok {
+            self.text.extend_from_slice(b"FAIL ");
+            self.text.extend_from_slice(what.as_bytes());
+            self.text.push(b'\n');
+            if self.first == 0 {
+                self.first = number;
+            }
+        }
+    }
+
+    /// Like `check`, and says the number that was found when it fails.
+    fn found(&mut self, number: u8, what: &str, got: i64, wanted: i64) {
+        if got != wanted {
+            self.check(number, what, false);
+            self.text.extend_from_slice(b"  (got ");
+            self.text.extend_from_slice(got.to_string().as_bytes());
+            self.text.extend_from_slice(b", wanted ");
+            self.text.extend_from_slice(wanted.to_string().as_bytes());
+            self.text.extend_from_slice(b")\n");
+        }
+    }
+}
+
+type Get = fn(u32, u32, u32, &mut [u8], &mut [u8]) -> isize;
+type Set = fn(u32, u32, u32, Option<&[u8]>, u32) -> isize;
+
+/// A `sockaddr_in` of Linux.
+fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> [u8; 16] {
+    let [high, low] = port.to_be_bytes();
+    [2, 0, high, low, a, b, c, d, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// A `sockaddr_in6` of Linux for `::` (any) or `::1`.
+fn v6(loopback: bool, port: u16) -> [u8; 28] {
+    let [high, low] = port.to_be_bytes();
+    let mut address = [0u8; 28];
+    address[0] = 10;
+    address[2] = high;
+    address[3] = low;
+    if loopback {
+        address[23] = 1;
+    }
+    address
+}
+
+fn port_of(address: &[u8]) -> u16 {
+    u16::from_be_bytes([address[2], address[3]])
+}
+
+fn entry(descriptor: u32, events: u8) -> [u8; 8] {
+    let [a, b, c, d] = descriptor.to_le_bytes();
+    [a, b, c, d, events, 0, 0, 0]
+}
+
+/// The port that a bound socket has.
+fn port_at(descriptor: u32) -> u16 {
+    let mut name = [0u8; 128];
+    linux::getsockname(descriptor, &mut name, &mut [128, 0, 0, 0]);
+    port_of(&name)
+}
+
+/// A connected pair on the loopback: the client and the accepted one.
+fn pair() -> (u32, u32) {
+    let listener = linux::socket(2, SOCK_STREAM_CLOEXEC, 0) as u32;
+    linux::bind(listener, Some(&v4(127, 0, 0, 1, 0)), 16);
+    linux::listen(listener, 5);
+    let client = linux::socket(2, SOCK_STREAM_CLOEXEC, 0) as u32;
+    linux::connect(client, Some(&v4(127, 0, 0, 1, port_at(listener))), 16);
+    let mut peer = [0u8; 128];
+    let accepted = linux::accept4(listener, &mut peer, &mut [128, 0, 0, 0], 0x8_0000) as u32;
+    (client, accepted)
+}
+
+/// An option that is a 4-byte number, read: the number, or -1,000,000 less the errno that the call answered, or
+/// -2,000,000 if the size that came back is not 4 or the bytes after the number are not 0.
+fn int_of(call: Get, descriptor: u32) -> i64 {
+    let mut value = [0xEEu8; 128];
+    let mut size = [128, 0, 0, 0];
+    let answer = call(descriptor, 0, 0, &mut value, &mut size);
+    if answer != 0 {
+        return -1_000_000 + answer as i64;
+    }
+    if size != [4, 0, 0, 0] || value[4] != 0xEE {
+        return -2_000_000;
+    }
+    i32::from_le_bytes([value[0], value[1], value[2], value[3]]) as i64
+}
+
+fn put_int(call: Set, descriptor: u32, number: i32) -> isize {
+    call(descriptor, 0, 0, Some(&number.to_le_bytes()), 4)
+}
+
+/// A `timeval` as `std` writes it.
+fn timeval(seconds: u64, microseconds: u64) -> [u8; 16] {
+    let mut value = [0u8; 16];
+    value[..8].copy_from_slice(&seconds.to_le_bytes());
+    value[8..].copy_from_slice(&microseconds.to_le_bytes());
+    value
+}
+
+/// A timeout, read: seconds and microseconds, or (u64::MAX, the answer) if the call failed.
+fn timeout_of(call: Get, descriptor: u32) -> (u64, u64) {
+    let mut value = [0xEEu8; 128];
+    let mut size = [128, 0, 0, 0];
+    let answer = call(descriptor, 0, 0, &mut value, &mut size);
+    if answer != 0 || size != [16, 0, 0, 0] {
+        return (u64::MAX, answer as u64);
+    }
+    let seconds = u64::from_le_bytes([value[0], value[1], value[2], value[3], value[4], value[5], value[6], value[7]]);
+    let micros = u64::from_le_bytes([value[8], value[9], value[10], value[11], value[12], value[13], value[14], value[15]]);
+    (seconds, micros)
+}
+
+fn main() -> u8 {
+    let mut report = Report { text: Vec::new(), first: 0 };
+    let r = &mut report;
+
+    let s = linux::socket(2, SOCK_STREAM_CLOEXEC, 0) as u32;
+    let u = linux::socket(2, SOCK_DGRAM_CLOEXEC, 0) as u32;
+    let s6 = linux::socket(10, SOCK_STREAM_CLOEXEC, 0) as u32;
+    let u6 = linux::socket(10, SOCK_DGRAM_CLOEXEC, 0) as u32;
+    r.check(1, "four sockets", s > 2 && u > 2 && s6 > 2 && u6 > 2);
+
+    // options that are a 4-byte number on both systems: set, read back, and the bytes after the number are 0
+    r.found(1, "nodelay is off by default", int_of(linux::getsockopt_nodelay, s), 0);
+    r.check(1, "nodelay on", put_int(linux::setsockopt_nodelay, s, 1) == 0);
+    r.found(1, "nodelay reads 1", int_of(linux::getsockopt_nodelay, s), 1);
+    r.check(1, "a nodelay of 7 is on", put_int(linux::setsockopt_nodelay, s, 7) == 0 && int_of(linux::getsockopt_nodelay, s) != 0);
+    r.check(1, "nodelay off", put_int(linux::setsockopt_nodelay, s, 0) == 0);
+    r.found(1, "nodelay reads 0", int_of(linux::getsockopt_nodelay, s), 0);
+    r.check(1, "keepalive on", put_int(linux::setsockopt_keepalive, s, 1) == 0);
+    r.found(1, "keepalive reads 1", int_of(linux::getsockopt_keepalive, s), 1);
+    r.check(1, "keepalive off", put_int(linux::setsockopt_keepalive, s, 0) == 0);
+    r.found(1, "keepalive reads 0", int_of(linux::getsockopt_keepalive, s), 0);
+    r.check(1, "broadcast on a datagram socket", put_int(linux::setsockopt_broadcast, u, 1) == 0);
+    r.found(1, "broadcast reads 1", int_of(linux::getsockopt_broadcast, u), 1);
+    r.check(1, "sndbuf", put_int(linux::setsockopt_sndbuf, s, 100_000) == 0);
+    r.found(1, "sndbuf reads what was set", int_of(linux::getsockopt_sndbuf, s), 100_000);
+    r.check(1, "rcvbuf", put_int(linux::setsockopt_rcvbuf, s, 100_000) == 0);
+    r.found(1, "rcvbuf reads what was set", int_of(linux::getsockopt_rcvbuf, s), 100_000);
+    r.check(1, "keepidle", put_int(linux::setsockopt_keepidle, s, 77) == 0);
+    r.found(1, "keepidle reads 77", int_of(linux::getsockopt_keepidle, s), 77);
+    r.check(1, "keepintvl", put_int(linux::setsockopt_keepintvl, s, 11) == 0);
+    r.found(1, "keepintvl reads 11", int_of(linux::getsockopt_keepintvl, s), 11);
+    r.check(1, "keepcnt", put_int(linux::setsockopt_keepcnt, s, 5) == 0);
+    r.found(1, "keepcnt reads 5", int_of(linux::getsockopt_keepcnt, s), 5);
+    r.found(1, "keepidle is not keepintvl", int_of(linux::getsockopt_keepidle, s), 77);
+    r.check(1, "ip_ttl", put_int(linux::setsockopt_ip_ttl, s, 33) == 0);
+    r.found(1, "ip_ttl reads 33", int_of(linux::getsockopt_ip_ttl, s), 33);
+    r.found(1, "ip_ttl of 256 is EINVAL", put_int(linux::setsockopt_ip_ttl, s, 256) as i64, -EINVAL as i64);
+    r.found(1, "ip_ttl of 0 is EINVAL, as on Linux", put_int(linux::setsockopt_ip_ttl, s, 0) as i64, -EINVAL as i64);
+    r.found(1, "ip_ttl of -1 is EINVAL (Winsock would make it 255)", put_int(linux::setsockopt_ip_ttl, s, -1) as i64, -EINVAL as i64);
+    r.found(1, "ip_ttl of 255", put_int(linux::setsockopt_ip_ttl, s, 255) as i64, 0);
+    r.found(1, "which reads 255", int_of(linux::getsockopt_ip_ttl, s), 255);
+    r.check(1, "ip_ttl is 33 again", put_int(linux::setsockopt_ip_ttl, s, 33) == 0);
+    r.found(1, "ipv6 hops of -1 is EINVAL", put_int(linux::setsockopt_ipv6_unicast_hops, s6, -1) as i64, -EINVAL as i64);
+    r.found(1, "ipv6 hops of 256 is EINVAL", put_int(linux::setsockopt_ipv6_unicast_hops, s6, 256) as i64, -EINVAL as i64);
+    r.found(1, "multicast ttl of 256 is EINVAL", put_int(linux::setsockopt_ip_multicast_ttl, u, 256) as i64, -EINVAL as i64);
+    r.found(1, "multicast ttl of -1 is EINVAL", put_int(linux::setsockopt_ip_multicast_ttl, u, -1) as i64, -EINVAL as i64);
+    r.found(1, "sndbuf of -1 is EINVAL (Winsock would make it 4 GB)", put_int(linux::setsockopt_sndbuf, s, -1) as i64, -EINVAL as i64);
+    r.found(1, "rcvbuf of -1 is EINVAL", put_int(linux::setsockopt_rcvbuf, s, -1) as i64, -EINVAL as i64);
+    r.found(1, "keepcnt of 0 is EINVAL", put_int(linux::setsockopt_keepcnt, s, 0) as i64, -EINVAL as i64);
+    r.found(1, "keepcnt of 256 is EINVAL", put_int(linux::setsockopt_keepcnt, s, 256) as i64, -EINVAL as i64);
+    r.found(1, "keepidle of 0 is EINVAL", put_int(linux::setsockopt_keepidle, s, 0) as i64, -EINVAL as i64);
+    r.found(1, "keepintvl of -5 is EINVAL", put_int(linux::setsockopt_keepintvl, s, -5) as i64, -EINVAL as i64);
+    r.found(1, "keepidle of -5 is EINVAL", put_int(linux::setsockopt_keepidle, s, -5) as i64, -EINVAL as i64);
+    r.check(1, "broadcast on a stream socket is refused", put_int(linux::setsockopt_broadcast, s, 1) < 0);
+    r.found(1, "type of a stream", int_of(linux::getsockopt_type, s), 1);
+    r.found(1, "type of a datagram socket", int_of(linux::getsockopt_type, u), 2);
+    r.found(1, "error of a new socket", int_of(linux::getsockopt_error, s), 0);
+
+    // `SO_REUSEADDR` is not set (setsockopt_reuseaddr is a no-op), and its read says so
+    r.check(2, "reuseaddr set answers 0", put_int(linux::setsockopt_reuseaddr, s, 1) == 0);
+    r.found(2, "reuseaddr reads Windows' own option: off", int_of(linux::getsockopt_reuseaddr, s), 0);
+
+    // timeouts, their values: the timeval of Linux as milliseconds, and back
+    r.check(3, "rcvtimeo 1.5 s", linux::setsockopt_rcvtimeo(s, 1, 20, Some(&timeval(1, 500_000)), 16) == 0);
+    r.check(3, "reads back 1.5 s", timeout_of(linux::getsockopt_rcvtimeo, s) == (1, 500_000));
+    r.check(3, "sndtimeo 2.25 s", linux::setsockopt_sndtimeo(s, 1, 21, Some(&timeval(2, 250_000)), 16) == 0);
+    r.check(3, "reads back 2.25 s", timeout_of(linux::getsockopt_sndtimeo, s) == (2, 250_000));
+    r.check(3, "the two are not mixed up", timeout_of(linux::getsockopt_rcvtimeo, s) == (1, 500_000));
+    // a time that is not 0 is at least 1 ms, and is rounded up to a whole millisecond
+    let cases: [((u64, u64), (u64, u64)); 12] = [
+        ((0, 0), (0, 0)),
+        ((0, 1), (0, 1_000)),
+        ((0, 999), (0, 1_000)),
+        ((0, 1_000), (0, 1_000)),
+        ((0, 1_001), (0, 2_000)),
+        ((0, 999_999), (1, 0)),
+        ((1, 0), (1, 0)),
+        ((1, 1), (1, 1_000)),
+        ((59, 123_456), (59, 124_000)),
+        ((2_147_483, 647_000), (2_147_483, 647_000)),
+        ((2_147_483, 648_000), (2_147_483, 647_000)),
+        ((u64::MAX, 0), (2_147_483, 647_000)),
+    ];
+    let mut at = 0;
+    while at < 12 {
+        let (given, wanted) = cases[at];
+        let set = linux::setsockopt_rcvtimeo(s, 1, 20, Some(&timeval(given.0, given.1)), 16);
+        let got = timeout_of(linux::getsockopt_rcvtimeo, s);
+        r.found(3, "a timeout is set and read back as the table says", if set == 0 && got == wanted { 0 } else { at as i64 + 1 }, 0);
+        at += 1;
+    }
+    r.check(3, "a timeout of 3,000,000 s is cut, not none", {
+        linux::setsockopt_rcvtimeo(s, 1, 20, Some(&timeval(3_000_000, 0)), 16);
+        timeout_of(linux::getsockopt_rcvtimeo, s) == (2_147_483, 647_000)
+    });
+    r.found(3, "microseconds of 1,000,000 are EDOM", linux::setsockopt_rcvtimeo(s, 1, 20, Some(&timeval(0, 1_000_000)), 16) as i64, -EDOM as i64);
+    r.found(3, "a timeval of 8 bytes is EINVAL", linux::setsockopt_rcvtimeo(s, 1, 20, Some(&timeval(0, 0)[..8]), 8) as i64, -EINVAL as i64);
+    r.found(3, "no timeval is EFAULT", linux::setsockopt_sndtimeo(s, 1, 21, None, 16) as i64, -EFAULT as i64);
+    r.found(3, "a read buffer of 8 bytes is EINVAL", {
+        let mut value = [0u8; 128];
+        linux::getsockopt_rcvtimeo(s, 1, 20, &mut value, &mut [8, 0, 0, 0]) as i64
+    }, -EINVAL as i64);
+    r.check(3, "0 is no timeout", {
+        linux::setsockopt_rcvtimeo(s, 1, 20, Some(&timeval(0, 0)), 16);
+        timeout_of(linux::getsockopt_rcvtimeo, s) == (0, 0)
+    });
+
+    // timeouts at work, through `std::net`: a read that runs out of its time gives 11 (WouldBlock), a timeout of a
+    // microsecond is not "none", and the stream can be read after it
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        r.check(4, "no read timeout at first", client.read_timeout().unwrap().is_none());
+        client.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        r.check(4, "read_timeout reads 100 ms", client.read_timeout().unwrap() == Some(Duration::from_millis(100)));
+        let mut byte = [0u8; 1];
+        // A read is made only if the timeout reads back as set: with none it would wait for ever.
+        if client.read_timeout().unwrap() == Some(Duration::from_millis(100)) {
+            let start = Instant::now();
+            let error = client.read(&mut byte).unwrap_err();
+            let waited = start.elapsed();
+            r.found(4, "a read that times out has raw_os_error 11", error.raw_os_error().unwrap_or(-1) as i64, 11);
+            r.check(4, "of kind WouldBlock", error.kind() == std::io::ErrorKind::WouldBlock);
+            r.check(4, "after about the time", waited >= Duration::from_millis(80) && waited < Duration::from_secs(5));
+            server.write_all(b"x").unwrap();
+            r.check(4, "the stream is read after a timeout", client.read(&mut byte).map(|n| n == 1 && byte[0] == b'x').unwrap_or(false));
+        } else {
+            r.check(4, "the stream's read timeout reads back", false);
+        }
+        // a microsecond: not "none" (std rounds a time of less than a microsecond up to one)
+        client.set_read_timeout(Some(Duration::from_micros(1))).unwrap();
+        r.check(4, "a timeout of 1 us reads back as not none", client.read_timeout().unwrap().is_some());
+        if client.read_timeout().unwrap().is_some() {
+            let start = Instant::now();
+            let error = client.read(&mut byte).unwrap_err();
+            r.found(4, "and a read with it times out with 11", error.raw_os_error().unwrap_or(-1) as i64, 11);
+            r.check(4, "at once", start.elapsed() < Duration::from_secs(2));
+        }
+        client.set_read_timeout(None).unwrap();
+        r.check(4, "no timeout again", client.read_timeout().unwrap().is_none());
+        r.check(4, "a timeout of 0 is refused by std", client.set_read_timeout(Some(Duration::ZERO)).is_err());
+        // the write timeout: the peer reads nothing, so a write ends when the buffers are full
+        client.set_write_timeout(Some(Duration::from_millis(200))).unwrap();
+        r.check(4, "write_timeout reads 200 ms", client.write_timeout().unwrap() == Some(Duration::from_millis(200)));
+        let chunk = [0u8; 65536];
+        let mut total = 0usize;
+        let mut ended = None;
+        let start = Instant::now();
+        // Writes are made only if the timeout reads back as set: with none a full buffer would block for ever.
+        let armed = client.write_timeout().unwrap() == Some(Duration::from_millis(200));
+        while armed && total < 1_000_000_000 && start.elapsed() < Duration::from_secs(60) {
+            match client.write(&chunk) {
+                Ok(n) => total += n,
+                Err(e) => {
+                    ended = Some(e);
+                    break;
+                }
+            }
+        }
+        match ended {
+            Some(e) => r.found(4, "a write that times out has raw_os_error 11", e.raw_os_error().unwrap_or(-1) as i64, 11),
+            None => r.check(4, "a write ends with a timeout when nobody reads (and the timeout is set)", false),
+        }
+        drop(server);
+    }
+    // a datagram socket: `recv_from` with a timeout
+    {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let mut data = [0u8; 8];
+        if udp.read_timeout().unwrap() == Some(Duration::from_millis(100)) {
+            let error = udp.recv_from(&mut data).unwrap_err();
+            r.found(4, "recv_from that times out has raw_os_error 11", error.raw_os_error().unwrap_or(-1) as i64, 11);
+        } else {
+            r.check(4, "the datagram socket's read timeout reads back", false);
+        }
+    }
+
+    // std's own calls of the options
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_server, _) = listener.accept().unwrap();
+        r.check(5, "std: nodelay is off", !client.nodelay().unwrap());
+        client.set_nodelay(true).unwrap();
+        r.check(5, "std: nodelay is on", client.nodelay().unwrap());
+        client.set_ttl(55).unwrap();
+        r.check(5, "std: ttl is 55", client.ttl().unwrap() == 55);
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_broadcast(true).unwrap();
+        r.check(5, "std: broadcast is on", udp.broadcast().unwrap());
+        udp.set_multicast_ttl_v4(9).unwrap();
+        r.check(5, "std: multicast ttl is 9", udp.multicast_ttl_v4().unwrap() == 9);
+        udp.set_multicast_loop_v4(false).unwrap();
+        r.check(5, "std: multicast loop is off", !udp.multicast_loop_v4().unwrap());
+        udp.set_multicast_loop_v4(true).unwrap();
+        r.check(5, "std: multicast loop is on", udp.multicast_loop_v4().unwrap());
+        r.check(5, "std: take_error is none", client.take_error().unwrap().is_none());
+    }
+
+    // linger: two `int`s of Linux as two `u_short`s, and what it does: a hard close is a reset
+    {
+        let put = |on: i32, seconds: i32| -> isize {
+            let mut value = [0u8; 8];
+            value[..4].copy_from_slice(&on.to_le_bytes());
+            value[4..].copy_from_slice(&seconds.to_le_bytes());
+            linux::setsockopt_linger(s, 1, 13, &value, 8)
+        };
+        let get = || -> (i32, i32) {
+            let mut value = [0xEEu8; 128];
+            let mut size = [128, 0, 0, 0];
+            let answer = linux::getsockopt_linger(s, 1, 13, &mut value, &mut size);
+            if answer != 0 || size != [8, 0, 0, 0] {
+                return (-1, answer as i32);
+            }
+            (
+                i32::from_le_bytes([value[0], value[1], value[2], value[3]]),
+                i32::from_le_bytes([value[4], value[5], value[6], value[7]]),
+            )
+        };
+        r.check(6, "linger is off by default", get() == (0, 0));
+        r.check(6, "linger on for 9 s", put(1, 9) == 0 && get() == (1, 9));
+        r.check(6, "any nonzero on is 1", put(2, 5) == 0 && get() == (1, 5));
+        r.check(6, "off is 0 and 0", put(0, 9) == 0 && get() == (0, 0));
+        r.check(6, "more than 65535 s is cut, and stays on", put(1, 70_000) == 0 && get() == (1, 65_535));
+        r.check(6, "a negative time is a long one, not off", put(1, -1) == 0 && get() == (1, 65_535));
+        r.check(6, "on with 0 s", put(1, 0) == 0 && get() == (1, 0));
+        r.found(6, "a linger of 4 bytes is EINVAL", linux::setsockopt_linger(s, 1, 13, &[0u8; 4], 4) as i64, -EINVAL as i64);
+        let (hard, hard_peer) = pair();
+        let mut value = [0u8; 8];
+        value[..4].copy_from_slice(&1i32.to_le_bytes());
+        r.check(6, "linger on, 0 s, on a connected socket", linux::setsockopt_linger(hard, 1, 13, &value, 8) == 0);
+        r.check(6, "close of it", unsafe { linux::close(hard) } == 0);
+        let mut byte = [0u8; 4];
+        r.found(6, "the peer of a hard close reads ECONNRESET", linux::recvfrom_no_address(hard_peer, &mut byte, 0, 0) as i64, -ECONNRESET as i64);
+        let (soft, soft_peer) = pair();
+        r.check(6, "close of a socket with no linger", unsafe { linux::close(soft) } == 0);
+        r.found(6, "the peer of an ordinary close reads 0", linux::recvfrom_no_address(soft_peer, &mut byte, 0, 0) as i64, 0);
+    }
+
+    // IPv6: `IPV6_V6ONLY` is on by default (Windows), and with it off a listener on `::` takes an IPv4 client
+    {
+        r.found(7, "v6only is on by default", int_of(linux::getsockopt_ipv6_v6only, s6), 1);
+        r.check(7, "v6only off", put_int(linux::setsockopt_ipv6_v6only, s6, 0) == 0);
+        r.found(7, "v6only reads 0", int_of(linux::getsockopt_ipv6_v6only, s6), 0);
+        r.check(7, "bind to ::", linux::bind(s6, Some(&v6(false, 0)), 28) == 0);
+        r.check(7, "listen", linux::listen(s6, 5) == 0);
+        let client = linux::socket(2, SOCK_STREAM_CLOEXEC, 0) as u32;
+        r.check(7, "an IPv4 client connects to a dual-stack listener", linux::connect(client, Some(&v4(127, 0, 0, 1, port_at(s6))), 16) == 0);
+        let mut peer = [0u8; 128];
+        // `accept4` is called only if `poll` sees the connection: with none it would wait for ever.
+        let mut waiting = entry(s6, POLLIN);
+        let seen = linux::poll(&mut waiting, 1, 3_000) == 1;
+        r.check(7, "the listener sees it", seen);
+        if seen {
+            r.check(7, "and it is accepted", linux::accept4(s6, &mut peer, &mut [128, 0, 0, 0], 0x8_0000) > 2);
+        }
+        let only = linux::socket(10, SOCK_STREAM_CLOEXEC, 0) as u32;
+        r.found(7, "a new socket has v6only on", int_of(linux::getsockopt_ipv6_v6only, only), 1);
+        linux::bind(only, Some(&v6(false, 0)), 28);
+        linux::listen(only, 5);
+        let refused = linux::socket(2, SOCK_STREAM_CLOEXEC, 0) as u32;
+        r.found(7, "an IPv4 client of a v6only listener is refused (ECONNREFUSED)", linux::connect(refused, Some(&v4(127, 0, 0, 1, port_at(only))), 16) as i64, -111);
+        // Winsock keeps an option of level IPV6 on an IPv4 socket, where Linux answers ENOPROTOOPT (the module doc says so).
+        r.check(7, "an IPv6 option on an IPv4 socket is accepted by Winsock", put_int(linux::setsockopt_ipv6_unicast_hops, client, 40) == 0);
+        r.check(7, "ipv6 unicast hops", put_int(linux::setsockopt_ipv6_unicast_hops, u6, 40) == 0);
+        r.found(7, "ipv6 unicast hops reads 40", int_of(linux::getsockopt_ipv6_unicast_hops, u6), 40);
+        r.found(7, "ipv6 multicast hops of 256 is EINVAL", put_int(linux::setsockopt_ipv6_multicast_hops, u6, 256) as i64, -EINVAL as i64);
+        r.found(7, "ipv6 multicast hops of -1 is EINVAL", put_int(linux::setsockopt_ipv6_multicast_hops, u6, -1) as i64, -EINVAL as i64);
+        r.check(7, "ipv6 multicast hops", put_int(linux::setsockopt_ipv6_multicast_hops, u6, 9) == 0);
+        r.found(7, "ipv6 multicast hops reads 9", int_of(linux::getsockopt_ipv6_multicast_hops, u6), 9);
+        r.check(7, "ipv6 multicast loop off", put_int(linux::setsockopt_ipv6_multicast_loop, u6, 0) == 0);
+        r.found(7, "ipv6 multicast loop reads 0", int_of(linux::getsockopt_ipv6_multicast_loop, u6), 0);
+        // the memberships: a group of 20 bytes, and the sizes
+        let mut group = [0u8; 20];
+        group[0] = 0xFF;
+        group[1] = 0x15;
+        group[15] = 0x42;
+        let joined = linux::setsockopt_ipv6_add_membership(u6, 41, 20, Some(&group), 20);
+        r.check(7, "join ff15::42 on the default interface (or a network error)", joined == 0 || joined < -1);
+        if joined == 0 {
+            r.check(7, "leave it", linux::setsockopt_ipv6_drop_membership(u6, 41, 21, Some(&group), 20) == 0);
+            r.check(7, "leave it again is an error", linux::setsockopt_ipv6_drop_membership(u6, 41, 21, Some(&group), 20) < 0);
+        }
+        r.found(7, "a membership of 19 bytes is EINVAL", linux::setsockopt_ipv6_add_membership(u6, 41, 20, Some(&group[..19]), 19) as i64, -EINVAL as i64);
+        r.found(7, "a membership of 21 bytes is EINVAL", linux::setsockopt_ipv6_drop_membership(u6, 41, 21, Some(&[0u8; 21]), 21) as i64, -EINVAL as i64);
+    }
+
+    // IPv4 multicast: the memberships, and the loop that is the receiver's on Windows
+    {
+        let rx = linux::socket(2, SOCK_DGRAM_CLOEXEC, 0) as u32;
+        r.check(8, "bind to 0.0.0.0", linux::bind(rx, Some(&v4(0, 0, 0, 0, 0)), 16) == 0);
+        let port = port_at(rx);
+        let group = [239u8, 255, 42, 99, 0, 0, 0, 0];
+        r.check(8, "join 239.255.42.99 on the default interface", linux::setsockopt_ip_add_membership(rx, 0, 35, Some(&group), 8) == 0);
+        let tx = linux::socket(2, SOCK_DGRAM_CLOEXEC, 0) as u32;
+        r.check(8, "send to the group", linux::sendto(tx, b"mc", 0, Some(&v4(239, 255, 42, 99, port)), 16) == 2);
+        let mut ready = entry(rx, POLLIN);
+        let got = linux::poll(&mut ready, 1, 3_000) == 1;
+        r.check(8, "the member gets it (the loop is on by default)", got);
+        let mut data = [0u8; 8];
+        // A read is made only after `poll` says that there is something: with nothing it would wait for ever.
+        if got {
+            r.check(8, "the datagram is there", linux::recvfrom_no_address(rx, &mut data, 0, 0) == 2 && &data[..2] == b"mc");
+        }
+        // Windows: the loop of the receiving socket decides (the page), not the sender's
+        r.check(8, "the loop of the sending socket off", put_int(linux::setsockopt_ip_multicast_loop, tx, 0) == 0);
+        linux::sendto(tx, b"m2", 0, Some(&v4(239, 255, 42, 99, port)), 16);
+        let mut again = entry(rx, POLLIN);
+        let again_got = linux::poll(&mut again, 1, 3_000) == 1;
+        r.check(8, "still delivered to a receiver that has the loop on", again_got);
+        if again_got {
+            linux::recvfrom_no_address(rx, &mut data, 0, 0);
+        }
+        r.check(8, "the loop of the receiving socket off", put_int(linux::setsockopt_ip_multicast_loop, rx, 0) == 0);
+        linux::sendto(tx, b"m3", 0, Some(&v4(239, 255, 42, 99, port)), 16);
+        let mut none = entry(rx, POLLIN);
+        r.check(8, "now the member gets nothing from this machine", linux::poll(&mut none, 1, 500) == 0);
+        r.check(8, "leave the group", linux::setsockopt_ip_drop_membership(rx, 0, 36, Some(&group), 8) == 0);
+        r.check(8, "leave it again is an error", linux::setsockopt_ip_drop_membership(rx, 0, 36, Some(&group), 8) < 0);
+        r.found(8, "a membership of 7 bytes is EINVAL", linux::setsockopt_ip_add_membership(rx, 0, 35, Some(&group[..7]), 7) as i64, -EINVAL as i64);
+        r.check(8, "an address that is no group is refused", linux::setsockopt_ip_add_membership(rx, 0, 35, Some(&[10u8, 0, 0, 1, 0, 0, 0, 0]), 8) < 0);
+        r.check(8, "multicast ttl", put_int(linux::setsockopt_ip_multicast_ttl, tx, 7) == 0);
+        r.found(8, "multicast ttl reads 7", int_of(linux::getsockopt_ip_multicast_ttl, tx), 7);
+        r.check(8, "multicast loop on", put_int(linux::setsockopt_ip_multicast_loop, tx, 1) == 0);
+        r.found(8, "multicast loop reads 1", int_of(linux::getsockopt_ip_multicast_loop, tx), 1);
+    }
+
+    // what Windows does not have: ENOPROTOOPT for a socket, ENOTSOCK for a number that is none, never 0
+    {
+        let no_option = -ENOPROTOOPT;
+        let no_option_read = -1_000_000 - ENOPROTOOPT as i64;
+        r.found(9, "set reuseport", put_int(linux::setsockopt_reuseport, s, 1) as i64, no_option as i64);
+        r.found(9, "set quickack", put_int(linux::setsockopt_quickack, s, 1) as i64, no_option as i64);
+        r.found(9, "set user_timeout", put_int(linux::setsockopt_user_timeout, s, 1) as i64, no_option as i64);
+        r.found(9, "set rto_max_ms", put_int(linux::setsockopt_rto_max_ms, s, 1) as i64, no_option as i64);
+        r.found(9, "set rto_min_us", put_int(linux::setsockopt_rto_min_us, s, 1) as i64, no_option as i64);
+        r.found(9, "set reuseport on a datagram socket", put_int(linux::setsockopt_reuseport, u, 1) as i64, no_option as i64);
+        r.found(9, "get reuseport", int_of(linux::getsockopt_reuseport, s), no_option_read);
+        r.found(9, "get quickack", int_of(linux::getsockopt_quickack, s), no_option_read);
+        r.found(9, "get user_timeout", int_of(linux::getsockopt_user_timeout, s), no_option_read);
+        r.found(9, "get rto_max_ms", int_of(linux::getsockopt_rto_max_ms, s), no_option_read);
+        r.found(9, "get rto_min_us", int_of(linux::getsockopt_rto_min_us, s), no_option_read);
+        r.found(9, "get peercred", int_of(linux::getsockopt_peercred, s), no_option_read);
+        r.found(9, "get tcp_info", int_of(linux::getsockopt_tcp_info, s), no_option_read);
+        r.found(9, "a get on a number that is no socket is ENOTSOCK", int_of(linux::getsockopt_nodelay, 8), -1_000_000 - ENOTSOCK as i64);
+        r.found(9, "a set on a number that is no socket is ENOTSOCK", put_int(linux::setsockopt_nodelay, 8, 1) as i64, -ENOTSOCK as i64);
+        r.found(9, "set reuseport on a number that is no socket is ENOTSOCK", put_int(linux::setsockopt_reuseport, 8, 1) as i64, -ENOTSOCK as i64);
+        r.found(9, "a short int is EINVAL", linux::setsockopt_nodelay(s, 6, 1, Some(&[1, 0]), 2) as i64, -EINVAL as i64);
+        r.found(9, "no value is EFAULT", linux::setsockopt_nodelay(s, 6, 1, None, 4) as i64, -EFAULT as i64);
+        r.found(9, "a read buffer of 2 bytes is EINVAL", {
+            let mut value = [0u8; 128];
+            linux::getsockopt_nodelay(s, 6, 1, &mut value, &mut [2, 0, 0, 0]) as i64
+        }, -EINVAL as i64);
+        unsafe { linux::close(s) };
+        r.found(9, "a closed socket is EBADF", put_int(linux::setsockopt_nodelay, s, 1) as i64, -EBADF as i64);
+        r.found(9, "reuseaddr of a closed socket is EBADF", put_int(linux::setsockopt_reuseaddr, s, 1) as i64, -EBADF as i64);
+        r.found(9, "a get of a closed socket is EBADF", int_of(linux::getsockopt_nodelay, s), -1_000_000 - EBADF as i64);
+    }
+
+    // none of the 56 calls answers ENOSYS
+    let s = linux::socket(2, SOCK_STREAM_CLOEXEC, 0) as u32;
+    let mut value = [0u8; 128];
+    let mut size = [128, 0, 0, 0];
+    r.check(8, "setsockopt_broadcast is bound", linux::setsockopt_broadcast(s, 0, 0, Some(&[0u8; 4]), 4) != -ENOSYS);
+    r.check(8, "setsockopt_keepalive is bound", linux::setsockopt_keepalive(s, 0, 0, Some(&[0u8; 4]), 4) != -ENOSYS);
+    r.check(8, "setsockopt_rcvtimeo is bound", linux::setsockopt_rcvtimeo(s, 0, 0, Some(&[0u8; 16]), 16) != -ENOSYS);
+    r.check(8, "setsockopt_sndtimeo is bound", linux::setsockopt_sndtimeo(s, 0, 0, Some(&[0u8; 16]), 16) != -ENOSYS);
+    r.check(8, "setsockopt_nodelay is bound", linux::setsockopt_nodelay(s, 0, 0, Some(&[0u8; 4]), 4) != -ENOSYS);
+    r.check(8, "setsockopt_sndbuf is bound", linux::setsockopt_sndbuf(s, 0, 0, Some(&[0u8; 4]), 4) != -ENOSYS);
+    r.check(8, "setsockopt_rcvbuf is bound", linux::setsockopt_rcvbuf(s, 0, 0, Some(&[0u8; 4]), 4) != -ENOSYS);
+    r.check(8, "setsockopt_reuseport is bound", linux::setsockopt_reuseport(s, 0, 0, Some(&[0u8; 4]), 4) != -ENOSYS);
+    r.check(8, "setsockopt_keepidle is bound", linux::setsockopt_keepidle(s, 0, 0, Some(&[0u8; 4]), 4) != -ENOSYS);
+    r.check(8, "setsockopt_keepintvl is bound", linux::setsockopt_keepintvl(s, 0, 0, Some(&[0u8; 4]), 4) != -ENOSYS);
+    r.check(8, "setsockopt_keepcnt is bound", linux::setsockopt_keepcnt(s, 0, 0, Some(&[0u8; 4]), 4) != -ENOSYS);
+    r.check(8, "setsockopt_quickack is bound", linux::setsockopt_quickack(s, 0, 0, Some(&[0u8; 4]), 4) != -ENOSYS);
+    r.check(8, "setsockopt_user_timeout is bound", linux::setsockopt_user_timeout(s, 0, 0, Some(&[0u8; 4]), 4) != -ENOSYS);
+    r.check(8, "setsockopt_rto_max_ms is bound", linux::setsockopt_rto_max_ms(s, 0, 0, Some(&[0u8; 4]), 4) != -ENOSYS);
+    r.check(8, "setsockopt_rto_min_us is bound", linux::setsockopt_rto_min_us(s, 0, 0, Some(&[0u8; 4]), 4) != -ENOSYS);
+    r.check(8, "setsockopt_ip_ttl is bound", linux::setsockopt_ip_ttl(s, 0, 0, Some(&[0u8; 4]), 4) != -ENOSYS);
+    r.check(8, "setsockopt_ip_multicast_ttl is bound", linux::setsockopt_ip_multicast_ttl(s, 0, 0, Some(&[0u8; 4]), 4) != -ENOSYS);
+    r.check(8, "setsockopt_ip_multicast_loop is bound", linux::setsockopt_ip_multicast_loop(s, 0, 0, Some(&[0u8; 4]), 4) != -ENOSYS);
+    r.check(8, "setsockopt_ip_add_membership is bound", linux::setsockopt_ip_add_membership(s, 0, 0, Some(&[0u8; 8]), 8) != -ENOSYS);
+    r.check(8, "setsockopt_ip_drop_membership is bound", linux::setsockopt_ip_drop_membership(s, 0, 0, Some(&[0u8; 8]), 8) != -ENOSYS);
+    r.check(8, "setsockopt_ipv6_unicast_hops is bound", linux::setsockopt_ipv6_unicast_hops(s, 0, 0, Some(&[0u8; 4]), 4) != -ENOSYS);
+    r.check(8, "setsockopt_ipv6_multicast_hops is bound", linux::setsockopt_ipv6_multicast_hops(s, 0, 0, Some(&[0u8; 4]), 4) != -ENOSYS);
+    r.check(8, "setsockopt_ipv6_multicast_loop is bound", linux::setsockopt_ipv6_multicast_loop(s, 0, 0, Some(&[0u8; 4]), 4) != -ENOSYS);
+    r.check(8, "setsockopt_ipv6_add_membership is bound", linux::setsockopt_ipv6_add_membership(s, 0, 0, Some(&[0u8; 20]), 20) != -ENOSYS);
+    r.check(8, "setsockopt_ipv6_drop_membership is bound", linux::setsockopt_ipv6_drop_membership(s, 0, 0, Some(&[0u8; 20]), 20) != -ENOSYS);
+    r.check(8, "setsockopt_ipv6_v6only is bound", linux::setsockopt_ipv6_v6only(s, 0, 0, Some(&[0u8; 4]), 4) != -ENOSYS);
+    r.check(8, "setsockopt_linger is bound", linux::setsockopt_linger(s, 0, 0, &[0u8; 8], 8) != -ENOSYS);
+    r.check(8, "setsockopt_reuseaddr is bound", linux::setsockopt_reuseaddr(s, 0, 0, Some(&[0u8; 4]), 4) != -ENOSYS);
+    r.check(8, "getsockopt_reuseaddr is bound", linux::getsockopt_reuseaddr(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_type is bound", linux::getsockopt_type(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_error is bound", linux::getsockopt_error(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_broadcast is bound", linux::getsockopt_broadcast(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_keepalive is bound", linux::getsockopt_keepalive(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_peercred is bound", linux::getsockopt_peercred(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_rcvtimeo is bound", linux::getsockopt_rcvtimeo(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_sndtimeo is bound", linux::getsockopt_sndtimeo(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_nodelay is bound", linux::getsockopt_nodelay(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_sndbuf is bound", linux::getsockopt_sndbuf(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_rcvbuf is bound", linux::getsockopt_rcvbuf(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_linger is bound", linux::getsockopt_linger(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_reuseport is bound", linux::getsockopt_reuseport(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_keepidle is bound", linux::getsockopt_keepidle(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_keepintvl is bound", linux::getsockopt_keepintvl(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_keepcnt is bound", linux::getsockopt_keepcnt(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_tcp_info is bound", linux::getsockopt_tcp_info(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_quickack is bound", linux::getsockopt_quickack(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_user_timeout is bound", linux::getsockopt_user_timeout(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_rto_max_ms is bound", linux::getsockopt_rto_max_ms(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_rto_min_us is bound", linux::getsockopt_rto_min_us(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_ip_ttl is bound", linux::getsockopt_ip_ttl(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_ip_multicast_ttl is bound", linux::getsockopt_ip_multicast_ttl(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_ip_multicast_loop is bound", linux::getsockopt_ip_multicast_loop(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_ipv6_unicast_hops is bound", linux::getsockopt_ipv6_unicast_hops(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_ipv6_multicast_hops is bound", linux::getsockopt_ipv6_multicast_hops(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_ipv6_multicast_loop is bound", linux::getsockopt_ipv6_multicast_loop(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+    r.check(8, "getsockopt_ipv6_v6only is bound", linux::getsockopt_ipv6_v6only(s, 0, 0, &mut value, &mut size) != -ENOSYS);
+
+    if report.first == 0 {
+        report.text.extend_from_slice(b"options ok\n");
+    }
+    std::io::Write::write_all(&mut std::io::stdout(), report.text.as_slice()).unwrap();
+    report.first
+}

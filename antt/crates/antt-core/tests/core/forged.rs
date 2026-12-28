@@ -12,7 +12,7 @@ const FALSE: &str = "data \"N.E\" : Type 0 where\n\n\"N.f\" : \"N.E\"\n\"N.f\" =
 /// Under each choice of kernel.
 #[track_caller]
 fn ends(args: &[&str], status: i32, words: &[&str]) {
-    for kernel in ["proved", "new", "both"] {
+    for kernel in kernels().iter().copied().chain(["both"]) {
         super::ends(&[&["--kernel", kernel], args].concat(), status, words);
     }
 }
@@ -228,6 +228,9 @@ fn no_axiom_hides_behind_its_name() {
         1,
         &["two level parameters of one name"],
     );
+    if cfg!(windows) {
+        return; // (it has no such file names)
+    }
     // (a line end, an escape and a change of direction, in an item's name and in a file's)
     let odd = "axiom \"a\\u{a}\\u{1b}\\u{202e}\" : Type 0\n";
     let (status, said) = core(&[&dir.put("\u{1b}\u{202e}.core.antt", odd)]);
@@ -236,6 +239,41 @@ fn no_axiom_hides_behind_its_name() {
     dir.put("\u{1b}\n/\u{202e}.oantt", forged("N", FALSE, ""));
     let said = said + &core(&[&dir.at("\u{1b}\n")]).1;
     assert!(!said.contains(['\u{1b}', '\u{202e}']), "{said:?}");
+}
+
+#[test]
+fn a_gnu_index_can_precede_the_name_table_or_the_files() {
+    let dir = Scratch::new("index");
+    let good = forged("M", TRUE, "");
+    let long = b"long-module-name.oantt/\nrests/a-long-name.oantt/\n";
+    for (name, index) in [("/", &[0; 4][..]), ("/SYM64/", &[0; 8][..])] {
+        let plain = archive(&[(name, index), ("M.oantt/", &good)]);
+        ends(&[&dir.put("plain.a", plain)], 0, &["1 module checked"]);
+        // Only a reader that resolves the second long name can pass over it.
+        let named = archive(&[(name, index), ("//", long), ("/0", &good), ("/24", b"x")]);
+        ends(
+            &[&dir.put("named.a", named)],
+            0,
+            &["1 module checked", "not read: 1 other member"],
+        );
+    }
+}
+
+#[test]
+fn a_gnu_index_cannot_hide_a_checked_file_or_follow_another_member() {
+    let dir = Scratch::new("misplaced-index");
+    let good = forged("M", TRUE, "");
+    for name in ["/", "/SYM64/"] {
+        for members in [
+            vec![(name, &good[..]), ("M.oantt/", &good)],
+            vec![("M.oantt/", &good), (name, &[0; 8])],
+            vec![("/", &[0; 4]), (name, &[0; 8]), ("M.oantt/", &good)],
+            vec![("//", b"M.oantt/\n"), (name, &[0; 8]), ("/0", &good)],
+        ] {
+            let file = dir.put("misplaced.a", archive(&members));
+            ends(&[&file], 1, &["is not a GNU archive"]);
+        }
+    }
 }
 
 #[test]
