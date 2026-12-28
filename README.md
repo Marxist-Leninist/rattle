@@ -7,6 +7,17 @@
 
 [Our additions on main](#included-on-main) · [Research highlights](#research-highlights) · [All experiment branches](#experiment-branch-catalog) · [Original Anthropic README](#rattle)
 
+## Platform support snapshot
+
+This snapshot describes public `main` at `4ce61da7009e23f8c4eda7b4b0c33073f99f0e1` (28 December 2026). It distinguishes documented targets from experiments; it is not a new build or qualification run. Proofs and empirical results have different scopes.
+
+| Target or area | Status and scope |
+| --- | --- |
+| Linux x86-64 with AVX2 | Documented compiler target; local build and tryout not verified for this snapshot. See [compiler guide](rattle/README.md). |
+| Windows and other OS / CPU targets | Not established for main; the compiler guide documents only x86-64 Linux with AVX2. |
+| NVIDIA GTX 1650 (sm_75) | Experimental kernels and training research; results are scoped to individual [reports](experiments/rattle-training-e2e-20261227/), not general GPU support. |
+| Other GPUs, Python and cloud integrations | Not assessed for this snapshot; no general support or proof claim without target-specific evidence. |
+
 ## Latest experiment updates (27 December 2026)
 
 - [Rattle Zero-Axiom AVX2/F16C/Q8_0 CPU Inference Engine for AGILLM-3 700M v21](experiments/rattle-700m-cpu-infer-20261227/): v4: Zero-axiom Pure-Rattle RL contracts (rattle_700m_rl_proved.so, 0 axioms, 4 gates, 3/3 mutants rejected), Layer-23 C feature tap (max diff 1.9e-6), and matched-compute 150s/arm AlphaEdit null-space RPO-RLOO + Schulman k3 KL vs SFT control (S17 k=1 838->888, MT-36 27/36 held, honest proved-gate admission audit & 7-run causal ablation suite)
