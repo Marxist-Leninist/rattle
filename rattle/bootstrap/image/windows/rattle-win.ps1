@@ -92,11 +92,24 @@ switch ($Command) {
         $names   = Ensure-LibDir
         $libsCsv = $names -join ','
         $built   = @($names | ForEach-Object { "$_=$(Join-Path $libDir "$_.rti")" })
-        $mode    = if ($Optimize) { @('-O3') } else { @('--baseline') }
-        & $rattleExe build --unproved @mode --target x86_64-windows `
-            --library-crates $libsCsv --crate-name $CrateName --output $outExe `
-            @built "$CrateName=$srcFull,$libsCsv"
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $level   = if ($Optimize) { '-O3' } else { '--baseline' }
+        $argList = @('build', '--unproved', $level, '--target', 'x86_64-windows',
+            '--library-crates', $libsCsv, '--crate-name', $CrateName, '--output', $outExe) + $built + @("$CrateName=$srcFull,$libsCsv")
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $rattleExe @argList 2>&1 | ForEach-Object {
+                if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                    Write-Host $_.ToString()
+                } else {
+                    Write-Host $_
+                }
+            }
+            $rc = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($rc -ne 0) { exit $rc }
         Write-Host "Built $outExe (x86_64-windows, --unproved preview)"
     }
     'run' {
