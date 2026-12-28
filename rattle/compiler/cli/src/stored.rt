@@ -10,6 +10,7 @@ use foreign::Crossing;
 use limits::{BLOCKS_PER_LOAD, CompilationConfig, MAX_SKIPPED_BYTES};
 use link_prune::{Choice, Kept};
 use link_versions::Versions;
+use mir_library::Bodies;
 use object::{
     Batch, Contents, Declaration, Definition, FOOTER_BYTES, Import, Linkable, Object, Place,
     StoredObject, Symbol,
@@ -102,7 +103,7 @@ impl Input {
 type Loaded = (Vec<Batch>, Vec<Declaration>);
 
 #[unconfined]
-pub(crate) fn load_whole(inputs: Vec<Input>, pool: &Pool) -> Result<Vec<Object>, String> {
+pub fn load_whole(inputs: Vec<Input>, pool: &Pool) -> Result<Vec<Object>, String> {
     let mut objects = Vec::new();
     for input in inputs {
         objects.push(input.into_whole(pool)?);
@@ -126,9 +127,31 @@ pub fn imported_items(inputs: &[Input]) -> HashSet<ItemId> {
     ids
 }
 
+/// What a link takes apart or calls to join foreign code: the functions at the border, and the types,
+/// statics and impls of their crates.
+pub fn crossing_items(crates: &[Bodies]) -> Vec<ItemId> {
+    let mut ids = Vec::new();
+    for bodies in crates {
+        let mut declared = HashSet::new();
+        for it in bodies.declarations() {
+            declared.insert(it.id);
+        }
+        let before = ids.len();
+        for it in bodies.functions() {
+            if declared.contains(&Crossing::constant_of(it.id)) {
+                ids.push(it.id);
+            }
+        }
+        if ids.len() > before {
+            ids.extend(declared.iter().copied());
+        }
+    }
+    ids
+}
+
 /// They have each crossing to or from foreign code, and no imports.
 #[unconfined]
-pub(crate) fn load_crossings(inputs: &[Input], pool: &Pool) -> Result<Vec<Object>, String> {
+pub fn load_crossings(inputs: &[Input], pool: &Pool) -> Result<Vec<Object>, String> {
     let mut objects = Vec::new();
     for object in pool.map(inputs, |input| input.crossings(pool)) {
         objects.push(object?);
@@ -138,7 +161,7 @@ pub(crate) fn load_crossings(inputs: &[Input], pool: &Pool) -> Result<Vec<Object
 
 /// What `link_prune::prune` would keep of the whole objects.
 #[unconfined]
-pub(crate) fn load_reached(
+pub fn load_reached(
     inputs: &[Input],
     main: ItemId,
     pool: &Pool,

@@ -1,0 +1,193 @@
+name: build-linux-windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish a GitHub Release with prebuilt Linux + Windows bundles"
+        type: boolean
+        default: false
+      release_tag:
+        description: "Release tag (e.g. v2026.12.28-win-linux)"
+        type: string
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  linux-and-shims:
+    name: Build Linux rattle & emit Windows shims
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Windows-safe paths
+        run: python3 -B .github/scripts/windows_paths.py
+      - name: Verify AVX2 support
+        run: grep -q avx2 /proc/cpuinfo
+      - name: Install Rust toolchain & musl target
+        working-directory: antt
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-linux-musl
+      - name: Fetch Linux seed compiler if available
+        id: seed
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/rattle-seed
+          if bash tools/fetch-prebuilt.sh /tmp/rattle-seed "${{ github.repository }}" latest; then
+            echo "seed=/tmp/rattle-seed/rattle" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Bootstrap Linux rattle (Stage 4 == Stage 5)
+        working-directory: rattle
+        run: |
+          if [ -n "${{ steps.seed.outputs.seed }}" ]; then
+            bash bootstrap.sh "${{ steps.seed.outputs.seed }}"
+          else
+            bash bootstrap.sh
+          fi
+      - name: Emit Windows shims
+        working-directory: rattle
+        run: bash bootstrap/image/windows/write-shims.sh build/rattle "$RUNNER_TEMP/shims"
+      - name: Package Linux bundle
+        working-directory: rattle
+        run: |
+          mkdir -p "$RUNNER_TEMP/dist/rattle-linux-x86_64"
+          cp build/rattle "$RUNNER_TEMP/dist/rattle-linux-x86_64/rattle"
+          cat > "$RUNNER_TEMP/dist/rattle-linux-x86_64/VERSION.txt" <<EOF
+          product=ScAGI/Rattle (${{ github.repository }})
+          platform=linux-x86_64
+          commit=${{ github.sha }}
+          branch=${{ github.ref_name }}
+          built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          proof_status=linux-x86_64-supported
+          EOF
+          (cd "$RUNNER_TEMP/dist/rattle-linux-x86_64" && sha256sum rattle VERSION.txt > SHA256SUMS)
+          tar -C "$RUNNER_TEMP/dist" -czf "$RUNNER_TEMP/dist/rattle-linux-x86_64.tar.gz" rattle-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-compiler-and-shims
+          path: |
+            rattle/build/rattle
+            rattle/build/cargo/release/antt
+            rattle/build/compiler/cli/source-hash/src/lib.rt
+            rattle/build/compiler/backend/abi/tables/listings/src/lib.rt
+            rattle/build/compiler/proving/logic-hashes/src/lib.rt
+            ${{ runner.temp }}/shims/antt.shims
+            ${{ runner.temp }}/dist/rattle-linux-x86_64.tar.gz
+          retention-days: 7
+
+  windows-host-dll:
+    name: Build native Windows MSVC rattle_host.dll
+    needs: linux-and-shims
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-compiler-and-shims
+          path: _from_linux
+      - name: Build rattle_host.dll natively on Windows (MSVC +crt-static)
+        shell: powershell
+        run: |
+          $shims = (Get-ChildItem _from_linux -Recurse -Filter antt.shims | Select-Object -First 1).FullName
+          .\rattle\bootstrap\image\windows\build.ps1 -Shims $shims
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-host-dll
+          path: rattle/build/windows-host/rattle_host.dll
+          retention-days: 7
+
+  windows-exe:
+    name: Cross-link Windows rattle.exe + std + lib bundle
+    needs: [linux-and-shims, windows-host-dll]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-compiler-and-shims
+          path: _from_linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-host-dll
+          path: _dll
+      - name: Build Windows rattle.exe bundle with MSVC rattle_host.dll
+        run: |
+          set -euo pipefail
+          rattle_bin=$(find _from_linux -name rattle -type f | head -n 1)
+          antt_bin=$(find _from_linux -name antt -type f | head -n 1)
+          dll=$(find _dll -name rattle_host.dll -type f | head -n 1)
+          chmod +x "$rattle_bin" "$antt_bin"
+          mkdir -p rattle/build/cargo/release rattle/build/compiler/cli/source-hash/src rattle/build/compiler/backend/abi/tables/listings/src rattle/build/compiler/proving/logic-hashes/src
+          cp "$rattle_bin" rattle/build/rattle
+          cp "$antt_bin" rattle/build/cargo/release/antt
+          cp "$(find _from_linux -path '*/source-hash/src/lib.rt' | head -n 1)" rattle/build/compiler/cli/source-hash/src/lib.rt
+          cp "$(find _from_linux -path '*/listings/src/lib.rt' | head -n 1)" rattle/build/compiler/backend/abi/tables/listings/src/lib.rt
+          cp "$(find _from_linux -path '*/logic-hashes/src/lib.rt' | head -n 1)" rattle/build/compiler/proving/logic-hashes/src/lib.rt
+          SKIP_LINUX_BOOTSTRAP=1 OUT_DIST="$RUNNER_TEMP/dist" bash rattle/bootstrap/build-windows-linux.sh "$PWD/rattle/build/rattle" "$dll"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundles
+          path: |
+            ${{ runner.temp }}/dist/rattle-linux-x86_64.tar.gz
+            ${{ runner.temp }}/dist/rattle-windows-x86_64.zip
+            ${{ runner.temp }}/dist/SHA256SUMS
+          retention-days: 14
+
+  verify-windows-native:
+    name: Native Windows smoke & self-build check (zero WSL)
+    needs: windows-exe
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundles
+          path: _bundles
+      - name: Verify SHA256SUMS, compile & run native .exe, and verify native Windows self-build
+        shell: powershell
+        run: |
+          Expand-Archive _bundles\rattle-windows-x86_64.zip _unpacked -Force
+          $win = (Resolve-Path _unpacked\rattle-windows-x86_64).Path
+          & "$win\rattle-win.ps1" check-hashes
+          & "$win\rattle-win.ps1" version
+          Set-Content -Encoding ASCII hello.rt "fn main() -> u8 {`n    println!(`"hello from native windows rattle`");`n    0`n}"
+          $out = & "$win\rattle-win.ps1" run hello.rt
+          Write-Host "Program output: $out"
+          if ($out -notmatch 'hello from native windows rattle') { throw "Unexpected output: $out" }
+          .\rattle\bootstrap\windows-native.ps1 -Seed $win -Out _selfbuild
+          & "_selfbuild\rattle-win.ps1" check-hashes
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [windows-exe, verify-windows-native]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundles
+          path: _bundles
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ inputs.release_tag }}"
+          if [ -z "$tag" ]; then tag="${GITHUB_REF_NAME}"; fi
+          if [ "$tag" = "main" ]; then tag="prebuilt-$(date -u +%Y%m%d)-${GITHUB_SHA::8}"; fi
+          gh release create "$tag" \
+            _bundles/rattle-linux-x86_64.tar.gz \
+            _bundles/rattle-windows-x86_64.zip \
+            _bundles/SHA256SUMS \
+            --title "ScAGI/Rattle Prebuilt Linux + Windows ($tag)" \
+            --notes "Prebuilt Linux x86-64 (rattle) and Windows x86-64 (rattle.exe + rattle_host.dll + std + lib + rattle-win.ps1 + install.ps1 + VERSION.txt + SHA256SUMS) built from commit ${GITHUB_SHA}."

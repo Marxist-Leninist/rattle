@@ -1,0 +1,110 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What RFC 9110 says of a field's value, rule by rule, is what `IsFieldValue` says.
+
+from Prim.Native.Nat use ℕ
+from RattleHttp.Grammar use All, IsFieldValue, is_blank, is_field_byte, is_field_vchar, joined
+from RattleHttp.Runs use all_append, all_of_append, stops_append
+from std.Bool use false, true
+from std.List use List, [], append-nil, nil≢cons, reverse, reverse-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌≢◌, ◌⊎◌
+from std.Path use refl, sym, ◌≡◌
+
+-- field-content = field-vchar [ 1*( SP / HTAB / field-vchar ) field-vchar ]
+abbrev pub IsFieldContent : (text : List ℕ) → Type 0
+IsFieldContent text =
+    (first : ℕ) × (is_field_vchar first ≡ true)
+    × ((text ≡ [ first ])
+        ⊎ ((middle : List ℕ) × (last : ℕ) × (text ≡ joined [ [ first ], middle, [ last ] ])
+            × middle ≢ []
+            × All is_field_byte middle
+            × (is_field_vchar last ≡ true)))
+
+-- field-value = *field-content
+pub data AreFieldContents : List ℕ → Type 0 where
+  nothing : AreFieldContents []
+  one_more : (content later : List ℕ)
+      → IsFieldContent content
+      → AreFieldContents later
+      → AreFieldContents (content ++ later)
+
+-- ---- from the rules
+
+no_blank : (byte : ℕ) → is_field_vchar byte ≡ true → is_blank byte ≡ false
+unfolding is_field_vchar is_blank
+no_blank byte is = grind
+
+field_byte : (byte : ℕ) → is_field_vchar byte ≡ true → is_field_byte byte ≡ true
+unfolding is_field_byte
+field_byte byte is = grind
+
+content_is_value : (text : List ℕ) → IsFieldContent text → IsFieldValue text
+content_is_value text (first, good, inl alone) =
+    rw alone ((field_byte first good, tt), no_blank first good, no_blank first good)
+content_is_value text (first, good, inr (middle, last, is, _, bytes, ends)) =
+    rw is ((field_byte first good,
+        all_append is_field_byte middle [ last ] bytes (field_byte last ends, tt)),
+      no_blank first good, rw (reverse-append (first ∷ middle) [ last ]) (no_blank last ends))
+
+contents_are_value : (text : List ℕ) → AreFieldContents text → IsFieldValue text
+contents_are_value _ nothing = (tt, tt, tt)
+contents_are_value _ (one_more content later is more) =
+    let one = content_is_value content is in
+    let others = contents_are_value later more in
+    (all_append is_field_byte content later one.0 others.0,
+      stops_append is_blank content later one.1 others.1,
+      rw (reverse-append content later)
+        (stops_append is_blank (reverse later) (reverse content) others.2 one.2))
+
+-- ---- to the rules
+
+visible :
+    (byte : ℕ) → is_field_byte byte ≡ true → is_blank byte ≡ false → is_field_vchar byte ≡ true
+unfolding is_field_byte
+visible byte is not_blank = grind
+
+from_the_end :
+    (text : List ℕ) → (text ≡ []) ⊎ ((front : List ℕ) × (last : ℕ) × (text ≡ front ++ [ last ]))
+from_the_end [] = inl refl
+from_the_end (x ∷ xs) = elim (from_the_end xs) [
+  | inl empty ↦ inr ([], x, rw empty refl)
+  | inr it ↦ inr (x ∷ it.0, it.1, rw it.2 refl)
+]
+
+single : (byte : ℕ) → is_field_vchar byte ≡ true → IsFieldContent [ byte ]
+single byte is = (byte, is, inl refl)
+
+value_is_contents : (text : List ℕ) → IsFieldValue text → AreFieldContents text
+value_is_contents [] is = nothing
+value_is_contents (x ∷ xs) is = go (from_the_end xs)
+  where
+    starts : is_field_vchar x ≡ true
+    starts = visible x is.0.0 is.1
+
+    between : (front : List ℕ) (last : ℕ)
+        → All is_field_byte front
+        → is_field_vchar last ≡ true
+        → AreFieldContents (x ∷ (front ++ [ last ]))
+    between [] last bytes ends =
+        one_more [ x ] [ last ] (single x starts) (one_more [ last ] [] (single last ends) nothing)
+    between (y ∷ front) last bytes ends =
+        let content = x ∷ (y ∷ front ++ [ last ]) in
+        rw (append-nil content) at (
+          one_more content []
+            (x, starts, inr (y ∷ front, last, refl, λ empty. nil≢cons (sym empty), bytes, ends))
+            nothing)
+
+    go :
+        (xs ≡ []) ⊎ ((front : List ℕ) × (last : ℕ) × (xs ≡ front ++ [ last ]))
+        → AreFieldContents (x ∷ xs)
+    go (inl empty) = rw empty (one_more [ x ] [] (single x starts) nothing)
+    go (inr (front, last, e)) =
+        let bytes = all_of_append is_field_byte front [ last ] (rw e at is.0.1) in
+        let order : reverse (x ∷ (front ++ [ last ])) ≡ last ∷ reverse (x ∷ front) =
+          reverse-append (x ∷ front) [ last ] in
+        let ends : is_field_vchar last ≡ true =
+          visible last bytes.1.0 (rw order at (rw e at is.2)) in
+        rw e (between front last bytes.0 ends)
+
+pub value_by_the_rules : (text : List ℕ) → AreFieldContents text ↔ IsFieldValue text
+value_by_the_rules text = (contents_are_value text, value_is_contents text)

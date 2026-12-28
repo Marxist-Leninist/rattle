@@ -12,7 +12,7 @@ None of this is new mathematics. That proof's repository gives the following cre
 
 ## Running it
 
-You will need Linux, Lean 4.35.0, Bash 4.4+, Python 3.10+, Cargo 1.82+, and a release build of AnTT (`cargo build --release -p antt -p antt-core`).
+You will need Linux, Lean 4.35.0, Bash 4.4+, Python 3.11.6+ (3.10 can hang in `check.py`, from a bug in its process pool that was never fixed there), Cargo 1.82+, and a release build of AnTT (`cargo build --release -p antt -p antt-core`).
 
 ```
 git clone https://github.com/lsernau/grh-lean && cd grh-lean && git checkout 72fead10

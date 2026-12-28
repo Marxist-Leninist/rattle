@@ -7,17 +7,46 @@
 
 [Our additions on main](#included-on-main) · [Research highlights](#research-highlights) · [All experiment branches](#experiment-branch-catalog) · [Original Anthropic README](#rattle)
 
-## Platform support snapshot
+## Platform support & prebuilt Windows / Linux releases
 
-This snapshot describes public `main` at `4ce61da7009e23f8c4eda7b4b0c33073f99f0e1` (28 December 2026). It distinguishes documented targets from experiments; it is not a new build or qualification run. Proofs and empirical results have different scopes.
+`main` includes **both Linux x86-64 and native Windows x86-64** compiler support (merged from `openrattleorg/rattle` at `fca8adbed2` with all 64,022 tracked paths Windows-NTFS-safe — `0` reserved filenames such as `con.rs`, verified by `.github/scripts/windows_paths.py`).
 
-| Target or area | Status and scope |
+| Target or area | Status and honest proof boundary |
 | --- | --- |
-| Linux x86-64 with AVX2 | Documented compiler target; local build and tryout not verified for this snapshot. See [compiler guide](rattle/README.md). |
-| Windows and other OS / CPU targets | Not established for main; the compiler guide documents only x86-64 Linux with AVX2. |
-| NVIDIA GTX 1650 (sm_75) | Experimental kernels and training research; results are scoped to individual [reports](experiments/rattle-training-e2e-20261227/), not general GPU support. |
-| Other GPUs, Python and cloud integrations | Not assessed for this snapshot; no general support or proof claim without target-specific evidence. |
+| **Linux x86-64 (AVX2)** | **Supported & verified on `main`:** Full Stage 0→5 `-O3` self-host verified (`Stage 4 == Stage 5` byte-for-byte), native Linux execution verified, and full `logic → contracts → theorem → verdict` formal proof pipeline + negative false-claim rejection verified. See [compiler guide](rattle/README.md). |
+| **Windows x86-64 (Native, zero WSL)** | **Supported & verified preview (`--unproved`) on `main`:** Ships prebuilt `rattle.exe` + `rattle_host.dll` (Windows OS DLLs only) + `std/` + `lib/` + `rattle-win.ps1` + `install.ps1` + `VERSION.txt` + `SHA256SUMS`. Supports **zero-WSL native Windows compilation and native Windows self-building** via `rattle/bootstrap/windows-native.ps1` (`windows_native.py` + verified `listings_lib.rt` cache) and auto-dereferencing Git text-symlinks in `rattle/bootstrap/image/windows/build.ps1`. **Proof boundary:** `x86_64-windows` ABI/syscalls are not yet formally modeled, so Windows target executables require `--unproved` (the compiler explicitly refuses Windows executables without `--unproved`); `rattle_host.dll` embeds AnTT for Linux-target checks. |
+| **Other OS and CPU targets** | Not established for `main`; documented targets are x86-64 Linux (AVX2) and x86-64 Windows (`--unproved` preview). |
+| **NVIDIA GPU training** | Experimental: small manual-gradient training is reported; attention qualification and full native transformer training remain under active experiment. See the [report](experiments/rattle-training-e2e-20261227/). |
+| **Other GPUs, Python and cloud integrations** | Not assessed for this snapshot; no support or proof claim without target-specific evidence. |
 
+### Quick start: prebuilt binaries & zero-WSL Windows self-build
+
+Prebuilt binaries (so you never have to recompile from scratch) are published on **GitHub Releases** (`SHA256SUMS`-verified) and indexed in [`prebuilt/MANIFEST.json`](prebuilt/MANIFEST.json):
+
+- **Windows 10/11 (PowerShell, zero WSL):**
+  ```powershell
+  # 1. Download & SHA-256-verify prebuilt rattle.exe + rattle_host.dll + std + lib
+  .\tools\fetch-prebuilt.ps1 -Dest D:\SG\rattle-windows
+
+  # 2. Compile & run a native Windows .exe (no WSL needed)
+  D:\SG\rattle-windows\rattle-win.ps1 version
+  D:\SG\rattle-windows\rattle-win.ps1 check-hashes
+  D:\SG\rattle-windows\rattle-win.ps1 run rattle\tests\windows\src\hello.rt
+
+  # 3. Rebuild rattle.exe natively on Windows from source (zero WSL, pure Python + rattle.exe)
+  .\rattle\bootstrap\windows-native.ps1 -Seed D:\SG\rattle-windows -VerifySelfHost
+  # Add -RebuildHostDll (with Rust + VS Build Tools on Windows) to also rebuild rattle_host.dll natively.
+  ```
+- **Linux x86-64:**
+  ```bash
+  # Download & SHA-256-verify prebuilt Linux rattle compiler
+  bash tools/fetch-prebuilt.sh
+
+  # Or build BOTH Linux and Windows release bundles from one Linux host (MinGW-w64 cross-host DLL)
+  bash rattle/bootstrap/build-windows-linux.sh
+  ```
+
+> Keep `rattle.exe`, `rattle_host.dll`, `std/`, `lib/`, `VERSION.txt`, and `SHA256SUMS` together in one directory on Windows.
 ## Latest experiment updates (27 December 2026)
 
 - [Rattle Zero-Axiom AVX2/F16C/Q8_0 CPU Inference Engine for AGILLM-3 700M v21](experiments/rattle-700m-cpu-infer-20261227/): v4: Zero-axiom Pure-Rattle RL contracts (rattle_700m_rl_proved.so, 0 axioms, 4 gates, 3/3 mutants rejected), Layer-23 C feature tap (max diff 1.9e-6), and matched-compute 150s/arm AlphaEdit null-space RPO-RLOO + Schulman k3 KL vs SFT control (S17 k=1 838->888, MT-36 27/36 held, honest proved-gate admission audit & 7-run causal ablation suite)

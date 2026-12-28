@@ -1,0 +1,84 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The network, as Linux's calls say it and Winsock does it (part `net` of #294), for TCP and the socket options. The
+//! calls `socket`, `bind`, `listen`, `accept4`, `connect`, `shutdown`, `getsockname`, `getpeername`, `sendto`,
+//! `recvfrom`, `recvfrom_no_address`, `ioctl_fionbio`, `poll`, and the 56 `setsockopt_*` and `getsockopt_*`
+//! (`options.rt`). Each has the signature of the call in `os/linux.rt` (a count, or minus an errno), and
+//! `os/linux.windows.rt` calls it (the seam, bound by `seam/areas.txt` of `tests/unproved/std_windows/`). Nothing here
+//! is proved, and no function has a contract. A call of the area that is not written answers `ENOSYS`.
+//!
+//! **A socket is a descriptor with its low bit set** (`descriptor.rt`). `std` holds every file and socket as a `u32`.
+//! `close`, `read` and `write` of the part `files` must tell a socket from a file, and Windows ends them differently
+//! (`closesocket` against `CloseHandle`). A file's descriptor is its handle, a multiple of 4 (`handle.rt`), so a
+//! socket's is its `SOCKET` plus 1: `is_socket` is a test of two bits, and there is no table, no lock and no limit of
+//! this layer's own. A `SOCKET` that is not a multiple of 4 below 2^31 is closed at once, and `socket` or `accept4`
+//! answer `EMFILE`: Microsoft promises no such range (`win32/winsock/socket-data-type-2`: "Socket handles may take
+//! any value in the range 0 to INVALID_SOCKET-1"), the SDK check only measures it, and the layer fails
+//! closed if it ever differs.
+//!
+//! **What a program of `std::net` sees that is not what Linux gives:**
+//!
+//! - `AF_INET6` sockets keep Windows' default of `IPV6_V6ONLY` on (Linux's default is off). A listener on `[::]`
+//!   takes no IPv4 connection; a program that wants both binds two listeners (Rust's
+//!   `std` does not change the option either).
+//! - `SO_REUSEADDR` is not set, so a second `bind` of a port in use is `EADDRINUSE` as on Linux, and a port is bound
+//!   again after its last connection closed, which Windows allows without the option (`options.rt` says why).
+//! - `poll` reports `POLLHUP` for a peer that closed one direction too, where Linux reports `POLLIN` alone until both
+//!   are shut (Windows cannot tell them apart); `POLLIN` is added when it was asked for.
+//! - `poll` needs Windows 10 version 2004 or later to see a failed non-blocking connect, and polls sockets only
+//!   (`poll.rt` has the table of what an entry that is no socket does).
+//! - `MSG_DONTWAIT`, `MSG_WAITALL` and the other flags of `send` and `recv` that Winsock has no word for are
+//!   `EOPNOTSUPP` (`pure.rt`).
+//! - A stream's `recvfrom` gives no address, as on Linux; a datagram's gives the sender with Linux's family number.
+//! - A socket is never inherited by a child process (`SOCK_CLOEXEC` is always set by `std`).
+//!
+//! | Linux call | What this does | In |
+//! |---|---|---|
+//! | `socket` | `WSASocketW` (after `WSAStartup`, once) | `sockets` |
+//! | `socketpair` (`AF_UNIX` streams: `UnixStream::pair`) | a listener on a new name in the temporary folder, `connect`, `accept`, then the name is removed | `pair` |
+//! | `bind`, `listen`, `connect`, `shutdown`, `getsockname`, `getpeername` | same name in Winsock | `sockets` |
+//! | `accept4`, `accept`, `accept4_no_address` | `accept`, then the mode and inheritance that its flags ask for (none for `accept`) | `sockets` |
+//! | `ioctl_fionbio` | `ioctlsocket(FIONBIO)` | `sockets` |
+//! | `sendto`, `recvfrom`, `recvfrom_no_address` | `send`, `sendto`, `recv`, `recvfrom` | `stream` |
+//! | `poll` | `WSAPoll` | `poll` |
+//! | `setsockopt_*`, `getsockopt_*` (56) | `setsockopt`, `getsockopt`, or an errno for an option that Windows lacks (`options.rt` has the table) | `options` |
+//! | `close`, `read`, `write` of a socket | `closesocket`, `recv`, `send`, called by `files` | `sockets`, `stream` |
+//! | `readv`, `writev` of a socket | `recv`, `send` (a stream: see `vector.rt`; a datagram: one piece) | `vector` |
+
+mod descriptor;
+pub mod names;
+mod options;
+mod pair;
+mod poll;
+mod pure;
+pub mod resolve;
+mod sockets;
+mod start;
+mod stream;
+mod vector;
+
+pub use descriptor::{is_socket, socket_of};
+pub use options::{
+    getsockopt_broadcast, getsockopt_error, getsockopt_ip_multicast_loop, getsockopt_ip_multicast_ttl,
+    getsockopt_ip_ttl, getsockopt_ipv6_multicast_hops, getsockopt_ipv6_multicast_loop, getsockopt_ipv6_unicast_hops,
+    getsockopt_ipv6_v6only, getsockopt_keepalive, getsockopt_keepcnt, getsockopt_keepidle, getsockopt_keepintvl,
+    getsockopt_linger, getsockopt_nodelay, getsockopt_peercred, getsockopt_quickack, getsockopt_rcvbuf,
+    getsockopt_rcvtimeo, getsockopt_reuseaddr, getsockopt_reuseport, getsockopt_rto_max_ms, getsockopt_rto_min_us,
+    getsockopt_sndbuf, getsockopt_sndtimeo, getsockopt_tcp_info, getsockopt_type, getsockopt_user_timeout,
+    setsockopt_broadcast, setsockopt_ip_add_membership, setsockopt_ip_drop_membership, setsockopt_ip_multicast_loop,
+    setsockopt_ip_multicast_ttl, setsockopt_ip_ttl, setsockopt_ipv6_add_membership, setsockopt_ipv6_drop_membership,
+    setsockopt_ipv6_multicast_hops, setsockopt_ipv6_multicast_loop, setsockopt_ipv6_unicast_hops,
+    setsockopt_ipv6_v6only, setsockopt_keepalive, setsockopt_keepcnt, setsockopt_keepidle, setsockopt_keepintvl,
+    setsockopt_linger, setsockopt_nodelay, setsockopt_quickack, setsockopt_rcvbuf, setsockopt_rcvtimeo,
+    setsockopt_reuseaddr, setsockopt_reuseport, setsockopt_rto_max_ms, setsockopt_rto_min_us, setsockopt_sndbuf,
+    setsockopt_sndtimeo, setsockopt_user_timeout,
+};
+pub use pair::socketpair;
+pub use poll::poll;
+pub use sockets::{
+    accept, accept4, accept4_no_address, bind, close_socket, connect, duplicate_socket, getpeername, getsockname, ioctl_fionbio, listen,
+    shutdown, socket,
+};
+pub use stream::{read_socket, recvfrom, recvfrom_no_address, sendto, write_socket};
+pub use vector::{Buffer, read_vector, write_vector};

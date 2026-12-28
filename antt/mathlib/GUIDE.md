@@ -43,7 +43,7 @@ A whole file (`examples/src/Real.antt`):
     am_gm a b = linarith (over_field ℝ ⨾ square (a - b)) (reify terms) found tt
 
 `from M use a, b as c` brings in names, `use M as N` a module, and a block `mod Foo where` gathers the names that the file writes as `Foo.bar`.
-Import a name from the module that declares it. A module that only passes names on (`Rules` itself, `Names.Foo`, a `Prelude` other than `Prelude.Base`) loads all that it names: `use mathlib.Names.Finset` serves for any `Finset.x`, at 3,800 modules and 5 s a run, where `Data.Finset.Card` has 700 and half a second. `Names` has some 1,200 such modules, one for each `Foo` that several files add to. The one for `Stream'` has no prime: `use mathlib.Names.Stream as Stream'`.
+Import a name from the module that declares it. A module that only passes names on (`Rules` itself, `Names.Foo`, a `Prelude` other than `Prelude.Base`) loads all that it names: `use mathlib.Names.Finset` serves for any `Finset.x`, at 3,800 modules and 5 s a run, where `Data.Finset.Card` has 700 and half a second. `Names` has some 1,200 such modules, one for each `Foo` that several files add to. The one for `Stream'` has no prime: `use mathlib.Names.Stream as Stream'`. The one for `Con` is `Names.Con_`, since Windows refuses a file named `Con`: `use mathlib.Names.Con_ as Con`.
 AnTT's `docs/primer.md` teaches the language and tactics.
 
 ### Instances

@@ -313,8 +313,8 @@ impl Search<'_, '_, '_> {
     /// How well it shows the form of its class; 0 if not at all.
     fn rank(&self, n: N) -> u8 {
         match self.head(n) {
-            Head::Num(_) => 2,
-            Head::Suc | Head::Lit(_) | Head::Con(_) | Head::Rec(_) => 1,
+            Head::Num(_) | Head::Con(_) => 2,
+            Head::Suc | Head::Lit(_) | Head::Rec(_) => 1,
             Head::Data(..) | Head::Record(..) | Head::Path | Head::Type(_) => 1,
             Head::Code(..) => 1,
             _ => u8::from(self.node(n).val.tag() == antt_values::Tag::Lam),
@@ -603,6 +603,20 @@ impl Search<'_, '_, '_> {
                 let [a, b] = [x, y].map(|it| self.kids(it).first().copied().unwrap_or(less));
                 self.queue_join(a, b, Why::Field(x, y, 0));
             }
+            (Head::Lit(_), Head::Lit(_)) => {
+                if !self.convert(x, y, false) {
+                    self.peel_literal(x);
+                    self.peel_literal(y);
+                }
+            }
+            (Head::Lit(_), Head::Con(_)) | (Head::Con(_), Head::Lit(_)) => {
+                let lit = if matches!(self.head(x), Head::Lit(_)) {
+                    x
+                } else {
+                    y
+                };
+                self.peel_literal(lit);
+            }
             (Head::Con(c), Head::Con(d)) if self.has_no_paths(c) => {
                 if c != d {
                     return self.are_apart(x, y);
@@ -640,6 +654,25 @@ impl Search<'_, '_, '_> {
         let terms = self.tc.m.terms;
         let plain = |&k: &usize| !terms.mentions(fields[k], 0, k as u32);
         (0..fields.len()).filter(plain).collect()
+    }
+
+    /// Joins a character or text literal to its outermost constructor application, so that
+    /// `face` can tell distinct literals apart via constructor disjointness and injectivity.
+    fn peel_literal(&mut self, lit: N) {
+        let v = self.force(self.shown(lit));
+        if !antt_values::Machine::is_literal(v) {
+            return;
+        }
+        let (c, fields) = self.tc.m.peel(v);
+        let fields = fields.to_vec();
+        let ty = self.type_head(lit).some().unwrap_or(Val::NONE);
+        let kids: Vec<N> = fields.iter().map(|&f| self.read(f, Val::NONE)).collect();
+        let peeled_v = self.tc.m.con_value(c, &fields);
+        let peeled = self.node_of(Head::Con(c), &kids, [peeled_v, peeled_v], ty);
+        if peeled != lit {
+            self.add(peeled);
+            self.queue_join(lit, peeled, Why::Computes([None; 2]));
+        }
     }
 
     fn are_apart(&mut self, x: N, y: N) {

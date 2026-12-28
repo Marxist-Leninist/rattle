@@ -1,0 +1,298 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What Windows knows of a file as Linux's `struct stat` (144 bytes) and `struct statx` (256 bytes), and times between
+//! the two systems. Plain arithmetic and byte layout: no Windows function is called, so `tests/unproved/std_windows.sh`
+//! runs this on Linux.
+//!
+//! Where each field comes from is in `stat.rt`; the layouts are here. Both layouts are those of x86-64 Linux (`struct
+//! stat` of `arch/x86/include/uapi/asm/stat.h`, `struct statx` of `include/uapi/linux/stat.h`); a C program on a Linux
+//! machine printed `sizeof` and `offsetof` of each member, and `files_checks` in `helpers/main.rt` holds the same
+//! numbers.
+//!
+//! `std` reads from the 144 bytes: `st_dev` (0), `st_ino` (8), `st_nlink` (16), `st_mode` (24), `st_uid` (28), `st_gid`
+//! (32), `st_rdev` (40), `st_size` (48), `st_blksize` (56), `st_blocks` (64), and the three times (72, 88 and 104, each
+//! seconds then nanoseconds). From the 256 bytes it reads the same by their names, and `stx_btime`, the creation time,
+//! if the mask says so.
+
+use crate::os::windows::consts::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT};
+use crate::os::windows::error::EINVAL;
+
+pub const S_IFREG: u32 = 0o100000;
+pub const S_IFDIR: u32 = 0o040000;
+pub const S_IFLNK: u32 = 0o120000;
+pub const S_IFCHR: u32 = 0o020000;
+pub const S_IFIFO: u32 = 0o010000;
+pub const S_IFSOCK: u32 = 0o140000;
+
+/// 100 ns ticks from 1601-01-01 to 1970-01-01: 11,644,473,600 seconds.
+pub const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+
+/// A reparse tag has this bit when its target is another name (a symbolic link, a junction):
+/// `IsReparseTagNameSurrogate` of `winnt.h`.
+pub const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+
+/// A time as Linux says it: seconds since 1970 (negative before), and nanoseconds from 0 to 999,999,999.
+#[derive(Clone, Copy)]
+pub struct Moment {
+    pub seconds: i64,
+    pub nanoseconds: i64,
+}
+
+/// Everything that the two Linux structs hold and that Windows has an answer for.
+#[derive(Clone, Copy)]
+pub struct Status {
+    pub device: u64,
+    pub inode: u64,
+    pub links: u64,
+    pub mode: u32,
+    pub size: u64,
+    /// In units of 512 bytes, as `st_blocks`.
+    pub blocks: u64,
+    pub accessed: Moment,
+    pub modified: Moment,
+    pub changed: Moment,
+    pub created: Moment,
+    /// False for what has no creation time (a pipe, a console).
+    pub has_created: bool,
+}
+
+// ---- Times
+
+/// A `FILETIME` as Unix seconds and nanoseconds: the conversion of the clock part (`streams/pure.rt`), which this part
+/// shares, so that there is one conversion of Windows' time to Unix time in `std`.
+pub use crate::os::windows::streams::pure::file_time_to_unix;
+
+/// The two halves of a time that Windows gave as one `LARGE_INTEGER`. A negative number is as the unsigned number of
+/// the same bits; `file_time_to_unix` then cuts it.
+#[partial]
+#[unconfined]
+pub fn halves_of(ticks: i64) -> (u32, u32) {
+    let raw = ticks as u64;
+    // The mask keeps 32 bits, and a `u64` shifted right by 32 has 32 bits: both fit.
+    ((raw & 0xFFFF_FFFF) as u32, (raw >> 32) as u32)
+}
+
+/// A time of Windows (in two halves) as a `Moment`.
+#[partial]
+#[unconfined]
+pub fn moment_of(low: u32, high: u32) -> Moment {
+    let (seconds, nanoseconds) = file_time_to_unix(low, high);
+    Moment { seconds, nanoseconds }
+}
+
+/// A time of Windows (one number) as a `Moment`.
+#[partial]
+#[unconfined]
+pub fn moment_of_ticks(ticks: i64) -> Moment {
+    let (low, high) = halves_of(ticks);
+    moment_of(low, high)
+}
+
+/// The most seconds that `file_time_of` takes: `(i64::MAX - UNIX_EPOCH_TICKS) / 10^7` is 910,692,730,085, and one less
+/// keeps the sum below `i64::MAX` whatever the nanoseconds.
+const MOST_SECONDS: i64 = 910_692_730_084;
+/// 1601-01-01, the first time that Windows has.
+const LEAST_SECONDS: i64 = -11_644_473_600;
+
+/// A Unix time as the 100 ns ticks of Windows, or `EINVAL` for one that Windows cannot hold (before 1601, or after the
+/// year 30828), or for nanoseconds outside 0 to 999,999,999 (as `utimensat`). The nanoseconds are cut to 100 ns.
+#[partial]
+#[unconfined]
+pub fn ticks_of_unix(seconds: i64, nanoseconds: i64) -> Result<i64, u16> {
+    if seconds < LEAST_SECONDS || seconds > MOST_SECONDS || nanoseconds < 0 || nanoseconds >= 1_000_000_000 {
+        return Err(EINVAL);
+    }
+    let ticks = seconds * 10_000_000 + nanoseconds / 100 + UNIX_EPOCH_TICKS;
+    // `SetFileTime` reads 0 (both halves) as "leave this time as it is", so the very first tick of 1601 cannot be set.
+    if ticks == 0 {
+        return Err(EINVAL);
+    }
+    Ok(ticks)
+}
+
+// ---- The mode
+
+/// The kind of file as the type bits of `st_mode`, from what `GetFileInformationByHandle` and the reparse tag say. A
+/// symbolic link or a junction (a reparse point whose tag has the name surrogate bit) is a link, as in Rust's `std`;
+/// any other reparse point (a cloud placeholder, a compressed file) is what its attributes say.
+#[partial]
+#[unconfined]
+pub fn type_of(attributes: u32, reparse_tag: u32) -> u32 {
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && reparse_tag & REPARSE_TAG_NAME_SURROGATE != 0 {
+        S_IFLNK
+    } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        S_IFDIR
+    } else {
+        S_IFREG
+    }
+}
+
+/// `st_mode`: the type bits and made-up permission bits. Windows has no owner, group or permission bits; it has the
+/// read-only attribute. A read-only file is 0o444 and any other 0o666; a directory is 0o555 or 0o777 (the attribute
+/// means nothing for what a directory holds, but `std` reads `readonly()` from it, as Rust's `std` does on Windows). A
+/// link is 0o777, as on Linux. There is no execute bit on a file: Windows decides that by the name's extension.
+#[partial]
+#[unconfined]
+pub fn mode_of(attributes: u32, reparse_tag: u32) -> u32 {
+    let kind = type_of(attributes, reparse_tag);
+    let readonly = attributes & FILE_ATTRIBUTE_READONLY != 0;
+    if kind == S_IFLNK {
+        kind | 0o777
+    } else if kind == S_IFDIR {
+        kind | if readonly { 0o555 } else { 0o777 }
+    } else {
+        kind | if readonly { 0o444 } else { 0o666 }
+    }
+}
+
+/// The attributes after `chmod(mode)`: the read-only bit is off if the owner's write bit (0o200) is set, and on if it
+/// is not. The other bits are the file's own. What is left is `FILE_ATTRIBUTE_NORMAL` (0x80) if no attribute remains,
+/// as `SetFileInformationByHandle` wants for "none" (0 means "leave them").
+#[partial]
+#[unconfined]
+pub fn attributes_for_mode(attributes: u32, mode: u32) -> u32 {
+    let wanted =
+        if mode & 0o200 == 0 { attributes | FILE_ATTRIBUTE_READONLY } else { attributes & !FILE_ATTRIBUTE_READONLY };
+    if wanted == 0 { 0x80 } else { wanted }
+}
+
+/// What a pipe or a console is: its type and permissions only (Windows has no `GetFileInformationByHandle` for them),
+/// one link, every time at the Unix epoch.
+#[partial]
+#[unconfined]
+pub fn synthetic(mode: u32) -> Status {
+    let none = Moment { seconds: 0, nanoseconds: 0 };
+    Status {
+        device: 0,
+        inode: 0,
+        links: 1,
+        mode,
+        size: 0,
+        blocks: 0,
+        accessed: none,
+        modified: none,
+        changed: none,
+        created: none,
+        has_created: false,
+    }
+}
+
+// ---- Bytes
+
+/// Stores the low `bytes` bytes of `value` at `at`, little-endian.
+#[partial]
+#[unconfined]
+pub unsafe fn put(out: *mut u8, at: usize, value: u64, bytes: usize) {
+    let mut index = 0;
+    while index < bytes {
+        // The mask keeps 8 bits, so the cast does not cut anything.
+        unsafe { *out.add(at + index) = ((value >> (8 * index)) & 0xFF) as u8 };
+        index += 1;
+    }
+}
+
+/// A signed number as the `u64` of the same bits.
+#[partial]
+#[unconfined]
+fn bits(value: i64) -> u64 {
+    value as u64
+}
+
+/// `struct stat`, 144 bytes, into `out`. Offsets (x86-64): `st_dev` 0, `st_ino` 8, `st_nlink` 16 (8 bytes), `st_mode`
+/// 24 (4), `st_uid` 28, `st_gid` 32, padding 36, `st_rdev` 40, `st_size` 48, `st_blksize` 56, `st_blocks` 64,
+/// `st_atime` 72 and its nanoseconds 80, `st_mtime` 88 and 96, `st_ctime` 104 and 112, then 24 bytes that Linux leaves
+/// unused (0). `st_uid`, `st_gid` and `st_rdev` are 0: Windows has no users, and a file has no device number of its
+/// own. `st_blksize` is 4096.
+#[partial]
+#[unconfined]
+pub unsafe fn put_stat(out: *mut u8, status: &Status) {
+    unsafe {
+        let mut at = 0;
+        while at < 144 {
+            *out.add(at) = 0;
+            at += 1;
+        }
+        put(out, 0, status.device, 8);
+        put(out, 8, status.inode, 8);
+        put(out, 16, status.links, 8);
+        put(out, 24, status.mode as u64, 4);
+        put(out, 48, status.size, 8);
+        put(out, 56, 4096, 8);
+        put(out, 64, status.blocks, 8);
+        put(out, 72, bits(status.accessed.seconds), 8);
+        put(out, 80, bits(status.accessed.nanoseconds), 8);
+        put(out, 88, bits(status.modified.seconds), 8);
+        put(out, 96, bits(status.modified.nanoseconds), 8);
+        put(out, 104, bits(status.changed.seconds), 8);
+        put(out, 112, bits(status.changed.nanoseconds), 8);
+    }
+}
+
+/// `st_dev` as the two numbers of `struct statx` that `std` puts together again (`device(major, minor)` of
+/// `fs/status.rt`): a 32-bit volume serial number comes back unchanged. `major` is bits 8 to 19, and `minor` the low 8
+/// bits with bits 20 and up above them.
+#[partial]
+#[unconfined]
+pub fn major_of(device: u64) -> u32 {
+    ((device >> 8) & 0xFFF) as u32
+}
+
+#[partial]
+#[unconfined]
+pub fn minor_of(device: u64) -> u32 {
+    // At most 8 + 12 bits for a 32-bit number; the mask keeps the result in 32 bits for any number.
+    (((device & 0xFF) | ((device >> 20) << 8)) & 0xFFFF_FFFF) as u32
+}
+
+/// `STATX_BASIC_STATS` (0x7ff) and `STATX_BTIME` (0x800).
+const STATX_BASIC_STATS: u64 = 0x7FF;
+const STATX_BTIME: u64 = 0x800;
+
+/// `struct statx`, 256 bytes, into `out`. Offsets: `stx_mask` 0, `stx_blksize` 4, `stx_attributes` 8 (0: none is
+/// claimed), `stx_nlink` 16, `stx_uid` 20, `stx_gid` 24, `stx_mode` 28 (2 bytes), `stx_ino` 32, `stx_size` 40,
+/// `stx_blocks` 48, `stx_attributes_mask` 56 (0), `stx_atime` 64, `stx_btime` 80, `stx_ctime` 96, `stx_mtime` 112
+/// (each: seconds 8 bytes, nanoseconds 4, 4 padding), `stx_rdev_major` 128, `stx_rdev_minor` 132, `stx_dev_major` 136,
+/// `stx_dev_minor` 140, then 112 bytes that are 0. `stx_mask` says what is valid: the basic fields, and the creation
+/// time if the file has one.
+#[partial]
+#[unconfined]
+pub unsafe fn put_statx(out: *mut u8, status: &Status) {
+    unsafe {
+        let mut at = 0;
+        while at < 256 {
+            *out.add(at) = 0;
+            at += 1;
+        }
+        let mask = if status.has_created { STATX_BASIC_STATS | STATX_BTIME } else { STATX_BASIC_STATS };
+        put(out, 0, mask, 4);
+        put(out, 4, 4096, 4);
+        // A link count above 2^32 - 1 does not exist; `put` keeps the low 4 bytes anyway.
+        put(out, 16, status.links, 4);
+        put(out, 28, status.mode as u64, 2);
+        put(out, 32, status.inode, 8);
+        put(out, 40, status.size, 8);
+        put(out, 48, status.blocks, 8);
+        put(out, 64, bits(status.accessed.seconds), 8);
+        put(out, 72, bits(status.accessed.nanoseconds), 4);
+        put(out, 80, bits(status.created.seconds), 8);
+        put(out, 88, bits(status.created.nanoseconds), 4);
+        put(out, 96, bits(status.changed.seconds), 8);
+        put(out, 104, bits(status.changed.nanoseconds), 4);
+        put(out, 112, bits(status.modified.seconds), 8);
+        put(out, 120, bits(status.modified.nanoseconds), 4);
+        put(out, 136, major_of(status.device) as u64, 4);
+        put(out, 140, minor_of(status.device) as u64, 4);
+    }
+}
+
+/// `st_blocks` for an allocation of `bytes` bytes: 512-byte units, rounded up. A negative size (which Windows does not
+/// give) is 0.
+#[partial]
+#[unconfined]
+pub fn blocks_of(bytes: i64) -> u64 {
+    if bytes <= 0 {
+        return 0;
+    }
+    ((bytes as u64) + 511) / 512
+}

@@ -1,0 +1,345 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Making, removing and renaming names: `mkdir`, `mkdirat`, `rmdir`, `unlinkat` and `renameat2` of Linux.
+//!
+//! Linux removes or renames a name at once, whoever has the file open, and a read-only file can be removed or
+//! replaced (only the directory's permissions count). Windows by default does neither: `DeleteFileW` fails while
+//! another handle lacks `FILE_SHARE_DELETE`, a name stays in its directory until the last handle closes, and a
+//! read-only file refuses. So both calls try the "POSIX semantics" first, which `SetFileInformationByHandle` has
+//! as `FileDispositionInfoEx` and `FileRenameInfoEx` (Windows 10 1607, and 1809 for ignoring the read-only
+//! attribute), then fall back to the older calls where the file system answers "not supported", as Rust's
+//! `library/std/src/sys/fs/windows.rs` does (`posix_delete`, `win32_delete`, `rename`).
+//!
+//! What Windows cannot give: a file that another handle holds open without `FILE_SHARE_DELETE` cannot be opened
+//! with `DELETE` access at all (`ERROR_SHARING_VIOLATION`, here `EBUSY`), and nor can a running program's file
+//! (`ERROR_ACCESS_DENIED`); Linux removes both. A rename across volumes is `ERROR_NOT_SAME_DEVICE` (`EXDEV`), as on
+//! Linux. `RENAME_EXCHANGE` and `RENAME_WHITEOUT` have no counterpart.
+
+use crate::vec::Vec;
+use crate::os::windows::consts::{
+    DELETE, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_RENAME_FLAG_POSIX_SEMANTICS,
+    FILE_RENAME_FLAG_REPLACE_IF_EXISTS, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileRenameInfoEx,
+    INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING,
+};
+use crate::os::windows::dirs::pathconv::{SHARE_ALL, attributes_of, reparse_tag_of, target_of};
+use crate::os::windows::dirs::pure::{
+    AT_REMOVEDIR, RENAME_NOREPLACE, is_inside, is_link_tag, removal_refusal, rename_errno, rename_flags_refused,
+};
+use crate::os::windows::error::{EINVAL, ENOENT, errno_of, fail};
+use crate::os::windows::handle::is_invalid;
+use crate::os::windows::paths::{AT_FDCWD, Target, confirm};
+use crate::os::windows::kernel32::{
+    CloseHandle, CreateDirectoryW, CreateFileW, GetFileAttributesW, GetLastError, MoveFileExW,
+    SetFileInformationByHandle,
+};
+use crate::os::windows::types::{FileBasicInfo as FileBasicInfoRecord, FileDispositionInfo as DispositionRecord, FileDispositionInfoEx as DispositionExRecord, Handle};
+
+/// `FILE_RENAME_INFO.Flags` for ignoring a read-only target (`FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`, 0x40, in the
+/// driver kit's `ntifs.h`, page `windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_rename_information_ex`). The SDK's
+/// headers do not have it, so `check.py` cannot compare it; a test shows that a rename over a read-only file needs it.
+const FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE: u32 = 0x40;
+
+/// `FILE_WRITE_ATTRIBUTES`: the right to change the attributes through the handle (the read-only dance of
+/// `remove_open`).
+const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+
+/// `FILE_RENAME_INFO` (page `win32/api/winbase/ns-winbase-file_rename_info`): four bytes of flags, four of padding,
+/// the root handle (null), the name's length in bytes at 16, and the name at 20. `check.py` compares these offsets
+/// with the header's, through `types::FileRenameInfo`.
+const RENAME_LENGTH_AT: usize = 16;
+const RENAME_NAME_AT: usize = 20;
+
+/// `mkdir(path, mode, size)`. The mode is dropped. Windows makes only the last component: a missing parent is
+/// `ERROR_PATH_NOT_FOUND`, `ENOENT`, as on Linux; a name that exists (also a file) is `EEXIST`.
+#[partial]
+#[unconfined]
+pub unsafe fn mkdir(path: *const u8, mode: u32, size: usize) -> isize {
+    unsafe { mkdirat(AT_FDCWD, path, mode, size) }
+}
+
+/// `mkdirat(directory, path, mode, size)`. Windows makes a directory only by name (`CreateDirectoryW` takes no handle),
+/// so this is the one act of the part that cannot go through a confirmed handle: with a descriptor, the name is joined
+/// to the descriptor's own path, and a directory of that path replaced by a link between the join and the call would
+/// make the new directory in the wrong place. `unlinkat` and the source of `renameat2` act on the handle that `confirm`
+/// has checked (the read-only attribute too is changed through that handle); the target name of `renameat2` is given to
+/// Windows as a name, so it is joined and not confirmed, as `mkdirat` is.
+#[partial]
+#[unconfined]
+pub unsafe fn mkdirat(directory: u32, path: *const u8, _mode: u32, size: usize) -> isize {
+    let native = match unsafe { target_of(directory, path, size) } {
+        Ok(target) => target.name,
+        Err(error) => return error,
+    };
+    let none: *mut u8 = 0 as *mut u8;
+    if unsafe { CreateDirectoryW(native.as_slice().as_ptr(), none) } == 0 {
+        return fail();
+    }
+    0
+}
+
+/// `rmdir(path, size)`.
+#[partial]
+#[unconfined]
+pub unsafe fn rmdir(path: *const u8, size: usize) -> isize {
+    unsafe { unlinkat(AT_FDCWD, path, AT_REMOVEDIR, size) }
+}
+
+/// `unlinkat(directory, path, flags, size)`: removes a file, a link (of either kind, never what it points to) or,
+/// with `AT_REMOVEDIR`, an empty directory.
+#[partial]
+#[unconfined]
+pub unsafe fn unlinkat(directory: u32, path: *const u8, flags: u32, size: usize) -> isize {
+    if flags & !AT_REMOVEDIR != 0 {
+        return -(EINVAL as isize);
+    }
+    let target = match unsafe { target_of(directory, path, size) } {
+        Ok(target) => target,
+        Err(error) => return error,
+    };
+    remove(&target, flags & AT_REMOVEDIR != 0)
+}
+
+/// Opens the name itself (not what a link points to) so that it can be marked for removal or renamed.
+#[partial]
+#[unconfined]
+fn open_for_change(native: &[u16]) -> Handle {
+    let none: *mut u8 = 0 as *mut u8;
+    let flags = FILE_FLAG_BACKUP_SEMANTICS + FILE_FLAG_OPEN_REPARSE_POINT;
+    let handle = unsafe { CreateFileW(native.as_ptr(), DELETE + FILE_READ_ATTRIBUTES + FILE_WRITE_ATTRIBUTES, SHARE_ALL, none, OPEN_EXISTING, flags, 0) };
+    if handle != 0 && !is_invalid(handle) {
+        return handle;
+    }
+    // A name whose security does not give the right to change attributes can still be removed or renamed.
+    unsafe { CreateFileW(native.as_ptr(), DELETE + FILE_READ_ATTRIBUTES, SHARE_ALL, none, OPEN_EXISTING, flags, 0) }
+}
+
+/// The attributes of an open file, changed through the handle (`FileBasicInfo`; a time of 0 stays as it is): 0, or the
+/// Windows error. `remove_open` uses it for a read-only file, so that the act is on the confirmed file and not on the
+/// name. The acts that still work by path, which `confirm` does not cover, are `CreateDirectoryW`, the target name of a
+/// rename and the `MoveFileExW` fallback of `rename`.
+#[partial]
+#[unconfined]
+fn set_attributes(handle: Handle, attributes: u32) -> u32 {
+    let mut information: FileBasicInfoRecord = FileBasicInfoRecord {
+        creation_time: 0,
+        last_access_time: 0,
+        last_write_time: 0,
+        change_time: 0,
+        attributes,
+    };
+    let at = &mut information as *mut FileBasicInfoRecord as *mut u8;
+    let size = core::mem::size_of::<FileBasicInfoRecord>() as u32;
+    if unsafe { SetFileInformationByHandle(handle, FileBasicInfo, at, size) } == 0 {
+        return GetLastError();
+    }
+    0
+}
+
+/// The deletion itself. `want_directory`: `unlinkat` with `AT_REMOVEDIR`.
+#[partial]
+#[unconfined]
+fn remove(target: &Target, want_directory: bool) -> isize {
+    let native = target.name.as_slice();
+    let opened = open_for_change(native);
+    if opened == 0 || is_invalid(opened) {
+        return fail();
+    }
+    // `confirm` closes the handle and answers `ENOENT` when the file that was opened is not where the descriptor puts
+    // it.
+    let handle = match confirm(target, opened) {
+        Ok(handle) => handle,
+        Err(errno) => return -(errno as isize),
+    };
+    let outcome = remove_open(handle, want_directory);
+    unsafe { CloseHandle(handle) };
+    outcome
+}
+
+#[partial]
+#[unconfined]
+fn remove_open(handle: Handle, want_directory: bool) -> isize {
+    let attributes = match attributes_of(handle) {
+        Ok(attributes) => attributes,
+        Err(error) => return error,
+    };
+    // Only a symbolic link or a junction is a link: a directory with another kind of reparse point is a directory.
+    let is_link = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        && match reparse_tag_of(handle) {
+            Some(tag) => is_link_tag(tag),
+            None => false,
+        };
+    let refusal = removal_refusal(attributes, is_link, want_directory);
+    if refusal != 0 {
+        return -(refusal as isize);
+    }
+
+    let posix = FILE_DISPOSITION_FLAG_DELETE + FILE_DISPOSITION_FLAG_POSIX_SEMANTICS;
+    let mut code = dispose_posix(handle, posix + FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE);
+    if code == ERROR_INVALID_PARAMETER {
+        // Windows 10 before 1809 has the POSIX flag but not the flag for read-only files.
+        code = dispose_posix(handle, posix);
+    }
+    if code == ERROR_INVALID_PARAMETER || code == ERROR_NOT_SUPPORTED || code == ERROR_INVALID_FUNCTION {
+        code = dispose_plain(handle);
+    }
+    if code == ERROR_ACCESS_DENIED && attributes & FILE_ATTRIBUTE_READONLY != 0 {
+        // The old way for a read-only file: clear the attribute, mark it, and put the attribute back on failure.
+        let plain = attributes & !FILE_ATTRIBUTE_READONLY;
+        let cleared = if plain == 0 { 0x80 } else { plain };
+        if set_attributes(handle, cleared) == 0 {
+            code = dispose_plain(handle);
+            if code != 0 {
+                set_attributes(handle, attributes);
+            }
+        }
+    }
+    if code == 0 {
+        return 0;
+    }
+    -(errno_of(code) as isize)
+}
+
+/// `SetFileInformationByHandle(FileDispositionInfoEx)`: 0, or the Windows error.
+#[partial]
+#[unconfined]
+fn dispose_posix(handle: Handle, flags: u32) -> u32 {
+    let mut information = DispositionExRecord { flags };
+    let at = &mut information as *mut DispositionExRecord as *mut u8;
+    let size = core::mem::size_of::<DispositionExRecord>() as u32;
+    if unsafe { SetFileInformationByHandle(handle, FileDispositionInfoEx, at, size) } == 0 {
+        return GetLastError();
+    }
+    0
+}
+
+/// `SetFileInformationByHandle(FileDispositionInfo)`: the old call. The name stays until the last handle closes.
+#[partial]
+#[unconfined]
+fn dispose_plain(handle: Handle) -> u32 {
+    let mut information = DispositionRecord { delete_file: 1 };
+    let at = &mut information as *mut DispositionRecord as *mut u8;
+    let size = core::mem::size_of::<DispositionRecord>() as u32;
+    if unsafe { SetFileInformationByHandle(handle, FileDispositionInfo, at, size) } == 0 {
+        return GetLastError();
+    }
+    0
+}
+
+/// `renameat2(old_directory, old, new_directory, new, flags, old_size, new_size)`. `RENAME_NOREPLACE` is a
+/// rename that fails with `EEXIST` over an existing name; `RENAME_EXCHANGE` and `RENAME_WHITEOUT` (and any other
+/// flag) are `EINVAL`.
+#[partial]
+#[unconfined]
+pub unsafe fn renameat2(
+    old_directory: u32,
+    old: *const u8,
+    new_directory: u32,
+    new: *const u8,
+    flags: u32,
+    old_size: usize,
+    new_size: usize,
+) -> isize {
+    if rename_flags_refused(flags) {
+        return -(EINVAL as isize);
+    }
+    let source = match unsafe { target_of(old_directory, old, old_size) } {
+        Ok(target) => target,
+        Err(error) => return error,
+    };
+    let to = match unsafe { target_of(new_directory, new, new_size) } {
+        Ok(target) => target.name,
+        Err(error) => return error,
+    };
+    let from = source.name.clone();
+    let replace = flags & RENAME_NOREPLACE == 0;
+    let code = rename(&source, to.as_slice(), replace);
+    if code == 0 {
+        return 0;
+    }
+    if code == ERROR_ACCESS_DENIED {
+        // Linux has other words for two kinds of refusal that Windows calls "access denied".
+        let source_is_directory = is_directory(from.as_slice());
+        let target_is_directory = is_directory(to.as_slice());
+        let inside = is_inside(&from[..from.len() - 1], &to[..to.len() - 1]);
+        return -(rename_errno(code, replace, source_is_directory, target_is_directory, inside) as isize);
+    }
+    -(errno_of(code) as isize)
+}
+
+/// Whether the name is a directory (not a link to one).
+#[partial]
+#[unconfined]
+fn is_directory(native: &[u16]) -> bool {
+    let attributes = unsafe { GetFileAttributesW(native.as_ptr()) };
+    attributes != INVALID_FILE_ATTRIBUTES
+        && attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+        && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+}
+
+/// Renames with POSIX semantics, and if the system does not have them with `MoveFileExW`. 0 or the Windows error. The
+/// `MoveFileExW` way (a system older than Windows 10 1607 or one that refuses the information class) works by path
+/// again, so the check of `confirm` does not cover it, and a rename that is made that way is not atomic with it.
+#[partial]
+#[unconfined]
+fn rename(source: &Target, to: &[u16], replace: bool) -> u32 {
+    let from = source.name.as_slice();
+    let opened = open_for_change(from);
+    if opened == 0 || is_invalid(opened) {
+        return GetLastError();
+    }
+    // `confirm` closes the handle when the file that was opened is not where the descriptor puts it.
+    let handle = match confirm(source, opened) {
+        Ok(handle) => handle,
+        Err(_) => return ERROR_FILE_NOT_FOUND,
+    };
+    let mut flags = FILE_RENAME_FLAG_POSIX_SEMANTICS;
+    if replace {
+        flags += FILE_RENAME_FLAG_REPLACE_IF_EXISTS;
+    }
+    let mut code = rename_by_handle(handle, to, flags + FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE);
+    if code == ERROR_INVALID_PARAMETER {
+        // Before Windows 10 1809 the flag for a read-only target does not exist.
+        code = rename_by_handle(handle, to, flags);
+    }
+    unsafe { CloseHandle(handle) };
+    if code == ERROR_INVALID_PARAMETER || code == ERROR_NOT_SUPPORTED || code == ERROR_INVALID_FUNCTION {
+        let move_flags = if replace { MOVEFILE_REPLACE_EXISTING } else { 0 };
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), move_flags) } == 0 {
+            return GetLastError();
+        }
+        return 0;
+    }
+    code
+}
+
+/// `SetFileInformationByHandle(FileRenameInfoEx)`. `to` has its zero at the end, which is not part of the name. The
+/// buffer is a vector of `u64` so that it is 8-aligned.
+#[partial]
+#[unconfined]
+fn rename_by_handle(handle: Handle, to: &[u16], flags: u32) -> u32 {
+    let units = to.len() - 1;
+    let bytes = RENAME_NAME_AT + units * 2 + 2;
+    let mut words: Vec<u64> = Vec::zeroed((bytes + 7) / 8);
+    let at = words.as_mut_slice().as_mut_ptr() as *mut u8;
+    unsafe {
+        *(at as *mut u32) = flags;
+        *(at.add(RENAME_LENGTH_AT) as *mut u32) = ((units * 2) & 0xFFFF_FFFF) as u32;
+    }
+    let mut index = 0;
+    while index < units {
+        let unit = to[index];
+        unsafe {
+            *at.add(RENAME_NAME_AT + index * 2) = (unit & 0xFF) as u8;
+            *at.add(RENAME_NAME_AT + index * 2 + 1) = ((unit >> 8) & 0xFF) as u8;
+        }
+        index += 1;
+    }
+    if unsafe { SetFileInformationByHandle(handle, FileRenameInfoEx, at, (bytes & 0xFFFF_FFFF) as u32) } == 0 {
+        return GetLastError();
+    }
+    0
+}

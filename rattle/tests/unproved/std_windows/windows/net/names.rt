@@ -1,0 +1,325 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Names on Windows: what `std::net::ToSocketAddrs` does with a host name through the Windows twins of
+//! `net/lookup.rt` and `net/dns/settings.rt` (`os/windows/net/names.rt` and `resolve.rt` are what they call): the
+//! names `localhost` and under it never go to the network and are 127.0.0.1 and then ::1 unless the hosts file lists
+//! them, the place of the hosts file, the machine's name servers and DNS suffixes from `GetAdaptersAddresses` (the
+//! structure of the answer, and that a buffer that is too small is asked again, at most as often as allowed), and
+//! optionally the hosts file itself. Run on Windows only. It prints one line for each check that fails (and `names ok`
+//! if none), and exits with the number of the first check that failed, 0 if none. No check needs the internet.
+//!
+//! Two things are off unless the environment asks, because they change the machine or need a network:
+//!  * `RATTLE_TEST_EDIT_HOSTS=1`: group 4 writes lines to the hosts file (`drivers\etc\hosts`) and puts the file back as
+//!    it was (the lines name `.invalid` hosts and documentation addresses); without the right to write, the group is
+//!    skipped and says so;
+//!  * `RATTLE_TEST_LIVE_DNS=1`: group 5 asks the machine's name servers for `example.com` and prints the answer (it
+//!    does not check it).
+
+use std::net::dns::Resolver;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::os::windows::net::names::Server;
+use std::os::windows::net::resolve;
+
+#[derive(Drop)]
+struct Report {
+    text: Vec<u8>,
+    first: u8,
+}
+
+impl Report {
+    fn check(&mut self, number: u8, what: &str, ok: bool) {
+        if !ok {
+            self.text.extend_from_slice(b"FAIL ");
+            self.text.extend_from_slice(what.as_bytes());
+            self.text.push(b'\n');
+            if self.first == 0 {
+                self.first = number;
+            }
+        }
+    }
+
+    fn say(&mut self, line: &str) {
+        self.text.extend_from_slice(line.as_bytes());
+        self.text.push(b'\n');
+    }
+}
+
+fn loopbacks(port: u16) -> Vec<SocketAddr> {
+    vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port), SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port)]
+}
+
+/// What the addresses of a name are, as the hosts file lists them (the first word of a line is the address, the others
+/// are names, `#` starts a comment, case does not matter).
+fn listed(hosts: &[u8], name: &str, port: u16) -> Vec<SocketAddr> {
+    let mut found = Vec::new();
+    for line in hosts.split(|byte| *byte == b'\n') {
+        let entry = line.split(|byte| *byte == b'#').next().unwrap();
+        let mut words = entry.split(|byte| byte.is_ascii_whitespace()).filter(|word| !word.is_empty());
+        let Some(address) = words.next() else { continue };
+        let Ok(address) = core::str::from_utf8(address) else { continue };
+        let Ok(ip) = address.parse::<IpAddr>() else { continue };
+        for word in words {
+            if word.eq_ignore_ascii_case(name.as_bytes()) {
+                found.push(SocketAddr::new(ip, port));
+            }
+        }
+    }
+    found
+}
+
+fn resolve_all(text: &str) -> Option<Vec<SocketAddr>> {
+    match text.to_socket_addrs() {
+        Ok(found) => Some(found.collect()),
+        Err(_) => None,
+    }
+}
+
+fn same(a: &[SocketAddr], b: &[SocketAddr]) -> bool {
+    a == b
+}
+
+fn main() -> u8 {
+    let mut r = Report { text: Vec::new(), first: 0 };
+    let path = resolve::hosts_path();
+    let hosts = match &path {
+        Some(path) => std::fs::read(path.as_str()).unwrap_or_default(),
+        None => Vec::new(),
+    };
+
+    // Group 1: `localhost` and the names under it. What the hosts file lists comes first; else 127.0.0.1 and then ::1;
+    // none of them is asked of a name server (so none of them can fail or be slow here: a name server would not give
+    // these answers).
+    let names: [&str; 6] = ["localhost", "LocalHost", "localhost.", "a.localhost", "a.b.LOCALHOST", "x.localhost."];
+    let mut at = 0;
+    while at < names.len() {
+        let name = names[at];
+        // The hosts file is looked in for the name as it was asked, a trailing dot included.
+        let from_file = listed(hosts.as_slice(), name, 8080);
+        let wanted = if from_file.is_empty() { loopbacks(8080) } else { from_file };
+        let mut asked = String::new();
+        asked.push_str(name);
+        asked.push_str(":8080");
+        let started = std::time::Instant::now();
+        match resolve_all(asked.as_str()) {
+            Some(found) => r.check(1, "a localhost name gives 127.0.0.1 and ::1 (or what the hosts file lists)", same(found.as_slice(), wanted.as_slice())),
+            None => r.check(1, "a localhost name resolves", false),
+        }
+        r.check(1, "a localhost name is not slow (it is not asked of a name server)", started.elapsed().as_millis() < 1000);
+        at += 1;
+    }
+    // The (host, port) form is the same, with the port.
+    match ("localhost", 0u16).to_socket_addrs() {
+        Ok(found) => {
+            let found: Vec<SocketAddr> = found.collect();
+            let wanted = if listed(hosts.as_slice(), "localhost", 0).is_empty() { loopbacks(0) } else { listed(hosts.as_slice(), "localhost", 0) };
+            r.check(1, "(localhost, 0) gives the same, with port 0", same(found.as_slice(), wanted.as_slice()));
+        }
+        Err(_) => r.check(1, "(localhost, 0) resolves", false),
+    }
+    // An address is not looked up.
+    match resolve_all("127.0.0.1:9") {
+        Some(found) => r.check(1, "an address is itself", same(found.as_slice(), &[SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9)])),
+        None => r.check(1, "an address resolves", false),
+    }
+
+    // Group 2: the place of the hosts file is the system directory's, and not what the environment says.
+    match &path {
+        Some(path) => {
+            r.check(2, "the hosts file's path ends in drivers\\etc\\hosts", path.to_ascii_lowercase().ends_with("\\system32\\drivers\\etc\\hosts"));
+            r.check(2, "the hosts file's path is absolute (a drive and a backslash, or a share)", path.as_bytes().len() > 3 && (path.as_bytes()[1] == b':' && path.as_bytes()[2] == b'\\' || path.starts_with("\\\\")));
+            match std::env::var("SystemRoot") {
+                Ok(root) => {
+                    let mut wanted = root.trim_end_matches('\\').to_ascii_lowercase();
+                    wanted.push_str("\\system32\\drivers\\etc\\hosts");
+                    r.check(2, "the path is the SystemRoot variable's, when nobody changed it", path.to_ascii_lowercase() == wanted);
+                }
+                Err(_) => r.check(2, "SystemRoot is set", false),
+            }
+            r.check(2, "the hosts file can be read", std::fs::read(path.as_str()).is_ok());
+            // A first buffer of 1 unit is too small: the call is made again with the size that Windows gave.
+            r.check(2, "a buffer of 1 unit gives the same path", resolve::hosts_path_with(1).as_ref() == Some(path));
+            r.check(2, "a buffer of 0 units is 1 and gives the same path", resolve::hosts_path_with(0).as_ref() == Some(path));
+        }
+        None => r.check(2, "the hosts file has a path", false),
+    }
+
+    // Group 3: the machine's name servers and suffixes.
+    let now = resolve::dns_settings();
+    r.check(3, "no more than 3 servers", now.servers.len() <= 3);
+    r.check(3, "no more than 6 suffixes", now.suffixes.len() <= 6);
+    for server in now.servers.iter() {
+        let used = if server.version_6 { 16 } else { 4 };
+        let mut zero = true;
+        let mut index = 0;
+        while index < used {
+            if server.address[index] != 0 {
+                zero = false;
+            }
+            index += 1;
+        }
+        r.check(3, "a server is not unspecified", !zero);
+        r.check(3, "an IPv4 server has nothing after its 4 bytes and no scope", server.version_6 || (server.scope == 0 && server.address[4..].iter().all(|byte| *byte == 0)));
+        r.check(3, "a link-local IPv6 server has a scope", !(server.version_6 && server.address[0] == 0xFE && (server.address[1] & 0xC0) == 0x80) || server.scope != 0);
+    }
+    for suffix in now.suffixes.iter() {
+        r.check(3, "a suffix is ASCII text of 1 to 253 bytes without a leading or trailing dot", !suffix.is_empty() && suffix.len() <= 253 && suffix.is_ascii() && suffix[0] != b'.' && suffix[suffix.len() - 1] != b'.');
+    }
+    // A first buffer that is too small is asked again with the size that Windows gave (2 or 3 calls), the same answer comes;
+    // with one call, or none, there is no answer: the number of tries is the limit.
+    let again = resolve::dns_settings_with(1, 3);
+    r.check(3, "a buffer of 1 byte, 3 tries, gives the same servers", again.servers == now.servers);
+    r.check(3, "and the same suffixes", again.suffixes == now.suffixes);
+    let twice = resolve::dns_settings_with(8, 2);
+    r.check(3, "a buffer of 8 bytes, 2 tries, gives the same servers", twice.servers == now.servers);
+    let once = resolve::dns_settings_with(1, 1);
+    r.check(3, "a buffer of 1 byte, 1 try, gives nothing", once.servers.is_empty() && once.suffixes.is_empty());
+    let none = resolve::dns_settings_with(resolve::FIRST_BYTES, 0);
+    r.check(3, "no tries give nothing", none.servers.is_empty() && none.suffixes.is_empty());
+    let huge = resolve::dns_settings_with(usize::MAX, 3);
+    r.check(3, "a first buffer of more than the limit is cut to it and still answers", huge.servers == now.servers);
+    // Cut to the limit, the first call is enough; not cut, `usize::MAX` would wrap to a buffer of 0 bytes and need a second.
+    let cut = resolve::dns_settings_within(usize::MAX, 1, resolve::FIRST_BYTES);
+    r.check(3, "a first buffer of usize::MAX is cut to the limit, so that one call answers", cut.servers == now.servers);
+    // Windows asking for more than the limit: nothing is allocated for it. (The answer of this machine needs more than
+    // 8 bytes, whatever it is: the structure of one adapter is 112 bytes.)
+    let limited = resolve::dns_settings_within(1, 3, 8);
+    r.check(3, "a limit of 8 bytes gives nothing, though the tries would do", limited.servers.is_empty() && limited.suffixes.is_empty());
+    let above = resolve::dns_settings_within(resolve::FIRST_BYTES, 3, usize::MAX);
+    r.check(3, "a limit above the constant is the constant", above.servers == now.servers);
+    // What a server is as an address.
+    let mut four = [0u8; 16];
+    four[0] = 10;
+    four[1] = 20;
+    four[2] = 30;
+    four[3] = 40;
+    let v4 = resolve::socket_address(&Server { version_6: false, address: four, scope: 0 });
+    r.check(3, "an IPv4 server is its four bytes on port 53", v4.to_string() == "10.20.30.40:53");
+    let mut six = [0u8; 16];
+    six[0] = 0xFE;
+    six[1] = 0x80;
+    six[15] = 1;
+    let v6 = resolve::socket_address(&Server { version_6: true, address: six, scope: 7 });
+    r.check(3, "a link-local IPv6 server keeps its scope, on port 53", v6.to_string() == "[fe80::1%7]:53");
+    let mut global = [0u8; 16];
+    global[0] = 0x20;
+    global[1] = 0x01;
+    global[2] = 0x0d;
+    global[3] = 0xb8;
+    global[15] = 2;
+    let v6g = resolve::socket_address(&Server { version_6: true, address: global, scope: 0 });
+    r.check(3, "a global IPv6 server is its sixteen bytes on port 53", v6g.to_string() == "[2001:db8::2]:53");
+    // The resolver that `std` makes from it.
+    match Resolver::of_system() {
+        Ok(resolver) => {
+            if now.servers.is_empty() {
+                r.check(3, "with no server found, the resolver asks this machine (127.0.0.1:53)", resolver.servers.len() == 1 && resolver.servers[0] == SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53));
+            } else {
+                r.check(3, "the resolver has the servers that were found, in the same order", resolver.servers.len() == now.servers.len() && same_servers(resolver.servers.as_slice(), now.servers.as_slice()));
+            }
+            r.check(3, "every server is on port 53", resolver.servers.iter().all(|server| server.port() == 53));
+            r.check(3, "the resolver has the suffixes that were found", resolver.search == now.suffixes);
+            r.check(3, "the other settings are the defaults", resolver.dots == 1 && resolver.attempts == 2 && resolver.timeout.as_secs() == 5);
+            let mut line = String::from("servers:");
+            for server in resolver.servers.iter() {
+                line.push(' ');
+                line.push_str(server.to_string().as_str());
+            }
+            r.say(line.as_str());
+            let mut line = String::from("suffixes:");
+            for suffix in resolver.search.iter() {
+                line.push(' ');
+                line.push_str(core::str::from_utf8(suffix.as_slice()).unwrap_or("?"));
+            }
+            r.say(line.as_str());
+        }
+        Err(_) => r.check(3, "a resolver can be made", false),
+    }
+    // A name that is not an address and not local, with no server that answers, fails and does not hang: not run here
+    // (it would wait for the servers). The structure of the exchange is the same Rust code that Linux runs.
+
+    // Group 4: the hosts file, written and put back.
+    if std::env::var("RATTLE_TEST_EDIT_HOSTS").map(|value| value == "1").unwrap_or(false) {
+        if let Some(path) = &path {
+            hosts_group(&mut r, path.as_str(), hosts.as_slice());
+        }
+    } else {
+        r.say("group 4 (hosts file) skipped: RATTLE_TEST_EDIT_HOSTS is not 1");
+    }
+
+    // Group 5: a real lookup, shown and not checked.
+    if std::env::var("RATTLE_TEST_LIVE_DNS").map(|value| value == "1").unwrap_or(false) {
+        let line = match resolve_all("example.com:80") {
+            Some(found) => {
+                let mut line = String::from("example.com:");
+                for address in found.iter() {
+                    line.push(' ');
+                    line.push_str(address.to_string().as_str());
+                }
+                line
+            }
+            None => String::from("example.com: no answer"),
+        };
+        r.say(line.as_str());
+    }
+
+    let text = String::from_utf8_lossy(r.text.as_slice()).into_owned();
+    print!("{}", text);
+    if r.first == 0 {
+        println!("names ok");
+    }
+    r.first
+}
+
+fn same_servers(found: &[SocketAddr], wanted: &[Server]) -> bool {
+    let mut index = 0;
+    while index < wanted.len() {
+        let server = wanted[index];
+        let ok = match found[index] {
+            SocketAddr::V4(address) => !server.version_6 && address.ip().octets() == [server.address[0], server.address[1], server.address[2], server.address[3]],
+            SocketAddr::V6(address) => server.version_6 && address.ip().octets() == server.address && address.scope_id() == server.scope,
+        };
+        if !ok {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// Writes lines to the hosts file, asks names, and puts the file back. The lines are CRLF, the first has a UTF-8
+/// signature in front of it, and the names are `.invalid` (RFC 6761) with addresses of the documentation ranges
+/// (RFC 5737, RFC 3849).
+fn hosts_group(r: &mut Report, path: &str, original: &[u8]) {
+    let mut text: Vec<u8> = Vec::new();
+    text.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    text.extend_from_slice(b"203.0.113.77 Rattle-Names.invalid other.invalid # a comment\r\n");
+    text.extend_from_slice(b"2001:db8::77\trattle-six.invalid\r\n");
+    text.extend_from_slice(b"# 203.0.113.99 rattle-comment.invalid\r\n");
+    text.extend_from_slice(b"127.0.0.2 localhost\r\n");
+    text.extend_from_slice(b"203.0.113.78 rattle-names.invalid\r\n");
+    text.extend_from_slice(original);
+    if std::fs::write(path, text.as_slice()).is_err() {
+        r.say("group 4 (hosts file) skipped: the hosts file cannot be written");
+        return;
+    }
+    let one = resolve_all("RATTLE-names.invalid:81");
+    let other = resolve_all("other.invalid:82");
+    let six = resolve_all("rattle-six.invalid:83");
+    let comment = resolve_all("rattle-comment.invalid:84");
+    let local = resolve_all("localhost:85");
+    let under = resolve_all("a.localhost:86");
+    let dotted = resolve_all("localhost.:87");
+    // `std::fs::write` truncates and writes, which is all the file needs to be put back.
+    let restored = std::fs::write(path, original).is_ok();
+    r.check(4, "the hosts file is put back", restored && std::fs::read(path).map(|now| now == original).unwrap_or(false));
+    let a = SocketAddr::new("203.0.113.77".parse().unwrap(), 81);
+    let b = SocketAddr::new("203.0.113.78".parse().unwrap(), 81);
+    r.check(4, "a name is found on the first line, behind the signature, in any case, with its port, and its second line after it", one.as_ref().map(|found| same(found.as_slice(), &[a, b])).unwrap_or(false));
+    r.check(4, "a second name on a line is found", other.as_ref().map(|found| same(found.as_slice(), &[SocketAddr::new("203.0.113.77".parse().unwrap(), 82)])).unwrap_or(false));
+    r.check(4, "a tab separates, and an IPv6 address is found", six.as_ref().map(|found| same(found.as_slice(), &[SocketAddr::new("2001:db8::77".parse().unwrap(), 83)])).unwrap_or(false));
+    r.check(4, "a commented line lists nothing (so the name is not found)", comment.is_none());
+    r.check(4, "localhost is what the file lists, and nothing else", local.as_ref().map(|found| same(found.as_slice(), &[SocketAddr::new("127.0.0.2".parse().unwrap(), 85)])).unwrap_or(false));
+    r.check(4, "localhost. is not the file's localhost line: it is 127.0.0.1 and ::1", dotted.as_ref().map(|found| same(found.as_slice(), loopbacks(87).as_slice())).unwrap_or(false));
+    r.check(4, "a name under localhost is not changed by that", under.as_ref().map(|found| same(found.as_slice(), loopbacks(86).as_slice())).unwrap_or(false));
+}

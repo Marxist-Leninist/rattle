@@ -1,0 +1,392 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `readv`, `writev` and the calls with an offset on sockets, over real loopback connections: a TCP pair on 127.0.0.1
+//! and two connected UDP sockets, each direction, several buffers, an empty buffer between them, a peer that sends less
+//! than the list holds and keeps the connection open (a loop that went on to the next buffer would wait for ever, so
+//! this program has to run under a watchdog that ends it after a time and counts that as a failure), a non-blocking
+//! socket, a socket that was closed, and the answers for a descriptor that is a socket and is asked for an offset. The
+//! calls are made directly, on the descriptors of `std::net`. It writes `sockets.txt` (`sockets ok`, or one line for
+//! each check that fails) and exits with the number of the first group that failed, 0 if none.
+
+use std::io::{IoSlice, IoSliceMut, Read};
+use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::{AsRawFd, IntoRawFd};
+use std::os::windows::files::{close, pread64, preadv, preadv2, pwrite64, pwritev, pwritev2, readv, writev};
+
+const EBADF: isize = 9;
+const EAGAIN: isize = 11;
+const EINVAL: isize = 22;
+const ESPIPE: isize = 29;
+const EMSGSIZE: isize = 90;
+const EOPNOTSUPP: isize = 95;
+const POSITION: usize = 0xFFFF_FFFF_FFFF_FFFF;
+
+#[derive(Drop)]
+struct Report {
+    text: String,
+    first: u8,
+}
+
+impl Report {
+    fn check(&mut self, number: u8, what: &str, ok: bool) {
+        if !ok {
+            self.text.push_str("FAIL ");
+            self.text.push_str(what);
+            self.text.push('\n');
+            if self.first == 0 {
+                self.first = number;
+            }
+        }
+    }
+}
+
+fn read_list(fd: i32, list: &mut [IoSliceMut<'_>]) -> isize {
+    unsafe { readv(fd as u32, list.as_mut_ptr(), list.len()) }
+}
+
+fn write_list(fd: i32, list: &[IoSlice<'_>]) -> isize {
+    unsafe { writev(fd as u32, list.as_ptr(), list.len()) }
+}
+
+/// A TCP connection on loopback: the client's end and the accepted end.
+fn tcp_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = TcpStream::connect(address).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    (client, server)
+}
+
+fn udp_pair() -> (UdpSocket, UdpSocket) {
+    let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+    a.connect(b.local_addr().unwrap()).unwrap();
+    b.connect(a.local_addr().unwrap()).unwrap();
+    (a, b)
+}
+
+fn main() -> u8 {
+    let mut report = Report { text: String::new(), first: 0 };
+    let r = &mut report;
+
+    // 1. TCP, each direction, several buffers and an empty one between them.
+    let (client, mut server) = tcp_pair();
+    let (c, s) = (client.as_raw_fd(), server.as_raw_fd());
+    r.check(1, "a socket's descriptor is its SOCKET + 1", (c & 3) == 1 && (s & 3) == 1);
+    {
+        let list = [IoSlice::new(b"ab"), IoSlice::new(b""), IoSlice::new(b"cde")];
+        r.check(1, "writev of 3 buffers (one empty) to a stream is the sum", write_list(c, &list) == 5);
+        let mut all = [0u8; 5];
+        r.check(1, "the stream has the bytes in order", server.read_exact(&mut all).is_ok() && &all == b"abcde");
+        let list = [IoSlice::new(b"xyz"), IoSlice::new(b"12")];
+        r.check(1, "writev the other way", write_list(s, &list) == 5);
+        let (mut a, mut b) = ([0u8; 3], [0u8; 4]);
+        let got = {
+            let mut list = [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)];
+            read_list(c, &mut list)
+        };
+        r.check(
+            1,
+            "readv of a stream gives the first buffer's bytes and stops, the second is left alone",
+            got == 3 && &a == b"xyz" && b == [0, 0, 0, 0],
+        );
+        let (mut a, mut b) = ([0u8; 3], [0u8; 4]);
+        let got = {
+            let mut list = [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)];
+            read_list(c, &mut list)
+        };
+        r.check(1, "the next readv gives what is left", got == 2 && &a[..2] == b"12" && a[2] == 0);
+        // An empty buffer first: the bytes go to the first buffer that holds room.
+        write_list(s, &[IoSlice::new(b"wxyz")]);
+        let (mut none, mut four) = ([0u8; 0], [0u8; 4]);
+        let got = {
+            let mut list = [IoSliceMut::new(&mut none), IoSliceMut::new(&mut four)];
+            read_list(c, &mut list)
+        };
+        r.check(1, "an empty buffer first is skipped", got == 4 && &four == b"wxyz");
+    }
+
+    // 2. A peer that sends less than the list holds and keeps the connection open: the call has to return at once.
+    {
+        write_list(s, &[IoSlice::new(b"hi")]);
+        let (mut one, mut two) = ([0u8; 5], [0u8; 5]);
+        let got = {
+            let mut list = [IoSliceMut::new(&mut one), IoSliceMut::new(&mut two)];
+            read_list(c, &mut list)
+        };
+        r.check(2, "readv returns with 2 bytes while the peer has more room", got == 2 && &one[..2] == b"hi");
+        // The first buffer is filled exactly and the peer sends nothing more.
+        write_list(s, &[IoSlice::new(b"HEAD:")]);
+        let (mut head, mut body) = ([0u8; 5], [0u8; 3]);
+        let got = {
+            let mut list = [IoSliceMut::new(&mut head), IoSliceMut::new(&mut body)];
+            read_list(c, &mut list)
+        };
+        r.check(2, "a full first buffer and nothing more: the call returns", got == 5 && &head == b"HEAD:");
+        write_list(s, &[IoSlice::new(b"abcd")]);
+        let (mut first, mut second) = ([0u8; 4], [0u8; 2]);
+        let got = unsafe {
+            let mut list = [IoSliceMut::new(&mut first), IoSliceMut::new(&mut second)];
+            preadv2(c as u32, list.as_mut_ptr(), 2, POSITION, 0, 0)
+        };
+        r.check(2, "preadv2 at -1 on a stream is the same", got == 4 && &first == b"abcd");
+    }
+
+    // 3. The end of the stream, and an empty list.
+    {
+        r.check(3, "readv of a list of no buffers is what read gives for 0 bytes", read_list(c, &mut []) == 0);
+        r.check(3, "writev of a list of no buffers is 0", write_list(c, &[]) == 0);
+        let list = [IoSlice::new(b""), IoSlice::new(b"")];
+        r.check(3, "writev of two empty buffers is 0", write_list(c, &list) == 0);
+        server.shutdown(Shutdown::Write).unwrap();
+        let (mut a, mut b) = ([9u8; 2], [9u8; 2]);
+        let got = {
+            let mut list = [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)];
+            read_list(c, &mut list)
+        };
+        r.check(3, "readv at the end of the stream is 0", got == 0 && a == [9, 9]);
+    }
+
+    // 4. A non-blocking stream: nothing to read is EAGAIN, and some bytes are the count.
+    {
+        let (client, server) = tcp_pair();
+        let (c, s) = (client.as_raw_fd(), server.as_raw_fd());
+        client.set_nonblocking(true).unwrap();
+        let (mut a, mut b) = ([0u8; 4], [0u8; 4]);
+        let got = {
+            let mut list = [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)];
+            read_list(c, &mut list)
+        };
+        r.check(4, "readv of an empty non-blocking stream is EAGAIN", got == -EAGAIN);
+        write_list(s, &[IoSlice::new(b"123")]);
+        let mut seen = 0isize;
+        let mut turns = 0;
+        while seen <= 0 && turns < 200000 {
+            turns += 1;
+            let mut list = [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)];
+            seen = read_list(c, &mut list);
+            if seen < 0 && seen != -EAGAIN {
+                break;
+            }
+        }
+        r.check(4, "and the bytes that came are the count", seen == 3 && &a[..3] == b"123");
+        // A full send buffer: the first call takes some bytes, a later one is EAGAIN.
+        let big = vec![7u8; 1 << 20];
+        let mut answer = 0isize;
+        let mut rounds = 0;
+        let mut took = 0isize;
+        while answer >= 0 && rounds < 400 {
+            rounds += 1;
+            answer = write_list(c, &[IoSlice::new(&big), IoSlice::new(&big)]);
+            if answer > 0 {
+                took += answer;
+            }
+        }
+        r.check(4, "writev on a non-blocking stream takes bytes until it is full", took > 0);
+        r.check(4, "and then it is EAGAIN", answer == -EAGAIN);
+        let _ = &client;
+        let _ = &server;
+    }
+
+    // 5. UDP: one call is one datagram.
+    let (a, b) = udp_pair();
+    let (fa, fb) = (a.as_raw_fd(), b.as_raw_fd());
+    {
+        b.set_nonblocking(true).unwrap();
+        let list = [IoSlice::new(b"he"), IoSlice::new(b""), IoSlice::new(b"llo")];
+        r.check(5, "writev of 3 buffers to a datagram socket is the sum", write_list(fa, &list) == 5);
+        let mut one = [0u8; 64];
+        let got = b.recv(&mut one);
+        r.check(5, "it arrived as one datagram", got.is_ok() && got.unwrap() == 5 && &one[..5] == b"hello");
+        r.check(5, "and there is no second one", b.recv(&mut one).is_err());
+        // Two calls are two datagrams.
+        write_list(fa, &[IoSlice::new(b"ab"), IoSlice::new(b"c")]);
+        write_list(fa, &[IoSlice::new(b"de")]);
+        let first = b.recv(&mut one);
+        r.check(5, "the first call is the first datagram", first.is_ok() && first.unwrap() == 3 && &one[..3] == b"abc");
+        let second = b.recv(&mut one);
+        r.check(5, "the second call is the second", second.is_ok() && second.unwrap() == 2 && &one[..2] == b"de");
+        // The other way.
+        let list = [IoSlice::new(b"1"), IoSlice::new(b"23")];
+        r.check(5, "writev from the other socket", write_list(fb, &list) == 3);
+        a.set_nonblocking(true).unwrap();
+        let got = a.recv(&mut one);
+        r.check(5, "it arrived", got.is_ok() && got.unwrap() == 3 && &one[..3] == b"123");
+    }
+
+    // 6. UDP receive: one datagram, spread over the buffers.
+    {
+        a.send(b"abcdefg").unwrap();
+        let (mut p, mut q, mut t) = ([0u8; 2], [0u8; 2], [0u8; 4]);
+        let got = {
+            let mut list = [IoSliceMut::new(&mut p), IoSliceMut::new(&mut q), IoSliceMut::new(&mut t)];
+            read_list(fb, &mut list)
+        };
+        r.check(
+            6,
+            "readv spreads a datagram over 3 buffers",
+            got == 7 && &p == b"ab" && &q == b"cd" && &t[..3] == b"efg",
+        );
+        r.check(6, "the rest of the last buffer is left alone", t[3] == 0);
+        // More datagram than room: cut.
+        a.send(b"abcdefg").unwrap();
+        let (mut p, mut q) = ([0u8; 2], [0u8; 2]);
+        let got = {
+            let mut list = [IoSliceMut::new(&mut p), IoSliceMut::new(&mut q)];
+            read_list(fb, &mut list)
+        };
+        r.check(6, "a datagram that does not fit is cut to the room", got == 4 && &p == b"ab" && &q == b"cd");
+        let mut one = [0u8; 16];
+        r.check(6, "and what was cut is gone", b.recv(&mut one).is_err());
+        // An empty buffer between.
+        a.send(b"abcde").unwrap();
+        let (mut p, mut none, mut q) = ([0u8; 3], [0u8; 0], [0u8; 4]);
+        let got = {
+            let mut list = [IoSliceMut::new(&mut p), IoSliceMut::new(&mut none), IoSliceMut::new(&mut q)];
+            read_list(fb, &mut list)
+        };
+        r.check(6, "an empty buffer between is skipped", got == 5 && &p == b"abc" && &q[..2] == b"de" && q[2] == 0);
+        // Two datagrams queued: one call reads one.
+        a.send(b"12").unwrap();
+        a.send(b"345").unwrap();
+        let (mut p, mut q) = ([0u8; 8], [0u8; 8]);
+        let got = {
+            let mut list = [IoSliceMut::new(&mut p), IoSliceMut::new(&mut q)];
+            read_list(fb, &mut list)
+        };
+        r.check(6, "one call reads one datagram", got == 2 && &p[..2] == b"12" && q[0] == 0);
+        let got = b.recv(&mut one);
+        r.check(6, "the next is still there", got.is_ok() && got.unwrap() == 3);
+        // Nothing to read, non-blocking.
+        let (mut p, mut q) = ([0u8; 2], [0u8; 2]);
+        let got = {
+            let mut list = [IoSliceMut::new(&mut p), IoSliceMut::new(&mut q)];
+            read_list(fb, &mut list)
+        };
+        r.check(6, "readv of an empty non-blocking datagram socket is EAGAIN", got == -EAGAIN);
+        // A list that holds more than a datagram can be.
+        a.send(b"small").unwrap();
+        let mut huge = vec![0u8; 70_000];
+        let mut tail = [0u8; 4];
+        let got = {
+            let mut list = [IoSliceMut::new(&mut huge), IoSliceMut::new(&mut tail)];
+            read_list(fb, &mut list)
+        };
+        r.check(6, "a list of 70,000 bytes takes a datagram of 5", got == 5 && &huge[..5] == b"small");
+        // A datagram of 3000 bytes over buffers of 1000 and 2500.
+        let sent = vec![0x41u8; 3000];
+        a.send(&sent).unwrap();
+        let (mut p, mut q) = (vec![0u8; 1000], vec![0u8; 2500]);
+        let got = {
+            let mut list = [IoSliceMut::new(&mut p), IoSliceMut::new(&mut q)];
+            read_list(fb, &mut list)
+        };
+        r.check(
+            6,
+            "3000 bytes over 1000 and 2500",
+            got == 3000 && p[999] == 0x41 && q[1999] == 0x41 && q[2000] == 0,
+        );
+    }
+
+    // 7. UDP send: the list is one piece.
+    {
+        let one = vec![0x42u8; 40_000];
+        let two = vec![0x43u8; 20_000];
+        let got = write_list(fa, &[IoSlice::new(&one), IoSlice::new(&two)]);
+        r.check(7, "writev of 60,000 bytes is one datagram", got == 60_000);
+        let mut back = vec![0u8; 70_000];
+        let got = b.recv(&mut back);
+        r.check(
+            7,
+            "it arrives whole",
+            got.is_ok() && got.unwrap() == 60_000 && back[0] == 0x42 && back[39_999] == 0x42 && back[40_000] == 0x43,
+        );
+        let huge = vec![0u8; 70_000];
+        r.check(7, "70,000 bytes in a datagram is EMSGSIZE", write_list(fa, &[IoSlice::new(&huge)]) == -EMSGSIZE);
+        let lone = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let unconnected = write_list(lone.as_raw_fd(), &[IoSlice::new(b"x")]);
+        r.check(7, "writev on an unconnected datagram socket fails", unconnected < 0);
+        r.check(7, "a list of no bytes is what write gives", write_list(fa, &[]) == 0);
+        let empty = [IoSlice::new(b"")];
+        r.check(7, "and a list of an empty buffer", write_list(fa, &empty) == 0);
+    }
+
+    // 8. A socket cannot seek, and says so before it looks at the list.
+    {
+        let mut scratch = [0u8; 1];
+        let mut byte = [0u8; 1];
+        let mut list = [IoSliceMut::new(&mut byte)];
+        let mut other = [0u8; 1];
+        let mut list2 = [IoSliceMut::new(&mut other)];
+        let out = [IoSlice::new(b"x")];
+        for fd in [c, fa] {
+            let d = fd as u32;
+            r.check(8, "pread64 on a socket is ESPIPE", unsafe { pread64(d, scratch.as_mut_ptr(), 1, 0) } == -ESPIPE);
+            r.check(8, "pwrite64 on a socket is ESPIPE", unsafe { pwrite64(d, b"x".as_ptr(), 1, 0) } == -ESPIPE);
+            r.check(8, "preadv on a socket is ESPIPE", unsafe { preadv(d, list.as_mut_ptr(), 1, 0) } == -ESPIPE);
+            r.check(8, "pwritev on a socket is ESPIPE", unsafe { pwritev(d, out.as_ptr(), 1, 0) } == -ESPIPE);
+            r.check(
+                8,
+                "preadv2 at an offset on a socket is ESPIPE",
+                unsafe { preadv2(d, list2.as_mut_ptr(), 1, 5, 0, 0) } == -ESPIPE,
+            );
+            r.check(
+                8,
+                "pwritev2 at an offset on a socket is ESPIPE",
+                unsafe { pwritev2(d, out.as_ptr(), 1, 5, 0, 0) } == -ESPIPE,
+            );
+            r.check(
+                8,
+                "ESPIPE comes before too many buffers",
+                unsafe { preadv(d, list.as_mut_ptr(), 5000, 0) } == -ESPIPE,
+            );
+            r.check(
+                8,
+                "a negative offset is EINVAL first",
+                unsafe { pread64(d, scratch.as_mut_ptr(), 1, 1 << 63) } == -EINVAL,
+            );
+            r.check(
+                8,
+                "preadv2 at -1 with a flag is EOPNOTSUPP",
+                unsafe { preadv2(d, list2.as_mut_ptr(), 1, POSITION, 0, 1) } == -EOPNOTSUPP,
+            );
+            r.check(
+                8,
+                "more than 1024 buffers is EINVAL",
+                unsafe { pwritev2(d, out.as_ptr(), 1025, POSITION, 0, 0) } == -EINVAL,
+            );
+        }
+    }
+
+    // 9. A closed socket is EBADF.
+    {
+        let (client, _server) = tcp_pair();
+        let fd = client.into_raw_fd();
+        r.check(9, "close of a socket", unsafe { close(fd as u32) } == 0);
+        let mut byte = [0u8; 4];
+        let got = {
+            let mut list = [IoSliceMut::new(&mut byte)];
+            read_list(fd, &mut list)
+        };
+        r.check(9, "readv of a closed stream socket is EBADF", got == -EBADF);
+        r.check(9, "writev of a closed stream socket is EBADF", write_list(fd, &[IoSlice::new(b"x")]) == -EBADF);
+        r.check(9, "readv of no buffers on a closed socket is EBADF", read_list(fd, &mut []) == -EBADF);
+        r.check(9, "writev of no buffers on a closed socket is EBADF", write_list(fd, &[]) == -EBADF);
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let fd = udp.into_raw_fd();
+        unsafe { close(fd as u32) };
+        let got = {
+            let mut list = [IoSliceMut::new(&mut byte)];
+            read_list(fd, &mut list)
+        };
+        r.check(9, "readv of a closed datagram socket is EBADF", got == -EBADF);
+        r.check(9, "writev of a closed datagram socket is EBADF", write_list(fd, &[IoSlice::new(b"x")]) == -EBADF);
+    }
+
+    if r.first == 0 {
+        r.text.push_str("sockets ok\n");
+    }
+    let _ = std::fs::write("sockets.txt", r.text.as_bytes());
+    r.first
+}

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
+# Modified by the Open Rattle contributors, 2026.
 
 """Plants small slips in admitted texts to get long type mismatches, and measures whether antt's refusal shows where the two sides differ.
 
@@ -72,6 +73,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def _paste_back():
+    # The imported module sets this too, but that runs after importlib can write its .pyc.
+    sys.dont_write_bytecode = True
     path = os.path.join(HERE, "..", "paste-back", "paste_back.py")
     spec = importlib.util.spec_from_file_location("paste_back", path)
     module = importlib.util.module_from_spec(spec)
@@ -3063,14 +3066,14 @@ if args[0] == "check" and "-j" in args:
     open(os.path.join(os.environ["ANTT_CACHE_DIR"], "filled-by-" + name), "w").close()
 elif args[0] == "check":
     print(f"{args[1]}:2:3: TypeMismatch: from {name}")
-elif os.environ.get("NO_REPORT_FROM") == name or "filled-by-" + name not in os.listdir(os.environ["ANTT_CACHE_DIR"]):
+elif os.path.exists(sys.argv[0] + ".silent") or "filled-by-" + name not in os.listdir(os.environ["ANTT_CACHE_DIR"]):
     sys.exit(101)
 else:
     error = {
         "kind": "TypeMismatch", "message": f"from {name}: expected type `E`, but this has type `F`",
         "span": {"bytes": [1, 2], "start": [2, 3]}, "expected": {"glued": "E"}, "actual": {"glued": "F"},
     }
-    if os.environ.get("IT_HAD_TO_WAIT"):
+    if os.path.exists(os.path.join(os.path.dirname(sys.argv[0]), "it-had-to-wait")):
         del error["expected"], error["actual"]
         error["message"] = f"`L of {name}` ≟ `R`: does not hold"
     print(json.dumps({"stopped": None, "declarations": [{"name": "m.twice", "status": "rejected", "errors": [error]}]}))
@@ -3128,10 +3131,11 @@ else:
             (sorted(os.listdir(out)), os.listdir(os.path.join(out, "beside"))),
             (["beside", "rows.jsonl", "table.txt"], ["rows.jsonl"]),
         )
-        os.environ["NO_REPORT_FROM"] = "other"
+        # (a file says so, not the environment: a fork server's workers keep the environment that the server started with)
+        open(os.path.join(top, "other.silent"), "w").close()
         with contextlib.redirect_stdout(io.StringIO()):
             status = main(call)
-        del os.environ["NO_REPORT_FROM"]
+        os.remove(os.path.join(top, "other.silent"))
         expect("the second program's silence is told by the exit status", status, 3)
         with contextlib.redirect_stdout(io.StringIO()):
             main([a for a in call if a not in ("--beside", os.path.join(top, "other"))])
@@ -3140,10 +3144,10 @@ else:
             sorted(os.listdir(out)),
             ["rows.jsonl", "table.txt"],
         )
-        os.environ["IT_HAD_TO_WAIT"] = "1"
+        open(os.path.join(top, "it-had-to-wait"), "w").close()
         with contextlib.redirect_stdout(io.StringIO()):
             main(call)
-        del os.environ["IT_HAD_TO_WAIT"]
+        os.remove(os.path.join(top, "it-had-to-wait"))
         mine = read_rows(os.path.join(out, "rows.jsonl"))
         expect(
             "of a comparison that had to wait the uncapped build's sentence gives the sides",

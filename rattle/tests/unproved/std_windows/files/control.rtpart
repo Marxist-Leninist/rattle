@@ -1,0 +1,453 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The control calls (`fsync`, `fdatasync`, `ftruncate`, `flock`, `fchmod`, `chmod`, `utimensat`) asked the way
+//! `std::os::linux` asks them, and the answers compared with Linux's. Run on Windows only. It writes `control.txt` (a
+//! line for each check that fails, notes for what Windows answers differently, and `control ok` if none failed), and
+//! exits with the number of the first check that failed.
+
+fn main() -> u8 {
+    let mut r = Report { text: Vec::new(), first: 0 };
+    let r = &mut r;
+    flushing(r);
+    sizing(r);
+    locking(r);
+    modes(r);
+    stamping(r);
+    replaced(r);
+    finish(r, "control ok", "control.txt")
+}
+
+fn flushing(r: &mut Report) {
+    r.check(1, "make a.bin", make("a.bin", b"0123456789"));
+    let file = open("a.bin", O_RDWR);
+    put(file, b"x");
+    r.check(1, "fsync of a file", linux::fsync(file as u32) == 0);
+    r.check(1, "fdatasync of a file", linux::fdatasync(file as u32) == 0);
+    shut(file);
+    let reading = open("a.bin", 0);
+    r.check(1, "fsync of a descriptor that was opened to read", linux::fsync(reading as u32) == 0);
+    r.check(1, "fdatasync of it", linux::fdatasync(reading as u32) == 0);
+    shut(reading);
+    let appending = open("a.bin", O_WRONLY | O_APPEND);
+    put(appending, b"y");
+    r.check(1, "fsync of an append descriptor", linux::fsync(appending as u32) == 0);
+    shut(appending);
+    // A file with the read-only attribute cannot be opened for writing at all, so there is nothing of this process's
+    // to flush: 0.
+    r.check(1, "make ro.bin read-only", make("ro.bin", b"x") && linux::chmod(&zero_ended("ro.bin"), 0o444) == 0);
+    let locked = open("ro.bin", 0);
+    r.check(1, "fsync of a read-only file is 0", linux::fsync(locked as u32) == 0);
+    shut(locked);
+    r.check(1, "mkdir d", directory("d"));
+    let dir = open("d", O_DIRECTORY);
+    r.check(1, "fsync of a directory is 0", linux::fsync(dir as u32) == 0);
+    shut(dir);
+    r.check(1, "fsync of a closed descriptor is EBADF", linux::fsync(dir as u32) == -EBADF);
+    r.check(1, "fsync of 3 is EBADF", linux::fsync(3) == -EBADF);
+    r.check(1, "fdatasync of a closed descriptor is EBADF", linux::fdatasync(dir as u32) == -EBADF);
+    let null = open("/dev/null", O_RDWR);
+    r.check(1, "fsync of /dev/null is EINVAL", linux::fsync(null as u32) == -EINVAL);
+    shut(null);
+    let mut ends = [0u8; 8];
+    make_pipe(&mut ends);
+    let reading = u32_at(&ends, 0) as isize;
+    let writing = u32_at(&ends, 4) as isize;
+    put(writing, b"data that nobody reads");
+    // Windows' `FlushFileBuffers` on a pipe waits until the data is read: this must not hang.
+    r.check(1, "fsync of a pipe is EINVAL (and does not wait)", linux::fsync(writing as u32) == -EINVAL);
+    shut(reading);
+    shut(writing);
+    r.check(1, "the data of the flushed file is there", contents("a.bin") == Some(b"x123456789y".to_vec()));
+}
+
+fn sizing(r: &mut Report) {
+    r.check(2, "make b.bin", make("b.bin", b"0123456789"));
+    let file = open("b.bin", O_RDWR);
+    r.check(2, "ftruncate shrinks", linux::ftruncate(file as u32, 4) == 0);
+    r.check(2, "to 4 bytes", fstat(file).size() == 4);
+    r.check(2, "the file position is where it was (0)", linux::lseek(file as u32, 0, 1) == 0);
+    linux::lseek(file as u32, 3, 0);
+    r.check(2, "ftruncate to 100 grows", linux::ftruncate(file as u32, 100) == 0 && fstat(file).size() == 100);
+    r.check(2, "the position is still 3", linux::lseek(file as u32, 0, 1) == 3);
+    let data = text_of(file, 200);
+    r.check(
+        2,
+        "the old bytes are kept and the new ones are zeros",
+        data.len() == 97 && data[0] == b'3' && data[1] == 0 && data[96] == 0,
+    );
+    r.check(2, "ftruncate to 0", linux::ftruncate(file as u32, 0) == 0 && fstat(file).size() == 0);
+    // Past 4 GiB: the size is 64 bits.
+    let five = 5usize << 30;
+    r.check(2, "ftruncate to 5 GiB", linux::ftruncate(file as u32, five) == 0);
+    r.check(2, "the size is 5 GiB", fstat(file).size() == five as u64);
+    r.check(2, "and a seek to the end says so", linux::lseek(file as u32, 0, 2) == five as isize);
+    linux::lseek(file as u32, (five - 4) as usize, 0);
+    r.check(2, "the end of it reads as zeros", text_of(file, 16) == vec![0u8; 4]);
+    r.check(2, "back to 0", linux::ftruncate(file as u32, 0) == 0 && fstat(file).size() == 0);
+    r.check(2, "ftruncate of 2^63 is EINVAL", linux::ftruncate(file as u32, 1usize << 63) == -EINVAL);
+    r.check(2, "and of 2^64 - 1", linux::ftruncate(file as u32, usize::MAX) == -EINVAL);
+    shut(file);
+    let reading = open("b.bin", 0);
+    r.check(
+        2,
+        "ftruncate of a descriptor that is not open for writing is EINVAL",
+        linux::ftruncate(reading as u32, 1) == -EINVAL,
+    );
+    shut(reading);
+    let appending = open("b.bin", O_WRONLY | O_APPEND);
+    let appended = linux::ftruncate(appending as u32, 2);
+    r.note("ftruncate of an O_APPEND descriptor (Linux: 0)", appended);
+    r.check(2, "ftruncate of an append descriptor works", appended == 0 && fstat(appending).size() == 2);
+    shut(appending);
+    let dir = open("d", O_DIRECTORY);
+    r.check(2, "ftruncate of a directory is EINVAL", linux::ftruncate(dir as u32, 0) == -EINVAL);
+    shut(dir);
+    r.check(2, "ftruncate of a closed descriptor is EBADF", linux::ftruncate(dir as u32, 0) == -EBADF);
+    let null = open("/dev/null", O_RDWR);
+    r.check(2, "ftruncate of /dev/null is EINVAL", linux::ftruncate(null as u32, 0) == -EINVAL);
+    shut(null);
+}
+
+fn locking(r: &mut Report) {
+    r.check(3, "make l.bin", make("l.bin", b"locked data"));
+    let a = open("l.bin", O_RDWR);
+    let b = open("l.bin", O_RDWR);
+    r.check(3, "LOCK_EX | LOCK_NB", linux::flock(a as u32, 2 | 4) == 0);
+    r.check(
+        3,
+        "a second open file in the same process cannot lock it: EAGAIN",
+        linux::flock(b as u32, 2 | 4) == -EAGAIN,
+    );
+    r.check(3, "nor share it: EAGAIN", linux::flock(b as u32, 1 | 4) == -EAGAIN);
+    r.check(3, "the holder reads and writes", text_of(a, 6) == b"locked" && put(a, b"!") == 1);
+    let others = linux::read(b as u32, &mut [0u8; 4]);
+    r.note("read through another handle while a lock is held (Linux: succeeds; the lock is advisory)", others);
+    r.check(3, "a lock is mandatory here: the other handle cannot read the locked bytes", others == -EAGAIN);
+    r.check(3, "LOCK_UN", linux::flock(a as u32, 8) == 0);
+    r.check(3, "now the other can lock", linux::flock(b as u32, 2 | 4) == 0);
+    r.check(3, "and the first cannot", linux::flock(a as u32, 1 | 4) == -EAGAIN);
+    r.check(3, "unlock of the second", linux::flock(b as u32, 8) == 0);
+    r.check(3, "unlock of an unlocked file is 0", linux::flock(b as u32, 8) == 0);
+    // Shared locks: both can hold one; nobody can write.
+    r.check(3, "LOCK_SH on the first", linux::flock(a as u32, 1) == 0);
+    r.check(3, "LOCK_SH on the second", linux::flock(b as u32, 1 | 4) == 0);
+    r.check(3, "LOCK_EX | LOCK_NB with shared locks held is EAGAIN", {
+        let c = open("l.bin", O_RDWR);
+        let answer = linux::flock(c as u32, 2 | 4);
+        shut(c);
+        answer == -EAGAIN
+    });
+    let wrote = put(a, b"?");
+    r.note("write through the holder of a shared lock (Linux: succeeds)", wrote);
+    r.check(3, "a shared lock denies writes, even to its holder", wrote == -EAGAIN);
+    r.check(3, "reading is still possible", text_of(b, 2).len() == 2);
+    // Converting.
+    r.check(3, "unlock the second", linux::flock(b as u32, 8) == 0);
+    r.check(3, "a shared lock converts to an exclusive one", linux::flock(a as u32, 2 | 4) == 0);
+    r.check(3, "and back", linux::flock(a as u32, 1 | 4) == 0);
+    r.check(
+        3,
+        "a lock asked for twice is still one lock",
+        linux::flock(a as u32, 1) == 0 && linux::flock(a as u32, 8) == 0,
+    );
+    r.check(3, "the file is free again", linux::flock(b as u32, 2 | 4) == 0);
+    linux::flock(b as u32, 8);
+    // The operation.
+    r.check(3, "no operation is EINVAL", linux::flock(a as u32, 0) == -EINVAL);
+    r.check(3, "LOCK_NB alone is EINVAL", linux::flock(a as u32, 4) == -EINVAL);
+    r.check(3, "LOCK_SH | LOCK_EX is EINVAL", linux::flock(a as u32, 3) == -EINVAL);
+    r.check(3, "an unknown bit is EINVAL", linux::flock(a as u32, 1 | 16) == -EINVAL);
+    r.check(3, "a closed descriptor is EBADF", linux::flock(3, 1) == -EBADF);
+    // Closing the holder lets go.
+    r.check(3, "lock again", linux::flock(a as u32, 2 | 4) == 0);
+    shut(a);
+    r.check(3, "close releases the lock", linux::flock(b as u32, 2 | 4) == 0);
+    // A copy of the descriptor is the same open file: the lock is shared.
+    let copy = duplicate(b);
+    r.check(
+        3,
+        "a duplicate holds the lock of its original (locks again, converting)",
+        copy > 2 && linux::flock(copy as u32, 2 | 4) == 0,
+    );
+    let c = open("l.bin", O_RDWR);
+    r.check(3, "a third open file cannot lock", linux::flock(c as u32, 1 | 4) == -EAGAIN);
+    r.check(3, "unlock through the duplicate", linux::flock(copy as u32, 8) == 0);
+    r.check(3, "unlocks the original's lock too", linux::flock(c as u32, 2 | 4) == 0);
+    shut(c);
+    shut(copy);
+    shut(b);
+    let dir = open("d", O_DIRECTORY);
+    let on_directory = linux::flock(dir as u32, 1 | 4);
+    r.note("flock of a directory (Linux: 0)", on_directory);
+    r.check(3, "flock of a directory is EINVAL or works", on_directory == -EINVAL || on_directory == 0);
+    shut(dir);
+}
+
+fn modes(r: &mut Report) {
+    r.check(4, "make m.bin", make("m.bin", b"data"));
+    r.check(4, "chmod 0o444", linux::chmod(&zero_ended("m.bin"), 0o444) == 0);
+    r.check(4, "stat says 0o444", stat_at(AT_FDCWD, "m.bin", 0).permissions() == 0o444);
+    r.check(4, "the file cannot be opened for writing (EACCES)", open("m.bin", O_WRONLY) == -EACCES);
+    r.check(4, "but can be read", contents("m.bin") == Some(b"data".to_vec()));
+    r.check(4, "chmod 0o644 gives the write bit back", linux::chmod(&zero_ended("m.bin"), 0o644) == 0);
+    r.check(4, "stat says 0o666", stat_at(AT_FDCWD, "m.bin", 0).permissions() == 0o666);
+    r.check(
+        4,
+        "chmod 0o000 is read-only (the owner cannot write)",
+        linux::chmod(&zero_ended("m.bin"), 0) == 0 && stat_at(AT_FDCWD, "m.bin", 0).permissions() == 0o444,
+    );
+    r.check(
+        4,
+        "chmod 0o200 is writable: only the owner's write bit counts",
+        linux::chmod(&zero_ended("m.bin"), 0o200) == 0 && stat_at(AT_FDCWD, "m.bin", 0).permissions() == 0o666,
+    );
+    r.check(
+        4,
+        "chmod 0o7777 too",
+        linux::chmod(&zero_ended("m.bin"), 0o7777) == 0 && stat_at(AT_FDCWD, "m.bin", 0).permissions() == 0o666,
+    );
+    r.check(4, "chmod of a missing file is ENOENT", linux::chmod(&zero_ended("none.bin"), 0o644) == -ENOENT);
+    r.check(4, "chmod of an empty path is ENOENT", linux::chmod(&zero_ended(""), 0o644) == -ENOENT);
+    // `fchmod` on a descriptor opened to read: no right to write attributes, so the second handle is used.
+    let reading = open("m.bin", 0);
+    r.check(4, "fchmod of a descriptor opened to read", linux::fchmod(reading as u32, 0o444) == 0);
+    r.check(4, "stat says 0o444", fstat(reading).permissions() == 0o444);
+    r.check(4, "fchmod back", linux::fchmod(reading as u32, 0o644) == 0 && fstat(reading).permissions() == 0o666);
+    r.check(4, "fchmod to what it is already is 0", linux::fchmod(reading as u32, 0o644) == 0);
+    shut(reading);
+    let writing = open("m.bin", O_RDWR);
+    r.check(
+        4,
+        "fchmod of a writable descriptor",
+        linux::fchmod(writing as u32, 0o444) == 0 && fstat(writing).permissions() == 0o444,
+    );
+    r.check(4, "the descriptor still writes (opened before)", put(writing, b"w") == 1);
+    linux::fchmod(writing as u32, 0o644);
+    shut(writing);
+    r.check(4, "fchmod of a closed descriptor is EBADF", linux::fchmod(writing as u32, 0o644) == -EBADF);
+    // A directory.
+    r.check(
+        4,
+        "chmod 0o555 on a directory",
+        linux::chmod(&zero_ended("d"), 0o555) == 0 && stat_at(AT_FDCWD, "d", 0).permissions() == 0o555,
+    );
+    r.check(
+        4,
+        "a file can still be made in it (the attribute is not honored on directories)",
+        make("d/inside.bin", b"x"),
+    );
+    r.check(
+        4,
+        "chmod 0o755 on a directory",
+        linux::chmod(&zero_ended("d"), 0o755) == 0 && stat_at(AT_FDCWD, "d", 0).permissions() == 0o777,
+    );
+    // The change time moves with the attributes, the write time does not.
+    r.check(4, "utimensat sets 2001", set_times("m.bin", &times(1_000_000_000, 0, 1_000_000_000, 0), 0) == 0);
+    let before = stat_at(AT_FDCWD, "m.bin", 0);
+    r.check(4, "the write time is 2001", before.mtime() == 1_000_000_000);
+    linux::chmod(&zero_ended("m.bin"), 0o444);
+    let after = stat_at(AT_FDCWD, "m.bin", 0);
+    r.check(4, "chmod changed the change time (now, not 2001)", after.ctime() > 1_577_836_800);
+    r.check(4, "and left the write time", after.mtime() == 1_000_000_000);
+    linux::chmod(&zero_ended("m.bin"), 0o644);
+}
+
+fn stamping(r: &mut Report) {
+    r.check(5, "make t.bin", make("t.bin", b"stamp"));
+    let (before, _) = statx_at(AT_FDCWD, "t.bin", 0);
+    let created = u64_at(&before, 80) as i64;
+    r.check(5, "utimensat", set_times("t.bin", &times(1_000_000_000, 123_456_700, 1_500_000_000, 987_654_300), 0) == 0);
+    let s = stat_at(AT_FDCWD, "t.bin", 0);
+    r.check(5, "the access time", s.atime() == 1_000_000_000 && s.atime_nsec() == 123_456_700);
+    r.check(5, "the write time", s.mtime() == 1_500_000_000 && s.mtime_nsec() == 987_654_300);
+    r.check(
+        5,
+        "a time finer than 100 ns is cut",
+        set_times("t.bin", &times(1_000_000_000, 150, 1_000_000_000, 199), 0) == 0 && {
+            let s = stat_at(AT_FDCWD, "t.bin", 0);
+            s.atime_nsec() == 100 && s.mtime_nsec() == 100
+        },
+    );
+    r.check(
+        5,
+        "UTIME_OMIT leaves the access time",
+        set_times("t.bin", &times(5, 0x3FFF_FFFE, 1_100_000_000, 0), 0) == 0 && {
+            let s = stat_at(AT_FDCWD, "t.bin", 0);
+            s.atime() == 1_000_000_000 && s.mtime() == 1_100_000_000
+        },
+    );
+    r.check(
+        5,
+        "UTIME_OMIT leaves the write time",
+        set_times("t.bin", &times(1_200_000_000, 0, 5, 0x3FFF_FFFE), 0) == 0 && {
+            let s = stat_at(AT_FDCWD, "t.bin", 0);
+            s.atime() == 1_200_000_000 && s.mtime() == 1_100_000_000
+        },
+    );
+    r.check(5, "UTIME_NOW sets the time of now", set_times("t.bin", &times(5, 0x3FFF_FFFF, 5, 0x3FFF_FFFF), 0) == 0 && {
+        let s = stat_at(AT_FDCWD, "t.bin", 0);
+        let this_century = 1_577_836_800;
+        s.atime() > this_century && s.mtime() > this_century && s.mtime() - s.atime() <= 1 && s.atime() - s.mtime() <= 1
+    });
+    r.check(5, "a null time is now for both", {
+        set_times("t.bin", &times(1_000_000_000, 0, 1_000_000_000, 0), 0);
+        let now = linux::utimensat(AT_FDCWD, &zero_ended("t.bin"), None, 0);
+        now == 0 && stat_at(AT_FDCWD, "t.bin", 0).mtime() > 1_577_836_800
+    });
+    r.check(5, "both omitted is 0 and changes nothing", {
+        set_times("t.bin", &times(1_000_000_000, 0, 1_000_000_000, 0), 0);
+        let omitted = set_times("t.bin", &times(0, 0x3FFF_FFFE, 0, 0x3FFF_FFFE), 0);
+        omitted == 0 && stat_at(AT_FDCWD, "t.bin", 0).mtime() == 1_000_000_000
+    });
+    r.check(5, "before 1970", set_times("t.bin", &times(-86_400, 500_000_000, -1, 999_999_900), 0) == 0 && {
+        let s = stat_at(AT_FDCWD, "t.bin", 0);
+        s.atime() == -86_400 && s.atime_nsec() == 500_000_000 && s.mtime() == -1 && s.mtime_nsec() == 999_999_900
+    });
+    r.check(
+        5,
+        "1601 is the first time that Windows has: before it is EINVAL",
+        set_times("t.bin", &times(-11_644_473_601, 0, 0, 0), 0) == -EINVAL,
+    );
+    r.check(
+        5,
+        "and its first tick (which would mean 'leave it') is EINVAL",
+        set_times("t.bin", &times(-11_644_473_600, 0, 0, 0), 0) == -EINVAL,
+    );
+    r.check(
+        5,
+        "the year 30828 and after is EINVAL",
+        set_times("t.bin", &times(0, 0, 910_692_730_085, 0), 0) == -EINVAL,
+    );
+    r.check(
+        5,
+        "1601-01-01 and 100 ns is the first time that works",
+        set_times("t.bin", &times(-11_644_473_600, 100, -11_644_473_600, 100), 0) == 0,
+    );
+    r.check(5, "nanoseconds of 10^9 are EINVAL", set_times("t.bin", &times(0, 1_000_000_000, 0, 0), 0) == -EINVAL);
+    r.check(5, "negative nanoseconds are EINVAL", set_times("t.bin", &times(0, -5, 0, 0), 0) == -EINVAL);
+    r.check(5, "a flag that does not exist is EINVAL", set_times("t.bin", &times(0, 0, 0, 0), 0x4000) == -EINVAL);
+    r.check(5, "a missing file is ENOENT", set_times("none.bin", &times(0, 0, 0, 0), 0) == -ENOENT);
+    r.check(
+        5,
+        "and also with both omitted",
+        set_times("none.bin", &times(0, 0x3FFF_FFFE, 0, 0x3FFF_FFFE), 0) == -ENOENT,
+    );
+    r.check(
+        5,
+        "a directory",
+        set_times("d", &times(1_000_000_000, 0, 1_000_000_000, 0), 0) == 0
+            && stat_at(AT_FDCWD, "d", 0).mtime() == 1_000_000_000,
+    );
+    // From a directory descriptor, and on a descriptor.
+    let dir = open("d", O_DIRECTORY);
+    r.check(
+        5,
+        "relative to a directory descriptor",
+        linux::utimensat(dir as u32, &zero_ended("inside.bin"), Some(&times(1_000_000_000, 0, 1_100_000_000, 0)), 0)
+            == 0
+            && stat_at(AT_FDCWD, "d/inside.bin", 0).mtime() == 1_100_000_000,
+    );
+    shut(dir);
+    let writing = open("t.bin", O_RDWR);
+    r.check(
+        5,
+        "AT_EMPTY_PATH on a descriptor that writes",
+        set_times_of(writing, &times(1_000_000_000, 0, 1_300_000_000, 0)) == 0
+            && fstat(writing).mtime() == 1_300_000_000,
+    );
+    shut(writing);
+    let reading = open("t.bin", 0);
+    r.check(
+        5,
+        "AT_EMPTY_PATH on a descriptor that was opened to read",
+        set_times_of(reading, &times(1_000_000_000, 0, 1_400_000_000, 0)) == 0
+            && fstat(reading).mtime() == 1_400_000_000,
+    );
+    r.check(5, "a closed descriptor is EBADF", {
+        shut(reading);
+        set_times_of(reading, &times(0, 0, 0, 0)) == -EBADF
+    });
+    let (after, _) = statx_at(AT_FDCWD, "t.bin", 0);
+    r.check(5, "the creation time is not changed", u64_at(&after, 80) as i64 == created);
+    // A link's own time.
+    let target = wide("t.bin");
+    let link = wide("tlink");
+    if unsafe { CreateSymbolicLinkW(link.as_ptr(), target.as_ptr(), 2) } != 0 {
+        set_times("t.bin", &times(1_000_000_000, 0, 1_000_000_000, 0), 0);
+        r.check(
+            5,
+            "AT_SYMLINK_NOFOLLOW sets the link's time",
+            set_times("tlink", &times(1_600_000_000, 0, 1_600_000_000, 0), AT_SYMLINK_NOFOLLOW) == 0
+                && lstat("tlink").mtime() == 1_600_000_000
+                && stat_at(AT_FDCWD, "t.bin", 0).mtime() == 1_000_000_000,
+        );
+        r.check(
+            5,
+            "without it the target's",
+            set_times("tlink", &times(1_700_000_000, 0, 1_700_000_000, 0), 0) == 0
+                && stat_at(AT_FDCWD, "t.bin", 0).mtime() == 1_700_000_000,
+        );
+    }
+}
+
+/// A call that needs a second handle makes it from the descriptor's handle, not from its name: when the name has gone
+/// to
+/// another file, the file that the descriptor is open on is the one that is cut, changed or asked, and a directory
+/// (which
+/// cannot be reopened) is refused when its name is another directory's.
+fn replaced(r: &mut Report) {
+    r.check(6, "make o.bin", make("o.bin", b"old old old"));
+    let appending = open("o.bin", O_WRONLY | O_APPEND);
+    let reading = open("o.bin", 0);
+    r.check(6, "the descriptors are open", appending > 2 && reading > 2);
+    r.check(6, "unlink o.bin", unlink("o.bin"));
+    r.check(6, "make the new o.bin", make("o.bin", b"new file"));
+    let cut = linux::ftruncate(appending as u32, 0);
+    r.check(6, "ftruncate of an append descriptor cuts the old file", cut == 0 && fstat(reading).size() == 0);
+    let new = match contents("o.bin") {
+        Some(all) => all == b"new file".to_vec(),
+        None => false,
+    };
+    r.check(6, "and not the new one", new);
+    r.check(6, "fchmod of a descriptor that was opened to read", linux::fchmod(reading as u32, 0o444) == 0);
+    r.check(6, "does not make the new file read-only", stat_at(AT_FDCWD, "o.bin", 0).permissions() == 0o666);
+    r.check(6, "utimensat of it", set_times_of(reading, &times(1, 0, 1, 0)) == 0);
+    r.check(6, "does not stamp the new file", stat_at(AT_FDCWD, "o.bin", 0).mtime() != 1);
+    r.check(6, "fsync of it", linux::fsync(reading as u32) == 0);
+    shut(appending);
+    shut(reading);
+
+    r.check(6, "make w.bin", make("w.bin", b"twelve bytes"));
+    let writing = open("w.bin", O_WRONLY);
+    r.check(6, "unlink w.bin", unlink("w.bin"));
+    r.check(6, "make the new w.bin", make("w.bin", b"3b"));
+    r.check(6, "fstat of a descriptor that was opened to write is the old file", fstat(writing).size() == 12);
+    shut(writing);
+
+    r.check(6, "make dd", directory("dd"));
+    let held = open("dd", O_DIRECTORY);
+    r.check(6, "the directory descriptor is open", held > 2);
+    let stamped = set_times_of(held, &times(2, 0, 2, 0));
+    r.check(6, "utimensat of a directory descriptor", stamped == 0 && fstat(held).mtime() == 2);
+    r.check(6, "unlink dd", unlink("dd"));
+    r.check(6, "make the new dd", directory("dd"));
+    let moved = set_times_of(held, &times(1, 0, 1, 0));
+    r.note("utimensat of a directory descriptor whose name is another directory (ENOENT is 2)", moved);
+    // Measured: EACCES (the name of a deleted directory cannot be opened for writing again). The other directory
+    // that took the name is the thing that must not be changed, and the next check says that it is not.
+    let refused = moved == -ENOENT || moved == -EACCES;
+    r.check(6, "utimensat of a directory descriptor whose name is another directory is refused", refused);
+    r.check(6, "and the other directory is not stamped", stat_at(AT_FDCWD, "dd", 0).mtime() != 1);
+    shut(held);
+
+    // An empty name with `AT_EMPTY_PATH` and `AT_FDCWD` is the working directory.
+    let here = linux::utimensat(AT_FDCWD, &[0], Some(&times(3, 0, 4, 0)), AT_EMPTY_PATH);
+    r.check(6, "utimensat of the working directory", here == 0);
+    r.check(6, "stamped", stat_at(AT_FDCWD, ".", 0).mtime() == 4);
+    let there = stat_at(AT_FDCWD, "", AT_EMPTY_PATH);
+    let dir = there.result == 0 && there.kind() == S_IFDIR && there.mtime() == 4;
+    r.check(6, "newfstatat of the working directory", dir);
+    let (x, done) = statx_at(AT_FDCWD, "", AT_EMPTY_PATH);
+    r.check(6, "statx of the working directory", done == 0 && u32_at(&x, 28) & S_IFMT == S_IFDIR);
+}

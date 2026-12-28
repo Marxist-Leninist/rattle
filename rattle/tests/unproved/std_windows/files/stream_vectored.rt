@@ -1,0 +1,52 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `readv` and `preadv2` (offset -1) on a pipe that has the bytes of the first buffer and no more, while the writer is
+//! still open: the call has to return at once, with the bytes of the first buffer, as Linux's does. A loop that goes on
+//! to the second buffer waits for ever, so run this program under something that ends it after 30 seconds and counts
+//! that as a failure. It writes `stream.txt` and exits with 0 if all is as it should be, else with the number of the
+//! first check that failed.
+
+use std::io::{IoSlice, IoSliceMut};
+use std::os::windows::files::{preadv2, readv, writev};
+use std::os::windows::kernel32::CreatePipe;
+
+const POSITION: usize = 0xFFFF_FFFF_FFFF_FFFF;
+
+fn main() -> u8 {
+    let mut read_end: usize = 0;
+    let mut write_end: usize = 0;
+    let made = unsafe { CreatePipe(&mut read_end as *mut usize, &mut write_end as *mut usize, 0 as *mut u8, 0) };
+    if made == 0 {
+        return 1;
+    }
+    // Five bytes in the pipe, and the writer stays open.
+    let bytes = [IoSlice::new(b"HEAD:")];
+    if unsafe { writev(write_end as u32, bytes.as_ptr(), 1) } != 5 {
+        return 2;
+    }
+    // The first buffer is filled exactly. The second would wait.
+    let (mut head, mut body) = ([0u8; 5], [0u8; 3]);
+    let got = {
+        let mut list = [IoSliceMut::new(&mut head), IoSliceMut::new(&mut body)];
+        unsafe { readv(read_end as u32, list.as_mut_ptr(), 2) }
+    };
+    if got != 5 || &head != b"HEAD:" || body != [0, 0, 0] {
+        return 3;
+    }
+    // The same with preadv2 and the offset -1, which reads at the position.
+    let more = [IoSlice::new(b"abcd")];
+    if unsafe { writev(write_end as u32, more.as_ptr(), 1) } != 4 {
+        return 4;
+    }
+    let (mut first, mut second) = ([0u8; 4], [0u8; 2]);
+    let got = {
+        let mut list = [IoSliceMut::new(&mut first), IoSliceMut::new(&mut second)];
+        unsafe { preadv2(read_end as u32, list.as_mut_ptr(), 2, POSITION, 0, 0) }
+    };
+    if got != 4 || &first != b"abcd" || second != [0, 0] {
+        return 5;
+    }
+    let _ = std::fs::write("stream.txt", b"stream ok\n");
+    0
+}

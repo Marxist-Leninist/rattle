@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Open Rattle contributors, 2026.
 
 //! agda2antt — translate an Agda library (elaborated, through Agda's reflection) into antt
 //! surface modules. The tool was built for Agda's cubical library. See
@@ -1273,7 +1274,7 @@ fn emit(
     let overridden = |q: &syntax::QName| {
         let (path, last) = q.text.rsplit_once('.').unwrap_or(("", &q.text));
         let module = spellings.module(path.split("._").next().unwrap_or(path));
-        let file = format!("{}.antt", spellings.name_in(&module, last.into()));
+        let file = emit::override_file(&spellings.name_in(&module, last.into()));
         overrides.join(module).join(file).is_file()
     };
     let passed = passed::apply(&mut lib, &overridden);

@@ -1,0 +1,1069 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The socket options: the 56 `setsockopt_*` and `getsockopt_*` calls of `os/linux.rt`. `std::net` asks for the ones
+//! it needs (`set_nodelay`, `set_read_timeout`, `set_ttl`, `join_multicast_v4`, `take_error`, ...); the rest are
+//! here so that no option call of the area answers `ENOSYS`.
+//!
+//! `std` passes Linux's level and option number as the second and third argument. They are not read: the name of the
+//! call says which option it is, and the Windows numbers are those of `consts.rt` (compared with the SDK by
+//! `windows-sdk/check.py`). A call checks, as Linux does, in this order: the descriptor is a socket (`ENOTSOCK`), the
+//! pointers are not null (`EFAULT`), the size is enough (`EINVAL`); then Winsock decides, and its error is the errno of
+//! `errno_of`. A `getsockopt` that has less room than the value (`EINVAL`) is the one place where Linux would give a
+//! cut value instead; `std` always gives 128 bytes.
+//!
+//! Pages: win32/api/winsock/nf-winsock-setsockopt and -getsockopt, and win32/winsock/sol-socket-socket-options,
+//! ipproto-tcp-socket-options, ipproto-ip-socket-options and ipproto-ipv6-socket-options for the type of each value.
+//!
+//! **What an option does differently, and what answers an error instead.** Nothing here answers 0 for an option that
+//! Windows does not have. Every row below has a check in `tests/unproved/std_windows/windows/net/options.rt` unless it
+//! says otherwise.
+//!
+//! | Call | On Windows |
+//! |---|---|
+//! | `rcvtimeo`, `sndtimeo` | `SO_RCVTIMEO`, `SO_SNDTIMEO`: a `DWORD` of milliseconds, where Linux has a 16-byte `timeval`. 0 is 0 (none). Any other time is rounded up to whole milliseconds and is at least 1 ms, so a time never becomes "none"; above 2^31 - 1 ms (24 days) it is 2^31 - 1 (`timeval_to_millis` in `pure.rt`). A receive or send that runs out of its time answers `EAGAIN` (11) as on Linux: Winsock says `WSAETIMEDOUT`, which `stream.rt` turns into 11 when the socket has the timeout set |
+//! | the same, after a timeout | Microsoft's page says "the connection is in an indeterminate state and should be closed". On Linux the socket stays usable. The test reads after a timeout: on Windows Server 2025 Datacenter (Server Core, 24H2, build 10.0.26100.34034, the same build as Windows 11 24H2) the byte that was sent then arrives, so the socket kept working. Microsoft does not promise it |
+//! | the same, `accept` and `connect` | On Linux `SO_RCVTIMEO` also ends a blocking `accept` and `SO_SNDTIMEO` a blocking `connect` (with `EAGAIN`). Winsock documents neither. **Measured once, not a check of the test** (it would wait for ever): on Windows Server 2025 Datacenter (Server Core, 24H2, build 10.0.26100.34034, the same build as Windows 11 24H2) an `accept` on a listener with a 200 ms `SO_RCVTIMEO` was still waiting after 45 s, so it ignores the timeout. `connect` was not measured (it needs a host that does not answer) |
+//! | `linger` | `SO_LINGER`: two `u_short`s, Linux's two `int`s. The seconds are cut to 65535 and a negative number is 65535; on stays on. On with 0 seconds closes with a reset on both |
+//! | `sndbuf`, `rcvbuf` | `SO_SNDBUF`, `SO_RCVBUF`. Linux doubles the number, raises it to a minimum, cuts it to a system limit and reads back the doubled one; Windows holds what it was given (a small or 0 buffer is not raised). A negative number is `EINVAL` |
+//! | `keepalive`, `nodelay` | `SO_KEEPALIVE`, `TCP_NODELAY` |
+//! | `keepidle`, `keepintvl`, `keepcnt` | `TCP_KEEPIDLE`, `TCP_KEEPINTVL` (seconds; Windows 10 version 1709 and later) and `TCP_KEEPCNT` (version 1703 and later). A number below 1 is `EINVAL`, and `keepcnt` above 255. Linux refuses `keepidle` and `keepintvl` above 32767 and `keepcnt` above 127; this passes larger numbers on (not checked). On an older Windows the answer is Winsock's error. Not checked there |
+//! | `broadcast` | `SO_BROADCAST`. Winsock refuses it on a stream socket |
+//! | `ip_ttl`, `ipv6_unicast_hops`, `ip_multicast_ttl`, `ipv6_multicast_hops` | `IP_TTL`, `IPV6_UNICAST_HOPS`, `IP_MULTICAST_TTL`, `IPV6_MULTICAST_HOPS`. 0 to 255 (`ip_ttl`: 1 to 255, as Linux); anything else, -1 too, is `EINVAL`. Linux takes -1 as "the default", for which Windows has no setting |
+//! | `ip_multicast_loop`, `ipv6_multicast_loop` | `IP_MULTICAST_LOOP`, `IPV6_MULTICAST_LOOP`. **Not the same meaning**: on Linux the option is set on the socket that sends, on Windows on the socket that receives (the page says so for IPv4). The value is passed on as it is, so a program that turns the loop off on its sending socket still receives its own multicast on the receiving one |
+//! | `ip_add_membership`, `ip_drop_membership`, `ipv6_add_membership`, `ipv6_drop_membership` | `IP_ADD_MEMBERSHIP`, `IP_DROP_MEMBERSHIP`, `IPV6_ADD_MEMBERSHIP`, `IPV6_DROP_MEMBERSHIP`. `ip_mreq` (8 bytes) and `ipv6_mreq` (20) have the same layout on both systems and are passed as they are; a size that is not exact is `EINVAL`. Leaving a group that was not joined is an error |
+//! | `ipv6_v6only` | `IPV6_V6ONLY`. Windows' default is on, Linux's is off (`net.rt`) |
+//! | an option of level `IPV6` on an IPv4 socket | Linux answers `ENOPROTOOPT`; Winsock answers 0 and keeps the value. This is **not** turned into an error, since telling the family of a socket takes a `WSAPROTOCOL_INFOW` (the test checks that it is accepted, so that a change in Windows shows) |
+//! | `type`, `error` | `SO_TYPE` (1 stream, 2 datagram, the same numbers on both), `SO_ERROR` as the errno |
+//! | `reuseaddr` | The `set` is a no-op (below). The `get` reads Windows' own `SO_REUSEADDR`, which is off: a program that set it and reads it back gets 0 |
+//! | `reuseport`, `quickack`, `user_timeout`, `rto_max_ms`, `rto_min_us`, `peercred`, `tcp_info` | Windows has no option of this meaning: `ENOPROTOOPT` (92), for `set` and `get`. (Its `SO_REUSE_UNICASTPORT`, `SIO_TCP_SET_ACK_FREQUENCY`, `TCP_MAXRT` and `SIO_TCP_INFO` are nearby, but they take other units and structs and are not made to look like these) |
+//!
+//! **`SO_REUSEADDR` is not set.** On Linux it lets a listener bind a port that has connections in `TIME_WAIT`. On
+//! Windows a port is bound again after its last connection closed without any option, and the option means more: the
+//! page says "Allows a socket to bind to an address and port already in use. The SO_EXCLUSIVEADDRUSE option can
+//! prevent this." (`win32/winsock/sol-socket-socket-options`), so a second program could take over the port of a
+//! listener that is serving (`win32/winsock/using-so-reuseaddr-and-so-exclusiveaddruse`). Rust's `std` does not set
+//! it on Windows for this reason (`sys/net/connection/socket/mod.rs`: "we explicitly don't set it here"), and Go's
+//! `setDefaultListenerSockopts` for Windows sets nothing and says the same (`net/sockopt_windows.go`). So
+//! `setsockopt_reuseaddr` checks its arguments and answers 0. A second `bind` of a port in use fails with
+//! `EADDRINUSE`, as on Linux.
+//!
+//! A value is always given back as the 4-byte number that Linux gives (the bytes that Winsock does not write are 0).
+
+use crate::os::windows::consts::{
+    IP_ADD_MEMBERSHIP, IP_DROP_MEMBERSHIP, IP_MULTICAST_LOOP, IP_MULTICAST_TTL, IP_TTL, IPPROTO_IP, IPPROTO_IPV6,
+    IPPROTO_TCP, IPV6_ADD_MEMBERSHIP, IPV6_DROP_MEMBERSHIP, IPV6_MULTICAST_HOPS, IPV6_MULTICAST_LOOP,
+    IPV6_UNICAST_HOPS, IPV6_V6ONLY, SO_BROADCAST, SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_RCVBUF, SO_RCVTIMEO,
+    SO_REUSEADDR, SO_SNDBUF, SO_SNDTIMEO, SO_TYPE, SOL_SOCKET, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_NODELAY,
+};
+use crate::os::windows::error::{EAGAIN, EFAULT, EINVAL, ENOPROTOOPT, ETIMEDOUT, errno_of};
+use crate::os::windows::types::Linger;
+use crate::os::windows::ws2_32 as sys;
+
+use super::pure::{linger_to_linux, linger_to_windows, millis_to_timeval, timeval_to_millis};
+use super::sockets::{done, fail, length_at, put_length, sock};
+
+/// Reads 4 bytes at `at` as a little-endian number.
+#[partial]
+#[unconfined]
+unsafe fn read_u32(at: *const u8) -> u32 {
+    u32::from_le_bytes([unsafe { *at }, unsafe { *at.add(1) }, unsafe { *at.add(2) }, unsafe { *at.add(3) }])
+}
+
+/// Reads 8 bytes at `at` as a little-endian number.
+#[partial]
+#[unconfined]
+unsafe fn read_u64(at: *const u8) -> u64 {
+    let mut bytes = [0u8; 8];
+    let mut index = 0;
+    while index < 8 {
+        bytes[index] = unsafe { *at.add(index) };
+        index += 1;
+    }
+    u64::from_le_bytes(bytes)
+}
+
+/// Writes `bytes` at `to`, which has room for them.
+#[partial]
+#[unconfined]
+unsafe fn write_bytes(to: *mut u8, bytes: &[u8]) {
+    let mut index = 0;
+    while index < bytes.len() {
+        unsafe { *to.add(index) = bytes[index] };
+        index += 1;
+    }
+}
+
+/// `getsockopt` for an option that is a 4-byte number: 0, or what Winsock answered. If Winsock writes fewer bytes, the
+/// others stay as `number` was.
+#[partial]
+#[unconfined]
+unsafe fn read_option(socket: usize, level: i32, name: i32, number: &mut u32) -> i32 {
+    let mut length: i32 = 4;
+    unsafe { sys::getsockopt(socket, level, name, number as *mut u32 as *mut u8, &mut length as *mut i32) }
+}
+
+/// An option that Windows has no counterpart of: `ENOPROTOOPT` for a socket, `ENOTSOCK` for a number that is none.
+#[partial]
+#[unconfined]
+fn no_such_option(descriptor: u32) -> isize {
+    match sock(descriptor) {
+        Ok(_) => -(ENOPROTOOPT as isize),
+        Err(answer) => answer,
+    }
+}
+
+/// Sets an option that is a 4-byte number on both systems, to a number from `lowest` to `highest` (as a signed number;
+/// Linux's `int`). `size` is what `std` says `value` holds: less than 4 is `EINVAL`, and the first 4 bytes are used.
+/// A number outside the range is `EINVAL` here, where Winsock would take it as an unsigned one (a TTL of -1 is 255 for
+/// Winsock, and Linux's meaning for it, "the default", has no Windows counterpart) or accept a number that Linux
+/// refuses (a TTL of 0).
+#[partial]
+#[unconfined]
+unsafe fn set_int(
+    descriptor: u32,
+    level: i32,
+    name: i32,
+    value: *const u8,
+    size: u32,
+    lowest: i32,
+    highest: i32,
+) -> isize {
+    let socket = match sock(descriptor) {
+        Ok(socket) => socket,
+        Err(answer) => return answer,
+    };
+    if value.is_null() {
+        return -(EFAULT as isize);
+    }
+    if size < 4 {
+        return -(EINVAL as isize);
+    }
+    let number = unsafe { read_u32(value) };
+    let signed = number.cast_signed();
+    if signed < lowest || signed > highest {
+        return -(EINVAL as isize);
+    }
+    done(unsafe { sys::setsockopt(socket, level, name, &number as *const u32 as *const u8, 4) })
+}
+
+/// Sets an option that is a struct of exactly `exact` bytes on both systems (`ip_mreq`, `ipv6_mreq`).
+#[partial]
+#[unconfined]
+unsafe fn set_struct(descriptor: u32, level: i32, name: i32, value: *const u8, size: u32, exact: u32) -> isize {
+    let socket = match sock(descriptor) {
+        Ok(socket) => socket,
+        Err(answer) => return answer,
+    };
+    if value.is_null() {
+        return -(EFAULT as isize);
+    }
+    if size != exact {
+        return -(EINVAL as isize);
+    }
+    // `exact` is 8 or 20 (the callers' constants), so the cast to `int` keeps it.
+    done(unsafe { sys::setsockopt(socket, level, name, value, exact as i32) })
+}
+
+/// Reads an option that is a 4-byte number on Linux. `value` has room for `size` bytes (`std`: 128 and 4, holding 128);
+/// less than 4 is `EINVAL`. What Windows gives in fewer bytes is completed with zeros.
+#[partial]
+#[unconfined]
+unsafe fn get_int(descriptor: u32, level: i32, name: i32, value: *mut u8, size: *mut u8) -> isize {
+    let socket = match sock(descriptor) {
+        Ok(socket) => socket,
+        Err(answer) => return answer,
+    };
+    if value.is_null() || size.is_null() {
+        return -(EFAULT as isize);
+    }
+    if unsafe { length_at(size) } < 4 {
+        return -(EINVAL as isize);
+    }
+    let mut number: u32 = 0;
+    if unsafe { read_option(socket, level, name, &mut number) } != 0 {
+        return fail();
+    }
+    unsafe { write_bytes(value, &number.to_le_bytes()) };
+    unsafe { put_length(size, 4) };
+    0
+}
+
+/// `SO_RCVTIMEO` or `SO_SNDTIMEO` from a `timeval` of 16 bytes (`seconds`, `microseconds`, each 8 bytes). A shorter
+/// one is `EINVAL`; bytes after the sixteenth are not read.
+#[partial]
+#[unconfined]
+unsafe fn set_timeout(descriptor: u32, name: i32, value: *const u8, size: u32) -> isize {
+    let socket = match sock(descriptor) {
+        Ok(socket) => socket,
+        Err(answer) => return answer,
+    };
+    if value.is_null() {
+        return -(EFAULT as isize);
+    }
+    if size < 16 {
+        return -(EINVAL as isize);
+    }
+    let seconds = unsafe { read_u64(value) };
+    let microseconds = unsafe { read_u64(value.add(8)) };
+    let millis = match timeval_to_millis(seconds, microseconds) {
+        Ok(millis) => millis,
+        Err(errno) => return -(errno as isize),
+    };
+    done(unsafe { sys::setsockopt(socket, SOL_SOCKET, name, &millis as *const u32 as *const u8, 4) })
+}
+
+/// The same read back: the milliseconds as a `timeval` of 16 bytes, 0 as 0 and 0.
+#[partial]
+#[unconfined]
+unsafe fn get_timeout(descriptor: u32, name: i32, value: *mut u8, size: *mut u8) -> isize {
+    let socket = match sock(descriptor) {
+        Ok(socket) => socket,
+        Err(answer) => return answer,
+    };
+    if value.is_null() || size.is_null() {
+        return -(EFAULT as isize);
+    }
+    if unsafe { length_at(size) } < 16 {
+        return -(EINVAL as isize);
+    }
+    let mut millis: u32 = 0;
+    if unsafe { read_option(socket, SOL_SOCKET, name, &mut millis) } != 0 {
+        return fail();
+    }
+    let (seconds, microseconds) = millis_to_timeval(millis);
+    unsafe { write_bytes(value, &seconds.to_le_bytes()) };
+    unsafe { write_bytes(value.add(8), &microseconds.to_le_bytes()) };
+    unsafe { put_length(size, 16) };
+    0
+}
+
+/// What a receive or send that Winsock ended with `WSAETIMEDOUT` is on Linux. Winsock says `WSAETIMEDOUT` both when the
+/// timeout of `SO_RCVTIMEO` or `SO_SNDTIMEO` (`name`) ran out and when the connection was dropped because the peer did
+/// not answer; Linux says `EAGAIN` (11) for the first and `ETIMEDOUT` for the second. A socket that has this timeout
+/// set is taken to have run it out: `EAGAIN`; otherwise `ETIMEDOUT`. (A socket with a timeout whose connection is also
+/// dropped by the network is reported as the timeout.) The caller has already read `WSAGetLastError`; this asks Winsock
+/// again (`getsockopt`), which overwrites it, so the caller must not read it afterwards.
+#[partial]
+#[unconfined]
+pub(super) fn timed_out(socket: usize, name: i32) -> isize {
+    let mut millis: u32 = 0;
+    let answer = unsafe { read_option(socket, SOL_SOCKET, name, &mut millis) };
+    if answer == 0 && millis != 0 { -(EAGAIN as isize) } else { -(ETIMEDOUT as isize) }
+}
+
+/// `SO_LINGER` from Linux's `struct linger` (two `int`s, 8 bytes; a longer buffer is read to its eighth byte).
+#[partial]
+#[unconfined]
+unsafe fn set_linger(descriptor: u32, value: *const u8, size: u32) -> isize {
+    let socket = match sock(descriptor) {
+        Ok(socket) => socket,
+        Err(answer) => return answer,
+    };
+    if value.is_null() {
+        return -(EFAULT as isize);
+    }
+    if size < 8 {
+        return -(EINVAL as isize);
+    }
+    let on = unsafe { read_u32(value) }.cast_signed();
+    let seconds = unsafe { read_u32(value.add(4)) }.cast_signed();
+    let (on, seconds) = linger_to_windows(on, seconds);
+    let linger = Linger { on, seconds };
+    done(unsafe { sys::setsockopt(socket, SOL_SOCKET, SO_LINGER, &linger as *const Linger as *const u8, 4) })
+}
+
+/// The same read back as two `int`s.
+#[partial]
+#[unconfined]
+unsafe fn get_linger(descriptor: u32, value: *mut u8, size: *mut u8) -> isize {
+    let socket = match sock(descriptor) {
+        Ok(socket) => socket,
+        Err(answer) => return answer,
+    };
+    if value.is_null() || size.is_null() {
+        return -(EFAULT as isize);
+    }
+    if unsafe { length_at(size) } < 8 {
+        return -(EINVAL as isize);
+    }
+    let mut linger = Linger { on: 0, seconds: 0 };
+    let mut length: i32 = 4;
+    let at = &mut linger as *mut Linger as *mut u8;
+    if unsafe { sys::getsockopt(socket, SOL_SOCKET, SO_LINGER, at, &mut length as *mut i32) } != 0 {
+        return fail();
+    }
+    let (on, seconds) = linger_to_linux(linger.on, linger.seconds);
+    unsafe { write_bytes(value, &on.to_le_bytes()) };
+    unsafe { write_bytes(value.add(4), &seconds.to_le_bytes()) };
+    unsafe { put_length(size, 8) };
+    0
+}
+
+/// `setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, &flag, 4)`: nothing to do (see above), after the checks
+/// that Linux makes.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_reuseaddr(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    let socket = match sock(number_1) {
+        Ok(socket) => socket,
+        Err(answer) => return answer,
+    };
+    if bytes_4.is_null() {
+        return -(EFAULT as isize);
+    }
+    if number_5 < 4 {
+        return -(EINVAL as isize);
+    }
+    // A socket that has been closed is `EBADF`, as on Linux: ask Winsock whether it still is one.
+    let mut kind: u32 = 0;
+    if unsafe { read_option(socket, SOL_SOCKET, SO_TYPE, &mut kind) } != 0 {
+        return fail();
+    }
+    0
+}
+
+/// `getsockopt(socket, SOL_SOCKET, SO_ERROR, &value, &size)`: the pending error as the Linux errno (a 4-byte number; 0
+/// is none). Windows gives the `WSAE...` code, which `errno_of` turns into the errno that `Error::from_raw_os_error`
+/// knows. Linux clears the error when it is read; Windows may not (the `getsockopt` page says "This per-socket error
+/// code is not always immediately set", and nothing of clearing), so a second read can answer the same.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_error(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    let socket = match sock(number_1) {
+        Ok(socket) => socket,
+        Err(answer) => return answer,
+    };
+    if buffer_4.is_null() || buffer_5.is_null() {
+        return -(EFAULT as isize);
+    }
+    let mut code: u32 = 0;
+    let mut length: i32 = 4;
+    let value = &mut code as *mut u32 as *mut u8;
+    if unsafe { sys::getsockopt(socket, SOL_SOCKET, SO_ERROR, value, &mut length as *mut i32) } != 0 {
+        return fail();
+    }
+    let errno: u32 = if code == 0 { 0 } else { errno_of(code) as u32 };
+    let bytes = errno.to_le_bytes();
+    let mut at = 0;
+    while at < 4 {
+        unsafe { *buffer_4.add(at) = bytes[at] };
+        at += 1;
+    }
+    unsafe { put_length(buffer_5, 4) };
+    0
+}
+
+/// `SO_BROADCAST`.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_broadcast(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_int(number_1, SOL_SOCKET, SO_BROADCAST, bytes_4, number_5, i32::MIN, i32::MAX) }
+}
+
+/// `SO_KEEPALIVE`.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_keepalive(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_int(number_1, SOL_SOCKET, SO_KEEPALIVE, bytes_4, number_5, i32::MIN, i32::MAX) }
+}
+
+/// `SO_RCVTIMEO` from a `timeval` of 16 bytes, as milliseconds (see the table above).
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_rcvtimeo(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_timeout(number_1, SO_RCVTIMEO, bytes_4, number_5) }
+}
+
+/// `SO_SNDTIMEO` from a `timeval` of 16 bytes, as milliseconds (see the table above).
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_sndtimeo(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_timeout(number_1, SO_SNDTIMEO, bytes_4, number_5) }
+}
+
+/// `TCP_NODELAY`.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_nodelay(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_int(number_1, IPPROTO_TCP, TCP_NODELAY, bytes_4, number_5, i32::MIN, i32::MAX) }
+}
+
+/// `SO_SNDBUF`.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_sndbuf(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_int(number_1, SOL_SOCKET, SO_SNDBUF, bytes_4, number_5, 0, i32::MAX) }
+}
+
+/// `SO_RCVBUF`.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_rcvbuf(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_int(number_1, SOL_SOCKET, SO_RCVBUF, bytes_4, number_5, 0, i32::MAX) }
+}
+
+/// `reuseport` has no counterpart on Windows: `ENOPROTOOPT`.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_reuseport(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    no_such_option(number_1)
+}
+
+/// `TCP_KEEPIDLE` (seconds).
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_keepidle(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_int(number_1, IPPROTO_TCP, TCP_KEEPIDLE, bytes_4, number_5, 1, i32::MAX) }
+}
+
+/// `TCP_KEEPINTVL` (seconds).
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_keepintvl(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_int(number_1, IPPROTO_TCP, TCP_KEEPINTVL, bytes_4, number_5, 1, i32::MAX) }
+}
+
+/// `TCP_KEEPCNT`.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_keepcnt(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_int(number_1, IPPROTO_TCP, TCP_KEEPCNT, bytes_4, number_5, 1, 255) }
+}
+
+/// `quickack` has no counterpart on Windows: `ENOPROTOOPT`.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_quickack(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    no_such_option(number_1)
+}
+
+/// `user_timeout` has no counterpart on Windows: `ENOPROTOOPT`.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_user_timeout(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    no_such_option(number_1)
+}
+
+/// `rto_max_ms` has no counterpart on Windows: `ENOPROTOOPT`.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_rto_max_ms(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    no_such_option(number_1)
+}
+
+/// `rto_min_us` has no counterpart on Windows: `ENOPROTOOPT`.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_rto_min_us(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    no_such_option(number_1)
+}
+
+/// `IP_TTL`.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_ip_ttl(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_int(number_1, IPPROTO_IP, IP_TTL, bytes_4, number_5, 1, 255) }
+}
+
+/// `IP_MULTICAST_TTL`.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_ip_multicast_ttl(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_int(number_1, IPPROTO_IP, IP_MULTICAST_TTL, bytes_4, number_5, 0, 255) }
+}
+
+/// `IP_MULTICAST_LOOP` (it is set on the receiving socket on Windows).
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_ip_multicast_loop(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_int(number_1, IPPROTO_IP, IP_MULTICAST_LOOP, bytes_4, number_5, i32::MIN, i32::MAX) }
+}
+
+/// `IP_ADD_MEMBERSHIP`: a struct of 8 bytes with the same layout on both systems.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_ip_add_membership(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_struct(number_1, IPPROTO_IP, IP_ADD_MEMBERSHIP, bytes_4, number_5, 8) }
+}
+
+/// `IP_DROP_MEMBERSHIP`: a struct of 8 bytes with the same layout on both systems.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_ip_drop_membership(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_struct(number_1, IPPROTO_IP, IP_DROP_MEMBERSHIP, bytes_4, number_5, 8) }
+}
+
+/// `IPV6_UNICAST_HOPS`.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_ipv6_unicast_hops(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_int(number_1, IPPROTO_IPV6, IPV6_UNICAST_HOPS, bytes_4, number_5, 0, 255) }
+}
+
+/// `IPV6_MULTICAST_HOPS`.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_ipv6_multicast_hops(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_int(number_1, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, bytes_4, number_5, 0, 255) }
+}
+
+/// `IPV6_MULTICAST_LOOP` (it is set on the receiving socket on Windows).
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_ipv6_multicast_loop(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_int(number_1, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, bytes_4, number_5, i32::MIN, i32::MAX) }
+}
+
+/// `IPV6_ADD_MEMBERSHIP`: a struct of 20 bytes with the same layout on both systems.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_ipv6_add_membership(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_struct(number_1, IPPROTO_IPV6, IPV6_ADD_MEMBERSHIP, bytes_4, number_5, 20) }
+}
+
+/// `IPV6_DROP_MEMBERSHIP`: a struct of 20 bytes with the same layout on both systems.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_ipv6_drop_membership(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_struct(number_1, IPPROTO_IPV6, IPV6_DROP_MEMBERSHIP, bytes_4, number_5, 20) }
+}
+
+/// `IPV6_V6ONLY`.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_ipv6_v6only(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_int(number_1, IPPROTO_IPV6, IPV6_V6ONLY, bytes_4, number_5, i32::MIN, i32::MAX) }
+}
+
+/// `SO_LINGER` from Linux's two `int`s.
+#[partial]
+#[unconfined]
+pub unsafe fn setsockopt_linger(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    bytes_4: *const u8,
+    number_5: u32,
+) -> isize {
+    unsafe { set_linger(number_1, bytes_4, number_5) }
+}
+
+/// `SO_REUSEADDR`, read as Windows has it: off, since `setsockopt_reuseaddr` does not set it.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_reuseaddr(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    unsafe { get_int(number_1, SOL_SOCKET, SO_REUSEADDR, buffer_4, buffer_5) }
+}
+
+/// `SO_TYPE`.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_type(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    unsafe { get_int(number_1, SOL_SOCKET, SO_TYPE, buffer_4, buffer_5) }
+}
+
+/// `SO_BROADCAST`.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_broadcast(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    unsafe { get_int(number_1, SOL_SOCKET, SO_BROADCAST, buffer_4, buffer_5) }
+}
+
+/// `SO_KEEPALIVE`.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_keepalive(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    unsafe { get_int(number_1, SOL_SOCKET, SO_KEEPALIVE, buffer_4, buffer_5) }
+}
+
+/// `peercred` has no counterpart on Windows: `ENOPROTOOPT`.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_peercred(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    no_such_option(number_1)
+}
+
+/// `SO_RCVTIMEO`: the milliseconds as a `timeval` of 16 bytes.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_rcvtimeo(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    unsafe { get_timeout(number_1, SO_RCVTIMEO, buffer_4, buffer_5) }
+}
+
+/// `SO_SNDTIMEO`: the milliseconds as a `timeval` of 16 bytes.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_sndtimeo(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    unsafe { get_timeout(number_1, SO_SNDTIMEO, buffer_4, buffer_5) }
+}
+
+/// `TCP_NODELAY`.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_nodelay(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    unsafe { get_int(number_1, IPPROTO_TCP, TCP_NODELAY, buffer_4, buffer_5) }
+}
+
+/// `SO_SNDBUF`.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_sndbuf(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    unsafe { get_int(number_1, SOL_SOCKET, SO_SNDBUF, buffer_4, buffer_5) }
+}
+
+/// `SO_RCVBUF`.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_rcvbuf(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    unsafe { get_int(number_1, SOL_SOCKET, SO_RCVBUF, buffer_4, buffer_5) }
+}
+
+/// `SO_LINGER` as Linux's two `int`s.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_linger(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    unsafe { get_linger(number_1, buffer_4, buffer_5) }
+}
+
+/// `reuseport` has no counterpart on Windows: `ENOPROTOOPT`.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_reuseport(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    no_such_option(number_1)
+}
+
+/// `TCP_KEEPIDLE` (seconds).
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_keepidle(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    unsafe { get_int(number_1, IPPROTO_TCP, TCP_KEEPIDLE, buffer_4, buffer_5) }
+}
+
+/// `TCP_KEEPINTVL` (seconds).
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_keepintvl(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    unsafe { get_int(number_1, IPPROTO_TCP, TCP_KEEPINTVL, buffer_4, buffer_5) }
+}
+
+/// `TCP_KEEPCNT`.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_keepcnt(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    unsafe { get_int(number_1, IPPROTO_TCP, TCP_KEEPCNT, buffer_4, buffer_5) }
+}
+
+/// `tcp_info` has no counterpart on Windows: `ENOPROTOOPT`.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_tcp_info(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    no_such_option(number_1)
+}
+
+/// `quickack` has no counterpart on Windows: `ENOPROTOOPT`.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_quickack(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    no_such_option(number_1)
+}
+
+/// `user_timeout` has no counterpart on Windows: `ENOPROTOOPT`.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_user_timeout(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    no_such_option(number_1)
+}
+
+/// `rto_max_ms` has no counterpart on Windows: `ENOPROTOOPT`.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_rto_max_ms(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    no_such_option(number_1)
+}
+
+/// `rto_min_us` has no counterpart on Windows: `ENOPROTOOPT`.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_rto_min_us(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    no_such_option(number_1)
+}
+
+/// `IP_TTL`.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_ip_ttl(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    unsafe { get_int(number_1, IPPROTO_IP, IP_TTL, buffer_4, buffer_5) }
+}
+
+/// `IP_MULTICAST_TTL`.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_ip_multicast_ttl(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    unsafe { get_int(number_1, IPPROTO_IP, IP_MULTICAST_TTL, buffer_4, buffer_5) }
+}
+
+/// `IP_MULTICAST_LOOP` (it is set on the receiving socket on Windows).
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_ip_multicast_loop(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    unsafe { get_int(number_1, IPPROTO_IP, IP_MULTICAST_LOOP, buffer_4, buffer_5) }
+}
+
+/// `IPV6_UNICAST_HOPS`.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_ipv6_unicast_hops(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    unsafe { get_int(number_1, IPPROTO_IPV6, IPV6_UNICAST_HOPS, buffer_4, buffer_5) }
+}
+
+/// `IPV6_MULTICAST_HOPS`.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_ipv6_multicast_hops(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    unsafe { get_int(number_1, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, buffer_4, buffer_5) }
+}
+
+/// `IPV6_MULTICAST_LOOP` (it is set on the receiving socket on Windows).
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_ipv6_multicast_loop(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    unsafe { get_int(number_1, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, buffer_4, buffer_5) }
+}
+
+/// `IPV6_V6ONLY`.
+#[partial]
+#[unconfined]
+pub unsafe fn getsockopt_ipv6_v6only(
+    number_1: u32,
+    number_2: u32,
+    number_3: u32,
+    buffer_4: *mut u8,
+    buffer_5: *mut u8,
+) -> isize {
+    unsafe { get_int(number_1, IPPROTO_IPV6, IPV6_V6ONLY, buffer_4, buffer_5) }
+}

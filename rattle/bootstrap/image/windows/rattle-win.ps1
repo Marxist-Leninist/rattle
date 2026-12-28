@@ -1,0 +1,114 @@
+<#
+.SYNOPSIS
+    Friendly 1-command Windows CLI wrapper for Rattle (rattle.exe + rattle_host.dll + std/lib).
+.EXAMPLE
+    .\rattle-win.ps1 version
+    .\rattle-win.ps1 check-hashes
+    .\rattle-win.ps1 build hello.rt -Out hello.exe
+    .\rattle-win.ps1 run hello.rt
+#>
+param(
+    [Parameter(Position = 0)]
+    [ValidateSet('build', 'run', 'check-hashes', 'version', 'help')]
+    [string]$Command = 'help',
+
+    [Parameter(Position = 1)]
+    [string]$Source = '',
+
+    [string]$Out = '',
+    [string]$CrateName = 'app',
+    [switch]$Optimize
+)
+$ErrorActionPreference = 'Stop'
+
+$root = $PSScriptRoot
+$rattleExe = Join-Path $root 'rattle.exe'
+$hostDll   = Join-Path $root 'rattle_host.dll'
+$stdDir    = Join-Path $root 'std'
+$libDir    = Join-Path $root 'lib'
+$verFile   = Join-Path $root 'VERSION.txt'
+$sumFile   = Join-Path $root 'SHA256SUMS'
+
+function Ensure-LibDir {
+    $names = @('core', 'os', 'access', 'heap', 'global', 'alloc', 'std')
+    if (-not (Test-Path (Join-Path $libDir 'std.rti'))) {
+        New-Item -ItemType Directory -Force $libDir | Out-Null
+        foreach ($n in $names) {
+            Copy-Item -Force (Join-Path $stdDir "$n.interface")         (Join-Path $libDir "$n.rti")
+            Copy-Item -Force (Join-Path $stdDir "$n.codegen-interface") (Join-Path $libDir "$n.rtc")
+            Copy-Item -Force (Join-Path $stdDir "$n.object")            (Join-Path $libDir "$n.rto")
+        }
+    }
+    return $names
+}
+
+switch ($Command) {
+    'help' {
+        Write-Host "ScAGI / Rattle Windows CLI Wrapper (pure Windows native, zero WSL)"
+        Write-Host "  .\rattle-win.ps1 version                          Show build commit, target, and proof status"
+        Write-Host "  .\rattle-win.ps1 check-hashes                     Verify SHA256SUMS of .exe, DLL, std, and lib"
+        Write-Host "  .\rattle-win.ps1 build FILE.rt [-Out app.exe]     Compile a Windows x86-64 executable (--unproved)"
+        Write-Host "  .\rattle-win.ps1 run FILE.rt                      Compile to temp .exe and run immediately"
+        Write-Host ""
+        Write-Host "Raw compiler help:"
+        & $rattleExe --help | Select-Object -First 20
+    }
+    'version' {
+        if (Test-Path $verFile) {
+            Get-Content $verFile
+        } else {
+            Write-Host "VERSION.txt not found beside rattle.exe"
+        }
+    }
+    'check-hashes' {
+        if (-not (Test-Path $sumFile)) { throw "SHA256SUMS not found in $root" }
+        $ok = 0; $bad = 0
+        foreach ($line in Get-Content $sumFile) {
+            if (-not $line.Trim()) { continue }
+            $parts = $line -split '\s+', 2
+            $want = $parts[0].ToLowerInvariant()
+            $rel  = $parts[1].Trim()
+            $full = Join-Path $root $rel
+            if (-not (Test-Path $full)) {
+                Write-Host "MISSING: $rel" -ForegroundColor Red
+                $bad++
+                continue
+            }
+            $got = (Get-FileHash -Algorithm SHA256 -Path $full).Hash.ToLowerInvariant()
+            if ($got -ne $want) {
+                Write-Host "MISMATCH: $rel (want $want, got $got)" -ForegroundColor Red
+                $bad++
+            } else {
+                $ok++
+            }
+        }
+        if ($bad -gt 0) { throw "SHA256SUMS check failed ($bad bad, $ok ok)" }
+        Write-Host "SHA256SUMS OK: all $ok files verified." -ForegroundColor Green
+    }
+    'build' {
+        if (-not $Source) { throw "Specify a .rt or .rs source file: .\rattle-win.ps1 build hello.rt [-Out hello.exe]" }
+        $srcFull = (Resolve-Path $Source).Path
+        $outExe  = if ($Out) { $Out } else { [System.IO.Path]::ChangeExtension($srcFull, '.exe') }
+        $names   = Ensure-LibDir
+        $libsCsv = $names -join ','
+        $built   = @($names | ForEach-Object { "$_=$(Join-Path $libDir "$_.rti")" })
+        $mode    = if ($Optimize) { @('-O3') } else { @('--baseline') }
+        & $rattleExe build --unproved @mode --target x86_64-windows `
+            --library-crates $libsCsv --crate-name $CrateName --output $outExe `
+            @built "$CrateName=$srcFull,$libsCsv"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Write-Host "Built $outExe (x86_64-windows, --unproved preview)"
+    }
+    'run' {
+        if (-not $Source) { throw "Specify a .rt or .rs source file: .\rattle-win.ps1 run hello.rt" }
+        $tmpExe = Join-Path ([System.IO.Path]::GetTempPath()) ("rattle_run_" + [guid]::NewGuid().ToString('N').Substring(0, 8) + ".exe")
+        try {
+            & $PSCommandPath build $Source -Out $tmpExe -CrateName $CrateName -Optimize:$Optimize
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $tmpExe
+            exit $LASTEXITCODE
+        } finally {
+            if (Test-Path $tmpExe) { Remove-Item -Force $tmpExe -ErrorAction SilentlyContinue }
+        }
+    }
+}

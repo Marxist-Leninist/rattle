@@ -1,0 +1,384 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The decisions of the directory layer that need no Windows function, kept apart so that they run on Linux
+//! (`tests/unproved/std_windows_dirs.sh`): how a listing of Windows becomes `linux_dirent64` records, and which errno
+//! a refusal is. The calls in the other files only ask Windows and hand the answers to these.
+//!
+//! Layout of `linux_dirent64` (`man 2 getdents`): `u64 d_ino`, `i64 d_off`, `u16 d_reclen`, `u8 d_type`, the name and
+//! a zero, and the record is padded to 8 bytes. `d_off` is 0: `std` never reads it and Windows has no such number.
+//!
+//! Every narrowing `as` in this file is of a value that was masked or compared first. The compiler does not check a
+//! narrowing at run time, so a value that did not fit would stay wide.
+
+use crate::vec::Vec;
+use crate::os::windows::consts::{
+    ERROR_ACCESS_DENIED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_MOUNT_POINT,
+    IO_REPARSE_TAG_SYMLINK,
+};
+use crate::os::windows::error::{EINVAL, EIO, EISDIR, ENOTDIR, errno_of};
+use crate::os::windows::paths::pure::{strip_verbatim, units_from};
+use crate::os::windows::wide::from_wide_lossy;
+
+// ---- Listing a directory
+
+// `d_type` values (`man 2 getdents`).
+pub const DT_DIR: u8 = 4;
+pub const DT_REG: u8 = 8;
+pub const DT_LNK: u8 = 10;
+
+// Where the fields of a `FILE_ID_BOTH_DIR_INFO` are (`win32/api/winbase/ns-winbase-file_id_both_dir_info`): the
+// offsets of `types::FileIdBothDirInfo`, which `check.py` compares with the SDK's header.
+const NEXT_OFFSET: usize = 0;
+const ATTRIBUTES_OFFSET: usize = 56;
+const NAME_LENGTH_OFFSET: usize = 60;
+const EA_SIZE_OFFSET: usize = 64;
+const FILE_ID_OFFSET: usize = 96;
+const NAME_OFFSET: usize = 104;
+
+/// The fixed part of a `linux_dirent64`: `d_ino`, `d_off`, `d_reclen`, `d_type`.
+const HEAD: usize = 19;
+
+/// The least request that is always enough for one entry. One record of Windows is at most 104 + 2 * 255 bytes (a
+/// name has at most 255 units) and its converted record at most 19 + 3 * 255 + 1 bytes rounded up to 8, and the
+/// two thirds of 1024 that Windows is asked for hold the first. Linux says `EINVAL` for a buffer that is too small
+/// for one entry as well.
+pub const SMALLEST_REQUEST: u32 = 1024;
+
+#[inline]
+pub fn le16(bytes: &[u8], at: usize) -> u16 {
+    (bytes[at] as u16) + ((bytes[at + 1] as u16) << 8)
+}
+
+#[inline]
+pub fn le32(bytes: &[u8], at: usize) -> u32 {
+    (le16(bytes, at) as u32) + ((le16(bytes, at + 2) as u32) << 16)
+}
+
+#[inline]
+pub fn le64(bytes: &[u8], at: usize) -> u64 {
+    (le32(bytes, at) as u64) + ((le32(bytes, at + 4) as u64) << 32)
+}
+
+/// Whether a reparse tag is one of a link: a symbolic link or a junction. Other tags (cloud files, deduplication,
+/// WSL) are what the file's attributes say, and `readlink` refuses them.
+pub fn is_link_tag(tag: u32) -> bool {
+    tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT
+}
+
+/// The `d_type` of an entry from its attributes and, for a reparse point, its tag (which a listing keeps in
+/// `EaSize`, MS-FSCC 2.4.18). A symbolic link and a junction are links (as Rust's `FileType::is_symlink` has it).
+pub fn kind_of(attributes: u32, tag: u32) -> u8 {
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && is_link_tag(tag) {
+        DT_LNK
+    } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        DT_DIR
+    } else {
+        DT_REG
+    }
+}
+
+/// How many bytes Windows is asked for when the caller's buffer has `size`: two thirds, a multiple of 8. A record
+/// grows by less than half when it is converted (it loses 104 bytes of header and gains 19, and a name grows by at
+/// most half from UTF-16 to UTF-8), so what Windows gives always fits, and no entry has to be held back between two
+/// calls (Windows moves the handle's position when it gives an entry, and there is no way to put one back).
+pub fn window_for(size: u32) -> usize {
+    (size as usize) * 2 / 3 / 8 * 8
+}
+
+/// Converts the chain of `FILE_ID_BOTH_DIR_INFO` records in `source` (it ends at the record whose
+/// `NextEntryOffset` is 0) to `linux_dirent64` records in `target`, and gives the number of bytes written. `Err` is
+/// an errno: `EIO` for a chain that leaves `source`, `EINVAL` for a `target` that cannot hold them (the caller sizes
+/// `source` so that this does not happen).
+#[partial]
+#[unconfined]
+pub fn convert_records(source: &[u8], target: &mut [u8]) -> Result<usize, u16> {
+    let mut at = 0;
+    let mut written = 0;
+    loop {
+        if at + NAME_OFFSET > source.len() {
+            return Err(EIO);
+        }
+        let next = le32(source, at + NEXT_OFFSET) as usize;
+        let attributes = le32(source, at + ATTRIBUTES_OFFSET);
+        let name_bytes = le32(source, at + NAME_LENGTH_OFFSET) as usize;
+        let tag = le32(source, at + EA_SIZE_OFFSET);
+        let id = le64(source, at + FILE_ID_OFFSET);
+        if at + NAME_OFFSET + name_bytes > source.len() || name_bytes % 2 != 0 {
+            return Err(EIO);
+        }
+
+        let mut units: Vec<u16> = Vec::with_capacity(name_bytes / 2);
+        let mut index = 0;
+        while index < name_bytes / 2 {
+            units.push(le16(source, at + NAME_OFFSET + index * 2));
+            index += 1;
+        }
+        let name = from_wide_lossy(units.as_slice());
+
+        let length = (HEAD + name.len() + 1 + 7) / 8 * 8;
+        if written + length > target.len() || length > 0xFFFF {
+            return Err(EINVAL);
+        }
+        let record = target.split_at_mut(written).1;
+        let id_bytes = id.to_le_bytes();
+        let mut place = 0;
+        while place < 8 {
+            record[place] = id_bytes[place];
+            record[8 + place] = 0;
+            place += 1;
+        }
+        record[16] = (length & 0xFF) as u8;
+        record[17] = ((length >> 8) & 0xFF) as u8;
+        record[18] = kind_of(attributes, tag);
+        place = 0;
+        while place < name.len() {
+            record[HEAD + place] = name[place];
+            place += 1;
+        }
+        while place + HEAD < length {
+            record[HEAD + place] = 0;
+            place += 1;
+        }
+        written += length;
+
+        if next == 0 {
+            return Ok(written);
+        }
+        at += next;
+    }
+}
+
+// ---- Paths
+//
+// What the shared module `os/windows/paths/pure.rt` does not have: the two separators.
+
+const SEPARATOR: u16 = 0x5C; // \
+const ALTERNATE: u16 = 0x2F; // /
+/// Whether the unit is `\` or `/`.
+#[inline]
+pub fn is_separator(unit: u16) -> bool {
+    unit == SEPARATOR || unit == ALTERNATE
+}
+
+// ---- Reparse points
+
+/// The tag of a reparse buffer (its first four bytes), or `None` if less was returned.
+pub fn tag_of(buffer: &[u8], filled: usize) -> Option<u32> {
+    if filled < 4 || filled > buffer.len() {
+        None
+    } else {
+        Some(le32(buffer, 0))
+    }
+}
+
+// ---- Links
+
+/// `SYMLINK_FLAG_RELATIVE` of `REPARSE_DATA_BUFFER.SymbolicLinkReparseBuffer.Flags` (`ntifs.h`, the driver kit: the SDK's
+/// headers do not have it, so `check.py` cannot compare it): the target is relative to the link's directory.
+const SYMLINK_FLAG_RELATIVE: u32 = 1;
+
+/// Where the path text starts in a symbolic link's reparse buffer: the 8-byte header (tag, data length, reserved), four
+/// `u16` (substitute name offset and length, print name offset and length) and the 4-byte flags. A junction has no
+/// flags, so its text starts at 16.
+const SYMLINK_TEXT_AT: usize = 20;
+const MOUNT_POINT_TEXT_AT: usize = 16;
+
+/// `\??\`, `UNC\` and `\\?\` as units.
+const NT_PREFIX: [u16; 4] = [0x5C, 0x3F, 0x3F, 0x5C];
+const UNC_WORD: [u16; 4] = [0x55, 0x4E, 0x43, 0x5C];
+const VERBATIM_PREFIX: [u16; 4] = [0x5C, 0x5C, 0x3F, 0x5C];
+
+/// Whether `units` begins with `prefix`.
+fn begins_with(units: &[u16], prefix: &[u16; 4]) -> bool {
+    units.len() >= 4 && units[0] == prefix[0] && units[1] == prefix[1] && units[2] == prefix[2] && units[3] == prefix[3]
+}
+
+/// The target of a symbolic link or a junction, as the units of the text that a user would write, from the reparse
+/// buffer that `FSCTL_GET_REPARSE_POINT` filled (`filled` bytes of `buffer`; page
+/// `win32/devio/fsctl-get-reparse-point` and `ntifs.h`'s `REPARSE_DATA_BUFFER`). It is the substitute name, as Rust's
+/// `read_link` takes it:
+///
+/// - A relative link gives its text as it is (`dir\file`). Windows keeps the separators that the creator wrote, and
+///   `symlink` writes backslashes.
+/// - An absolute one is stored in the form of the NT namespace, `\??\C:\x`, and the first four units are taken off:
+///   `C:\x`. `\??\UNC\server\share\x` is `\\server\share\x`, and a volume with no drive letter
+///   (`\??\Volume{guid}\x`) is `\\?\Volume{guid}\x`, the verbatim form, which Windows' functions take.
+///
+/// Another tag (a cloud file, deduplication) is not a link: `EINVAL`, as Linux says for `readlink` of a file that is none.
+/// A buffer that is shorter than its own offsets say is `EIO`.
+#[partial]
+#[unconfined]
+pub fn link_target(buffer: &[u8], filled: usize) -> Result<Vec<u16>, u16> {
+    let tag = match tag_of(buffer, filled) {
+        Some(tag) => tag,
+        None => return Err(EINVAL),
+    };
+    let (text_at, relative) = if tag == IO_REPARSE_TAG_SYMLINK {
+        if filled < SYMLINK_TEXT_AT {
+            return Err(EIO);
+        }
+        (SYMLINK_TEXT_AT, le32(buffer, 16) & SYMLINK_FLAG_RELATIVE != 0)
+    } else if tag == IO_REPARSE_TAG_MOUNT_POINT {
+        if filled < MOUNT_POINT_TEXT_AT {
+            return Err(EIO);
+        }
+        (MOUNT_POINT_TEXT_AT, false)
+    } else {
+        return Err(EINVAL);
+    };
+    let start = text_at + (le16(buffer, 8) as usize);
+    let bytes = le16(buffer, 10) as usize;
+    if bytes % 2 != 0 || start + bytes > filled {
+        return Err(EIO);
+    }
+    let mut all: Vec<u16> = Vec::with_capacity(bytes / 2);
+    let mut index = 0;
+    while index < bytes / 2 {
+        all.push(le16(buffer, start + index * 2));
+        index += 1;
+    }
+    if relative || !begins_with(all.as_slice(), &NT_PREFIX) {
+        return Ok(all);
+    }
+    let rest = all.as_slice().split_at(4).1;
+    let mut out: Vec<u16> = Vec::with_capacity(rest.len() + 4);
+    let mut from = 0;
+    if begins_with(rest, &UNC_WORD) {
+        out.push(0x5C);
+        out.push(0x5C);
+        from = 4;
+    } else if !(rest.len() >= 2 && rest[1] == 0x3A) {
+        let mut place = 0;
+        while place < 4 {
+            out.push(VERBATIM_PREFIX[place]);
+            place += 1;
+        }
+    }
+    while from < rest.len() {
+        out.push(rest[from]);
+        from += 1;
+    }
+    Ok(out)
+}
+
+/// The text of a symbolic link as the units that Windows stores, with the zero at the end that Windows' calls need
+/// (`link_target` gives them back without it). Linux's `/` is Windows' `\`: a relative target that kept its `/` would not
+/// be found. An empty text is `ENOENT`, as on Linux; one that is not UTF-8 or has a zero in it is `EINVAL`, and one that
+/// is too long `ENAMETOOLONG`.
+#[partial]
+#[unconfined]
+pub fn link_units(text: &[u8]) -> Result<Vec<u16>, u16> {
+    let mut units = units_from(text)?;
+    let mut index = 0;
+    while index < units.len() {
+        if units[index] == ALTERNATE {
+            units[index] = SEPARATOR;
+        }
+        index += 1;
+    }
+    Ok(units)
+}
+
+/// How many units of `name` are its directory: up to and with the last separator, or 0 for a name with none (a
+/// relative target is read from there). `name` is the link's own name, with its zero at the end.
+pub fn directory_part(name: &[u16]) -> usize {
+    let mut at = name.len();
+    while at > 0 {
+        if is_separator(name[at - 1]) {
+            return at;
+        }
+        at -= 1;
+    }
+    0
+}
+
+/// Copies as much of `text` as `buffer` holds and says how many bytes that is: what `readlink` does with a target
+/// that is too long (it cuts, and does not say so), and what the end of `getcwd` is made of.
+#[partial]
+#[unconfined]
+pub fn put_text(text: &[u8], buffer: &mut [u8]) -> usize {
+    let count = if text.len() < buffer.len() { text.len() } else { buffer.len() };
+    let mut index = 0;
+    while index < count {
+        buffer[index] = text[index];
+        index += 1;
+    }
+    count
+}
+
+// ---- Names
+
+/// `unlinkat`'s flag for a directory (`AT_REMOVEDIR`).
+pub const AT_REMOVEDIR: u32 = 0x200;
+
+/// `renameat2`'s flags: only `RENAME_NOREPLACE` has a meaning here. `RENAME_EXCHANGE` (2) and `RENAME_WHITEOUT` (4)
+/// have no counterpart in Windows, and Linux answers `EINVAL` for a flag that it does not know.
+pub const RENAME_NOREPLACE: u32 = 1;
+
+/// Whether `renameat2` refuses these flags.
+pub fn rename_flags_refused(flags: u32) -> bool {
+    flags & !RENAME_NOREPLACE != 0
+}
+
+/// What `unlink` and `rmdir` say about a name before they try anything, from its attributes and whether it is a link
+/// (a symbolic link or junction): 0 to go on, or the errno. A link is a name like a file, even one that points to a
+/// directory: `unlink` takes it and `rmdir` says `ENOTDIR`, as on Linux. A directory that has some other reparse
+/// point is a directory.
+pub fn removal_refusal(attributes: u32, is_link: bool, want_directory: bool) -> u16 {
+    let is_directory = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    if want_directory {
+        if !is_directory || is_link {
+            return ENOTDIR;
+        }
+    } else if is_directory && !is_link {
+        return EISDIR;
+    }
+    0
+}
+
+/// Whether `inner` is `outer` or below it, as Windows reads names: the ASCII letters of the two are compared without
+/// case, the verbatim prefix is not counted, and a separator ends a name. Neither has a zero at its end.
+#[partial]
+#[unconfined]
+pub fn is_inside(outer: &[u16], inner: &[u16]) -> bool {
+    let outer = strip_verbatim(outer);
+    let inner = strip_verbatim(inner);
+    let mut outer_length = outer.len();
+    while outer_length > 0 && is_separator(outer[outer_length - 1]) {
+        outer_length -= 1;
+    }
+    if outer_length == 0 || inner.len() < outer_length {
+        return false;
+    }
+    let mut at = 0;
+    while at < outer_length {
+        let (a, b) = (fold(outer[at]), fold(inner[at]));
+        if a != b && !(is_separator(a) && is_separator(b)) {
+            return false;
+        }
+        at += 1;
+    }
+    inner.len() == outer_length || is_separator(inner[outer_length])
+}
+
+/// An ASCII letter in lower case, any other unit as it is.
+#[inline]
+fn fold(unit: u16) -> u16 {
+    if unit >= 0x41 && unit <= 0x5A { unit + 0x20 } else { unit }
+}
+
+/// The errno of a rename that Windows refused. Where the answer is `ERROR_ACCESS_DENIED` Linux has two other words: a
+/// directory moved below itself is `EINVAL`, and a file that was to replace a directory is `EISDIR`. Any other code is
+/// the table's.
+pub fn rename_errno(code: u32, replace: bool, source_is_directory: bool, target_is_directory: bool, target_inside_source: bool) -> u16 {
+    if code == ERROR_ACCESS_DENIED {
+        if source_is_directory && target_inside_source {
+            return EINVAL;
+        }
+        if replace && target_is_directory && !source_is_directory {
+            return EISDIR;
+        }
+    }
+    errno_of(code)
+}

@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Open Rattle contributors, 2026.
 
 //! What a check takes from the cache it takes ON TRUST,
 //! and it says so. An unchanged declaration group installed from the cache's
@@ -378,13 +379,26 @@ fn nf_and_type_say_what_their_answer_rests_on() {
             "3 module(s) whose elaboration came from the cache (--no-cache elaborates and checks them afresh)"
         ])
     );
-    // a reader that takes none of the answer still gets the note
-    let full = std::fs::File::options().write(true).open("/dev/full");
+}
+
+/// A reader that takes none of the answer still gets the note. Its own test, ignored on platforms other than Linux:
+/// there is no /dev/full there, and an early return would count as a pass.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "only Linux has /dev/full")]
+fn a_reader_that_takes_none_of_the_answer_still_gets_the_note() {
+    let t = Tree::new("rests-on-full");
+    // (warm the cache, so that the answer rests on what the cache holds)
+    assert_eq!(t.antt(&["check", "."]).0, 0);
     let out = Command::new(common::antt_program())
         .args(["nf", "src/Top.antt", "p"])
         .current_dir(&t.dir)
         .env("ANTT_CACHE_DIR", &t.cache)
-        .stdout(full.expect("/dev/full"))
+        .stdout(
+            std::fs::File::options()
+                .write(true)
+                .open("/dev/full")
+                .expect("it opens"),
+        )
         .output()
         .expect("antt runs");
     let said = String::from_utf8_lossy(&out.stderr);

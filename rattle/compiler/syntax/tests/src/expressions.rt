@@ -3,7 +3,7 @@
 
 use crate::show::{Parts, first_expr, show};
 use base::Span;
-use syntax::{Expr, ExprKind};
+use syntax::{Error, Expr, ExprKind, TokenKind};
 
 fn span_of(expr: Option<Expr<'_>>) -> Option<Span> {
     Some(expr?.span())
@@ -159,6 +159,18 @@ fn precedence() {
     check("(let A(a) = b == c && d)", "Binary [let A(a) = b == c] [d]");
 }
 
+/// An operator after a range needs parentheses, with an end or without one.
+#[test]
+fn a_range_is_no_operand() {
+    for source in ["a = 1.. == b", "a = 1.. as u8", "1.. + b", "1..2 = b"] {
+        let text = format!("{{ {source} }}");
+        let (_, error) = syntax::parse_body(&text).err().expect("it is refused");
+        assert_eq!(error, Error::Expected(TokenKind::CloseParen), "{source}");
+    }
+    check("(1..) == b", "Binary [1..] [b]");
+    check("|| .. .a()", "MethodCall [|| ..] [a]");
+}
+
 #[test]
 fn tokens_that_split() {
     check("&&a", "Borrow [&a]");
@@ -247,4 +259,21 @@ fn blocks() {
     check("async || { a }", "AsyncClosure [|| { a }]");
     check("do { a } finally { b }", "DoFinally [{ a }] [{ b }]");
     check("break 'a b", "Break [b]");
+}
+
+#[test]
+fn inner_hints_need_no_statement() {
+    assert!(syntax::parse_body("{ #![allow(unused)] }").is_ok());
+    assert!(syntax::parse_body("{ #![allow(unused)] #![allow(dead_code)] }").is_ok());
+    assert!(syntax::parse_body("{ { #![allow(unused)] } }").is_ok());
+    assert!(syntax::parse_body("{ #![allow(unused)] let x = 1; }").is_ok());
+    assert!(syntax::parse_body("{ #[allow(unused)] }").is_err());
+    assert!(syntax::parse_body("{ #![allow(unused)] #[allow(unused)] }").is_err());
+}
+
+#[test]
+fn hinted_async_closures() {
+    assert!(syntax::parse_body("{ let c = [#[inline] async || 0]; }").is_ok());
+    assert!(syntax::parse_body("{ let c = [#[allow(unused)] async move |x| x]; }").is_ok());
+    assert!(syntax::parse_body("{ let c = [#[inline] async { 0 }]; }").is_err());
 }

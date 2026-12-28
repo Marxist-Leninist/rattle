@@ -185,7 +185,14 @@ pub fn no_room() -> ! {
     std::panic::resume_unwind(Box::new(NoRoom))
 }
 
+/// The bytes that the process may still commit, which Windows always limits.
+#[cfg(all(windows, not(miri)))]
+fn room() -> Option<usize> {
+    Some(raw::room())
+}
+
 /// The bytes that `ulimit -v` and `ulimit -d` still allow, if either is set.
+#[cfg(not(all(windows, not(miri))))]
 fn room() -> Option<usize> {
     if cfg!(miri) {
         return None;

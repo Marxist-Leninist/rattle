@@ -1,0 +1,126 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the calls of this part ask a handle: its attributes, its reparse data and its tag, and the one function that
+//! makes the `Target` of a path (`os/windows/paths.rt`, shared with the files part: UTF-16, the `\\?\` form, a name
+//! that is relative to a directory descriptor, and the check that what was opened is where the descriptor puts it).
+
+use crate::vec::Vec;
+use crate::os::windows::consts::{
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FSCTL_GET_REPARSE_POINT, FileBasicInfo,
+    MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
+};
+use crate::os::windows::dirs::pure::tag_of;
+use crate::os::windows::error::{EIO, ENOTDIR, fail};
+use crate::os::windows::files::handle_for;
+use crate::os::windows::kernel32::{DeviceIoControl, GetFileInformationByHandleEx};
+use crate::os::windows::net::is_socket;
+use crate::os::windows::paths::{AT_FDCWD, Target, c_string, pure::{is_anchored, units_from}, resolve};
+use crate::os::windows::types::{FileBasicInfo as FileBasicInfoRecord, Handle, Overlapped};
+
+/// All three, as every file of the layer is opened.
+pub const SHARE_ALL: u32 = FILE_SHARE_READ + FILE_SHARE_WRITE + FILE_SHARE_DELETE;
+
+/// The handle of the directory descriptor `directory` (not `AT_FDCWD`), or the errno: `ENOTDIR` for a socket, which
+/// Linux says for a socket that a relative name or a listing asks, and `EBADF` for a number that is no handle
+/// (`files::handle_for`, which is what the part `files` asks too).
+#[partial]
+#[unconfined]
+pub fn directory_handle(directory: u32) -> Result<Handle, u16> {
+    if is_socket(directory) {
+        return Err(ENOTDIR);
+    }
+    handle_for(directory)
+}
+
+/// The `Target` of the path of an `*at` call: `directory` is the descriptor that a relative path is taken from
+/// (`AT_FDCWD` for the working directory), `path` is `size` bytes that end with their zero. As on Linux, the descriptor
+/// is looked at only for a relative path: an absolute one ignores it, even a number that is no descriptor. Every
+/// refusal is the module's (`ENOENT` for an empty path, `EINVAL` for bytes that are no UTF-8, `ENAMETOOLONG`,
+/// `ENOTDIR` for a descriptor that is no directory, a socket included), or `EBADF` for a number that is no handle,
+/// minus the errno.
+#[partial]
+#[unconfined]
+pub unsafe fn target_of(directory: u32, path: *const u8, size: usize) -> Result<Target, isize> {
+    let bytes = unsafe { c_string(path, size) };
+    let mut base: Option<Handle> = None;
+    if directory != AT_FDCWD {
+        let name = match units_from(bytes) {
+            Ok(name) => name,
+            Err(errno) => return Err(-(errno as isize)),
+        };
+        if !is_anchored(&name) {
+            base = match directory_handle(directory) {
+                Ok(handle) => Some(handle),
+                Err(errno) => return Err(-(errno as isize)),
+            };
+        }
+    }
+    match resolve(base, bytes) {
+        Ok(target) => Ok(target),
+        Err(errno) => Err(-(errno as isize)),
+    }
+}
+
+/// The attributes of an open file or directory (`FileBasicInfo`), or the Linux answer for the failure.
+#[partial]
+#[unconfined]
+pub fn attributes_of(handle: Handle) -> Result<u32, isize> {
+    let mut information: FileBasicInfoRecord = FileBasicInfoRecord {
+        creation_time: 0,
+        last_access_time: 0,
+        last_write_time: 0,
+        change_time: 0,
+        attributes: 0,
+    };
+    let at = &mut information as *mut FileBasicInfoRecord as *mut u8;
+    if unsafe { GetFileInformationByHandleEx(handle, FileBasicInfo, at, core::mem::size_of::<FileBasicInfoRecord>() as u32) } == 0 {
+        return Err(fail());
+    }
+    Ok(information.attributes)
+}
+
+/// The reparse data of an open name (`FSCTL_GET_REPARSE_POINT`; the handle must have been opened with
+/// `FILE_FLAG_OPEN_REPARSE_POINT`): the buffer, in 8-byte words so that it is aligned, and how many bytes of it
+/// Windows filled. `ERROR_NOT_A_REPARSE_POINT` (4390, `EINVAL`) for a name that is none.
+#[partial]
+#[unconfined]
+pub fn reparse_data(handle: Handle) -> Result<(Vec<u64>, usize), isize> {
+    let mut words: Vec<u64> = Vec::zeroed(MAXIMUM_REPARSE_DATA_BUFFER_SIZE / 8);
+    let at = words.as_mut_slice().as_mut_ptr() as *mut u8;
+    let mut returned: u32 = 0;
+    let none: *mut u8 = 0 as *mut u8;
+    let no_overlap: *mut Overlapped = 0 as *mut Overlapped;
+    let made = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_GET_REPARSE_POINT,
+            none,
+            0,
+            at,
+            MAXIMUM_REPARSE_DATA_BUFFER_SIZE as u32,
+            &mut returned as *mut u32,
+            no_overlap,
+        )
+    };
+    if made == 0 {
+        return Err(fail());
+    }
+    if returned as usize > MAXIMUM_REPARSE_DATA_BUFFER_SIZE {
+        return Err(-(EIO as isize));
+    }
+    Ok((words, returned as usize))
+}
+
+/// The tag of an open name's reparse point, or `None` if it has none.
+#[partial]
+#[unconfined]
+pub fn reparse_tag_of(handle: Handle) -> Option<u32> {
+    match reparse_data(handle) {
+        Ok((words, filled)) => {
+            let bytes = unsafe { core::slice::from_raw_parts(words.as_slice().as_ptr() as *const u8, filled) };
+            tag_of(bytes, filled)
+        }
+        Err(_) => None,
+    }
+}

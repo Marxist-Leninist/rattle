@@ -197,11 +197,16 @@ impl Search<'_, '_, '_> {
             let spelled = self.spelled(term);
             let (size, code) = self.size_shown(spelled, LONG);
             let short = size <= SHORT && !code;
-            let rank = match (of_the_goal.contains(&term), short) {
+            // Keep the goal's outer terms first. Before either list is cut, put
+            // variables and fields ahead of the expressions built from them.
+            let named = matches!(self.head(term), Head::Var(..) | Head::Proj(_));
+            let rank = match (short, named, of_the_goal.contains(&term)) {
                 _ if met.contains(&term) && !inner.contains(&term) => LONG.saturating_sub(size),
-                (true, true) => INNER,
-                (false, true) => INNER + 1,
-                _ => INNER + 2,
+                (true, true, true) => INNER,
+                (true, true, false) => INNER + 1,
+                (true, false, true) => INNER + 2,
+                (true, false, false) => INNER + 3,
+                (false, _, _) => INNER + 4,
             };
             rows.extend((size <= LONG).then_some(Row { term, rank, short }));
         }

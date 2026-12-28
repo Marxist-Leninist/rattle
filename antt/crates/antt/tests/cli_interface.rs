@@ -74,6 +74,12 @@ impl Room {
     }
 }
 
+impl Drop for Room {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 const UNIT: &str = "pub T : Type 0\nT = Unit {0}\n\npub mk : T\nunfolding T\nmk = tt\n";
 const EMPTY: &str = "pub T : Type 0\nT = ⊥\n\npub out : T → ⊥\nunfolding T\nout x = x\n";
 
@@ -132,6 +138,23 @@ fn no_interface_is_written_over_a_source() {
     );
 }
 
+/// A FILE that is empty or names a folder is refused before the check, and no record is left beside it.
+#[test]
+fn no_interface_is_written_without_a_file_name() {
+    let room = Room::new("no-file-name");
+    room.library("a", "a", &[], UNIT);
+    // (`b` fails its check, which would end with status 1)
+    room.library("b", "b", &[], "pub mod Prim\n");
+    for file in ["", "a", ".", "a/"] {
+        for dir in ["a", "b"] {
+            room.is(&["interface", dir, file], 2, "so no interface is written");
+        }
+    }
+    for stray in [".record", "a.record", "..record", "a/.record"] {
+        assert!(!room.0.join(stray).exists(), "{stray} was written");
+    }
+}
+
 /// `d.T` is a path into `d` if the text may name that library, also while its root file cannot be had. Else it is the opened field's.
 #[test]
 fn no_field_is_read_for_a_library_whose_root_cannot_be_had() {
@@ -168,8 +191,11 @@ fn no_field_is_read_for_a_library_whose_root_cannot_be_had() {
     stops();
     std::fs::remove_file(&root).expect("removed");
     stops();
-    std::os::unix::fs::symlink("nowhere", &root).expect("linked");
-    stops();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("nowhere", &root).expect("linked");
+        stops();
+    }
     std::fs::remove_dir_all(room.0.join("d/src")).expect("removed");
     stops();
     room.write(
@@ -602,6 +628,7 @@ fn two_modules_with_one_number_are_refused() {
 }
 
 #[test]
+#[cfg(unix)] // (links)
 fn no_file_is_written_through_a_link() {
     let room = Room::new("through");
     room.write("kept", "mine");
@@ -610,6 +637,31 @@ fn no_file_is_written_through_a_link() {
     }
     room.step("q", "q", &[], UNIT);
     assert_eq!(std::fs::read(room.0.join("kept")).expect("there"), b"mine");
+}
+
+/// A file that antt did not write, in either place, is left as it was, and nothing is written. Its own interface and record are replaced.
+#[test]
+fn no_interface_is_written_over_a_file_that_antt_did_not_write() {
+    let room = Room::new("not-written-by-antt");
+    room.library("q", "q", &[], UNIT);
+    for (file, other) in [("q.iantt", "q.iantt.record"), ("q.iantt.record", "q.iantt")] {
+        for text in ["mine", r#"{"a": 1}"#] {
+            room.write(file, text);
+            room.is(
+                &["interface", "q", "q.iantt"],
+                2,
+                "so nothing is written over it",
+            );
+            assert_eq!(
+                std::fs::read(room.0.join(file)).expect("there"),
+                text.as_bytes()
+            );
+            assert!(!room.0.join(other).exists(), "{other} was written");
+        }
+        std::fs::remove_file(room.0.join(file)).expect("removed");
+    }
+    room.step("q", "q", &[], UNIT);
+    room.step("q", "q", &[], UNIT);
 }
 
 #[test]

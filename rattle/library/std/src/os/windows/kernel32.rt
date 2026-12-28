@@ -1,0 +1,385 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `kernel32.dll`: the Windows functions that `std`'s Windows layer calls, grouped by what they work on. Each
+//! function's doc starts with the page of Microsoft's documentation that the declaration follows (the prefix
+//! `https://learn.microsoft.com/en-us/` is left out), and says in one line what a caller must know that the types do
+//! not. `check.py` in `windows-sdk/` compares each declaration with the SDK's header.
+//!
+//! Conventions: a `BOOL` result is `Bool` (an `i32`, zero is failure, then `GetLastError`); a `BOOLEAN` result is a
+//! `u8`; a `HANDLE` is a `Handle` (`usize`); a pointer to a wide string is `*const u16` (zero-ended UTF-16);
+//! `LPVOID` is `*mut u8`; an optional pointer is passed as null (`core::ptr::null_mut()`). A function that cannot
+//! fail and touches no memory is `safe`. A callback that may be null (a timer's or a copy's completion routine) is a
+//! `usize`: pass 0 (or the address of an `extern "win64"` function of the program, as `CreateThread` takes). `std` never
+//! starts a thread or maps pages itself: the runtime does; the thread functions at the end are for a program's own callbacks.
+
+use crate::os::windows::types::{Bool, ByHandleFileInformation, FileTime, Handle, Overlapped};
+
+unsafe extern "win64" {
+    // ---- Process, errors, arguments, environment
+
+    /// win32/api/processthreadsapi/nf-processthreadsapi-exitprocess. Keeps 32 bits of the code. Does not return.
+    #[unconfined]
+    pub safe fn ExitProcess(exit_code: u32) -> !;
+
+    /// win32/api/processthreadsapi/nf-processthreadsapi-getcurrentprocess. A pseudo handle (-1): do not close it.
+    pub safe fn GetCurrentProcess() -> Handle;
+
+    /// win32/api/processthreadsapi/nf-processthreadsapi-getcurrentprocessid.
+    pub safe fn GetCurrentProcessId() -> u32;
+
+    /// win32/api/errhandlingapi/nf-errhandlingapi-getlasterror. Per thread. Call it right after the failing call.
+    pub safe fn GetLastError() -> u32;
+
+    /// win32/api/errhandlingapi/nf-errhandlingapi-setlasterror.
+    pub safe fn SetLastError(code: u32);
+
+    /// win32/api/libloaderapi/nf-libloaderapi-getmodulefilenamew. `module` 0 is the program. A short buffer
+    /// truncates and gives `size` with `ERROR_INSUFFICIENT_BUFFER`. Sizes are in UTF-16 units.
+    pub fn GetModuleFileNameW(module: Handle, file_name: *mut u16, size: u32) -> u32;
+
+    /// win32/api/processenv/nf-processenv-getcommandlinew. One string, owned by the system. Do not free or change it.
+    pub fn GetCommandLineW() -> *const u16;
+
+    /// win32/api/processenv/nf-processenv-getenvironmentstringsw. `A=1\0B=2\0\0`, free with the next function.
+    pub fn GetEnvironmentStringsW() -> *mut u16;
+
+    /// win32/api/processenv/nf-processenv-freeenvironmentstringsw.
+    pub fn FreeEnvironmentStringsW(environment: *mut u16) -> Bool;
+
+    // ---- Waiting and counting processors
+
+    /// win32/api/synchapi/nf-synchapi-sleep. Whole milliseconds, and may be a little short.
+    pub safe fn Sleep(milliseconds: u32);
+
+    /// win32/api/synchapi/nf-synchapi-waitforsingleobject. `WAIT_OBJECT_0`, `WAIT_TIMEOUT` or `WAIT_FAILED`.
+    pub fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+
+    /// win32/api/handleapi/nf-handleapi-gethandleinformation. Writes the flags of `object` (`HANDLE_FLAG_INHERIT` is 1,
+    /// `HANDLE_FLAG_PROTECT_FROM_CLOSE` is 2) to `flags`. Works on a socket, which is a kernel handle. 0 on failure.
+    pub fn GetHandleInformation(object: Handle, flags: *mut u32) -> Bool;
+
+    /// win32/api/handleapi/nf-handleapi-sethandleinformation. `mask` says which flags to change, `flags` their new
+    /// values (`HANDLE_FLAG_INHERIT`). Works on a socket, which is a kernel handle.
+    pub fn SetHandleInformation(object: Handle, mask: u32, flags: u32) -> Bool;
+
+    /// win32/api/handleapi/nf-handleapi-closehandle. Not for sockets, nor for `FindFirstFile` handles.
+    pub fn CloseHandle(object: Handle) -> Bool;
+
+    /// win32/api/winbase/nf-winbase-getactiveprocessorcount. `ALL_PROCESSOR_GROUPS` for all. 0 on failure.
+    pub safe fn GetActiveProcessorCount(group: u16) -> u32;
+
+    /// win32/api/winbase/nf-winbase-getprocessaffinitymask.
+    pub fn GetProcessAffinityMask(process: Handle, process_mask: *mut usize, system_mask: *mut usize) -> Bool;
+
+    // ---- Strings
+
+    /// win32/api/stringapiset/nf-stringapiset-comparestringordinal. Compares two UTF-16 strings by code
+    /// unit with the system's upper-case table when `ignore_case` is true. The lengths are in units, -1 for zero-ended.
+    /// 1 less than, 2 equal, 3 greater than; 0 on failure.
+    pub fn CompareStringOrdinal(first: *const u16, first_length: i32, second: *const u16, second_length: i32, ignore_case: Bool) -> i32;
+
+    // ---- Time
+
+    /// win32/api/profileapi/nf-profileapi-queryperformancecounter. Always succeeds since Windows XP.
+    pub fn QueryPerformanceCounter(count: *mut i64) -> Bool;
+
+    /// win32/api/profileapi/nf-profileapi-queryperformancefrequency. Fixed at boot: ask once.
+    pub fn QueryPerformanceFrequency(frequency: *mut i64) -> Bool;
+
+    /// win32/api/sysinfoapi/nf-sysinfoapi-getsystemtimepreciseasfiletime. UTC, 100 ns since 1601. Windows 8 or later.
+    pub fn GetSystemTimePreciseAsFileTime(time: *mut FileTime);
+
+    /// win32/api/synchapi/nf-synchapi-createwaitabletimerexw. `flags` may be `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`
+    /// (Windows 10 1803). `access` is `TIMER_ALL_ACCESS` or `TIMER_MODIFY_STATE | SYNCHRONIZE`. Close the handle.
+    pub fn CreateWaitableTimerExW(attributes: *mut u8, name: *const u16, flags: u32, access: u32) -> Handle;
+
+    /// win32/api/synchapi/nf-synchapi-setwaitabletimerex. `due_time` in 100 ns, negative is relative. The page does
+    /// not say what a null `wake_context` means, but the SDK takes null for none; pass null and test it.
+    pub fn SetWaitableTimerEx(
+        timer: Handle,
+        due_time: *const i64,
+        period: i32,
+        completion_routine: usize,
+        argument: *mut u8,
+        wake_context: *mut u8,
+        tolerable_delay: u32,
+    ) -> Bool;
+
+    // ---- Standard streams and the console
+
+    /// win32/console/getstdhandle. `STD_INPUT_HANDLE` and so on. Null: no such stream. `INVALID_HANDLE_VALUE`: failed.
+    pub safe fn GetStdHandle(which: u32) -> Handle;
+
+    /// win32/console/getconsolemode. Fails on a handle that is not a console.
+    pub fn GetConsoleMode(console: Handle, mode: *mut u32) -> Bool;
+
+    /// win32/console/writeconsole (the `W` form). `count` is in UTF-16 units. `reserved` must be null.
+    /// Fails on a handle that is redirected to a file or pipe.
+    pub fn WriteConsoleW(
+        console: Handle,
+        buffer: *const u16,
+        count: u32,
+        written: *mut u32,
+        reserved: *mut u8,
+    ) -> Bool;
+
+    /// win32/console/readconsole (the `W` form). `control` may be null.
+    pub fn ReadConsoleW(
+        console: Handle,
+        buffer: *mut u16,
+        count: u32,
+        read: *mut u32,
+        control: *mut u8,
+    ) -> Bool;
+
+    /// win32/api/fileapi/nf-fileapi-getfiletype. `FILE_TYPE_UNKNOWN` is also the answer on failure:
+    /// then `GetLastError` is not 0.
+    pub fn GetFileType(file: Handle) -> u32;
+
+    // ---- Files
+
+    /// win32/api/fileapi/nf-fileapi-createfilew. `INVALID_HANDLE_VALUE` on failure. A directory needs
+    /// `FILE_FLAG_BACKUP_SEMANTICS`. A null `security` makes the handle not inheritable.
+    pub fn CreateFileW(
+        file_name: *const u16,
+        desired_access: u32,
+        share_mode: u32,
+        security: *mut u8,
+        creation_disposition: u32,
+        flags_and_attributes: u32,
+        template_file: Handle,
+    ) -> Handle;
+
+    /// win32/api/fileapi/nf-fileapi-reopenfile. Opens the file of `original` again, as a second file object with its own
+    /// file position (0), so that a read or a write on it leaves the first one's position alone. Measured on Windows 11 and
+    /// Server 2025: it does not check the rights of `original` (a handle for reading only can be reopened for writing, if the
+    /// file's own permissions allow it), it does not copy `FILE_FLAG_WRITE_THROUGH`, it fails on a pipe
+    /// (`ERROR_PIPE_BUSY`) and a directory (`ERROR_ACCESS_DENIED`), and it fails with `ERROR_SHARING_VIOLATION` if
+    /// `original` was opened without sharing. `flags` are `FILE_FLAG_*` and `FILE_ATTRIBUTE_*` as for `CreateFileW`; 0 gives a
+    /// synchronous handle.
+    pub fn ReOpenFile(original: Handle, desired_access: u32, share_mode: u32, flags: u32) -> Handle;
+
+    /// win32/api/fileapi/nf-fileapi-readfile. `count` is a `DWORD`. A synchronous handle with an `overlapped`
+    /// offset reads there and also moves the file pointer. A pipe whose writer is gone fails with `ERROR_BROKEN_PIPE`.
+    pub fn ReadFile(
+        file: Handle,
+        buffer: *mut u8,
+        count: u32,
+        read: *mut u32,
+        overlapped: *mut Overlapped,
+    ) -> Bool;
+
+    /// win32/api/fileapi/nf-fileapi-writefile. Same rules as `ReadFile`. Offset `0xFFFFFFFF`, `0xFFFFFFFF` appends.
+    pub fn WriteFile(
+        file: Handle,
+        buffer: *const u8,
+        count: u32,
+        written: *mut u32,
+        overlapped: *mut Overlapped,
+    ) -> Bool;
+
+    /// win32/api/fileapi/nf-fileapi-flushfilebuffers. Needs write access. Fails on a console.
+    pub fn FlushFileBuffers(file: Handle) -> Bool;
+
+    /// win32/api/fileapi/nf-fileapi-setfilepointerex. `distance` is a `LARGE_INTEGER`, `method` is `FILE_BEGIN` and so on.
+    /// Not for pipes. Past the end is allowed.
+    pub fn SetFilePointerEx(file: Handle, distance: i64, new_position: *mut i64, method: u32) -> Bool;
+
+    /// win32/api/fileapi/nf-fileapi-getfilesizeex.
+    pub fn GetFileSizeEx(file: Handle, size: *mut i64) -> Bool;
+
+    /// win32/api/fileapi/nf-fileapi-getfileinformationbyhandle. Not for pipes.
+    pub fn GetFileInformationByHandle(file: Handle, information: *mut ByHandleFileInformation) -> Bool;
+
+    /// win32/api/winbase/nf-winbase-getfileinformationbyhandleex. `class` is `FILE_INFO_BY_HANDLE_CLASS`
+    /// (an `int`: `FileBasicInfo` and so on in `consts.rt`). `size` is in bytes.
+    pub fn GetFileInformationByHandleEx(file: Handle, class: u32, information: *mut u8, size: u32) -> Bool;
+
+    /// win32/api/fileapi/nf-fileapi-setfileinformationbyhandle. Rename, delete-on-close, end of file and times.
+    pub fn SetFileInformationByHandle(file: Handle, class: u32, information: *mut u8, size: u32) -> Bool;
+
+    /// win32/api/fileapi/nf-fileapi-getfileattributesw. `INVALID_FILE_ATTRIBUTES` on failure.
+    pub fn GetFileAttributesW(file_name: *const u16) -> u32;
+
+    /// win32/api/fileapi/nf-fileapi-setfileattributesw.
+    pub fn SetFileAttributesW(file_name: *const u16, attributes: u32) -> Bool;
+
+    /// win32/api/fileapi/nf-fileapi-setfiletime. Needs `FILE_WRITE_ATTRIBUTES`. Null leaves a time as it is.
+    pub fn SetFileTime(
+        file: Handle,
+        creation: *const FileTime,
+        last_access: *const FileTime,
+        last_write: *const FileTime,
+    ) -> Bool;
+
+    /// win32/api/fileapi/nf-fileapi-lockfileex. Mandatory byte-range lock. `overlapped` is required: it holds the start.
+    pub fn LockFileEx(
+        file: Handle,
+        flags: u32,
+        reserved: u32,
+        length_low: u32,
+        length_high: u32,
+        overlapped: *mut Overlapped,
+    ) -> Bool;
+
+    /// win32/api/fileapi/nf-fileapi-unlockfileex. The range must be exactly one that was locked.
+    pub fn UnlockFileEx(
+        file: Handle,
+        reserved: u32,
+        length_low: u32,
+        length_high: u32,
+        overlapped: *mut Overlapped,
+    ) -> Bool;
+
+    // ---- Names and directories
+
+    /// win32/api/fileapi/nf-fileapi-createdirectoryw. Only the last component is made.
+    pub fn CreateDirectoryW(path_name: *const u16, security: *mut u8) -> Bool;
+
+    /// win32/api/winbase/nf-winbase-movefileexw. `MOVEFILE_REPLACE_EXISTING` replaces a file, never a directory.
+    pub fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> Bool;
+
+    /// win32/api/winbase/nf-winbase-createhardlinkw. The NEW name comes first. `security` must be null.
+    pub fn CreateHardLinkW(new_name: *const u16, existing: *const u16, security: *mut u8) -> Bool;
+
+    /// win32/api/winbase/nf-winbase-createsymboliclinkw. The result is a `BOOLEAN`, one byte. The LINK comes first.
+    /// Needs a privilege, or Developer Mode with `SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE`.
+    pub fn CreateSymbolicLinkW(link: *const u16, target: *const u16, flags: u32) -> u8;
+
+    /// win32/api/ioapiset/nf-ioapiset-deviceiocontrol. For `FSCTL_GET_REPARSE_POINT` (reading a link).
+    /// `returned` may be null only with an `overlapped`.
+    pub fn DeviceIoControl(
+        device: Handle,
+        control_code: u32,
+        in_buffer: *mut u8,
+        in_size: u32,
+        out_buffer: *mut u8,
+        out_size: u32,
+        returned: *mut u32,
+        overlapped: *mut Overlapped,
+    ) -> Bool;
+
+    /// win32/api/winbase/nf-winbase-getcurrentdirectory (the `W` form). A short buffer gives the size needed with the zero.
+    pub fn GetCurrentDirectoryW(size: u32, buffer: *mut u16) -> u32;
+
+    /// win32/api/winbase/nf-winbase-setcurrentdirectory (the `W` form). Process-wide.
+    pub fn SetCurrentDirectoryW(path_name: *const u16) -> Bool;
+
+    /// win32/api/fileapi/nf-fileapi-getfullpathnamew. Does not look at the disk. `file_part` may be null.
+    pub fn GetFullPathNameW(
+        file_name: *const u16,
+        size: u32,
+        buffer: *mut u16,
+        file_part: *mut *mut u16,
+    ) -> u32;
+
+    /// win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew. `flags` 0 is `VOLUME_NAME_DOS | FILE_NAME_NORMALIZED`.
+    /// The answer starts with `\\?\`.
+    pub fn GetFinalPathNameByHandleW(file: Handle, buffer: *mut u16, size: u32, flags: u32) -> u32;
+
+    /// win32/api/fileapi/nf-fileapi-gettemppathw. Ends with a backslash. `size` of 261 is enough.
+    pub fn GetTempPathW(size: u32, buffer: *mut u16) -> u32;
+
+    /// win32/api/sysinfoapi/nf-sysinfoapi-getsystemdirectoryw. The length in units without the zero if it fits, else the
+    /// size that is needed with the zero, and 0 for a failure. No backslash at the end (except for a root).
+    pub fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+
+    // ---- Pipes and handles
+
+    /// win32/api/namedpipeapi/nf-namedpipeapi-createpipe. A null `attributes` makes both ends not inheritable.
+    pub fn CreatePipe(read_pipe: *mut Handle, write_pipe: *mut Handle, attributes: *mut u8, size: u32) -> Bool;
+
+    /// win32/api/handleapi/nf-handleapi-duplicatehandle. Both process handles are `GetCurrentProcess()` for a copy
+    /// in this process. The copy shares the file position.
+    pub fn DuplicateHandle(
+        source_process: Handle,
+        source: Handle,
+        target_process: Handle,
+        target: *mut Handle,
+        desired_access: u32,
+        inherit: Bool,
+        options: u32,
+    ) -> Bool;
+
+    // ---- Threads, thread slots and callbacks. The runtime makes `std`'s threads; these are for a program that gives
+    // Windows a function of its own to call (an `extern "win64"` function), and for the runtime when it has one.
+
+    /// win32/api/processthreadsapi/nf-processthreadsapi-createthread. `start` is the address of an `extern "win64"`
+    /// function `fn(*mut u8) -> u32` of the program, which Windows calls on the new thread (a callback, see the compiler's
+    /// `backend/windows/src/enter.rt`), with `parameter`. `stack_size` 0 is the program's default. Writes the thread's id
+    /// to `thread_id` unless null. A handle, or 0 on failure; close it.
+    pub fn CreateThread(
+        attributes: *mut u8,
+        stack_size: usize,
+        start: usize,
+        parameter: *mut u8,
+        flags: u32,
+        thread_id: *mut u32,
+    ) -> Handle;
+
+    /// win32/api/processthreadsapi/nf-processthreadsapi-getexitcodethread. The value that the thread's start routine
+    /// returned, or 259 (`STILL_ACTIVE`) while it runs. 0 on failure.
+    pub fn GetExitCodeThread(thread: Handle, exit_code: *mut u32) -> Bool;
+
+    /// win32/api/processthreadsapi/nf-processthreadsapi-tlsalloc. A slot of the process that each thread has its own
+    /// value in, which starts as 0. `TLS_OUT_OF_INDEXES` (0xFFFFFFFF) on failure. The runtime keeps a thread's record in
+    /// one when the program has callbacks.
+    pub safe fn TlsAlloc() -> u32;
+
+    /// win32/api/processthreadsapi/nf-processthreadsapi-tlsgetvalue. This thread's value of the slot, 0 if it has none.
+    pub safe fn TlsGetValue(index: u32) -> *mut u8;
+
+    /// win32/api/processthreadsapi/nf-processthreadsapi-tlssetvalue. This thread's value of the slot. 0 on failure.
+    pub fn TlsSetValue(index: u32, value: *mut u8) -> Bool;
+
+    /// win32/api/winnls/nf-winnls-enumsystemlocalesex. Calls `procedure`, an `extern "win64"` function
+    /// `fn(*mut u16, u32, isize) -> i32` of the program, on this thread for each locale, with the locale's name, `flags`
+    /// and `parameter`, until it answers 0. `LOCALE_WINDOWS` (1) is the locales that Windows has. 0 on failure.
+    pub fn EnumSystemLocalesEx(procedure: usize, flags: u32, parameter: isize, reserved: *mut u8) -> Bool;
+
+    /// win32/api/consoleapi/nf-consoleapi-setconsolectrlhandler. `handler` is the address of an `extern "win64"` function
+    /// `fn(u32) -> i32` of the program, which Windows calls on a thread that it makes, with the control type
+    /// (`CTRL_C_EVENT` 0, `CTRL_BREAK_EVENT` 1, ...); it answers 1 if it dealt with the event. `add` 1 adds it, 0 removes it.
+    pub fn SetConsoleCtrlHandler(handler: extern "win64" fn(u32) -> i32, add: Bool) -> Bool;
+
+    /// win32/api/wincon/nf-wincon-generateconsolectrlevent. `CTRL_C_EVENT` (0) or `CTRL_BREAK_EVENT` (1) to the processes
+    /// of the group, which share this one's console. 0 on failure (no console, for one).
+    pub fn GenerateConsoleCtrlEvent(control: u32, process_group: u32) -> Bool;
+}
+
+// ---- Copying a file and the standard handles (a block of its own, for `std::fs::copy` and `dup2` of 0 to 2)
+
+unsafe extern "win64" {
+    /// win32/api/winbase/nf-winbase-copyfileexw. Copies the file (data, attributes, times, alternate data streams) and
+    /// follows a symbolic link at `existing`. `progress` and `data` are the routine that is told how it goes (0 and null:
+    /// none, and `std` takes no routine, so a program that copies needs no callback), `cancel` a flag that stops the copy
+    /// (null), `flags` 0 as Rust's `std::fs::copy` passes it. Fails with `ERROR_SHARING_VIOLATION` when both names are
+    /// the same file, and with `ERROR_ACCESS_DENIED` when `existing` is a directory. 0 on failure.
+    pub fn CopyFileExW(
+        existing: *const u16,
+        new_name: *const u16,
+        progress: usize,
+        data: *mut u8,
+        cancel: *mut i32,
+        flags: u32,
+    ) -> Bool;
+
+    /// win32/console/setstdhandle. `which` is `STD_INPUT_HANDLE`, `STD_OUTPUT_HANDLE` or `STD_ERROR_HANDLE`. It changes
+    /// what `GetStdHandle` answers from then on, for this process only, and closes nothing. 0 on failure.
+    pub fn SetStdHandle(which: u32, handle: Handle) -> Bool;
+}
+
+// ---- Loading a library while the program runs. `std` loads none: these are for a program that uses one which may not
+// be there (a driver, the web view), so that it still starts without it
+
+unsafe extern "win64" {
+    /// win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw. `file` is 0. With `flags` 0 it looks in the program's folder
+    /// and the current one too, where someone else may have put a library of this name: pass `LOAD_LIBRARY_SEARCH_SYSTEM32`
+    /// (0x800) for one of the system's. 0 on failure.
+    pub fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
+
+    /// win32/api/libloaderapi/nf-libloaderapi-getprocaddress. The address of a function of the library, and 0 if it has
+    /// none of this name (zero-ended, not UTF-16). Nothing says what the function takes: the caller has to know.
+    pub fn GetProcAddress(library: Handle, name: *const u8) -> usize;
+}

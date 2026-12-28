@@ -1,0 +1,461 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The control calls on a descriptor: `fsync`, `fdatasync`, `ftruncate`, `flock`, `fchmod`, `chmod` and `utimensat`, and
+//! `truncate`, which is `ftruncate` of a file that it opens by name.
+//!
+//! None of these needs anything but the handle (`ReOpenFile` of it makes a second handle when the descriptor's own
+//! lacks the access that the call needs, so the second handle is the same file whatever has happened to its name; a
+//! directory, which `ReOpenFile` refuses, is opened by its name and compared before anything is changed, `query.rt`;
+//! nothing is remembered between calls). `copy_file_range` has no body here on purpose: it answers `ENOSYS`, which
+//! `std::fs::copy` takes as "copy it yourself" (`fs/control.rt`).
+//!
+//! | Call | Windows | Page of Microsoft's documentation |
+//! |---|---|---|
+//! | `fsync`, `fdatasync` | `FlushFileBuffers` (one kind of flush for both) | `fileapi/nf-fileapi-flushfilebuffers`: "The file handle must have the GENERIC_WRITE access right." |
+//! | `ftruncate` | `SetFileInformationByHandle`, `FileEndOfFileInfo` | `fileapi/nf-fileapi-setendoffile`: "If the file is extended, the contents of the file between the old end of the file and the new end of the file are not defined." |
+//! | `truncate` | `openat` for writing, `ftruncate`, `close` (a link is followed, a directory is `EISDIR`) | as `ftruncate` |
+//! | `flock` | `LockFileEx` and `UnlockFileEx` over the whole file | `fileapi/nf-fileapi-lockfileex` |
+//! | `fchmod`, `chmod` | the read-only attribute, `SetFileInformationByHandle`, `FileBasicInfo` | `fileapi/nf-fileapi-setfileinformationbyhandle` |
+//! | `utimensat` | `SetFileTime` | `fileapi/nf-fileapi-setfiletime`: "The handle must have been created using the CreateFile function with the FILE_WRITE_ATTRIBUTES access right." |
+//!
+//! What Linux does that Windows cannot, and what each call answers then, is in the doc of the call.
+//!
+//! A socket (`net::is_socket`: a number whose two low bits are 01) is a descriptor too, but not a handle: it is never
+//! given to Windows. First it is looked at to be open (`EBADF` if not, `query.rt`), and then: `fsync`, `fdatasync` and
+//! `ftruncate` are `EINVAL` (Linux says so for a socket); `flock`, `fchmod` and `utimensat` with an empty path are
+//! `EOPNOTSUPP`, because Windows has no lock, mode or time for a socket and a 0 would promise what nothing keeps; a
+//! name below a socket (`utimensat`, and `newfstatat` of `stat.rt`) is `ENOTDIR`.
+
+use crate::os::windows::consts::{
+    ERROR_ACCESS_DENIED, ERROR_NOT_LOCKED, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, GENERIC_WRITE, LOCKFILE_EXCLUSIVE_LOCK,
+    LOCKFILE_FAIL_IMMEDIATELY,
+    OPEN_EXISTING, FileBasicInfo as BASIC_CLASS, FileEndOfFileInfo as END_OF_FILE_CLASS,
+};
+use crate::os::windows::error::{EACCES, EINVAL, EOPNOTSUPP, errno_of};
+use crate::os::windows::handle::is_invalid;
+use crate::os::windows::kernel32::{
+    CloseHandle, CreateFileW, FlushFileBuffers, GetFileInformationByHandleEx, GetLastError,
+    GetSystemTimePreciseAsFileTime, LockFileEx, SetFileInformationByHandle, SetFileTime, UnlockFileEx, WriteFile,
+};
+use crate::os::windows::types::{FileBasicInfo, FileTime, Handle, Overlapped};
+
+use crate::os::windows::paths::{AT_FDCWD, c_string, confirm, resolve};
+use super::io::close;
+use super::open::openat;
+use super::query::{base_of, handle_unless_socket, reopen, require_disk};
+use super::status::{attributes_for_mode, halves_of, ticks_of_unix};
+
+const LOCK_SH: u32 = 1;
+const LOCK_EX: u32 = 2;
+const LOCK_NB: u32 = 4;
+const LOCK_UN: u32 = 8;
+
+const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+const AT_EMPTY_PATH: u32 = 0x1000;
+/// `UTIME_NOW` and `UTIME_OMIT` of `linux/stat.h`, in a `timespec`'s nanoseconds.
+const UTIME_NOW: i64 = 0x3FFF_FFFF;
+const UTIME_OMIT: i64 = 0x3FFF_FFFE;
+
+// ---- Flush and size
+
+/// `fsync(file)`. `FlushFileBuffers` needs write access; a descriptor that has none (a file opened to read, a
+/// directory) is flushed through a second handle that has it, as Linux flushes the file whatever the descriptor can do.
+/// A file that cannot be opened for writing at all (read-only attribute, a directory) has nothing of this process's to
+/// flush: 0.
+///
+/// A pipe, a console or a device is `EINVAL`, as Linux has it: `FlushFileBuffers` on a pipe would wait for the reader.
+///
+/// A directory cannot be flushed on Windows, and the answer 0 does not make a rename in it durable.
+#[partial]
+#[unconfined]
+pub unsafe fn fsync(file: u32) -> isize {
+    // A socket has nothing to flush: `EINVAL`, as Linux has it for a descriptor that does not support `fsync`.
+    let handle = match handle_unless_socket(file, EINVAL) {
+        Ok(handle) => handle,
+        Err(errno) => return -(errno as isize),
+    };
+    match flush(handle) {
+        Ok(()) => 0,
+        Err(errno) => -(errno as isize),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn flush(handle: Handle) -> Result<(), u16> {
+    require_disk(handle)?;
+    if unsafe { FlushFileBuffers(handle) } != 0 {
+        return Ok(());
+    }
+    let code = unsafe { GetLastError() };
+    if code != ERROR_ACCESS_DENIED {
+        return Err(errno_of(code));
+    }
+    let second = match reopen(handle, GENERIC_WRITE) {
+        Ok(second) => second,
+        Err(EACCES) => return Ok(()),
+        Err(errno) => return Err(errno),
+    };
+    let ok = unsafe { FlushFileBuffers(second) };
+    let code = unsafe { GetLastError() };
+    unsafe { CloseHandle(second) };
+    if ok != 0 || code == ERROR_ACCESS_DENIED {
+        return Ok(());
+    }
+    Err(errno_of(code))
+}
+
+/// `fdatasync(file)`: Windows has one kind of flush.
+#[partial]
+#[unconfined]
+pub unsafe fn fdatasync(file: u32) -> isize {
+    unsafe { fsync(file) }
+}
+
+/// `ftruncate(file, size)`: cuts the file, or extends it (past 4 GiB too: the size is 64 bits). The file pointer stays
+/// where it is. A descriptor that cannot write is `EINVAL`, as Linux has it (an `O_APPEND` one can: the end is set
+/// through a second handle), and so is a pipe or a console. A size of 2^63 or more is a negative `off_t`: `EINVAL`.
+/// What is added when the file grows is zeros on NTFS, which Microsoft's page does not promise ("not defined").
+#[partial]
+#[unconfined]
+pub unsafe fn ftruncate(file: u32, size: usize) -> isize {
+    // A socket cannot be cut: `EINVAL`, as on Linux.
+    let handle = match handle_unless_socket(file, EINVAL) {
+        Ok(handle) => handle,
+        Err(errno) => return -(errno as isize),
+    };
+    if let Err(errno) = require_disk(handle) {
+        return -(errno as isize);
+    }
+    if size > 0x7FFF_FFFF_FFFF_FFFF {
+        return -(EINVAL as isize);
+    }
+    // At most `i64::MAX`, tested above.
+    let mut end = size as i64;
+    let ok = unsafe { SetFileInformationByHandle(handle, END_OF_FILE_CLASS, &mut end as *mut i64 as *mut u8, 8) };
+    if ok != 0 {
+        return 0;
+    }
+    let code = unsafe { GetLastError() };
+    if code != ERROR_ACCESS_DENIED {
+        return -(errno_of(code) as isize);
+    }
+    // The handle cannot set the end of the file. Either it is not open for writing (`EINVAL`, as Linux) or it was
+    // opened with `O_APPEND`, which `openat` gives `FILE_APPEND_DATA` without `FILE_WRITE_DATA`, and Linux allows
+    // `ftruncate` there. A write of no bytes tells them apart: it needs one of the two rights and sends nothing (the
+    // page of `WriteFile`).
+    let mut put: u32 = 0;
+    if unsafe { WriteFile(handle, 0 as *const u8, 0, &mut put as *mut u32, 0 as *mut Overlapped) } == 0 {
+        return -(EINVAL as isize);
+    }
+    // An append descriptor: the end is set through a second handle of the same file, which has the right (`reopen`). It
+    // has its own file pointer, which nothing here moves, and the descriptor's is not touched.
+    let second = match reopen(handle, GENERIC_WRITE) {
+        Ok(second) => second,
+        Err(errno) => return -(errno as isize),
+    };
+    let ok = unsafe { SetFileInformationByHandle(second, END_OF_FILE_CLASS, &mut end as *mut i64 as *mut u8, 8) };
+    let code = unsafe { GetLastError() };
+    unsafe { CloseHandle(second) };
+    if ok == 0 {
+        return -(errno_of(code) as isize);
+    }
+    0
+}
+
+/// `O_WRONLY` of Linux.
+const O_WRONLY: u32 = 1;
+
+/// `truncate(path, size, path_size)`: cuts the file that `path` names (a link is followed), or extends it, as
+/// `ftruncate`. It is `openat` for writing, `ftruncate` and `close`, so that its refusals are theirs: a file that cannot
+/// be written is `EACCES`, a directory `EISDIR`, a name that is not there `ENOENT`. The file is closed whatever
+/// `ftruncate` says.
+#[partial]
+#[unconfined]
+pub unsafe fn truncate(path: *const u8, size: usize, path_size: usize) -> isize {
+    let file = unsafe { openat(AT_FDCWD, path, O_WRONLY, 0, path_size) };
+    if file < 0 {
+        return file;
+    }
+    let answer = unsafe { ftruncate(file as u32, size) };
+    unsafe { close(file as u32) };
+    answer
+}
+
+// ---- Locks
+
+/// `flock(file, operation)`: a lock on the whole file (`LockFileEx`, bytes 0 to 2^64 - 1). `operation` is `LOCK_SH`,
+/// `LOCK_EX` or `LOCK_UN`, with `LOCK_NB` to fail with `EAGAIN` instead of waiting; anything else is `EINVAL`.
+///
+/// What differs from Linux, all from the `LockFileEx` page:
+///
+/// - The lock belongs to the handle, and a duplicate of the handle shares it, as `flock`'s belongs to the open file.
+///   A second `openat` of the same file in this process is a different owner: it waits or gets `EAGAIN`, as on
+///   Linux.
+/// - It is mandatory. A byte range that is locked exclusively cannot be read or written through any other handle
+///   (`read` and `write` answer `EAGAIN`), and a shared lock denies writes through every handle, "including the process
+///   that first locks the region": after `LOCK_SH`, `write` on the same descriptor fails with `EAGAIN`.
+/// - A lock is held once per handle. A call that converts (`LOCK_SH` to `LOCK_EX`) first lets go of the old lock, as
+///   Linux's manual says it may, so a `LOCK_NB` conversion that fails has lost the old lock on both.
+/// - `LOCK_UN` of a file that is not locked is 0.
+/// - A directory handle cannot be locked: `EINVAL`.
+#[partial]
+#[unconfined]
+pub unsafe fn flock(file: u32, operation: u32) -> isize {
+    // Linux locks a socket's inode. Windows has no lock for a socket: `LockFileEx` is for files, and a lock that is
+    // quietly not taken would let two programs think that they hold it. `EOPNOTSUPP` says that the descriptor has no
+    // such operation, which is what Linux answers for a file system that cannot lock.
+    let handle = match handle_unless_socket(file, EOPNOTSUPP) {
+        Ok(handle) => handle,
+        Err(errno) => return -(errno as isize),
+    };
+    let kind = operation & (LOCK_SH | LOCK_EX | LOCK_UN);
+    if operation & !(LOCK_SH | LOCK_EX | LOCK_NB | LOCK_UN) != 0
+        || (kind != LOCK_SH && kind != LOCK_EX && kind != LOCK_UN)
+    {
+        return -(EINVAL as isize);
+    }
+    let mut range = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: 0 };
+    if unsafe { UnlockFileEx(handle, 0, 0xFFFF_FFFF, 0xFFFF_FFFF, &mut range as *mut Overlapped) } == 0 {
+        let code = unsafe { GetLastError() };
+        if code != ERROR_NOT_LOCKED {
+            return -(errno_of(code) as isize);
+        }
+    }
+    if kind == LOCK_UN {
+        return 0;
+    }
+    let mut flags: u32 = 0;
+    if kind == LOCK_EX {
+        flags |= LOCKFILE_EXCLUSIVE_LOCK;
+    }
+    if operation & LOCK_NB != 0 {
+        flags |= LOCKFILE_FAIL_IMMEDIATELY;
+    }
+    let mut range = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: 0 };
+    if unsafe { LockFileEx(handle, flags, 0, 0xFFFF_FFFF, 0xFFFF_FFFF, &mut range as *mut Overlapped) } == 0 {
+        return -(errno_of(unsafe { GetLastError() }) as isize);
+    }
+    0
+}
+
+// ---- Permissions and times
+
+/// Sets or clears the read-only attribute of the file behind `handle` by the owner's write bit of `mode`. The handle
+/// needs `FILE_READ_ATTRIBUTES` and `FILE_WRITE_ATTRIBUTES`. The times in the structure are 0, which leaves them.
+#[partial]
+#[unconfined]
+fn set_mode(handle: Handle, mode: u32) -> Result<(), u16> {
+    let mut basic =
+        FileBasicInfo { creation_time: 0, last_access_time: 0, last_write_time: 0, change_time: 0, attributes: 0 };
+    let size = core::mem::size_of::<FileBasicInfo>() as u32;
+    let at = &mut basic as *mut FileBasicInfo as *mut u8;
+    if unsafe { GetFileInformationByHandleEx(handle, BASIC_CLASS, at, size) } == 0 {
+        return Err(errno_of(unsafe { GetLastError() }));
+    }
+    let wanted = attributes_for_mode(basic.attributes, mode);
+    if wanted == basic.attributes {
+        return Ok(());
+    }
+    let mut change =
+        FileBasicInfo { creation_time: 0, last_access_time: 0, last_write_time: 0, change_time: 0, attributes: wanted };
+    let at = &mut change as *mut FileBasicInfo as *mut u8;
+    if unsafe { SetFileInformationByHandle(handle, BASIC_CLASS, at, size) } == 0 {
+        return Err(errno_of(unsafe { GetLastError() }));
+    }
+    Ok(())
+}
+
+/// `fchmod(file, mode)`. Windows has one permission, the read-only attribute: it is set if the owner's write bit
+/// (0o200) of `mode` is clear and cleared if it is set (the same rule as the `mode` of `openat`). Every other bit
+/// (read, execute, group, other, setuid, sticky) has no effect and is not remembered: `stat` says 0o444 or 0o666 (0o555
+/// or 0o777 for a directory). On a directory the attribute is set too, and means nothing for what the directory holds
+/// (the `GetFileAttributes` page: not honored on directories). A descriptor that cannot write attributes (a file opened
+/// to read) is changed through a second handle.
+#[partial]
+#[unconfined]
+pub unsafe fn fchmod(file: u32, mode: u32) -> isize {
+    // A socket has no attribute to set, and `fstat` says 0o777 whatever was asked: `EOPNOTSUPP`, not a 0 that would
+    // promise a mode that nothing keeps.
+    let handle = match handle_unless_socket(file, EOPNOTSUPP) {
+        Ok(handle) => handle,
+        Err(errno) => return -(errno as isize),
+    };
+    match set_mode(handle, mode) {
+        Ok(()) => 0,
+        Err(EACCES) => {
+            let second = match reopen(handle, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES) {
+                Ok(second) => second,
+                Err(errno) => return -(errno as isize),
+            };
+            let answer = set_mode(second, mode);
+            unsafe { CloseHandle(second) };
+            match answer {
+                Ok(()) => 0,
+                Err(errno) => -(errno as isize),
+            }
+        }
+        Err(errno) => -(errno as isize),
+    }
+}
+
+/// `chmod(path, mode)`: as `fchmod` on what the path names (a link is followed).
+#[partial]
+#[unconfined]
+pub unsafe fn chmod(path: *const u8, mode: u32, path_size: usize) -> isize {
+    let target = match resolve(None, unsafe { c_string(path, path_size) }) {
+        Ok(target) => target,
+        Err(errno) => return -(errno as isize),
+    };
+    let name = &target.name;
+    let access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
+    let handle =
+        unsafe { CreateFileW(name.as_ptr(), access, 7, 0 as *mut u8, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0) };
+    if is_invalid(handle) {
+        return -(errno_of(unsafe { GetLastError() }) as isize);
+    }
+    let answer = set_mode(handle, mode);
+    unsafe { CloseHandle(handle) };
+    match answer {
+        Ok(()) => 0,
+        Err(errno) => -(errno as isize),
+    }
+}
+
+/// The 8 bytes at `at` of `bytes` as a signed little-endian number.
+#[partial]
+#[unconfined]
+unsafe fn i64_at(bytes: *const u8, at: usize) -> i64 {
+    let mut value: u64 = 0;
+    let mut index = 0;
+    while index < 8 {
+        value |= (unsafe { *bytes.add(at + index) } as u64) << (8 * index);
+        index += 1;
+    }
+    value as i64
+}
+
+/// One of the two times of `utimensat`: `None` for `UTIME_OMIT` (leave it), now for `UTIME_NOW`, else the given time.
+#[partial]
+#[unconfined]
+fn time_of(seconds: i64, nanoseconds: i64, now: FileTime) -> Result<Option<FileTime>, u16> {
+    if nanoseconds == UTIME_NOW {
+        return Ok(Some(now));
+    }
+    if nanoseconds == UTIME_OMIT {
+        return Ok(None);
+    }
+    let ticks = ticks_of_unix(seconds, nanoseconds)?;
+    let (low, high) = halves_of(ticks);
+    Ok(Some(FileTime { low, high }))
+}
+
+/// Sets the access and write times of the file behind `handle`. A `None` leaves the time.
+#[partial]
+#[unconfined]
+fn set_times(handle: Handle, accessed: &Option<FileTime>, modified: &Option<FileTime>) -> Result<(), u16> {
+    let a_pointer: *const FileTime = match accessed {
+        Some(time) => time as *const FileTime,
+        None => 0 as *const FileTime,
+    };
+    let m_pointer: *const FileTime = match modified {
+        Some(time) => time as *const FileTime,
+        None => 0 as *const FileTime,
+    };
+    if unsafe { SetFileTime(handle, 0 as *const FileTime, a_pointer, m_pointer) } == 0 {
+        return Err(errno_of(unsafe { GetLastError() }));
+    }
+    Ok(())
+}
+
+/// `utimensat(directory, path, times, flags)`: the access and write times, to 100 ns (a finer time is cut). `times` is
+/// two `timespec` (16 bytes each: seconds, nanoseconds), or null for both now. `UTIME_NOW` and `UTIME_OMIT` are
+/// understood in the nanoseconds. A time before 1601 or after the year 30828, and the first tick of 1601 (which
+/// `SetFileTime` reads as "leave it"), is `EINVAL`. An empty path with `AT_EMPTY_PATH` is the descriptor itself
+/// (`File::set_times` of `std`); `AT_SYMLINK_NOFOLLOW` sets the link's own times. The creation time is never changed.
+/// Any other flag is `EINVAL`.
+#[partial]
+#[unconfined]
+pub unsafe fn utimensat(directory: u32, path: *const u8, times: *const u8, flags: u32, path_size: usize) -> isize {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return -(EINVAL as isize);
+    }
+    let mut now = FileTime { low: 0, high: 0 };
+    unsafe { GetSystemTimePreciseAsFileTime(&mut now as *mut FileTime) };
+    let mut accessed: Option<FileTime> = Some(now);
+    let mut modified: Option<FileTime> = Some(now);
+    if !times.is_null() {
+        let (a_seconds, a_nanoseconds) = unsafe { (i64_at(times, 0), i64_at(times, 8)) };
+        let (m_seconds, m_nanoseconds) = unsafe { (i64_at(times, 16), i64_at(times, 24)) };
+        accessed = match time_of(a_seconds, a_nanoseconds, now) {
+            Ok(time) => time,
+            Err(errno) => return -(errno as isize),
+        };
+        modified = match time_of(m_seconds, m_nanoseconds, now) {
+            Ok(time) => time,
+            Err(errno) => return -(errno as isize),
+        };
+    }
+    let bytes = unsafe { c_string(path, path_size) };
+    // An empty name with `AT_EMPTY_PATH` and `AT_FDCWD` is the working directory (Linux's manual for `utimensat`),
+    // which is the name `.`: it goes the way of a name, and not that of a descriptor.
+    let here = bytes.len() == 0 && flags & AT_EMPTY_PATH != 0 && directory == AT_FDCWD;
+    let bytes: &[u8] = if here { &b"."[..] } else { bytes };
+    if bytes.len() == 0 && flags & AT_EMPTY_PATH != 0 {
+        // A socket has no times (`fstat` says the epoch): `EOPNOTSUPP`, as for `fchmod`.
+        let handle = match handle_unless_socket(directory, EOPNOTSUPP) {
+            Ok(handle) => handle,
+            Err(errno) => return -(errno as isize),
+        };
+        if accessed.is_none() && modified.is_none() {
+            return 0;
+        }
+        return match set_times(handle, &accessed, &modified) {
+            Ok(()) => 0,
+            // A descriptor that was opened to read has no right to write attributes (`GENERIC_READ` has none).
+            Err(EACCES) => {
+                let second = match reopen(handle, FILE_WRITE_ATTRIBUTES) {
+                    Ok(second) => second,
+                    Err(errno) => return -(errno as isize),
+                };
+                let answer = set_times(second, &accessed, &modified);
+                unsafe { CloseHandle(second) };
+                match answer {
+                    Ok(()) => 0,
+                    Err(errno) => -(errno as isize),
+                }
+            }
+            Err(errno) => -(errno as isize),
+        };
+    }
+    let base = match base_of(directory) {
+        Ok(base) => base,
+        Err(errno) => return -(errno as isize),
+    };
+    let target = match resolve(base, bytes) {
+        Ok(target) => target,
+        Err(errno) => return -(errno as isize),
+    };
+    let name = &target.name;
+    let reparse = if flags & AT_SYMLINK_NOFOLLOW != 0 { FILE_FLAG_OPEN_REPARSE_POINT } else { 0 };
+    let attributes = FILE_FLAG_BACKUP_SEMANTICS | reparse;
+    let handle =
+        unsafe { CreateFileW(name.as_ptr(), FILE_WRITE_ATTRIBUTES, 7, 0 as *mut u8, OPEN_EXISTING, attributes, 0) };
+    if is_invalid(handle) {
+        return -(errno_of(unsafe { GetLastError() }) as isize);
+    }
+    // The file has to be where the directory descriptor puts it (`paths.rt`): else the handle is closed, `ENOENT`.
+    let handle = match confirm(&target, handle) {
+        Ok(handle) => handle,
+        Err(errno) => return -(errno as isize),
+    };
+    let answer =
+        if accessed.is_none() && modified.is_none() { Ok(()) } else { set_times(handle, &accessed, &modified) };
+    unsafe { CloseHandle(handle) };
+    match answer {
+        Ok(()) => 0,
+        Err(errno) => -(errno as isize),
+    }
+}

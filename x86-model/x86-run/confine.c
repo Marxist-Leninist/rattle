@@ -23,6 +23,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,8 +48,12 @@ static char box[PATH_MAX], program[PATH_MAX];
 static int online, processors, first_group;
 static struct termios terminal;  // as the controlling terminal was at the start
 static struct rlimit noted[2];    // on data and address space, which would stop the stand-in
-static long persona;
+static pthread_mutex_t limits_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic long persona;
 enum { SET_ID = S_ISUID | S_ISGID };
+
+static void limits_lock_acquire(void) { pthread_mutex_lock(&limits_lock); }
+static void limits_lock_release(void) { pthread_mutex_unlock(&limits_lock); }
 
 // Landlock as of Linux 6.12, which older headers do not describe.
 struct ruleset {
@@ -121,7 +126,9 @@ void confine(const char *folder, const char *file, long stack, int net, int cpus
   limit.rlim_cur = MIN((rlim_t)stack, limit.rlim_max);
   must(setrlimit(RLIMIT_STACK, &limit) == 0, "stack limit");
   getrlimit(RLIMIT_DATA, &noted[0]), getrlimit(RLIMIT_AS, &noted[1]);
-  persona = syscall(SYS_personality, ~0u);
+  // Prevent a forked stand-in from inheriting limits_lock held by a sibling serve thread.
+  pthread_atfork(limits_lock_acquire, limits_lock_release, limits_lock_release);
+  atomic_store_explicit(&persona, syscall(SYS_personality, ~0u), memory_order_relaxed);
 
   uint64_t devices = IOCTL_DEV | LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_BLOCK;
   errno = ENOTSUP;
@@ -394,12 +401,13 @@ static int foreign(int group) {
 }
 
 // Only the controlling terminal may be set or flushed, from its foreground, which passes only
-// among guests. None may be adopted, resized, stopped, locked, sent a break, made to signal its
-// group, switched, or have its modem lines, packet mode or console modes set.
+// among guests. None may be adopted, resized, stopped, locked, sent a break, injected with
+// keystrokes, made to signal its group, switched, or have its modem lines, packet mode or
+// console modes set.
 static int disturbs_terminal(const long *a) {
   long barred[] = {TIOCSCTTY, TIOCSWINSZ, FIOASYNC,    TCSBRKP,       TIOCSBRK, TIOCCBRK,
                    TIOCEXCL,  TIOCNXCL,   TIOCMBIS,    TIOCMBIC,      TIOCMSET, TIOCPKT,
-                   KDSETMODE, KDSKBMODE,  VT_ACTIVATE, VT_DISALLOCATE};
+                   TIOCSTI,   KDSETMODE, KDSKBMODE,   VT_ACTIVATE, VT_DISALLOCATE};
   for (size_t i = 0; i < sizeof barred / sizeof *barred; i++)
     if (a[1] == barred[i]) return is_terminal(a[0]);
   if ((a[1] == TCXONC && a[2] != TCOON) || (a[1] == TCSBRK && a[2] == 0)) return isatty(a[0]);
@@ -453,26 +461,34 @@ static long limits(int who, long resource, const struct rlimit *new, struct rlim
   if (new && (memory ? !own : resource == RLIMIT_NOFILE && new->rlim_cur < 2)) return -EPERM;
   if (!own || !memory)
     return perform(SYS_prlimit64, (long[6]){who, resource, (long)new, (long)old});
+  pthread_mutex_lock(&limits_lock);
   struct rlimit *now = &noted[resource == RLIMIT_AS];
-  if (new && new->rlim_cur > new->rlim_max) return -EINVAL;
-  if (new && new->rlim_max > now->rlim_max) return -EPERM;
-  if (old) *old = *now;
-  if (new) *now = *new;
-  return 0;
+  long result = 0;
+  if (new && new->rlim_cur > new->rlim_max) result = -EINVAL;
+  else if (new && new->rlim_max > now->rlim_max) result = -EPERM;
+  else {
+    if (old) *old = *now;
+    if (new) *now = *new;
+  }
+  pthread_mutex_unlock(&limits_lock);
+  return result;
 }
 
 static long impersonate(unsigned wanted) {
-  long old = persona;
-  if (wanted != ~0u) persona = wanted;
-  return old;
+  if (wanted == ~0u) return atomic_load_explicit(&persona, memory_order_relaxed);
+  return atomic_exchange_explicit(&persona, (long)wanted, memory_order_relaxed);
 }
 
 static long aim(int process, int thread, int number, const void *given) {
   siginfo_t info = {.si_code = AIMED, .si_pid = getpid(), .si_uid = getuid()};
   if (process <= 0 || thread <= 0) return -EINVAL;
+  if (number == SIGSTOP) return -EPERM;
+  // AIMED is this file's own encoding (confine.h): a guest that supplies it would forge a
+  // thread-aimed SI_TKILL at the receiving guest, so only the encoding made here may carry it.
+  if (given && ((const siginfo_t *)given)->si_code == AIMED) return -EPERM;
   if (given) memcpy(&info, given, 48);
   info.si_errno = thread;
-  return answer(SYS_rt_sigqueueinfo, (long[6]){process, number, (long)&info});
+  return stranger(process) ?: perform(SYS_rt_sigqueueinfo, (long[6]){process, number, (long)&info});
 }
 
 // A thread that is named is taken to be the caller. Groups and users may only be asked about.
@@ -507,7 +523,7 @@ static long first_processor(int *processor, int *node) {
 static int stays(struct msghdr *m) {
   struct cmsghdr *c = m->msg_control ? CMSG_FIRSTHDR(m) : NULL;
   while (c != NULL && c->cmsg_level == SOL_SOCKET) c = CMSG_NXTHDR(m, c);
-  return m->msg_name == NULL && c == NULL;
+  return (m->msg_name == NULL || m->msg_namelen == 0) && c == NULL;
 }
 
 // During the call, this word of the request at a[3] points to a[2], the copy of the buffer.
@@ -661,13 +677,14 @@ long answer(long number, const long *a) {
   // Linux hangs up a process group that is orphaned while a member is stopped.
   case SYS_kill: return (int)a[1] == SIGSTOP ? -EPERM : signal_guests(a[0], a[1]);
   case SYS_rt_sigqueueinfo:
-    return (int)a[1] == SIGSTOP ? -EPERM : stranger(a[0]) ?: perform(number, a);
+    if ((int)a[1] == SIGSTOP || (a[2] && ((const siginfo_t *)a[2])->si_code == AIMED)) return -EPERM;
+    return stranger(a[0]) ?: perform(number, a);
   case SYS_pidfd_send_signal:
     if ((int)a[1] == SIGSTOP || a[2]) return -EPERM;
     return version >= SCOPES ? perform(number, a) : apart(signal_by_descriptor, a);
   case SYS_tkill: return aim(a[0], a[0], a[1], NULL);
   case SYS_tgkill: return aim(a[0], a[1], a[2], NULL);
-  case SYS_rt_tgsigqueueinfo: return aim(a[0], a[1], a[2], (void *)a[3]);
+  case SYS_rt_tgsigqueueinfo: return a[3] ? aim(a[0], a[1], a[2], (void *)a[3]) : -EFAULT;
   case SYS_getrlimit: return limits(0, a[0], NULL, (void *)a[1]) ?: a[1] ? 0 : -EFAULT;
   case SYS_setrlimit: return a[1] ? limits(0, a[0], (void *)a[1], NULL) : -EFAULT;
   case SYS_prlimit64: return limits(a[0], a[1], (void *)a[2], (void *)a[3]);
@@ -716,7 +733,8 @@ long answer(long number, const long *a) {
   case SYS_bind:
   case SYS_listen:
   case SYS_connect: return online ? perform(number, a) : -EACCES;
-  case SYS_sendto: return online || a[4] == 0 ? perform(number, a) : -EACCES;
+  case SYS_sendto:
+    return online || a[4] == 0 || (unsigned int)a[5] == 0 ? perform(number, a) : -EACCES;
   case SYS_sendmsg: return online || stays((struct msghdr *)a[1]) ? perform(number, a) : -EACCES;
   case SYS_setsockopt:
     // Rebuild the filter's header from the count in a[5] and the address in a[3].

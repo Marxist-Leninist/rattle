@@ -37,13 +37,28 @@ impl Drop for Scratch {
 
 /// The exit status, and what was printed: standard output, then standard error.
 pub fn core(args: &[&str]) -> (i32, String) {
-    let run = std::process::Command::new("timeout")
-        .args(["300", env!("CARGO_BIN_EXE_antt-core")])
+    let program = env!("CARGO_BIN_EXE_antt-core");
+    // (the `timeout` of Windows is another program)
+    let line = ["timeout", "300", program];
+    let line = &line[if cfg!(windows) { 2 } else { 0 }..];
+    let run = std::process::Command::new(line[0])
+        .args(&line[1..])
         .args(args)
         .output()
         .expect("it runs");
     let said = String::from_utf8([run.stdout, run.stderr].concat()).expect("text");
     (run.status.code().expect("an exit status"), said)
+}
+
+/// The kernels a test runs each check under: the proved one too where it
+/// runs, the new one alone where it does not.
+#[allow(dead_code)] // (the with_elab tests run it all under the judge kernel)
+pub fn kernels() -> &'static [&'static str] {
+    if antt_core::PROVED_KERNEL_RUNS_HERE {
+        &["proved", "new"]
+    } else {
+        &["new"]
+    }
 }
 
 /// On one thread, and in the same words on several.

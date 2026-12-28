@@ -3328,18 +3328,8 @@ mod block {
             ],
         );
         let g = member(1, ty, vec![E], vec![clause(2, vec![v(0)], vec![])]);
-        let Err(Ended::Refused(failed)) = crate::rec::together(&mut p.m, &[f, g]) else {
-            panic!("11.9.2")
-        };
-        assert!(matches!(
-            failed.into_parts().0,
-            Why::NoRecursionVariable {
-                member: FunctionId(1),
-                barred,
-                calls: false,
-                called: false,
-            } if barred.is_empty()
-        ));
+        // g is joined to no call, so it is cut off and goes by 11.3: the block is admitted (11.9).
+        assert!(matches!(crate::rec::together(&mut p.m, &[f, g]), Ok(made) if made.len() == 2));
         assert!(matches!(crate::rec::together(&mut p.m, &[]), Ok(none) if none.is_empty()));
     }
 
@@ -3399,6 +3389,38 @@ mod block {
         }
         compiled(&mut p, &[up, on]);
         assert_eq!(*seen.borrow(), vec![0, 0]);
+    }
+
+    #[test]
+    fn remap_members_remaps_barred_by() {
+        let call = |of| crate::why::CallAt::<M> {
+            id: CallId(0),
+            at: Span(0),
+            of: FunctionId(of),
+        };
+        let why = Why::NotStructural {
+            call: call(0),
+            columns: vec![crate::why::Column {
+                place: PatPlace::column(0),
+                does: Descent::Descends,
+                barred_by: Some(call(1)),
+            }],
+            passed: Vec::new(),
+            bound_by_a_local_elim: false,
+        };
+        let failed =
+            crate::why::Failed::new(why, crate::state::Label::empty(Form::Clauses), Span(0), ());
+        let (why, ..) = failed
+            .remap_members(&[FunctionId(2), FunctionId(3)])
+            .into_parts();
+        let Why::NotStructural { call, columns, .. } = why else {
+            panic!("another refusal")
+        };
+        assert_eq!(call.of, FunctionId(2));
+        assert_eq!(
+            columns[0].barred_by.as_ref().map(|call| call.of),
+            Some(FunctionId(3))
+        );
     }
 
     #[test]

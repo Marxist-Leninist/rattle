@@ -1,0 +1,104 @@
+-- Copyright 2026 Liam Harris
+-- SPDX-License-Identifier: Apache-2.0
+
+import A64
+
+namespace A64Test
+
+/-! The ten anchor words of issue #7, public Armv8-A values: each must
+encode to the given word and decode back to the instruction built here.
+These were also checked against instructions assembled with llvm-mc. -/
+
+open A64
+
+theorem addImmAnchor : encode (.addImm 0 1 1) = 0x91000420 := by decide
+theorem addImmDecodes : decode 0x91000420 = some (.addImm 0 1 1) := by decide
+
+theorem subImmAnchor : encode (.subImm 0 1 1) = 0xD1000420 := by decide
+theorem subImmDecodes : decode 0xD1000420 = some (.subImm 0 1 1) := by decide
+
+theorem addRegAnchor : encode (.addReg 0 1 2 0) = 0x8B020020 := by decide
+theorem addRegDecodes : decode 0x8B020020 = some (.addReg 0 1 2 0) := by decide
+
+theorem movzAnchor : encode (.movZ 0 1 0) = 0xD2800020 := by decide
+theorem movzDecodes : decode 0xD2800020 = some (.movZ 0 1 0) := by decide
+
+theorem movkAnchor : encode (.movK 0 1 1) = 0xF2A00020 := by decide
+theorem movkDecodes : decode 0xF2A00020 = some (.movK 0 1 1) := by decide
+
+theorem ldrAnchor : encode (.ldr 0 1 0) = 0xF9400020 := by decide
+theorem ldrDecodes : decode 0xF9400020 = some (.ldr 0 1 0) := by decide
+
+theorem strAnchor : encode (.str 0 1 0) = 0xF9000020 := by decide
+theorem strDecodes : decode 0xF9000020 = some (.str 0 1 0) := by decide
+
+theorem bAnchor : encode (.b 0) = 0x14000000 := by decide
+theorem bDecodes : decode 0x14000000 = some (.b 0) := by decide
+
+theorem blAnchor : encode (.bl 0) = 0x94000000 := by decide
+theorem blDecodes : decode 0x94000000 = some (.bl 0) := by decide
+
+theorem retAnchor : encode (.ret 30) = 0xD65F03C0 := by decide
+theorem retDecodes : decode 0xD65F03C0 = some (.ret 30) := by decide
+
+/-! Anchors for the flag-setting, logical and conditional-branch forms.
+Each word was assembled with clang (`-arch arm64`) on Apple silicon and
+read back with `otool -tV`; the comment gives the assembly. -/
+
+theorem addsImmAnchor : encode (.addsImm 0 1 1) = 0xB1000420 := by decide -- adds x0, x1, #1
+theorem addsImmDecodes : decode 0xB1000420 = some (.addsImm 0 1 1) := by decide
+theorem subsImmAnchor : encode (.subsImm 0 1 1) = 0xF1000420 := by decide -- subs x0, x1, #1
+theorem subsImmDecodes : decode 0xF1000420 = some (.subsImm 0 1 1) := by decide
+theorem cmpImmAnchor : encode (.subsImm 31 1 5) = 0xF100143F := by decide -- cmp x1, #5
+theorem cmpImmDecodes : decode 0xF100143F = some (.subsImm 31 1 5) := by decide
+theorem cmnImmAnchor : encode (.addsImm 31 1 5) = 0xB100143F := by decide -- cmn x1, #5
+theorem cmnImmDecodes : decode 0xB100143F = some (.addsImm 31 1 5) := by decide
+
+theorem addsRegAnchor : encode (.addsReg 0 1 2 0) = 0xAB020020 := by decide -- adds x0, x1, x2
+theorem addsRegDecodes : decode 0xAB020020 = some (.addsReg 0 1 2 0) := by decide
+theorem subsRegAnchor : encode (.subsReg 0 1 2 0) = 0xEB020020 := by decide -- subs x0, x1, x2
+theorem subsRegDecodes : decode 0xEB020020 = some (.subsReg 0 1 2 0) := by decide
+theorem cmpRegAnchor : encode (.subsReg 31 1 2 0) = 0xEB02003F := by decide -- cmp x1, x2
+theorem cmpRegDecodes : decode 0xEB02003F = some (.subsReg 31 1 2 0) := by decide
+
+theorem andRegAnchor : encode (.andReg 0 1 2 0) = 0x8A020020 := by decide -- and x0, x1, x2
+theorem andRegDecodes : decode 0x8A020020 = some (.andReg 0 1 2 0) := by decide
+theorem orrRegAnchor : encode (.orrReg 0 1 2 0) = 0xAA020020 := by decide -- orr x0, x1, x2
+theorem orrRegDecodes : decode 0xAA020020 = some (.orrReg 0 1 2 0) := by decide
+theorem eorRegAnchor : encode (.eorReg 0 1 2 0) = 0xCA020020 := by decide -- eor x0, x1, x2
+theorem eorRegDecodes : decode 0xCA020020 = some (.eorReg 0 1 2 0) := by decide
+theorem andsRegAnchor : encode (.andsReg 0 1 2 0) = 0xEA020020 := by decide -- ands x0, x1, x2
+theorem andsRegDecodes : decode 0xEA020020 = some (.andsReg 0 1 2 0) := by decide
+theorem tstAnchor : encode (.andsReg 31 1 2 0) = 0xEA02003F := by decide -- tst x1, x2
+theorem tstDecodes : decode 0xEA02003F = some (.andsReg 31 1 2 0) := by decide
+theorem movRegAnchor : encode (.orrReg 0 31 2 0) = 0xAA0203E0 := by decide -- mov x0, x2
+theorem movRegDecodes : decode 0xAA0203E0 = some (.orrReg 0 31 2 0) := by decide
+theorem orrLslAnchor : encode (.orrReg 0 1 2 3) = 0xAA020C20 := by decide -- orr x0, x1, x2, lsl #3
+theorem orrLslDecodes : decode 0xAA020C20 = some (.orrReg 0 1 2 3) := by decide
+
+-- bic x0, x1, x2
+theorem bicRegAnchor : encode (.bicReg 0 1 2 0) = 0x8A220020 := by decide
+theorem bicRegDecodes : decode 0x8A220020 = some (.bicReg 0 1 2 0) := by decide
+-- eon x3, x4, x5, lsl #63
+theorem eonRegAnchor : encode (.eonReg 3 4 5 63) = 0xCA25FC83 := by decide
+theorem eonRegDecodes : decode 0xCA25FC83 = some (.eonReg 3 4 5 63) := by decide
+-- bics x6, x7, x8, lsl #3
+theorem bicsRegAnchor : encode (.bicsReg 6 7 8 3) = 0xEA280CE6 := by decide
+theorem bicsRegDecodes : decode 0xEA280CE6 = some (.bicsReg 6 7 8 3) := by decide
+
+theorem bEqAnchor : encode (.bCond 0 0) = 0x54000000 := by decide -- b.eq .
+theorem bEqDecodes : decode 0x54000000 = some (.bCond 0 0) := by decide
+theorem bNeAnchor : encode (.bCond 1 2) = 0x54000041 := by decide -- b.ne .+8
+theorem bNeDecodes : decode 0x54000041 = some (.bCond 1 2) := by decide
+theorem bAlAnchor : encode (.bCond 14 0) = 0x5400000E := by decide -- b.al .
+theorem bNvAnchor : encode (.bCond 15 0) = 0x5400000F := by decide -- b.nv .
+theorem bNvDecodes : decode 0x5400000F = some (.bCond 15 0) := by decide
+
+theorem cbzAnchor : encode (.cbz 0 0) = 0xB4000000 := by decide -- cbz x0, .
+theorem cbzDecodes : decode 0xB4000000 = some (.cbz 0 0) := by decide
+theorem cbnzAnchor : encode (.cbnz 0 0) = 0xB5000000 := by decide -- cbnz x0, .
+theorem cbnzDecodes : decode 0xB5000000 = some (.cbnz 0 0) := by decide
+theorem cbzBackAnchor : encode (.cbz 5 0x7FFFF) = 0xB4FFFFE5 := by decide -- cbz x5, .-4
+theorem cbzBackDecodes : decode 0xB4FFFFE5 = some (.cbz 5 0x7FFFF) := by decide
+
+end A64Test

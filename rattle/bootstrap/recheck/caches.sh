@@ -9,11 +9,11 @@ cd "$(dirname "$0")/../.."
 source bootstrap/steps.sh
 bin=$(realpath "${BIN:-bazel-bin}")
 
-ls -d "$bin"/bazel/checked_linux_logic "$bin"/compiler/*logic 2> /dev/null
+ls -d "$bin"/bazel/checked_linux_logic "$bin"/compiler/*logic 2> /dev/null || :
 for crate in $(crates "$1"); do
   own=$bin/${crate%:*}/$(name "$crate")
-  # A verdict type checks its own part of each crate of the library.
-  for step in contracts theorem $([[ $crate = library/* ]] || echo typing) verdict; do
+  # A verdict type checks its own part of each sliced crate, and takes the typing step of the others.
+  for step in contracts theorem $(grep -q "sliced = True" "${crate%:*}/BUILD.bazel" || echo typing) verdict; do
     [ ! -d "$own.$step.cache" ] || echo "$own.$step.cache"
   done
 done

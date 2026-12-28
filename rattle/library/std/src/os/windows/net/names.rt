@@ -1,0 +1,275 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The plain code behind the Windows twins of `net/lookup.rt` and `net/dns/settings.rt`: which names are `localhost`,
+//! the byte-order mark of a hosts file, and the reading of what `GetAdaptersAddresses` gives (the machine's name
+//! servers and DNS suffixes). It calls no Windows function, so `tests/unproved/std_windows.sh` runs it on Linux, on
+//! lists that the test builds in memory in the layout of the SDK (`helpers/net.rt`); `resolve.rt` makes the call.
+//!
+//! **A list that Windows gives is untrusted memory.** `read_adapters` is given the start and the length of the buffer
+//! that it was filled in, and every pointer that it follows (the next adapter, the next name server, a `sockaddr`, a
+//! suffix) has to lie wholly inside that buffer, with the alignment of what it points to, or the walk of that list
+//! ends. A structure whose own `Length` is shorter than the part that is read, or reaches out of the buffer, ends the
+//! walk of the adapters. No list is followed for more than a fixed number of nodes (`MOST_ADAPTERS`, `MOST_NODES`), so
+//! a list that loops back on itself ends. Linux's `/etc/resolv.conf` takes three servers (`MAX_SERVERS` of
+//! `net/dns/settings.rt`), and so does this (`MOST_SERVERS`).
+//!
+//! **Which adapters and servers.** Adapters come in the order that `GetAdaptersAddresses` gives (since Windows 10, by
+//! route metric: win32/api/iphlpapi/nf-iphlpapi-getadaptersaddresses). An adapter that is not up
+//! (`IfOperStatusUp`), a software loopback and a tunnel (`IF_TYPE_SOFTWARE_LOOPBACK`, `IF_TYPE_TUNNEL`: the ISATAP and
+//! Teredo adapters) are skipped. A server of no known family, an unspecified address (`0.0.0.0`, `::`), and Windows'
+//! placeholders `fec0:0:0:ffff::1` to `::3` are skipped, and one that was listed before is not listed again. An IPv6
+//! server that is link-local with scope 0 gets the adapter's `Ipv6IfIndex` as its scope, as the resolver needs one.
+
+use crate::os::windows::consts::{AF_INET, AF_INET6, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IfOperStatusUp};
+use crate::os::windows::types::{IpAdapterAddresses, IpAdapterDnsServerAddress, SockAddrIn, SockAddrIn6};
+use crate::vec::Vec;
+
+/// The adapters that are read. A machine with more has the rest ignored.
+pub const MOST_ADAPTERS: usize = 64;
+
+/// The name servers that are read from one adapter.
+pub const MOST_NODES: usize = 8;
+
+/// The name servers that are kept, as many as `Resolver` keeps of a `resolv.conf`.
+pub const MOST_SERVERS: usize = 3;
+
+/// The DNS suffixes that are kept, as many as Linux's resolver searches (`resolv.conf` has six).
+pub const MOST_SUFFIXES: usize = 6;
+
+/// The most UTF-16 units of a suffix: the longest name is 253 characters.
+pub const MOST_SUFFIX_UNITS: usize = 253;
+
+/// A name server as `GetAdaptersAddresses` gives it: IPv4 (`version_6` false, the address in the first 4 bytes) or
+/// IPv6. `scope` is the scope id of an IPv6 address and 0 for IPv4.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Server {
+    pub version_6: bool,
+    pub address: [u8; 16],
+    pub scope: u32,
+}
+
+/// What the adapters say: the servers (at most `MOST_SERVERS`) and the suffixes (at most `MOST_SUFFIXES`, ASCII).
+#[derive(Drop)]
+pub struct Found {
+    pub servers: Vec<Server>,
+    pub suffixes: Vec<Vec<u8>>,
+}
+
+/// Whether the `size` bytes at address `at` lie wholly inside the `length` bytes at address `base`.
+pub fn inside(base: usize, length: usize, at: usize, size: usize) -> bool {
+    match at.checked_sub(base) {
+        Some(offset) => size <= length && offset <= length - size,
+        None => false,
+    }
+}
+
+/// Whether a name never goes to the network, as RFC 6761 section 6.3 says of the name `localhost` and the names under
+/// it: `localhost`, `localhost.`, and any name that ends in `.localhost` or `.localhost.`, in any case.
+pub fn is_local_name(host: &[u8]) -> bool {
+    let name = match host.strip_suffix(b".") {
+        Some(name) => name,
+        None => host,
+    };
+    if name.eq_ignore_ascii_case(b"localhost") {
+        return true;
+    }
+    name.len() >= 10 && name[name.len() - 10..].eq_ignore_ascii_case(b".localhost")
+}
+
+/// A hosts file that was saved as UTF-8 with a signature starts with the bytes EF BB BF, which are not part of the
+/// first line's address: Windows' own resolver reads past them.
+pub fn without_bom(text: &[u8]) -> &[u8] {
+    match text.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        Some(rest) => rest,
+        None => text,
+    }
+}
+
+fn is_unspecified(address: &[u8; 16], version_6: bool) -> bool {
+    let used = if version_6 { 16 } else { 4 };
+    let mut index = 0;
+    while index < used {
+        if address[index] != 0 {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// `fec0:0:0:ffff::1`, `::2` and `::3`: what Windows lists as the name servers of an adapter that has none (site-local
+/// addresses, deprecated by RFC 3879, that no network answers on).
+fn is_placeholder(address: &[u8; 16]) -> bool {
+    address[0] == 0xFE
+        && address[1] == 0xC0
+        && address[2] == 0
+        && address[3] == 0
+        && address[4] == 0
+        && address[5] == 0
+        && address[6] == 0xFF
+        && address[7] == 0xFF
+}
+
+/// `fe80::/10`.
+fn is_link_local(address: &[u8; 16]) -> bool {
+    address[0] == 0xFE && (address[1] & 0xC0) == 0x80
+}
+
+/// Reads the bytes at address `at`, `count` of them, which the caller has checked to lie inside the buffer.
+#[partial]
+#[unconfined]
+unsafe fn bytes_at(at: usize, count: usize, out: &mut [u8; 16]) {
+    let mut index = 0;
+    while index < count && index < 16 {
+        out[index] = unsafe { *((at + index) as *const u8) };
+        index += 1;
+    }
+}
+
+/// The server that a `sockaddr` of `length` bytes at address `at` names, or `None`: the family is read only when 2
+/// bytes are inside the buffer, an IPv4 address only when `SockAddrIn` is (16 bytes, and `length` says so), an IPv6
+/// address only when `SockAddrIn6` is (28 bytes).
+#[partial]
+#[unconfined]
+unsafe fn server_at(base: usize, size: usize, at: usize, length: i32, ipv6_index: u32) -> Option<Server> {
+    if length < 2 || !inside(base, size, at, 2) {
+        return None;
+    }
+    let family = unsafe { u16::from_le_bytes([*(at as *const u8), *((at + 1) as *const u8)]) } as i32;
+    let mut address = [0u8; 16];
+    let mut scope = 0u32;
+    let version_6;
+    if family == AF_INET {
+        // 16 bytes: `size_of::<SockAddrIn>()`, which `check.py` compares with the SDK's.
+        let narrow = core::mem::size_of::<SockAddrIn>();
+        if (length as usize) < narrow || !inside(base, size, at, narrow) {
+            return None;
+        }
+        unsafe { bytes_at(at + 4, 4, &mut address) };
+        version_6 = false;
+    } else if family == AF_INET6 {
+        let wide = core::mem::size_of::<SockAddrIn6>();
+        if (length as usize) < wide || !inside(base, size, at, wide) {
+            return None;
+        }
+        unsafe { bytes_at(at + 8, 16, &mut address) };
+        let mut scope_bytes = [0u8; 16];
+        unsafe { bytes_at(at + 24, 4, &mut scope_bytes) };
+        scope = u32::from_le_bytes([scope_bytes[0], scope_bytes[1], scope_bytes[2], scope_bytes[3]]);
+        version_6 = true;
+    } else {
+        return None;
+    }
+    if is_unspecified(&address, version_6) || (version_6 && is_placeholder(&address)) {
+        return None;
+    }
+    if version_6 && scope == 0 && is_link_local(&address) {
+        scope = ipv6_index;
+    }
+    Some(Server { version_6, address, scope })
+}
+
+/// A DNS suffix of ASCII letters, digits, `-`, `_` and `.`, from the zero-ended UTF-16 at address `at`, with a trailing
+/// dot taken off. `None` if it is empty, has another character, has no zero within `MOST_SUFFIX_UNITS` units, or any
+/// unit is outside the buffer.
+#[partial]
+#[unconfined]
+unsafe fn suffix_at(base: usize, size: usize, at: usize) -> Option<Vec<u8>> {
+    if at == 0 || at % 2 != 0 {
+        return None;
+    }
+    let mut text: Vec<u8> = Vec::new();
+    let mut index = 0;
+    while index <= MOST_SUFFIX_UNITS {
+        let unit_at = at + 2 * index;
+        if !inside(base, size, unit_at, 2) {
+            return None;
+        }
+        let unit = unsafe { u16::from_le_bytes([*(unit_at as *const u8), *((unit_at + 1) as *const u8)]) };
+        if unit == 0 {
+            break;
+        }
+        if unit > 0x7F {
+            return None;
+        }
+        let byte = unit as u8;
+        if !(byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.') {
+            return None;
+        }
+        text.push(byte);
+        index += 1;
+    }
+    if index > MOST_SUFFIX_UNITS {
+        return None;
+    }
+    if text.last() == Some(&b'.') {
+        text.pop();
+    }
+    if text.is_empty() || text[0] == b'.' {
+        return None;
+    }
+    Some(text)
+}
+
+/// Reads the list of adapters that `GetAdaptersAddresses` wrote at the start of the `size` bytes at `base`, whatever
+/// they hold. The list is of `IpAdapterAddresses` (`next` is the address of the following one, 0 at the end), each with
+/// a list of `IpAdapterDnsServerAddress`; see the module doc for what is skipped and what ends a walk.
+#[partial]
+#[unconfined]
+pub unsafe fn read_adapters(base: *const u8, size: usize) -> Found {
+    let mut found = Found { servers: Vec::new(), suffixes: Vec::new() };
+    let start = base as usize;
+    let adapter_size = core::mem::size_of::<IpAdapterAddresses>();
+    let node_size = core::mem::size_of::<IpAdapterDnsServerAddress>();
+    let mut adapter_at = start;
+    let mut adapters = 0;
+    while adapters < MOST_ADAPTERS && adapter_at != 0 {
+        if adapter_at % 8 != 0 || !inside(start, size, adapter_at, adapter_size) {
+            break;
+        }
+        let adapter = unsafe { *(adapter_at as *const IpAdapterAddresses) };
+        if (adapter.length as usize) < adapter_size || !inside(start, size, adapter_at, adapter.length as usize) {
+            break;
+        }
+        let usable = adapter.oper_status == IfOperStatusUp
+            && adapter.if_type != IF_TYPE_SOFTWARE_LOOPBACK
+            && adapter.if_type != IF_TYPE_TUNNEL;
+        if usable {
+            let mut node_at = adapter.first_dns_server_address as usize;
+            let mut nodes = 0;
+            while nodes < MOST_NODES && node_at != 0 && found.servers.len() < MOST_SERVERS {
+                if node_at % 8 != 0 || !inside(start, size, node_at, node_size) {
+                    break;
+                }
+                let node = unsafe { *(node_at as *const IpAdapterDnsServerAddress) };
+                let at = node.address.sockaddr as usize;
+                if let Some(server) =
+                    unsafe { server_at(start, size, at, node.address.sockaddr_length, adapter.ipv6_if_index) }
+                {
+                    if !found.servers.contains(&server) {
+                        found.servers.push(server);
+                    }
+                }
+                node_at = node.next as usize;
+                nodes += 1;
+            }
+            if found.suffixes.len() < MOST_SUFFIXES {
+                if let Some(suffix) = unsafe { suffix_at(start, size, adapter.dns_suffix as usize) } {
+                    let mut known = false;
+                    for old in found.suffixes.iter() {
+                        if old.as_slice().eq_ignore_ascii_case(suffix.as_slice()) {
+                            known = true;
+                        }
+                    }
+                    if !known {
+                        found.suffixes.push(suffix);
+                    }
+                }
+            }
+        }
+        adapter_at = adapter.next as usize;
+        adapters += 1;
+    }
+    found
+}

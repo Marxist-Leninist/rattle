@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Open Rattle contributors, 2026.
 
 //! What a command does where standard output or standard error cannot be written. It does not panic.
 //!
@@ -23,6 +24,15 @@ enum To {
 }
 
 impl To {
+    /// The kinds this system has: macOS has no `/dev/full`, so no device with no room.
+    fn all() -> Vec<To> {
+        let full = std::path::Path::new("/dev/full").exists();
+        [Some(To::NoReader), full.then_some(To::NoRoom)]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
     fn stdio(self) -> Stdio {
         match self {
             To::NoReader => {
@@ -178,6 +188,9 @@ fn no_command_panics_where_standard_output_cannot_be_written() {
         let (gone, _, err) = ended(laid.antt(&args).stdout(To::NoReader.stdio()));
         assert!(!err.contains("panicked"), "{args:?}: {err}");
         assert_eq!(gone, status, "{args:?}: {err}");
+        if To::all().len() < 2 {
+            continue;
+        }
         let (full, _, err) = ended(laid.antt(&args).stdout(To::NoRoom.stdio()));
         assert!(!err.contains("panicked"), "{args:?}: {err}");
         let said = says_that_it_could_not_be_written(&err);
@@ -191,12 +204,13 @@ fn no_command_panics_where_standard_output_cannot_be_written() {
         }
     }
     // (most of these commands do print)
-    assert!(printed >= 20, "{printed}");
+    assert!(printed >= 20 || To::all().len() < 2, "{printed}");
 }
 
 /// With standard error gone, full, or closed from the start, a command ends as it would have, and standard output has what it would have had. Where both streams go the same way, the exit
 /// status is what standard output's failure makes it. (A panic ends with exit status 101, which none of these commands has.)
 #[test]
+#[cfg(unix)] // (a shell closes standard error)
 fn no_command_panics_where_standard_error_cannot_be_written() {
     let laid = Laid::new("error");
     // (times and the like differ from run to run)
@@ -204,7 +218,7 @@ fn no_command_panics_where_standard_error_cannot_be_written() {
     for args in laid.commands() {
         let (status, out, _) = ended(&mut laid.antt(&args));
         assert_ne!(status, Some(101), "{args:?}");
-        for to in [To::NoReader, To::NoRoom] {
+        for to in To::all() {
             let (ends, written, _) = ended(laid.antt(&args).stderr(to.stdio()));
             assert_eq!(ends, status, "{args:?}, standard error to {to:?}");
             if steady(&args) {
@@ -277,8 +291,8 @@ fn the_language_server_goes_on_where_its_log_cannot_be_written() {
             .to_string(),
         r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#.to_string(),
         format!(
-            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file://{}","languageId":"antt","version":1,"text":{}}}}}}}"#,
-            file.display(),
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"antt","version":1,"text":{}}}}}}}"#,
+            common::file_uri(&file),
             source.expect("a string")
         ),
         r#"{"jsonrpc":"2.0","id":2,"method":"shutdown"}"#.to_string(),
@@ -307,7 +321,7 @@ fn the_language_server_goes_on_where_its_log_cannot_be_written() {
     // (PREMISE: the session writes a line of its log)
     assert!(log.contains("antt lsp: "), "{log}");
     assert_eq!(status, Some(0), "{log}");
-    for to in [To::NoReader, To::NoRoom] {
+    for to in To::all() {
         let (ends, answered, _) = session(to.stdio());
         assert_eq!((ends, answered), (status, answers.clone()), "{to:?}");
     }

@@ -1,0 +1,248 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The parts of `net` that are only arithmetic and layout: Linux's numbers for families, flags, poll events and socket
+//! types turned into Windows', and back. They call no Windows function, so `tests/unproved/std_windows.sh` runs them on
+//! Linux (`helpers/main.rt`). `std` builds Linux's data (`sockaddr`, `pollfd`) and reads it back; the rest of `net`
+//! only moves the bytes between the two layouts with these functions.
+
+use crate::os::windows::consts::{
+    AF_INET, AF_INET6, AF_UNIX, AF_UNSPEC, MSG_DONTROUTE, MSG_OOB, MSG_PEEK, POLLERR, POLLHUP, POLLNVAL, POLLRDBAND,
+    POLLRDNORM, POLLWRNORM,
+};
+use crate::os::windows::error::{EAFNOSUPPORT, EDOM, EINVAL, EOPNOTSUPP};
+
+/// Linux's address families, as `std` writes them into a `sockaddr` and into `socket`. Only `AF_INET6` differs from
+/// Windows' (10 against 23).
+pub const LINUX_AF_UNSPEC: u16 = 0;
+pub const LINUX_AF_UNIX: u16 = 1;
+pub const LINUX_AF_INET: u16 = 2;
+pub const LINUX_AF_INET6: u16 = 10;
+
+/// Linux's `MSG_*` bits: `MSG_OOB`, `MSG_PEEK` and `MSG_DONTROUTE` are Windows' numbers too (`consts.rt`).
+pub const MSG_NOSIGNAL: u32 = 0x4000;
+
+/// Linux's `poll` bits.
+pub const POLL_IN: u16 = 1;
+pub const POLL_PRI: u16 = 2;
+pub const POLL_OUT: u16 = 4;
+pub const POLL_ERR: u16 = 8;
+pub const POLL_HUP: u16 = 0x10;
+pub const POLL_NVAL: u16 = 0x20;
+
+/// Linux's `SOCK_NONBLOCK` and `SOCK_CLOEXEC`, which are part of the type that `socket` and `accept4` take.
+pub const SOCK_NONBLOCK: u32 = 0x800;
+pub const SOCK_CLOEXEC: u32 = 0x8_0000;
+
+/// The family number Windows uses for Linux's. `None` for a family that is not carried over: `EAFNOSUPPORT`.
+pub fn family_to_windows(family: u16) -> Option<u16> {
+    match family {
+        LINUX_AF_UNSPEC => Some(AF_UNSPEC as u16),
+        LINUX_AF_UNIX => Some(AF_UNIX as u16),
+        LINUX_AF_INET => Some(AF_INET as u16),
+        LINUX_AF_INET6 => Some(AF_INET6 as u16),
+        _ => None,
+    }
+}
+
+/// The reverse, for an address that Windows gave. A family that Windows has and Linux has not is left as it is.
+pub fn family_to_linux(family: u16) -> u16 {
+    if family == AF_INET6 as u16 { LINUX_AF_INET6 } else { family }
+}
+
+/// Copies a Linux `sockaddr` (all of `from`) to `to`, with Windows' family number. `sockaddr_in` (16 bytes),
+/// `sockaddr_in6` (28) and `sockaddr_un` (110) have the same layout on both, but for the family, a 16-bit number at
+/// offset 0 (`SockAddrIn`, `SockAddrIn6` and `SockAddrStorage` of `types.rt`, compared with the SDK). `Err(errno)` if
+/// there are fewer than 2 bytes or more than `to` holds (`EINVAL`), or the family is not carried over (`EAFNOSUPPORT`).
+pub fn address_to_windows(from: &[u8], to: &mut [u8]) -> Result<usize, u16> {
+    if from.len() < 2 || from.len() > to.len() {
+        return Err(EINVAL);
+    }
+    let family = u16::from_le_bytes([from[0], from[1]]);
+    let Some(wide) = family_to_windows(family) else {
+        return Err(EAFNOSUPPORT);
+    };
+    let mut at = 0;
+    while at < from.len() {
+        to[at] = from[at];
+        at += 1;
+    }
+    let [low, high] = wide.to_le_bytes();
+    to[0] = low;
+    to[1] = high;
+    Ok(from.len())
+}
+
+/// The IPv4 address whose interface the multicast of a socket bound to `address` (Windows' `sockaddr`) leaves by: its own.
+/// `None` for one bound to every address, to a group, or to an address of another family.
+pub fn multicast_interface(address: &[u8]) -> Option<[u8; 4]> {
+    if address.len() < 16 || u16::from_le_bytes([address[0], address[1]]) != AF_INET as u16 {
+        return None;
+    }
+    let own = [address[4], address[5], address[6], address[7]];
+    if own == [0, 0, 0, 0] || own[0] >= 224 { None } else { Some(own) }
+}
+
+/// Changes the family field of an address that Windows wrote, in place, to Linux's number. `length` is how many
+/// bytes of `address` are filled; fewer than 2 means nothing to change.
+pub fn address_to_linux(address: &mut [u8], length: usize) {
+    if length < 2 || address.len() < 2 {
+        return;
+    }
+    let family = u16::from_le_bytes([address[0], address[1]]);
+    let [low, high] = family_to_linux(family).to_le_bytes();
+    address[0] = low;
+    address[1] = high;
+}
+
+/// Linux's `MSG_*` flags of a send or receive as Windows' flags: `MSG_NOSIGNAL` is dropped (there is no signal);
+/// `MSG_OOB`, `MSG_PEEK` and `MSG_DONTROUTE` mean the same. Anything else (`MSG_DONTWAIT`, `MSG_WAITALL`, ...) is
+/// `EOPNOTSUPP`: the caller can set the socket non-blocking instead, and a flag that is silently dropped could turn a
+/// non-blocking call into a blocking one.
+pub fn flags_to_windows(flags: u32) -> Result<i32, u16> {
+    let known = MSG_OOB as u32 | MSG_PEEK as u32 | MSG_DONTROUTE as u32;
+    if flags & !(MSG_NOSIGNAL | known) != 0 {
+        return Err(EOPNOTSUPP);
+    }
+    // `flags & known` is at most 7.
+    Ok((flags & known) as i32)
+}
+
+/// Linux's `socket` type, whose low 4 bits are the kind and whose `SOCK_NONBLOCK` and `SOCK_CLOEXEC` are flags: the
+/// kind (1 stream and 2 datagram are Windows' numbers too), whether non-blocking, whether close-on-exec. A bit that is
+/// not known is `EINVAL`.
+pub fn split_type(kind: u32) -> Result<(i32, bool, bool), u16> {
+    if kind & !(0xF | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
+        return Err(EINVAL);
+    }
+    // `kind & 0xF` is at most 15.
+    Ok(((kind & 0xF) as i32, kind & SOCK_NONBLOCK != 0, kind & SOCK_CLOEXEC != 0))
+}
+
+/// `listen`'s backlog as the `int` that Winsock takes. Above `i32::MAX` it is `SOMAXCONN_HINT(65535)`, which is -65535: the
+/// longest queue that the page of `listen` allows. `SOMAXCONN` itself lets the provider choose, and Windows Server chooses
+/// fewer than 300 connections.
+pub fn backlog_to_windows(backlog: u32) -> i32 {
+    if backlog > 0x7FFF_FFFF { -0xFFFF } else { backlog as i32 }
+}
+
+/// Linux's `poll` events as the events that `WSAPoll` accepts: `POLLIN` is `POLLRDNORM`, `POLLPRI` (urgent data, as
+/// `send` with `MSG_OOB` makes) is `POLLRDBAND`, `POLLOUT` is `POLLWRNORM`. Microsoft's provider refuses Windows' own
+/// `POLLPRI` (`WSAEINVAL` for the whole call), so that bit is never passed on. `POLLERR`, `POLLHUP` and `POLLNVAL` are
+/// always reported and need not be asked for.
+pub fn poll_events_to_windows(events: u16) -> i16 {
+    let mut out = 0;
+    if events & POLL_IN != 0 {
+        out |= POLLRDNORM;
+    }
+    if events & POLL_PRI != 0 {
+        out |= POLLRDBAND;
+    }
+    if events & POLL_OUT != 0 {
+        out |= POLLWRNORM;
+    }
+    out
+}
+
+/// What `WSAPoll` found as Linux's `revents`, cut to what `asked` (the Linux events of the entry) wanted, and
+/// `POLLERR`, `POLLHUP` and `POLLNVAL`, which come unasked, as on Linux.
+///
+/// Windows reports a peer that closed its sending side, or the whole connection, as `POLLHUP` alone and cannot tell
+/// the two apart. On Linux the socket is also readable then (a read answers 0): where `asked` has `POLLIN`, a hang up
+/// is a readable socket too. Linux itself reports `POLLHUP` only when both directions are shut; after a half close it
+/// reports `POLLIN` alone, so a program that waits for `POLLHUP` may see it earlier here.
+pub fn poll_revents_to_linux(revents: i16, asked: u16) -> u16 {
+    let mut out = 0;
+    if revents & POLLRDNORM != 0 {
+        out |= POLL_IN;
+    }
+    if revents & POLLRDBAND != 0 {
+        out |= POLL_PRI;
+    }
+    if revents & POLLWRNORM != 0 {
+        out |= POLL_OUT;
+    }
+    if revents & POLLERR != 0 {
+        out |= POLL_ERR;
+    }
+    if revents & POLLHUP != 0 {
+        out |= POLL_HUP;
+        if asked & POLL_IN != 0 {
+            out |= POLL_IN;
+        }
+    }
+    if revents & POLLNVAL != 0 {
+        out |= POLL_NVAL;
+    }
+    out & (asked | POLL_ERR | POLL_HUP | POLL_NVAL)
+}
+
+/// Most that one Winsock call is given: its counts are `int`s, and this is below 2^31 and a multiple of a page.
+pub const MOST: usize = 0x7FFF_F000;
+
+/// A byte count as the `int` that Winsock takes, at most `MOST`.
+pub fn clamp_count(size: usize) -> i32 {
+    // At most `MOST`, which is below 2^31: the cast keeps all of it.
+    if size > MOST { MOST as i32 } else { size as i32 }
+}
+
+/// The length that `std` keeps as 4 little-endian bytes.
+pub fn length_from(bytes: [u8; 4]) -> i32 {
+    i32::from_le_bytes(bytes)
+}
+
+/// The longest time that a socket's receive or send timeout is set to, in milliseconds: 2^31 - 1 (24 days, 20 hours). A
+/// `DWORD` could hold twice that, but the page does not say what a value above 2^31 does, and a number that Windows might
+/// read as negative or as `INFINITE` (0xFFFFFFFF) must not be passed. A longer time asked for is cut to this one, so that
+/// a timeout never becomes "no timeout".
+pub const MOST_MILLIS: u32 = 0x7FFF_FFFF;
+
+/// A Linux `timeval` (`seconds`, `microseconds`) of `SO_RCVTIMEO` or `SO_SNDTIMEO` as the milliseconds that Windows takes.
+///
+/// - 0 seconds and 0 microseconds is 0: no timeout, on both systems.
+/// - Anything else is at least 1 ms: the time is rounded up, so a timeout of 1 microsecond is 1 ms, not 0 (which would
+///   be no timeout).
+/// - More than `MOST_MILLIS` is `MOST_MILLIS`.
+/// - `seconds` is what `std` writes (`Duration::as_secs`, an unsigned number). Linux's kernel reads it as a signed
+///   number and takes a negative one as no timeout; here it is a very long time, so a number that looks negative is
+///   `MOST_MILLIS`.
+/// - `microseconds` of 1,000,000 or more is `EDOM`, as on Linux.
+pub fn timeval_to_millis(seconds: u64, microseconds: u64) -> Result<u32, u16> {
+    if microseconds >= 1_000_000 {
+        return Err(EDOM);
+    }
+    // `rounded_up` is at most 1000 (`microseconds` is below 1,000,000), and is 0 only for 0 microseconds, so `total` is 0
+    // only for 0 seconds and 0 microseconds, and at least 1 for any other time.
+    let rounded_up = (microseconds + 999) / 1000;
+    let total = seconds.saturating_mul(1000).saturating_add(rounded_up);
+    let capped = if total > MOST_MILLIS as u64 { MOST_MILLIS as u64 } else { total };
+    // `capped` is at most 0x7FFF_FFFF here, which `u32` holds.
+    Ok(capped as u32)
+}
+
+/// The milliseconds that Windows holds as a `timeval`: whole seconds, and the rest as microseconds. 0 is 0 and 0.
+pub fn millis_to_timeval(millis: u32) -> (u64, u64) {
+    // `millis % 1000` is below 1000, so the microseconds are below 1,000,000; both widen.
+    ((millis / 1000) as u64, (millis % 1000) as u64 * 1000)
+}
+
+/// The longest linger time that Windows holds: its `l_linger` is a `u_short`.
+pub const MOST_LINGER: u16 = 0xFFFF;
+
+/// Linux's `struct linger` (`on` and `seconds`, two `int`s) as Windows' (two `u_short`s). Off is 0 and 0. On is 1, and
+/// the seconds are cut to `MOST_LINGER` (18 hours); a negative number counts as a very long time, as the unsigned
+/// number that Linux's kernel makes of it, so it is `MOST_LINGER` too. On with 0 seconds is a hard close (a reset), on
+/// both systems.
+pub fn linger_to_windows(on: i32, seconds: i32) -> (u16, u16) {
+    if on == 0 {
+        return (0, 0);
+    }
+    // The number is compared as the signed one it is: a negative one or one above `MOST_LINGER` is cut, so `seconds` is
+    // from 0 to 0xFFFF where it is cast, and `as u16` keeps all of it.
+    (1, if seconds < 0 || seconds > MOST_LINGER as i32 { MOST_LINGER } else { seconds as u16 })
+}
+
+/// Windows' linger (two `u_short`s) as Linux's two `int`s: any nonzero `on` is 1.
+pub fn linger_to_linux(on: u16, seconds: u16) -> (i32, i32) {
+    (if on != 0 { 1 } else { 0 }, seconds as i32)
+}

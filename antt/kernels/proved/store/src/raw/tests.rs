@@ -109,6 +109,70 @@ fn an_arena_is_filled_to_its_last_word_and_no_further() {
     }
 }
 
+/// On Windows it grows in place, in steps, and a reset gives back those past the first 16 MiB.
+#[cfg(not(miri))]
+#[test]
+fn a_large_arena_is_filled_again_after_a_reset() {
+    // SAFETY: no node is read after the reset that follows it.
+    let (mut a, mut c) = unsafe { reserve(false, (1 << 26) + 4096) };
+    for bytes in [1 << 26, (1 << 26) + 4096, 1 << 20] {
+        reset(&mut a, &mut c, bytes);
+        if cfg!(windows) {
+            assert!(a.grows && a.size <= 1 << 24);
+        }
+        let mut made = Vec::new();
+        while used(&a) + 8 * 1003 <= bytes {
+            let kids = vec![number(made.len() as u64); 1000];
+            made.push(closed_node(&mut a, 9, 0, 1, 0, 1, &kids, false));
+        }
+        assert!(made.len() >= bytes / (8 * 1003));
+        for (k, &t) in made.iter().enumerate() {
+            assert!(same(kid(t, 0), number(k as u64)) && same(kid(t, 999), kid(t, 0)));
+        }
+    }
+}
+
+/// What a reset gives back reads as zero on every system, as a cell that a past task wrote must not serve a new one.
+#[cfg(not(miri))]
+#[test]
+fn what_a_reset_gives_back_reads_as_zero() {
+    const KEPT: usize = 1 << 24;
+    const USED: usize = 1 << 25;
+    // SAFETY: no node is read after the reset that follows it.
+    let (mut a, mut c) = unsafe { reserve(false, USED) };
+    for _ in 0..2 {
+        make_room(&mut a, USED);
+        // SAFETY: base..base + USED is mapped, and no node lies in it.
+        unsafe { std::ptr::write_bytes(a.base as *mut u8, 0xA5, USED) };
+        a.next = a.base + USED;
+        reset(&mut a, &mut c, USED);
+        make_room(&mut a, USED);
+        // SAFETY: the same.
+        let past =
+            unsafe { std::slice::from_raw_parts((a.base + KEPT) as *const u64, (USED - KEPT) / 8) };
+        assert!(past.iter().all(|&w| w == 0));
+    }
+}
+
+#[cfg(all(windows, not(miri)))]
+#[test]
+fn steps_are_taken_and_given_back_all_or_none() {
+    const STEP: usize = 1 << 21;
+    let mut far = hint::places(1 << 30);
+    let at = (far.find_map(|(at, _)| map(at, 3 * STEP))).expect("room");
+    let word = (at + STEP) as *mut u64;
+    // SAFETY: the steps are this test's, and `word` is used only while its step stands.
+    unsafe {
+        *word = 7;
+        assert_eq!(munmap(at + 2 * STEP, STEP), 0);
+        assert_eq!(munmap(at, 3 * STEP), -1);
+        assert_eq!(munmap(at + 4096, STEP), -1);
+        assert!(map(at - STEP, 3 * STEP).is_none());
+        assert!(map(at - STEP, STEP) == Some(at - STEP) && *word == 7);
+        assert_eq!(munmap(at - STEP, 3 * STEP), 0);
+    }
+}
+
 #[test]
 fn a_short_link_reaches_what_age_promises_and_holds_nothing_else() {
     let (mut a, _) = arena(true);

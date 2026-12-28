@@ -1,0 +1,596 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Runs `os/windows/net/names.rt` on Linux: the names that are `localhost`, the byte-order mark, and the reading of what
+//! `GetAdaptersAddresses` writes. The lists are built here in memory, with the structures of `types.rt` (whose layout
+//! `check.py` compares with the SDK's), the way Windows lays them out in a buffer: adapters and their name servers, each
+//! pointer the address of the next thing in the same buffer. `run` returns 0, or the number of the first check that
+//! fails (77 and up: `net::run` has the ones below, and no number goes above 155).
+
+use crate::os::windows::net::names::{
+    MOST_ADAPTERS, MOST_NODES, MOST_SERVERS, MOST_SUFFIXES, Server, inside, is_local_name, read_adapters, without_bom,
+};
+use crate::os::windows::types::{IpAdapterAddresses, IpAdapterDnsServerAddress, SocketAddress};
+use crate::vec::Vec;
+
+/// A buffer of 8-byte words, as Windows is given one, that things are put in one after the other.
+#[derive(Drop)]
+struct Memory {
+    words: Vec<u64>,
+    used: usize,
+    /// Whether the adapter at the start of the buffer (where `GetAdaptersAddresses` puts the first one) is made.
+    first: bool,
+}
+
+impl Memory {
+    fn new(bytes: usize) -> Memory {
+        let mut words = Vec::new();
+        words.resize(bytes / 8, 0);
+        Memory { words, used: core::mem::size_of::<IpAdapterAddresses>(), first: false }
+    }
+
+    fn base(&self) -> usize {
+        self.words.as_ptr() as usize
+    }
+
+    fn size(&self) -> usize {
+        self.words.len() * 8
+    }
+
+    /// The offset of `bytes` fresh bytes, rounded up to a multiple of 8.
+    fn take(&mut self, bytes: usize) -> usize {
+        let at = self.used;
+        self.used += (bytes + 7) / 8 * 8;
+        at
+    }
+
+    fn address(&self, offset: usize) -> usize {
+        self.base() + offset
+    }
+
+    fn put(&mut self, at: usize, bytes: &[u8]) {
+        let mut index = 0;
+        while index < bytes.len() {
+            unsafe { *((self.base() + at + index) as *mut u8) = bytes[index] };
+            index += 1;
+        }
+    }
+
+    /// The `length` bytes at offset `from`, copied to offset `to`.
+    fn copy(&mut self, from: usize, to: usize, length: usize) {
+        let mut index = 0;
+        while index < length {
+            unsafe { *((self.base() + to + index) as *mut u8) = *((self.base() + from + index) as *const u8) };
+            index += 1;
+        }
+    }
+
+    fn v4(&mut self, a: u8, b: u8, c: u8, d: u8) -> usize {
+        let at = self.take(16);
+        self.put(at, &[2, 0, 0, 53, a, b, c, d]);
+        at
+    }
+
+    /// An IPv6 `sockaddr`: Windows' family 23, port 53, the address and the scope id.
+    fn v6(&mut self, address: [u8; 16], scope: u32) -> usize {
+        let at = self.take(28);
+        self.put(at, &[23, 0, 0, 53, 0, 0, 0, 0]);
+        self.put(at + 8, &address);
+        self.put(at + 24, &scope.to_le_bytes());
+        at
+    }
+
+    /// A node of the list of name servers: the `sockaddr` at `sock`, `length` long, and the node at `next` (0: none).
+    fn node(&mut self, sock: usize, length: i32, next: usize) -> usize {
+        let at = self.take(core::mem::size_of::<IpAdapterDnsServerAddress>());
+        self.set_node(at, sock, length, next);
+        at
+    }
+
+    fn set_node(&mut self, at: usize, sock: usize, length: i32, next: usize) {
+        let node = IpAdapterDnsServerAddress {
+            length: 32,
+            reserved: 0,
+            next: next as *const IpAdapterDnsServerAddress,
+            address: SocketAddress { sockaddr: sock as *const u8, sockaddr_length: length },
+        };
+        unsafe { *((self.base() + at) as *mut IpAdapterDnsServerAddress) = node };
+    }
+
+    /// `text` as zero-ended UTF-16.
+    fn suffix(&mut self, units: &[u16]) -> usize {
+        let at = self.take(units.len() * 2 + 2);
+        let mut index = 0;
+        while index < units.len() {
+            self.put(at + 2 * index, &units[index].to_le_bytes());
+            index += 1;
+        }
+        at
+    }
+
+    fn text(&mut self, text: &str) -> usize {
+        let mut units: Vec<u16> = Vec::new();
+        for byte in text.as_bytes() {
+            units.push(*byte as u16);
+        }
+        self.suffix(units.as_slice())
+    }
+
+    /// An adapter: the first one made is at the start of the buffer, the others at the next place. `first` is the
+    /// address of its first name server (0: none), `suffix` of its DNS suffix.
+    fn adapter(&mut self, first: usize, suffix: usize, status: u32, kind: u32, ipv6_index: u32) -> usize {
+        let at = if self.first { self.take(core::mem::size_of::<IpAdapterAddresses>()) } else { 0 };
+        self.first = true;
+        self.set_adapter(at, first, suffix, status, kind, ipv6_index, 0, 112);
+        at
+    }
+
+    fn set_adapter(&mut self, at: usize, first: usize, suffix: usize, status: u32, kind: u32, ipv6_index: u32, next: usize, length: u32) {
+        let adapter = IpAdapterAddresses {
+            length,
+            if_index: 1,
+            next: next as *const IpAdapterAddresses,
+            adapter_name: 0 as *const u8,
+            first_unicast_address: 0 as *const u8,
+            first_anycast_address: 0 as *const u8,
+            first_multicast_address: 0 as *const u8,
+            first_dns_server_address: first as *const IpAdapterDnsServerAddress,
+            dns_suffix: suffix as *const u16,
+            description: 0 as *const u16,
+            friendly_name: 0 as *const u16,
+            physical_address: [0; 8],
+            physical_address_length: 0,
+            flags: 0,
+            mtu: 1500,
+            if_type: kind,
+            oper_status: status,
+            ipv6_if_index: ipv6_index,
+        };
+        unsafe { *((self.base() + at) as *mut IpAdapterAddresses) = adapter };
+    }
+
+    /// One adapter of the given state with the servers at the offsets `socks` (their `sockaddr`s are made already), as
+    /// many nodes in that order; `suffix` is the offset of a suffix, 0 for none (the first adapter is there).
+    fn one(&mut self, socks: &[usize], lengths: &[i32], status: u32, kind: u32, ipv6_index: u32, suffix: usize) -> usize {
+        let mut next = 0;
+        let mut index = socks.len();
+        while index > 0 {
+            index -= 1;
+            let sock_address = self.address(socks[index]);
+            let node = self.node(sock_address, lengths[index], next);
+            next = self.address(node);
+        }
+        let suffix_address = if suffix == 0 { 0 } else { self.address(suffix) };
+        self.adapter(next, suffix_address, status, kind, ipv6_index)
+    }
+
+    fn read(&self) -> crate::os::windows::net::names::Found {
+        unsafe { read_adapters(self.base() as *const u8, self.size()) }
+    }
+}
+
+const UP: u32 = 1;
+const DOWN: u32 = 2;
+const ETHERNET: u32 = 6;
+const LOOPBACK: u32 = 24;
+const TUNNEL: u32 = 131;
+
+fn s4(a: u8, b: u8, c: u8, d: u8) -> Server {
+    Server { version_6: false, address: [a, b, c, d, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], scope: 0 }
+}
+
+fn s6(address: [u8; 16], scope: u32) -> Server {
+    Server { version_6: true, address, scope }
+}
+
+const GLOBAL: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53];
+const LINK_LOCAL: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+const SECOND_LINK_LOCAL: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+const PLACEHOLDER: [u8; 16] = [0xfe, 0xc0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 1];
+
+fn same(found: &crate::os::windows::net::names::Found, wanted: &[Server]) -> bool {
+    found.servers.as_slice() == wanted
+}
+
+fn suffixes_are(found: &crate::os::windows::net::names::Found, wanted: &[&str]) -> bool {
+    if found.suffixes.len() != wanted.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < wanted.len() {
+        if found.suffixes[index].as_slice() != wanted[index].as_bytes() {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+pub fn run() -> u8 {
+    // Which names never go to the network.
+    let local: [&str; 9] = ["localhost", "LocalHost", "localhost.", "a.localhost", "a.b.LOCALHOST.", "x.localhost.", ".localhost", "..localhost", "a..localhost"];
+    let remote: [&str; 8] = ["", "localhos", "mylocalhost", "localhost.com", "localhost.example", "a.localhostx", "xlocalhost.", "example.com"];
+    let mut index = 0;
+    while index < local.len() {
+        if !is_local_name(local[index].as_bytes()) {
+            return 77;
+        }
+        index += 1;
+    }
+    index = 0;
+    while index < remote.len() {
+        if is_local_name(remote[index].as_bytes()) {
+            return 78;
+        }
+        index += 1;
+    }
+    // The byte-order mark of a UTF-8 file is skipped, and nothing else is.
+    if without_bom(&[0xEF, 0xBB, 0xBF, b'1', b'2']) != b"12"
+        || without_bom(b"127.0.0.1") != b"127.0.0.1"
+        || without_bom(&[0xEF, 0xBB]) != &[0xEF, 0xBB]
+        || without_bom(&[b'a', 0xEF, 0xBB, 0xBF]) != &[b'a', 0xEF, 0xBB, 0xBF]
+        || without_bom(&[]) != &[]
+    {
+        return 79;
+    }
+    // `inside`: the first and the last byte are, and one more on either side is not; sizes that do not fit are not.
+    if !inside(100, 50, 100, 50)
+        || !inside(100, 50, 149, 1)
+        || !inside(100, 50, 150, 0)
+        || inside(100, 50, 99, 1)
+        || inside(100, 50, 150, 1)
+        || inside(100, 50, 140, 11)
+        || inside(100, 50, 100, 51)
+        || inside(100, 50, 0, 1)
+        || inside(100, 50, usize::MAX, 1)
+        || inside(100, 50, 120, usize::MAX)
+        || inside(usize::MAX - 10, 10, usize::MAX - 5, 6)
+    {
+        return 80;
+    }
+
+    // Two servers of an adapter that is up, in the adapter's order.
+    let mut mem = Memory::new(8192);
+    let a = mem.v4(10, 0, 0, 1);
+    let b = mem.v4(192, 168, 1, 1);
+    let suffix = mem.text("corp.example.com");
+    mem.one(&[a, b], &[16, 16], UP, ETHERNET, 0, suffix);
+    let found = mem.read();
+    if !same(&found, &[s4(10, 0, 0, 1), s4(192, 168, 1, 1)]) {
+        return 81;
+    }
+    if !suffixes_are(&found, &["corp.example.com"]) {
+        return 82;
+    }
+
+    // An IPv6 server keeps its scope; a link-local one without a scope gets the adapter's `Ipv6IfIndex`, one with a scope keeps it.
+    let mut mem = Memory::new(8192);
+    let a = mem.v6(GLOBAL, 0);
+    let b = mem.v6(LINK_LOCAL, 0);
+    let c = mem.v6(SECOND_LINK_LOCAL, 7);
+    mem.one(&[a, b, c], &[28, 28, 28], UP, ETHERNET, 12, 0);
+    if !same(&mem.read(), &[s6(GLOBAL, 0), s6(LINK_LOCAL, 12), s6(SECOND_LINK_LOCAL, 7)]) {
+        return 83;
+    }
+
+    // An adapter that is down, a loopback and a tunnel are skipped, with their suffixes; the next adapter is still read.
+    let mut mem = Memory::new(8192);
+    let down = mem.v4(1, 1, 1, 1);
+    let loopback = mem.v4(2, 2, 2, 2);
+    let tunnel = mem.v4(3, 3, 3, 3);
+    let good = mem.v4(4, 4, 4, 4);
+    let skipped = mem.text("skipped.example");
+    let kept = mem.text("kept.example");
+    let first = mem.one(&[down], &[16], DOWN, ETHERNET, 0, skipped);
+    let second = mem.one(&[loopback], &[16], UP, LOOPBACK, 0, skipped);
+    let third = mem.one(&[tunnel], &[16], UP, TUNNEL, 0, skipped);
+    let fourth = mem.one(&[good], &[16], UP, ETHERNET, 0, kept);
+    let (a1, a2, a3, a4) = (mem.address(second), mem.address(third), mem.address(fourth), 0);
+    let _ = a4;
+    set_next(&mut mem, first, a1);
+    set_next(&mut mem, second, a2);
+    set_next(&mut mem, third, a3);
+    let found = mem.read();
+    if !same(&found, &[s4(4, 4, 4, 4)]) {
+        return 84;
+    }
+    if !suffixes_are(&found, &["kept.example"]) {
+        return 85;
+    }
+
+    // Only `MOST_SERVERS` are kept, across adapters, and one that was listed is not listed again.
+    let mut mem = Memory::new(8192);
+    let (a, b, c, d, e) = (mem.v4(1, 0, 0, 1), mem.v4(1, 0, 0, 2), mem.v4(1, 0, 0, 1), mem.v4(1, 0, 0, 3), mem.v4(1, 0, 0, 4));
+    let first = mem.one(&[a, b], &[16, 16], UP, ETHERNET, 0, 0);
+    let second = mem.one(&[c, d, e], &[16, 16, 16], UP, ETHERNET, 0, 0);
+    let link = mem.address(second);
+    set_next(&mut mem, first, link);
+    let found = mem.read();
+    if MOST_SERVERS != 3 || !same(&found, &[s4(1, 0, 0, 1), s4(1, 0, 0, 2), s4(1, 0, 0, 3)]) {
+        return 86;
+    }
+
+    // An unspecified address, Windows' placeholder `fec0:0:0:ffff::1`, a family that is not IP, and a `sockaddr` that is
+    // shorter than its family says are skipped; the servers after them are read.
+    let mut mem = Memory::new(8192);
+    let zero4 = mem.v4(0, 0, 0, 0);
+    let zero6 = mem.v6([0; 16], 0);
+    let placeholder = mem.v6(PLACEHOLDER, 1);
+    let other = mem.v4(9, 9, 9, 9);
+    mem.put(other, &[17, 0]);
+    let short4 = mem.v4(8, 8, 8, 8);
+    let short6 = mem.v6(GLOBAL, 0);
+    let fine = mem.v4(7, 7, 7, 7);
+    mem.one(
+        &[zero4, zero6, placeholder, other, short4, short6, fine],
+        &[16, 28, 28, 16, 8, 16, 16],
+        UP,
+        ETHERNET,
+        0,
+        0,
+    );
+    let found = mem.read();
+    if !same(&found, &[s4(7, 7, 7, 7)]) {
+        return 87;
+    }
+    // A length that is negative.
+    let mut mem = Memory::new(8192);
+    let a = mem.v4(6, 6, 6, 6);
+    mem.one(&[a], &[-16], UP, ETHERNET, 0, 0);
+    if !same(&mem.read(), &[]) {
+        return 88;
+    }
+    // A `sockaddr` that is not wholly inside the buffer: it is the last thing in it, and the buffer is read to its end,
+    // and then 4 bytes short.
+    let mut mem = Memory::new(8192);
+    let node = mem.node(0, 16, 0);
+    let sock = mem.v4(5, 5, 5, 5);
+    let sock_address = mem.address(sock);
+    mem.set_node(node, sock_address, 16, 0);
+    let node_address = mem.address(node);
+    mem.adapter(node_address, 0, UP, ETHERNET, 0);
+    let end = mem.used;
+    if !same(&unsafe { read_adapters(mem.base() as *const u8, end) }, &[s4(5, 5, 5, 5)]) {
+        return 89;
+    }
+    if !same(&unsafe { read_adapters(mem.base() as *const u8, end - 4) }, &[]) {
+        return 90;
+    }
+    // A pointer to a `sockaddr` outside the buffer (below it, far above it, null) is skipped, and the next node is read.
+    let mut mem = Memory::new(8192);
+    let good = mem.v4(4, 3, 2, 1);
+    let outside_high = mem.base() + 1_000_000;
+    let good_node = mem.node(mem.address(good), 16, 0);
+    let null_node = mem.node(0, 16, mem.address(good_node));
+    let low_node = mem.node(8, 16, mem.address(null_node));
+    let high_node = mem.node(outside_high, 16, mem.address(low_node));
+    mem.adapter(mem.address(high_node), 0, UP, ETHERNET, 0);
+    if !same(&mem.read(), &[s4(4, 3, 2, 1)]) {
+        return 91;
+    }
+
+    // Only `MOST_NODES` nodes of an adapter are read: 8 that name no server, then one that does, is not read.
+    let mut mem = Memory::new(8192);
+    let zero = mem.v4(0, 0, 0, 0);
+    let good = mem.v4(9, 9, 9, 9);
+    let mut socks = [0usize; 9];
+    let mut at = 0;
+    while at < 8 {
+        socks[at] = zero;
+        at += 1;
+    }
+    socks[8] = good;
+    mem.one(&socks, &[16; 9], UP, ETHERNET, 0, 0);
+    if MOST_NODES != 8 || !same(&mem.read(), &[]) {
+        return 92;
+    }
+    // ... and the ninth is read if one of the first eight is the last.
+    let mut mem = Memory::new(8192);
+    let good = mem.v4(9, 9, 9, 9);
+    let zero = mem.v4(0, 0, 0, 0);
+    let mut socks = [zero; 8];
+    socks[7] = good;
+    mem.one(&socks, &[16; 8], UP, ETHERNET, 0, 0);
+    if !same(&mem.read(), &[s4(9, 9, 9, 9)]) {
+        return 93;
+    }
+
+    // A pointer to the next node outside the buffer, or not aligned, ends that list.
+    let mut mem = Memory::new(8192);
+    let (a, b) = (mem.v4(1, 2, 3, 4), mem.v4(5, 6, 7, 8));
+    let n1 = mem.node(mem.address(a), 16, 0);
+    let n2 = mem.node(mem.address(b), 16, 0);
+    let adapter = mem.adapter(mem.address(n1), 0, UP, ETHERNET, 0);
+    let _ = adapter;
+    let outside = mem.base() + 1_000_000;
+    mem.set_node(n1, mem.address(a), 16, outside);
+    if !same(&mem.read(), &[s4(1, 2, 3, 4)]) {
+        return 94;
+    }
+    // A node that is a good copy of the second but starts 4 bytes into a word is not followed.
+    let slot = mem.take(40);
+    mem.copy(n2, slot + 4, core::mem::size_of::<IpAdapterDnsServerAddress>());
+    let crooked = mem.address(slot) + 4;
+    mem.set_node(n1, mem.address(a), 16, crooked);
+    if !same(&mem.read(), &[s4(1, 2, 3, 4)]) {
+        return 95;
+    }
+    let linked = mem.address(n2);
+    mem.set_node(n1, mem.address(a), 16, linked);
+    if !same(&mem.read(), &[s4(1, 2, 3, 4), s4(5, 6, 7, 8)]) {
+        return 96;
+    }
+    // A list that loops (n2 points back to n1, and n1 to itself) ends: each server once.
+    mem.set_node(n2, mem.address(b), 16, mem.address(n1));
+    if !same(&mem.read(), &[s4(1, 2, 3, 4), s4(5, 6, 7, 8)]) {
+        return 97;
+    }
+    mem.set_node(n1, mem.address(a), 16, mem.address(n1));
+    if !same(&mem.read(), &[s4(1, 2, 3, 4)]) {
+        return 98;
+    }
+
+    // At most `MOST_ADAPTERS` adapters are read: 64 that are down, then one that is up, is not read; with 63 it is.
+    let mut late = [false; 2];
+    let mut count = 63;
+    while count <= 64 {
+        let mut mem = Memory::new(16384);
+        let good = mem.v4(8, 8, 8, 8);
+        let mut offsets: Vec<usize> = Vec::new();
+        let mut made = 0;
+        while made < count {
+            offsets.push(mem.adapter(0, 0, DOWN, ETHERNET, 0));
+            made += 1;
+        }
+        offsets.push(mem.one(&[good], &[16], UP, ETHERNET, 0, 0));
+        let mut link = 0;
+        while link + 1 < offsets.len() {
+            let to = mem.address(offsets[link + 1]);
+            set_next(&mut mem, offsets[link], to);
+            link += 1;
+        }
+        late[count - 63] = mem.read().servers.len() == 1;
+        count += 1;
+    }
+    if MOST_ADAPTERS != 64 || !late[0] || late[1] {
+        return 99;
+    }
+
+    // An adapter that is not aligned, outside the buffer, or whose own `Length` is short or reaches out of the buffer
+    // ends the walk; a list that loops ends too, with each server once.
+    let mut mem = Memory::new(8192);
+    let (a, b) = (mem.v4(1, 1, 1, 1), mem.v4(2, 2, 2, 2));
+    let first = mem.one(&[a], &[16], UP, ETHERNET, 0, 0);
+    let second = mem.one(&[b], &[16], UP, ETHERNET, 0, 0);
+    // An adapter that is a good copy of the second but starts 4 bytes into a word is not followed.
+    let slot = mem.take(120);
+    mem.copy(second, slot + 4, core::mem::size_of::<IpAdapterAddresses>());
+    let (to_second, crooked, outside) = (mem.address(second), mem.address(slot) + 4, mem.base() + 1_000_000);
+    set_next(&mut mem, first, to_second);
+    if !same(&mem.read(), &[s4(1, 1, 1, 1), s4(2, 2, 2, 2)]) {
+        return 100;
+    }
+    set_next(&mut mem, first, crooked);
+    if !same(&mem.read(), &[s4(1, 1, 1, 1)]) {
+        return 101;
+    }
+    set_next(&mut mem, first, outside);
+    if !same(&mem.read(), &[s4(1, 1, 1, 1)]) {
+        return 102;
+    }
+    let own = mem.address(first);
+    set_next(&mut mem, first, own);
+    if !same(&mem.read(), &[s4(1, 1, 1, 1)]) {
+        return 103;
+    }
+    set_next(&mut mem, first, to_second);
+    set_length(&mut mem, first, 100);
+    if !same(&mem.read(), &[]) {
+        return 104;
+    }
+    set_length(&mut mem, first, 1_000_000);
+    if !same(&mem.read(), &[]) {
+        return 105;
+    }
+    // A buffer too small for one adapter has nothing, and a buffer of no bytes too.
+    set_length(&mut mem, first, 112);
+    if !same(&unsafe { read_adapters(mem.base() as *const u8, 100) }, &[]) || !same(&unsafe { read_adapters(mem.base() as *const u8, 0) }, &[]) {
+        return 106;
+    }
+
+    // The suffixes: a trailing dot goes; text that is not ASCII letters, digits, `-`, `_` and `.`, an empty one and one
+    // that starts with a dot are refused; the same suffix in another case is listed once.
+    let mut mem = Memory::new(16384);
+    let cases: [&str; 8] = ["corp.example.", "Corp.Example", "a_b-c.d", "bad name", "", ".dot", "x.y", "z"];
+    let mut previous = 0;
+    let mut at = 0;
+    while at < cases.len() {
+        let suffix = mem.text(cases[at]);
+        let adapter = mem.adapter(0, mem.address(suffix), UP, ETHERNET, 0);
+        if at > 0 {
+            let to = mem.address(adapter);
+            set_next(&mut mem, previous, to);
+        }
+        previous = adapter;
+        at += 1;
+    }
+    if !suffixes_are(&mem.read(), &["corp.example", "a_b-c.d", "x.y", "z"]) {
+        return 107;
+    }
+    // A suffix with a letter outside ASCII is refused, also one (U+0161) whose low byte is an ASCII letter.
+    let mut mem = Memory::new(8192);
+    let accent = mem.suffix(&[0x63, 0x61, 0x66, 0x161]);
+    mem.adapter(0, mem.address(accent), UP, ETHERNET, 0);
+    if !suffixes_are(&mem.read(), &[]) {
+        return 108;
+    }
+    // At most `MOST_SUFFIXES` are kept: the first six of nine.
+    let mut mem = Memory::new(16384);
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+    let mut previous = 0;
+    let mut at = 0;
+    while at < names.len() {
+        let suffix = mem.text(names[at]);
+        let adapter = mem.adapter(0, mem.address(suffix), UP, ETHERNET, 0);
+        if at > 0 {
+            let to = mem.address(adapter);
+            set_next(&mut mem, previous, to);
+        }
+        previous = adapter;
+        at += 1;
+    }
+    if MOST_SUFFIXES != 6 || !suffixes_are(&mem.read(), &["a", "b", "c", "d", "e", "f"]) {
+        return 109;
+    }
+    // 253 units are kept and 254 are not.
+    let mut mem = Memory::new(16384);
+    let mut long: Vec<u16> = Vec::new();
+    let mut index = 0;
+    while index < 253 {
+        long.push(0x61);
+        index += 1;
+    }
+    let exact = mem.suffix(long.as_slice());
+    let a1 = mem.adapter(0, mem.address(exact), UP, ETHERNET, 0);
+    long.push(0x61);
+    let over = mem.suffix(long.as_slice());
+    let a2 = mem.adapter(0, mem.address(over), UP, ETHERNET, 0);
+    let to = mem.address(a2);
+    set_next(&mut mem, a1, to);
+    let found = mem.read();
+    if found.suffixes.len() != 1 || found.suffixes[0].len() != 253 {
+        return 110;
+    }
+    // A suffix whose zero is not inside the buffer is refused, and is read if the zero is.
+    let mut mem = Memory::new(264);
+    mem.adapter(0, mem.address(252), UP, ETHERNET, 0);
+    mem.put(252, &[0x61, 0, 0x62, 0]);
+    let found = unsafe { read_adapters(mem.base() as *const u8, 256) };
+    if !suffixes_are(&found, &[]) {
+        return 111;
+    }
+    let found = unsafe { read_adapters(mem.base() as *const u8, 264) };
+    if !suffixes_are(&found, &["ab"]) {
+        return 112;
+    }
+    // An adapter that is down has no suffix read.
+    let mut mem = Memory::new(8192);
+    let text = mem.text("down.example");
+    mem.adapter(0, mem.address(text), DOWN, ETHERNET, 0);
+    if !suffixes_are(&mem.read(), &[]) {
+        return 113;
+    }
+    0
+}
+
+fn set_next(mem: &mut Memory, adapter: usize, next: usize) {
+    let mut copy = unsafe { *((mem.base() + adapter) as *const IpAdapterAddresses) };
+    copy.next = next as *const IpAdapterAddresses;
+    unsafe { *((mem.base() + adapter) as *mut IpAdapterAddresses) = copy };
+}
+
+fn set_length(mem: &mut Memory, adapter: usize, length: u32) {
+    let mut copy = unsafe { *((mem.base() + adapter) as *const IpAdapterAddresses) };
+    copy.length = length;
+    unsafe { *((mem.base() + adapter) as *mut IpAdapterAddresses) = copy };
+}

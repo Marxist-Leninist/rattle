@@ -1,0 +1,94 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The two calls that make new descriptors: `fcntl_dupfd_cloexec` (a copy of a descriptor) and `pipe2` (an anonymous
+//! pipe). The Windows functions are `DuplicateHandle` (win32/api/handleapi/nf-handleapi-duplicatehandle) and
+//! `CreatePipe` (win32/api/namedpipeapi/nf-namedpipeapi-createpipe). A descriptor is a handle (`handle.rt`), so a copy
+//! or a pipe end is as good a descriptor as one that `openat` gave.
+
+use crate::os::windows::consts::DUPLICATE_SAME_ACCESS;
+use crate::os::windows::error::{EINVAL, EMFILE, EOPNOTSUPP, errno_of};
+use crate::os::windows::handle::descriptor_of;
+use crate::os::windows::kernel32::{CloseHandle, CreatePipe, DuplicateHandle, GetCurrentProcess, GetLastError};
+use crate::os::windows::types::{Handle, SecurityAttributes};
+
+use super::query::handle_for;
+use super::status::put;
+
+const O_NONBLOCK: u32 = 0o4000;
+const O_DIRECT: u32 = 0o40000;
+const O_CLOEXEC: u32 = 0o2000000;
+
+/// Descriptors are the low 32 bits of a handle (`handle.rt`). A handle with a bit above bit 30 set cannot be one that
+/// every call here accepts, so a call that makes a new handle gives it back instead. Windows hands out handles below
+/// 2^26, so this does not happen.
+#[partial]
+#[unconfined]
+fn too_big(handle: Handle) -> bool {
+    handle > 0x7FFF_FFFF
+}
+
+/// `fcntl(file, F_DUPFD_CLOEXEC, minimum)`: a second descriptor for the same open file (`DuplicateHandle`, the same
+/// access). It shares the file pointer and the locks, as `dup` does, and it is not inheritable. The new number is
+/// whatever Windows gives: `minimum` is not honored (`std` passes 3, and handles start at 4). A descriptor of 0 to 2
+/// can be copied (the standard handle). Sockets go through Winsock instead of `DuplicateHandle`.
+#[partial]
+#[unconfined]
+pub unsafe fn fcntl_dupfd_cloexec(file: u32, command: u32, minimum: u32) -> isize {
+    let _ = (command, minimum);
+    if crate::os::windows::net::is_socket(file) {
+        return unsafe { crate::os::windows::net::duplicate_socket(file) };
+    }
+    let handle = match handle_for(file) {
+        Ok(handle) => handle,
+        Err(errno) => return -(errno as isize),
+    };
+    let process = GetCurrentProcess();
+    let mut copy: Handle = 0;
+    let into = &mut copy as *mut Handle;
+    if unsafe { DuplicateHandle(process, handle, process, into, 0, 0, DUPLICATE_SAME_ACCESS) } == 0 {
+        return -(errno_of(unsafe { GetLastError() }) as isize);
+    }
+    if too_big(copy) {
+        unsafe { CloseHandle(copy) };
+        return -(EMFILE as isize);
+    }
+    descriptor_of(copy) as isize
+}
+
+/// `pipe2(both, flags)`: `both` is 8 bytes, the read end and then the write end, as two little-endian `u32`. The buffer
+/// is 64 KiB, as Linux's. With `O_CLOEXEC` neither end is inheritable; without it both are. `O_NONBLOCK` and `O_DIRECT`
+/// (packet mode) cannot be had on an anonymous pipe: `EOPNOTSUPP`. Any other flag is `EINVAL`.
+#[partial]
+#[unconfined]
+pub unsafe fn pipe2(both: *mut u8, flags: u32) -> isize {
+    if flags & !(O_NONBLOCK | O_DIRECT | O_CLOEXEC) != 0 {
+        return -(EINVAL as isize);
+    }
+    if flags & (O_NONBLOCK | O_DIRECT) != 0 {
+        return -(EOPNOTSUPP as isize);
+    }
+    let mut inheritable =
+        SecurityAttributes {
+            length: core::mem::size_of::<SecurityAttributes>() as u32,
+            descriptor: 0 as *mut u8,
+            inherit: 1,
+        };
+    let inheriting = &mut inheritable as *mut SecurityAttributes as *mut u8;
+    let security = if flags & O_CLOEXEC != 0 { 0 as *mut u8 } else { inheriting };
+    let mut reading: Handle = 0;
+    let mut writing: Handle = 0;
+    if unsafe { CreatePipe(&mut reading as *mut Handle, &mut writing as *mut Handle, security, 65536) } == 0 {
+        return -(errno_of(unsafe { GetLastError() }) as isize);
+    }
+    if too_big(reading) || too_big(writing) {
+        unsafe { CloseHandle(reading) };
+        unsafe { CloseHandle(writing) };
+        return -(EMFILE as isize);
+    }
+    unsafe {
+        put(both, 0, descriptor_of(reading) as u64, 4);
+        put(both, 4, descriptor_of(writing) as u64, 4);
+    }
+    0
+}

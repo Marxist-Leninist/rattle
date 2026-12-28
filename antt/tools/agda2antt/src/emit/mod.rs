@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Open Rattle contributors, 2026.
 
 //! The emitter: from the dumped definition table to antt modules.
 
@@ -1573,7 +1574,7 @@ fn override_edges(
     }
     for (i, local) in locals.iter().enumerate() {
         let Some(local) = local else { continue };
-        let Some(text) = read_override(&dir.join(module).join(format!("{local}.antt"))) else {
+        let Some(text) = read_override(&dir.join(module).join(override_file(local))) else {
             continue;
         };
         let words = words_cited(&text);
@@ -1841,7 +1842,7 @@ pub fn ordered_units(em: &Emitter<'_>, module: &str) -> Vec<(QName, bool)> {
             && !em.overrides.as_ref().is_some_and(|dir| {
                 em.names
                     .get(&members[0])
-                    .is_some_and(|n| dir.join(module).join(format!("{}.antt", n.local)).is_file())
+                    .is_some_and(|n| dir.join(module).join(override_file(&n.local)).is_file())
             })
             && let Some(plan) = unlift::plan_infinitary(em, &members[0], &locals)
         {
@@ -1862,7 +1863,7 @@ pub fn ordered_units(em: &Emitter<'_>, module: &str) -> Vec<(QName, bool)> {
             && members.iter().any(|q| {
                 em.names
                     .get(q)
-                    .is_some_and(|n| dir.join(module).join(format!("{}.antt", n.local)).is_file())
+                    .is_some_and(|n| dir.join(module).join(override_file(&n.local)).is_file())
             })
         {
             let why = "a member of this cycle has a hand-written override".to_string();
@@ -2235,7 +2236,7 @@ pub fn emit_module(em: &Emitter<'_>, library: &AnttLibrary, module: &str) -> Mod
             {
                 let stem = p
                     .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
+                    .map(|s| override_local(&s.to_string_lossy()))
                     .unwrap_or_default();
                 override_text.insert(stem, text);
             }
@@ -2304,8 +2305,8 @@ pub fn emit_module(em: &Emitter<'_>, library: &AnttLibrary, module: &str) -> Mod
                 continue;
             }
             eprintln!(
-                "agda2antt: STALE OVERRIDE overrides/{folder}/{}.antt — its signature line no longer matches the generated one; not applied\n  override:  {}\n  generated: {}",
-                n.local,
+                "agda2antt: STALE OVERRIDE overrides/{folder}/{} — its signature line no longer matches the generated one; not applied\n  override:  {}\n  generated: {}",
+                override_file(&n.local),
                 theirs.unwrap_or_else(|| "(no signature line found)".into()),
                 ours.clone().unwrap_or_default()
             );
@@ -2770,7 +2771,8 @@ fn spliced_override(module: &str, local: &str, text: &str) -> (String, Vec<Strin
         .collect::<Vec<_>>()
         .join("\n");
     let block = format!(
-        "-- OVERRIDE (hand-written: overrides/{module}/{local}.antt)\n{}",
+        "-- OVERRIDE (hand-written: overrides/{module}/{})\n{}",
+        override_file(local),
         body.trim_end()
     );
     (block, imports)
@@ -2868,6 +2870,47 @@ fn alpha_normal(line: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The file that holds the hand-written override of the declaration `local`: `<local>.antt`, with
+/// each character Windows refuses in a file name (`< > : " \\ | ? *`) and `%` itself written as
+/// `%` and two hex digits, so that `pushout_iso*` lives in `pushout_iso%2A.antt` and the tree can
+/// be checked out on Windows (#33). [`override_local`] reads the name back.
+pub fn override_file(local: &str) -> String {
+    let mut out = String::with_capacity(local.len() + 5);
+    for c in local.chars() {
+        match c {
+            '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*' | '%' => {
+                out.push_str(&format!("%{:02X}", c as u32))
+            }
+            _ => out.push(c),
+        }
+    }
+    out.push_str(".antt");
+    out
+}
+
+/// The declaration whose override file has the stem `stem`: the inverse of [`override_file`]. A
+/// `%` not followed by two hex digits is kept as it is.
+pub fn override_local(stem: &str) -> String {
+    let mut out = String::with_capacity(stem.len());
+    let mut rest = stem;
+    while let Some(at) = rest.find('%') {
+        out.push_str(&rest[..at]);
+        let hex = rest.get(at + 1..at + 3);
+        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(b) if b.is_ascii() => {
+                out.push(b as char);
+                rest = &rest[at + 3..];
+            }
+            _ => {
+                out.push('%');
+                rest = &rest[at + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
@@ -4030,6 +4073,21 @@ data D (a : A) : Type 0 where
   c : D a
 "
         );
+    }
+
+    #[test]
+    fn an_override_file_name_escapes_what_windows_refuses() {
+        assert_eq!(super::override_file("pushout_iso*"), "pushout_iso%2A.antt");
+        assert_eq!(super::override_file("lem₁"), "lem₁.antt");
+        assert_eq!(super::override_file("a%b?"), "a%25b%3F.antt");
+        for local in ["pushout_iso*", "lem₁", "a%b?", "x<:>\"\\|y", "50%"] {
+            let file = super::override_file(local);
+            assert_eq!(
+                super::override_local(file.strip_suffix(".antt").unwrap()),
+                local
+            );
+        }
+        assert_eq!(super::override_local("odd%zz"), "odd%zz");
     }
 
     #[test]

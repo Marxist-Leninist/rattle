@@ -52,7 +52,8 @@ struct line {
 
 // The memory shared by one runner and its stand-in, at the same address in both.
 static struct shared {
-  int status, signal;  // how both end
+  int status;
+  atomic_int signal;  // how both end; read by watch while the runner may still set it
   sem_t over;
   atomic_int runner;
   sem_t listening;  // held to take signals, and to look at or shorten mapped files
@@ -137,6 +138,11 @@ static void serve_all(void);
 static long probe(const long *unused) { return (void)unused, open("/", O_PATH); }
 
 // The arguments are flags, room for a descriptor, and the memory of the child.
+// Limitation (#136): fork() runs while watch, end_when_told, and sibling serve threads exist,
+// and the child continues without execve() (calling move_in and pthread_create). This is not
+// strictly POSIX async-signal-safe: sibling serve threads that released shared->listening to
+// run answer() may still hold glibc internal locks (e.g. allocator locks) at fork time.
+// confine.c guards its own noted[] lock with pthread_atfork, and persona is atomic.
 static long fork_stand_in(struct line *line) {
   if (line->args[1] && apart(probe, NULL) < 0) return -EMFILE;
   struct shared *fresh = shmat(line->args[2], NULL, 0);
@@ -344,12 +350,12 @@ static int answered(struct line *line, long microseconds) {
   return sem_timedwait(&line->answered, &limit) == 0;
 }
 
-static int ended(int end) { return poll(&(struct pollfd){end, POLLIN, 0}, 1, 0) > 0; }
+static int ended(int end) { return end < 0 || poll(&(struct pollfd){end, POLLIN, 0}, 1, 0) > 0; }
 
 // Once the lines are open, a process whose partner vanishes counts as killed.
-static void await_lines(struct shared *fresh, int end) {
+static void await_lines(struct shared *fresh, int end, int watch_end) {
   for (size_t i = 0; i < lines; i++)
-    while (!answered(&fresh->lines[i], 1000) && !ended(end)) continue;
+    while (!answered(&fresh->lines[i], 1000) && !(watch_end && ended(end))) continue;
   fresh->signal = SIGKILL;
 }
 
@@ -366,12 +372,17 @@ static void fork_child(struct line *line) {
   int number = line->result;
   sem_post(&line->answered);
   if (number < 0) return (void)shmdt(fresh);
-  children[NEW_CHILD] = (struct child){fresh, number, syscall(SYS_pidfd_open, number, 0)};
-  await_lines(fresh, children[NEW_CHILD].end);
+  int end = syscall(SYS_pidfd_open, number, 0);
+  must(end >= 0 || errno == ESRCH, "pidfd_open");
+  children[NEW_CHILD] = (struct child){fresh, number, end};
+  await_lines(fresh, end, 1);
 }
 
 static void forget(struct child *child) {
-  if (child->memory) shmdt(child->memory), close(child->end);
+  if (child->memory) {
+    shmdt(child->memory);
+    if (child->end >= 0) close(child->end);
+  }
   child->memory = NULL;
 }
 
@@ -459,7 +470,7 @@ lean_obj_res host_start(b_lean_obj_arg folder, b_lean_obj_arg file, uint64_t sta
   first->args[4] = processors;
   start_thread(watch, NULL);
   sem_post(&first->asked);
-  await_lines(shared, -1);
+  await_lines(shared, -1, 0);
   shmdt(old);
   return lean_box(0);
 }
@@ -468,8 +479,10 @@ uint64_t host_lines(void) { return lines; }
 
 lean_obj_res host_yield(void) {
   int null = open("/dev/null", O_RDWR);
+  must(null >= 0, "/dev/null");
   for (size_t i = 0; i < sizeof inherited; i++)
     if (inherited[i] && i != 2) dup2(null, i);
+  if ((size_t)null >= sizeof inherited || !inherited[null]) close(null);
   return lean_box(0);
 }
 
@@ -547,6 +560,9 @@ lean_obj_res host_attach_vfork_child(uint64_t index) {
   return lean_box(0);
 }
 
+// Limitation (#136): fork() runs while the watch thread (and Lean runtime) are active, and the
+// child continues without execve() (calling forget_timers/free and pthread_create). Full POSIX
+// fork-safety would require a redesign (e.g. spawning a fresh process or fork before threading).
 uint8_t host_fork_runner(uint64_t index) {
   struct child *child = &children[index];
   if (child->memory == NULL) return 0;
@@ -565,6 +581,7 @@ uint8_t host_fork_runner(uint64_t index) {
   stand_in = child->number;
   for (size_t i = 0; i <= NEW_CHILD; i++) forget(&children[i]);
   memset(asking, 0, lines * sizeof *asking);
+  forget_timers();  // fork keeps no timers
   shared->signal = 0;
   start_thread(watch, NULL);
   shared->signal = SIGKILL;

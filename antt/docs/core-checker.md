@@ -17,7 +17,7 @@ target/release/antt-core --show std.Nat.add_comm /tmp/empty
 | input | what is read |
 |---|---|
 | a folder | each `.oantt` file in it and in its folder `long/`: a cache folder, or the output of a step of a build |
-| a file `X.a` | each member of a GNU `ar` archive, but for its table of names and what Rattle's driver keeps there (`rests/`, `sum/all`, `/passes`) |
+| a file `X.a` | each member of a GNU `ar` archive except its leading symbol index (`/` or `/SYM64/`), the optional name table (`//`) at the start or just after the index, and what Rattle's driver keeps there (`rests/`, `sum/all`, `/passes`) |
 | a file `X.core.antt` | core text, such as `antt print FILE.antt` writes; it must follow inputs that have the modules below, and not the module itself. A print with `--standalone` is refused if it copies items of `Prim` |
 
 An input must follow those that it uses. Within a folder or an archive the program finds the order itself. A second file of a module must hold the same items as the first.
@@ -26,7 +26,7 @@ So a build in steps wants every step's whole files; libraries that are shipped a
 
 | option | |
 |---|---|
-| `--kernel proved\|new\|both` | which kernel checks; the proved one by default, which runs on Linux alone. `both` reads the inputs twice, for the main kernel and then for the proved one, whose run is printed; it passes only if both pass, and the inputs must not change meanwhile. If the option is given, a line `kernel: …` begins each run |
+| `--kernel proved\|new\|both` | which kernel checks; the proved one by default where it runs (Linux, macOS and Windows), and the main one elsewhere. `both` reads the inputs twice, for the main kernel and then for the proved one, whose run is printed; it passes only if both pass, and the inputs must not change meanwhile. If the option is given, a line `kernel: …` begins each run |
 | `--show NAME` | (the kernel's name, as `antt print` shows it) prints the definition's statement, after all that the statement mentions, directly or not; then what the body rests on. It does not print the body. The kernel's definitions that an input can name (`Prim.Fiber`, `Prim.IsContr` and `Prim.Equiv`) are named, not printed |
 | `--allow-axioms NAME,…` | the items with no proof that you accept; each one in use is printed with all that it mentions |
 | `--hashes` | in place of each item that `--show` or an axiom would print, a line `-- content hash of NAME: …` (`export-format.md`): for a definition the hashes of its interface and its body, for a shown statement that of its term. A hash covers the item's own terms and other items by name, so compare all lines |
