@@ -1,0 +1,1177 @@
+mod cpu_ref;
+
+use std::env;
+use std::fs;
+use std::time::Instant;
+
+use cpu_ref::{
+    build_layout, cpu_adamw_step, cpu_forward_backward, cpu_forward_eval, cpu_forward_loss_f64,
+    init_params_and_mask, Config, ParamLayout, Rng,
+};
+
+unsafe extern "C" {
+    fn rattle_gpu_param_count(
+        vocab_size: i32,
+        max_seq_len: i32,
+        n_layers: i32,
+        d_model: i32,
+        d_ff: i32,
+    ) -> i32;
+
+    fn rattle_gpu_create(
+        vocab_size: i32,
+        max_seq_len: i32,
+        n_layers: i32,
+        d_model: i32,
+        n_heads: i32,
+        d_ff: i32,
+        max_batch_size: i32,
+    ) -> *mut u8;
+
+    fn rattle_gpu_destroy(ctx: *mut u8);
+
+    fn rattle_gpu_set_mode(ctx: *mut u8, use_tensor_cores: i32) -> i32;
+
+    fn rattle_gpu_device_info(ctx: *mut u8, out_buf: *mut u8, out_cap: i32) -> i32;
+
+    fn rattle_gpu_vram_bytes(ctx: *mut u8) -> u64;
+
+    fn rattle_gpu_last_error(out_buf: *mut u8, out_cap: i32) -> i32;
+
+    fn rattle_gpu_upload_params(ctx: *mut u8, params: *const f32, n_params: i32) -> i32;
+
+    fn rattle_gpu_download_params(ctx: *mut u8, out_params: *mut f32, n_params: i32) -> i32;
+
+    fn rattle_gpu_download_grads(ctx: *mut u8, out_grads: *mut f32, n_params: i32) -> i32;
+
+    fn rattle_gpu_init_adamw(ctx: *mut u8, decay_mask: *const u8, n_params: i32) -> i32;
+
+    fn rattle_gpu_forward(
+        ctx: *mut u8,
+        inp: *const u32,
+        tgt: *const u32,
+        batch_size: i32,
+        seq_len: i32,
+        out_logits: *mut f32,
+        out_loss: *mut f32,
+    ) -> i32;
+
+    fn rattle_gpu_max_upper_tri_attn(
+        ctx: *mut u8,
+        batch_size: i32,
+        seq_len: i32,
+        out_max_upper: *mut f32,
+    ) -> i32;
+
+    fn rattle_gpu_forward_backward(
+        ctx: *mut u8,
+        inp: *const u32,
+        tgt: *const u32,
+        batch_size: i32,
+        seq_len: i32,
+        out_logits: *mut f32,
+        out_loss: *mut f32,
+    ) -> i32;
+
+    fn rattle_gpu_train_step(
+        ctx: *mut u8,
+        inp: *const u32,
+        tgt: *const u32,
+        batch_size: i32,
+        seq_len: i32,
+        step_num: i32,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        weight_decay: f32,
+        grad_clip: f32,
+        out_loss: *mut f32,
+        out_grad_norm: *mut f32,
+    ) -> i32;
+
+    fn rattle_gpu_last_step_metrics(
+        ctx: *mut u8,
+        out_loss: *mut f32,
+        out_grad_norm: *mut f32,
+    ) -> i32;
+
+    fn rattle_gpu_profile_step(
+        ctx: *mut u8,
+        inp: *const u32,
+        tgt: *const u32,
+        batch_size: i32,
+        seq_len: i32,
+        step_num: i32,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        weight_decay: f32,
+        grad_clip: f32,
+        out_buf: *mut u8,
+        out_cap: i32,
+    ) -> i32;
+
+    fn rattle_gpu_sync(ctx: *mut u8) -> i32;
+}
+
+#[derive(Drop)]
+struct Vocab {
+    size: usize,
+    id_to_cp: Vec<i32>,
+    ascii_to_id: Vec<u32>,
+}
+
+fn load_vocab(path: &str) -> Vocab {
+    let text = fs::read_to_string(path).expect("failed to read vocab.txt");
+    let mut lines = text.lines();
+    let header = lines.next().expect("empty vocab.txt").trim();
+    let size: usize = header.parse().expect("invalid vocab size");
+    let mut id_to_cp = vec![-1i32; size];
+    let mut ascii_to_id = vec![1u32; 128];
+
+    for line in lines {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split('\t');
+        let id_str = parts.next().expect("missing id");
+        let cp_str = parts.next().expect("missing codepoint");
+        let id: usize = id_str.parse().expect("invalid token id");
+        let cp: i32 = cp_str.parse().expect("invalid codepoint");
+        id_to_cp[id] = cp;
+        if cp >= 0 && cp < 128 {
+            ascii_to_id[cp as usize] = id as u32;
+        }
+    }
+
+    Vocab {
+        size,
+        id_to_cp,
+        ascii_to_id,
+    }
+}
+
+fn encode_prompt(vocab: &Vocab, prompt: &str) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for b in prompt.as_bytes() {
+        let idx = *b as usize;
+        if idx < 128 {
+            out.push(vocab.ascii_to_id[idx]);
+        } else {
+            out.push(1u32);
+        }
+    }
+    out
+}
+
+fn decode_tokens(vocab: &Vocab, tokens: &[u32]) -> String {
+    let mut out = String::new();
+    for i in 0..tokens.len() {
+        let tid = tokens[i] as usize;
+        if tid == 0 {
+            out.push_str("<|eos|>");
+        } else if tid == 1 {
+            out.push_str("<|unk|>");
+        } else if tid < vocab.size {
+            let cp = vocab.id_to_cp[tid];
+            if cp == 10 {
+                out.push('\n');
+            } else if cp >= 32 && cp <= 126 {
+                out.push((cp as u8) as char);
+            } else {
+                out.push('?');
+            }
+        } else {
+            out.push('?');
+        }
+    }
+    out
+}
+
+fn last_gpu_error_string() -> String {
+    let mut buf = vec![0u8; 4096];
+    let n = unsafe { rattle_gpu_last_error(buf.as_mut_ptr(), buf.len() as i32) };
+    if n <= 0 {
+        return String::from("(no error string)");
+    }
+    String::from_utf8_lossy(&buf[0..(n as usize)]).into_owned()
+}
+
+fn gpu_device_info_string(ctx: *mut u8) -> String {
+    let mut buf = vec![0u8; 512];
+    let n = unsafe { rattle_gpu_device_info(ctx, buf.as_mut_ptr(), buf.len() as i32) };
+    if n <= 0 {
+        return String::from("(unknown device)");
+    }
+    String::from_utf8_lossy(&buf[0..(n as usize)]).into_owned()
+}
+
+fn gpu_profile_step_string(
+    ctx: *mut u8,
+    inp: &[u32],
+    tgt: &[u32],
+    b: usize,
+    s: usize,
+) -> String {
+    let mut buf = vec![0u8; 1024];
+    let n = unsafe {
+        rattle_gpu_profile_step(
+            ctx,
+            inp.as_ptr(),
+            tgt.as_ptr(),
+            b as i32,
+            s as i32,
+            1,
+            3.0e-3,
+            0.9,
+            0.999,
+            1.0e-8,
+            0.01,
+            1.0,
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+        )
+    };
+    if n <= 0 {
+        return String::from("(profile failed)");
+    }
+    String::from_utf8_lossy(&buf[0..(n as usize)]).into_owned()
+}
+
+fn fill_random_batch(
+    tokens: &[u8],
+    b: usize,
+    s: usize,
+    rng: &mut Rng,
+    inp: &mut [u32],
+    tgt: &mut [u32],
+) {
+    let max_start = tokens.len() - s - 1;
+    for bi in 0..b {
+        let start = (rng.next_u64() as usize) % max_start;
+        let base = bi * s;
+        for t in 0..s {
+            inp[base + t] = tokens[start + t] as u32;
+            tgt[base + t] = tokens[start + t + 1] as u32;
+        }
+    }
+}
+
+fn fill_sequential_batch(
+    tokens: &[u8],
+    start_window_idx: usize,
+    b: usize,
+    s: usize,
+    inp: &mut [u32],
+    tgt: &mut [u32],
+) {
+    for bi in 0..b {
+        let start = (start_window_idx + bi) * s;
+        let base = bi * s;
+        for t in 0..s {
+            inp[base + t] = tokens[start + t] as u32;
+            tgt[base + t] = tokens[start + t + 1] as u32;
+        }
+    }
+}
+
+fn eval_split_gpu(
+    ctx: *mut u8,
+    tokens: &[u8],
+    b_max: usize,
+    s: usize,
+    max_windows: usize,
+) -> (f64, usize) {
+    let total_windows = (tokens.len() - 1) / s;
+    let use_windows = if max_windows == 0 || max_windows > total_windows {
+        total_windows
+    } else {
+        max_windows
+    };
+    let mut inp = vec![0u32; b_max * s];
+    let mut tgt = vec![0u32; b_max * s];
+    let mut weighted_loss = 0.0f64;
+    let mut done: usize = 0;
+
+    while done < use_windows {
+        let cur_b = if use_windows - done >= b_max {
+            b_max
+        } else {
+            use_windows - done
+        };
+        fill_sequential_batch(tokens, done, cur_b, s, &mut inp, &mut tgt);
+        let mut batch_loss: f32 = 0.0;
+        let rc = unsafe {
+            rattle_gpu_forward(
+                ctx,
+                inp.as_ptr(),
+                tgt.as_ptr(),
+                cur_b as i32,
+                s as i32,
+                0 as *mut f32,
+                &mut batch_loss as *mut f32,
+            )
+        };
+        if rc != 0 {
+            panic!("GPU forward failed during eval: {}", last_gpu_error_string());
+        }
+        weighted_loss += (batch_loss as f64) * (cur_b as f64);
+        done += cur_b;
+    }
+
+    (weighted_loss / (use_windows as f64), use_windows * s)
+}
+
+fn generate_gpu(
+    ctx: *mut u8,
+    vocab: &Vocab,
+    t_max: usize,
+    prompt: &str,
+    gen_len: usize,
+    temperature: f32,
+    seed: u64,
+) -> String {
+    let mut seq = encode_prompt(vocab, prompt);
+    let mut rng = Rng::new(seed);
+    let mut logits = vec![0.0f32; t_max * vocab.size];
+    let mut inp = vec![0u32; t_max];
+
+    for _ in 0..gen_len {
+        let cur_len = if seq.len() > t_max { t_max } else { seq.len() };
+        let start = seq.len() - cur_len;
+        for i in 0..cur_len {
+            inp[i] = seq[start + i];
+        }
+        let rc = unsafe {
+            rattle_gpu_forward(
+                ctx,
+                inp.as_ptr(),
+                0 as *const u32,
+                1,
+                cur_len as i32,
+                logits.as_mut_ptr(),
+                0 as *mut f32,
+            )
+        };
+        if rc != 0 {
+            panic!("GPU forward failed during generation: {}", last_gpu_error_string());
+        }
+        let row_base = (cur_len - 1) * vocab.size;
+        let next_tok: u32 = if temperature <= 0.0 {
+            let mut best_v: usize = 0;
+            let mut best_val = logits[row_base];
+            for v in 1..vocab.size {
+                if logits[row_base + v] > best_val {
+                    best_val = logits[row_base + v];
+                    best_v = v;
+                }
+            }
+            best_v as u32
+        } else {
+            let mut m = logits[row_base];
+            for v in 1..vocab.size {
+                if logits[row_base + v] > m {
+                    m = logits[row_base + v];
+                }
+            }
+            let inv_t = 1.0f32 / temperature;
+            let mut probs = vec![0.0f64; vocab.size];
+            let mut sum_p = 0.0f64;
+            for v in 0..vocab.size {
+                let p = (((logits[row_base + v] - m) * inv_t) as f64).exp();
+                probs[v] = p;
+                sum_p += p;
+            }
+            let r = rng.next_f64_open01() * sum_p;
+            let mut cdf = 0.0f64;
+            let mut chosen = vocab.size - 1;
+            for v in 0..vocab.size {
+                cdf += probs[v];
+                if cdf >= r {
+                    chosen = v;
+                    break;
+                }
+            }
+            chosen as u32
+        };
+        seq.push(next_tok);
+    }
+
+    decode_tokens(vocab, &seq)
+}
+
+fn cosine_lr(step: usize, total_steps: usize, warmup: usize, max_lr: f32, min_lr: f32) -> f32 {
+    if step <= warmup {
+        return max_lr * (step as f32) / (warmup as f32);
+    }
+    let progress = ((step - warmup) as f64) / ((total_steps - warmup) as f64);
+    let clamped = if progress > 1.0 { 1.0 } else { progress };
+    let cos_term = 0.5 * (1.0 + (3.14159265358979323846 * clamped).cos());
+    (min_lr as f64 + ((max_lr - min_lr) as f64) * cos_term) as f32
+}
+
+fn run_finite_diff_verification() -> bool {
+    println!("=== [1/7] Pure-Rattle CPU Exhaustive Analytical vs Finite-Difference Gradient Check ===");
+    let cfg = Config {
+        v: 8,
+        t_max: 6,
+        l: 2,
+        d: 8,
+        h: 2,
+        hd: 4,
+        d_ff: 16,
+    };
+    let layout = build_layout(&cfg);
+    let (params_f32, _mask) = init_params_and_mask(&cfg, &layout, 12345u64);
+    let b: usize = 2;
+    let s: usize = 6;
+    let inp: Vec<u32> = vec![1, 3, 5, 2, 7, 0, 4, 6, 1, 2, 3, 5];
+    let tgt: Vec<u32> = vec![3, 5, 2, 7, 0, 4, 6, 1, 2, 3, 5, 1];
+
+    let fb = cpu_forward_backward(&cfg, &layout, &params_f32, &inp, &tgt, b, s);
+
+    let mut params_f64 = vec![0.0f64; layout.total_params];
+    for i in 0..layout.total_params {
+        params_f64[i] = params_f32[i] as f64;
+    }
+
+    let eps: f64 = 1.0e-5;
+    let mut max_abs_err: f64 = 0.0;
+    let mut max_rel_err: f64 = 0.0;
+    let mut worst_idx: usize = 0;
+
+    for i in 0..layout.total_params {
+        let orig = params_f64[i];
+        params_f64[i] = orig + eps;
+        let lp = cpu_forward_loss_f64(&cfg, &layout, &params_f64, &inp, &tgt, b, s);
+        params_f64[i] = orig - eps;
+        let lm = cpu_forward_loss_f64(&cfg, &layout, &params_f64, &inp, &tgt, b, s);
+        params_f64[i] = orig;
+
+        let num_g = (lp - lm) / (2.0 * eps);
+        let ana_g = fb.grads[i] as f64;
+        let abs_e = (ana_g - num_g).abs();
+        let denom = ana_g.abs().max(num_g.abs()).max(1.0e-5);
+        let rel_e = abs_e / denom;
+        if abs_e > max_abs_err {
+            max_abs_err = abs_e;
+        }
+        if rel_e > max_rel_err {
+            max_rel_err = rel_e;
+            worst_idx = i;
+        }
+    }
+
+    let pass = max_abs_err < 1.0e-4 && max_rel_err < 1.0e-3;
+    println!(
+        "  Compact model: V={} T={} L={} D={} H={} D_FF={} B={} | checked ALL {} parameters",
+        cfg.v, cfg.t_max, cfg.l, cfg.d, cfg.h, cfg.d_ff, b, layout.total_params
+    );
+    println!(
+        "  CPU loss={:.6} | max_abs_err={:.3e} | max_rel_err={:.3e} (at idx={}) | PASS={}",
+        fb.loss, max_abs_err, max_rel_err, worst_idx, pass
+    );
+    pass
+}
+
+fn save_f32_bin(path: &str, data: &[f32]) {
+    let mut bytes = Vec::with_capacity(data.len() * 4);
+    for i in 0..data.len() {
+        let bits = data[i].to_bits();
+        bytes.push((bits & 0xff) as u8);
+        bytes.push(((bits >> 8) & 0xff) as u8);
+        bytes.push(((bits >> 16) & 0xff) as u8);
+        bytes.push(((bits >> 24) & 0xff) as u8);
+    }
+    fs::write(path, bytes).expect("failed to write checkpoint");
+}
+
+fn reset_gpu_state(ctx: *mut u8, init_params: &[f32], decay_mask: &[u8]) {
+    unsafe {
+        let r1 = rattle_gpu_upload_params(ctx, init_params.as_ptr(), init_params.len() as i32);
+        let r2 = rattle_gpu_init_adamw(ctx, decay_mask.as_ptr(), decay_mask.len() as i32);
+        if r1 != 0 || r2 != 0 {
+            panic!("GPU reset failed: {}", last_gpu_error_string());
+        }
+    }
+}
+
+fn run_training_run(
+    label: &str,
+    use_tc: i32,
+    pipelined: bool,
+    ctx: *mut u8,
+    cfg: &Config,
+    layout: &ParamLayout,
+    init_params: &[f32],
+    decay_mask: &[u8],
+    train_tokens: &[u8],
+    val_tokens: &[u8],
+    batch_size: usize,
+    total_steps: usize,
+    ckpt_path: &str,
+) -> (f64, f64, f64, f64, Vec<f32>) {
+    unsafe {
+        if rattle_gpu_set_mode(ctx, use_tc) != 0 {
+            panic!("rattle_gpu_set_mode failed");
+        }
+    }
+    reset_gpu_state(ctx, init_params, decay_mask);
+
+    let (init_train_loss, init_train_toks) = eval_split_gpu(ctx, train_tokens, batch_size, cfg.t_max, 1024);
+    let (init_val_loss, init_val_toks) = eval_split_gpu(ctx, val_tokens, batch_size, cfg.t_max, 0);
+
+    let max_lr: f32 = 3.0e-3;
+    let min_lr: f32 = 3.0e-4;
+    let warmup_steps: usize = if total_steps >= 100 { 100 } else { 10 };
+    let beta1: f32 = 0.9;
+    let beta2: f32 = 0.999;
+    let adam_eps: f32 = 1.0e-8;
+    let weight_decay: f32 = 0.01;
+    let grad_clip: f32 = 1.0;
+
+    println!(
+        "\n--- Training Run [{}] ({} steps, pipelined={}, AdamW cosine LR {:.1e}->{:.1e}) ---",
+        label, total_steps, pipelined, max_lr, min_lr
+    );
+    println!("  step |      lr | train_loss | train_ppl |  val_loss |  val_ppl | grad_norm | elapsed_s |   tok/s");
+    println!("  -----+---------+------------+-----------+-----------+----------+-----------+-----------+---------");
+
+    let mut train_rng = Rng::new(987654321u64);
+    let mut batch_inp = vec![0u32; batch_size * cfg.t_max];
+    let mut batch_tgt = vec![0u32; batch_size * cfg.t_max];
+    let log_every: usize = if total_steps >= 300 { 150 } else { 5 };
+
+    let mut recent_loss_sum: f64 = 0.0;
+    let mut recent_count: usize = 0;
+    let mut eval_overhead_sec: f64 = 0.0;
+    let t_train_start = Instant::now();
+
+    for step in 1..(total_steps + 1) {
+        fill_random_batch(train_tokens, batch_size, cfg.t_max, &mut train_rng, &mut batch_inp, &mut batch_tgt);
+        let lr = cosine_lr(step, total_steps, warmup_steps, max_lr, min_lr);
+        let is_log = step == 1 || step % log_every == 0 || step == total_steps;
+
+        let mut step_loss: f32 = 0.0;
+        let mut step_gnorm: f32 = 0.0;
+        let rc = if pipelined && !is_log {
+            unsafe {
+                rattle_gpu_train_step(
+                    ctx,
+                    batch_inp.as_ptr(),
+                    batch_tgt.as_ptr(),
+                    batch_size as i32,
+                    cfg.t_max as i32,
+                    step as i32,
+                    lr,
+                    beta1,
+                    beta2,
+                    adam_eps,
+                    weight_decay,
+                    grad_clip,
+                    0 as *mut f32,
+                    0 as *mut f32,
+                )
+            }
+        } else {
+            unsafe {
+                rattle_gpu_train_step(
+                    ctx,
+                    batch_inp.as_ptr(),
+                    batch_tgt.as_ptr(),
+                    batch_size as i32,
+                    cfg.t_max as i32,
+                    step as i32,
+                    lr,
+                    beta1,
+                    beta2,
+                    adam_eps,
+                    weight_decay,
+                    grad_clip,
+                    &mut step_loss as *mut f32,
+                    &mut step_gnorm as *mut f32,
+                )
+            }
+        };
+        if rc != 0 {
+            panic!("GPU train step {} failed: {}", step, last_gpu_error_string());
+        }
+        if !pipelined || is_log {
+            recent_loss_sum += step_loss as f64;
+            recent_count += 1;
+        }
+
+        if is_log {
+            unsafe { rattle_gpu_sync(ctx); }
+            let pure_train_elapsed = t_train_start.elapsed().as_secs_f64() - eval_overhead_sec;
+            let avg_tr = recent_loss_sum / (recent_count as f64);
+            let t_ev0 = Instant::now();
+            let (cur_val_loss, _vt) = eval_split_gpu(ctx, val_tokens, batch_size, cfg.t_max, 0);
+            eval_overhead_sec += t_ev0.elapsed().as_secs_f64();
+            let toks_seen = (step * batch_size * cfg.t_max) as f64;
+            let tps = toks_seen / pure_train_elapsed.max(1.0e-6);
+            println!(
+                "  {:4} | {:.5} |     {:.4} |    {:6.2} |    {:.4} |   {:6.2} |    {:6.3} |    {:6.2} | {:7.0}",
+                step, lr, avg_tr, avg_tr.exp(), cur_val_loss, cur_val_loss.exp(), step_gnorm, pure_train_elapsed, tps
+            );
+            recent_loss_sum = 0.0;
+            recent_count = 0;
+        }
+    }
+
+    unsafe { rattle_gpu_sync(ctx); }
+    let total_wall_sec = t_train_start.elapsed().as_secs_f64();
+    let pure_train_sec = total_wall_sec - eval_overhead_sec;
+
+    let (final_train_loss, final_train_toks) = eval_split_gpu(ctx, train_tokens, batch_size, cfg.t_max, 1024);
+    let (final_val_loss, final_val_toks) = eval_split_gpu(ctx, val_tokens, batch_size, cfg.t_max, 0);
+
+    let mut trained_params = vec![0.0f32; layout.total_params];
+    unsafe {
+        if rattle_gpu_download_params(ctx, trained_params.as_mut_ptr(), layout.total_params as i32) != 0 {
+            panic!("GPU download params failed: {}", last_gpu_error_string());
+        }
+    }
+    save_f32_bin(ckpt_path, &trained_params);
+
+    let mut init_l2_sq = 0.0f64;
+    let mut final_l2_sq = 0.0f64;
+    let mut delta_l2_sq = 0.0f64;
+    for i in 0..layout.total_params {
+        let a = init_params[i] as f64;
+        let b = trained_params[i] as f64;
+        init_l2_sq += a * a;
+        final_l2_sq += b * b;
+        delta_l2_sq += (b - a) * (b - a);
+    }
+    let init_l2 = init_l2_sq.sqrt();
+    let final_l2 = final_l2_sq.sqrt();
+    let delta_l2 = delta_l2_sq.sqrt();
+    let train_tps = ((total_steps * batch_size * cfg.t_max) as f64) / pure_train_sec.max(1.0e-6);
+
+    println!("  [{}] Summary:", label);
+    println!(
+        "    Pure GPU train time : {:.2} s ({:.1} tokens/sec) | Total wall (incl. val evals): {:.2} s",
+        pure_train_sec, train_tps, total_wall_sec
+    );
+    println!(
+        "    Train Eval ({} tok): {:.4} (ppl {:.2}) -> {:.4} (ppl {:.2})",
+        final_train_toks, init_train_loss, init_train_loss.exp(), final_train_loss, final_train_loss.exp()
+    );
+    println!(
+        "    Held-Out Val ({} tok): {:.4} (ppl {:.2}) -> {:.4} (ppl {:.2})",
+        final_val_toks, init_val_loss, init_val_loss.exp(), final_val_loss, final_val_loss.exp()
+    );
+    println!(
+        "    Param L2 movement   : ||d_theta||_2 = {:.4} (||init||={:.4}, ||final||={:.4}, rel={:.4})",
+        delta_l2, init_l2, final_l2, delta_l2 / init_l2
+    );
+    println!("    Saved checkpoint    : {}", ckpt_path);
+    let _ = (init_train_toks, init_val_toks);
+
+    (pure_train_sec, train_tps, final_train_loss, final_val_loss, trained_params)
+}
+
+fn main() {
+    let mut root_dir = String::from(".");
+    let mut total_steps: usize = 1500;
+    let mut train_mode = String::from("both");
+    let mut skip_cpu_bench = false;
+
+    let args: Vec<String> = env::args().collect();
+    let mut ai: usize = 1;
+    while ai < args.len() {
+        if args[ai] == "--root" && ai + 1 < args.len() {
+            root_dir = args[ai + 1].clone();
+            ai += 2;
+        } else if args[ai] == "--steps" && ai + 1 < args.len() {
+            total_steps = args[ai + 1].parse().expect("invalid --steps");
+            ai += 2;
+        } else if args[ai] == "--train-mode" && ai + 1 < args.len() {
+            train_mode = args[ai + 1].clone();
+            ai += 2;
+        } else if args[ai] == "--skip-cpu-bench" {
+            skip_cpu_bench = true;
+            ai += 1;
+        } else {
+            ai += 1;
+        }
+    }
+
+    println!("================================================================================");
+    println!("Rattle Causal Transformer LM v2 (CUDA Driver SM 7.5 PTX + CUDA Graphs + FlashAttn + Tensor Cores)");
+    println!("Model: Rattle (531,015 params) | Compiler: Rattle 0.1.0-preview.4 (Windows --unproved)");
+    println!("================================================================================");
+
+    let vocab_path = format!("{}\\data\\vocab.txt", root_dir);
+    let train_path = format!("{}\\data\\train_tokens.bin", root_dir);
+    let val_path = format!("{}\\data\\val_tokens.bin", root_dir);
+    let val_prompt_path = format!("{}\\data\\val_prompt.txt", root_dir);
+    let ckpt_fp32_path = format!("{}\\checkpoints\\rattle_v2_fp32.bin", root_dir);
+    let ckpt_tc_path = format!("{}\\checkpoints\\rattle_v2_tc_fp16.bin", root_dir);
+
+    let vocab = load_vocab(&vocab_path);
+    let train_tokens = fs::read(&train_path).expect("failed to read train_tokens.bin");
+    let val_tokens = fs::read(&val_path).expect("failed to read val_tokens.bin");
+    let val_prompt = fs::read_to_string(&val_prompt_path)
+        .expect("failed to read val_prompt.txt")
+        .trim_end_matches('\r')
+        .trim_end_matches('\n')
+        .to_string();
+
+    println!(
+        "[DATA] Loaded vocab_size={} | train_tokens={} | held_out_val_tokens={}",
+        vocab.size, train_tokens.len(), val_tokens.len()
+    );
+    println!("[DATA] Held-out validation prompt: \"{}\"", val_prompt);
+
+    // 1. Exhaustive Finite-Difference Gradient Check (pure-Rattle CPU)
+    if !run_finite_diff_verification() {
+        panic!("Finite-difference gradient verification FAILED!");
+    }
+
+    // 2. Main Rattle Model Configuration (exact same 531,015-param architecture as v1)
+    let cfg = Config {
+        v: vocab.size,
+        t_max: 128,
+        l: 3,
+        d: 128,
+        h: 4,
+        hd: 32,
+        d_ff: 384,
+    };
+    let batch_size: usize = 32;
+    let layout: ParamLayout = build_layout(&cfg);
+    let gpu_pcount = unsafe {
+        rattle_gpu_param_count(
+            cfg.v as i32, cfg.t_max as i32, cfg.l as i32, cfg.d as i32, cfg.d_ff as i32,
+        )
+    };
+    if gpu_pcount as usize != layout.total_params {
+        panic!("Param count mismatch: CPU={} GPU={}", layout.total_params, gpu_pcount);
+    }
+
+    println!("\n=== [2/7] Initializing Rattle Model & RTX 2060 v2 GPU Backend ===");
+    println!(
+        "  Architecture  : L={} layers, D={} model dim, H={} heads (HD={}), D_FF={} SiLU FFN, T={} ctx, V={} vocab",
+        cfg.l, cfg.d, cfg.h, cfg.hd, cfg.d_ff, cfg.t_max, cfg.v
+    );
+    println!(
+        "  Total params  : {} (fp32 = {:.2} MiB) | Train batch={} ({} tokens/step)",
+        layout.total_params,
+        (layout.total_params as f64) * 4.0 / (1024.0 * 1024.0),
+        batch_size,
+        batch_size * cfg.t_max
+    );
+
+    let (init_params, decay_mask) = init_params_and_mask(&cfg, &layout, 20260419u64);
+    let ctx = unsafe {
+        rattle_gpu_create(
+            cfg.v as i32, cfg.t_max as i32, cfg.l as i32,
+            cfg.d as i32, cfg.h as i32, cfg.d_ff as i32, batch_size as i32,
+        )
+    };
+    if ctx.is_null() {
+        panic!("rattle_gpu_create failed: {}", last_gpu_error_string());
+    }
+
+    let dev_info = gpu_device_info_string(ctx);
+    let vram_bytes = unsafe { rattle_gpu_vram_bytes(ctx) };
+    println!("  GPU Backend   : {}", dev_info);
+    println!(
+        "  Allocated VRAM: {} bytes ({:.2} MiB vs v1 155.09 MiB)",
+        vram_bytes,
+        (vram_bytes as f64) / (1024.0 * 1024.0)
+    );
+    reset_gpu_state(ctx, &init_params, &decay_mask);
+
+    // 3. Causal Masking Verification (CPU, v2 FP32, v2 TC-FP16)
+    println!("\n=== [3/7] Causal Masking Verification (CPU, v2 FP32, v2 TC-FP16) ===");
+    {
+        let s_test: usize = 32;
+        let t_pert: usize = 16;
+        let mut seq_a = vec![0u32; s_test];
+        let mut seq_b = vec![0u32; s_test];
+        for i in 0..s_test {
+            seq_a[i] = train_tokens[i] as u32;
+            seq_b[i] = train_tokens[i] as u32;
+        }
+        seq_b[t_pert] = (seq_b[t_pert] + 13) % (cfg.v as u32);
+
+        let cpu_a = cpu_forward_eval(&cfg, &layout, &init_params, &seq_a, None, 1, s_test);
+        let cpu_b = cpu_forward_eval(&cfg, &layout, &init_params, &seq_b, None, 1, s_test);
+        let mut cpu_past: f32 = 0.0;
+        let mut cpu_fut: f32 = 0.0;
+        for t in 0..s_test {
+            for v in 0..cfg.v {
+                let df = (cpu_a.logits[t * cfg.v + v] - cpu_b.logits[t * cfg.v + v]).abs();
+                if t < t_pert { if df > cpu_past { cpu_past = df; } }
+                else { if df > cpu_fut { cpu_fut = df; } }
+            }
+        }
+        println!(
+            "  CPU      : past_diff(t<{})={:.6e} | future_diff(t>={})={:.6e} | max_upper_tri_attn={:.6e}",
+            t_pert, cpu_past, t_pert, cpu_fut, cpu_a.max_upper_tri_attn
+        );
+
+        let modes: Vec<(i32, &str)> = vec![(0, "v2 FP32 "), (1, "v2 TC16 ")];
+        for mi in 0..modes.len() {
+            let (m_id, m_name) = modes[mi];
+            unsafe { rattle_gpu_set_mode(ctx, m_id); }
+            let mut gpu_la = vec![0.0f32; s_test * cfg.v];
+            let mut gpu_lb = vec![0.0f32; s_test * cfg.v];
+            let mut gpu_upper: f32 = -1.0;
+            unsafe {
+                let r1 = rattle_gpu_forward(ctx, seq_a.as_ptr(), 0 as *const u32, 1, s_test as i32, gpu_la.as_mut_ptr(), 0 as *mut f32);
+                let r2 = rattle_gpu_max_upper_tri_attn(ctx, 1, s_test as i32, &mut gpu_upper as *mut f32);
+                let r3 = rattle_gpu_forward(ctx, seq_b.as_ptr(), 0 as *const u32, 1, s_test as i32, gpu_lb.as_mut_ptr(), 0 as *mut f32);
+                if r1 != 0 || r2 != 0 || r3 != 0 {
+                    panic!("GPU causal test ({}) failed: {}", m_name, last_gpu_error_string());
+                }
+            }
+            let mut g_past: f32 = 0.0;
+            let mut g_fut: f32 = 0.0;
+            for t in 0..s_test {
+                for v in 0..cfg.v {
+                    let df = (gpu_la[t * cfg.v + v] - gpu_lb[t * cfg.v + v]).abs();
+                    if t < t_pert { if df > g_past { g_past = df; } }
+                    else { if df > g_fut { g_fut = df; } }
+                }
+            }
+            let ok = cpu_past == 0.0 && g_past == 0.0 && cpu_a.max_upper_tri_attn == 0.0
+                && gpu_upper == 0.0 && cpu_fut > 1.0e-3 && g_fut > 1.0e-3;
+            println!(
+                "  {} : past_diff(t<{})={:.6e} | future_diff(t>={})={:.6e} | max_upper_tri_attn={:.6e} | PASS={}",
+                m_name, t_pert, g_past, t_pert, g_fut, gpu_upper, ok
+            );
+            if !ok {
+                panic!("Causal masking verification FAILED for {}!", m_name);
+            }
+        }
+    }
+
+    // 4. CPU-vs-GPU Forward & Analytical Backward Parity (BOTH v2 FP32 and v2 TC-FP16)
+    println!("\n=== [4/7] CPU-vs-GPU Forward & Analytical Backward Parity (Full 531K Model) ===");
+    {
+        let b_par: usize = 2;
+        let s_par: usize = cfg.t_max;
+        let mut inp_par = vec![0u32; b_par * s_par];
+        let mut tgt_par = vec![0u32; b_par * s_par];
+        fill_sequential_batch(&train_tokens, 0, b_par, s_par, &mut inp_par, &mut tgt_par);
+
+        let cpu_res = cpu_forward_backward(&cfg, &layout, &init_params, &inp_par, &tgt_par, b_par, s_par);
+
+        let modes: Vec<(i32, &str, f32, f32, f64)> = vec![
+            (0, "v2 Pure FP32   ", 1.0e-5, 1.0e-4, 1.0e-4),
+            (1, "v2 TC-FP16 MMA ", 1.0e-2, 5.0e-2, 2.0e-2),
+        ];
+
+        for mi in 0..modes.len() {
+            let (m_id, m_name, loss_tol, logit_tol, grad_tol) = modes[mi];
+            unsafe { rattle_gpu_set_mode(ctx, m_id); }
+            let mut gpu_logits = vec![0.0f32; b_par * s_par * cfg.v];
+            let mut gpu_loss: f32 = 0.0;
+            let mut gpu_grads = vec![0.0f32; layout.total_params];
+            unsafe {
+                let r1 = rattle_gpu_forward_backward(
+                    ctx, inp_par.as_ptr(), tgt_par.as_ptr(),
+                    b_par as i32, s_par as i32,
+                    gpu_logits.as_mut_ptr(), &mut gpu_loss as *mut f32,
+                );
+                let r2 = rattle_gpu_download_grads(ctx, gpu_grads.as_mut_ptr(), layout.total_params as i32);
+                if r1 != 0 || r2 != 0 {
+                    panic!("GPU parity ({}) failed: {}", m_name, last_gpu_error_string());
+                }
+            }
+
+            let loss_diff = (cpu_res.loss - gpu_loss).abs();
+            let mut max_logit_diff: f32 = 0.0;
+            for i in 0..gpu_logits.len() {
+                let df = (cpu_res.logits[i] - gpu_logits[i]).abs();
+                if df > max_logit_diff { max_logit_diff = df; }
+            }
+            let mut max_grad_diff: f32 = 0.0;
+            let mut diff_sq: f64 = 0.0;
+            let mut cpu_sq: f64 = 0.0;
+            let mut gpu_sq: f64 = 0.0;
+            let mut dot_cg: f64 = 0.0;
+            for i in 0..layout.total_params {
+                let c_g = cpu_res.grads[i] as f64;
+                let g_g = gpu_grads[i] as f64;
+                let df = (c_g - g_g).abs() as f32;
+                if df > max_grad_diff { max_grad_diff = df; }
+                diff_sq += (c_g - g_g) * (c_g - g_g);
+                cpu_sq += c_g * c_g;
+                gpu_sq += g_g * g_g;
+                dot_cg += c_g * g_g;
+            }
+            let grad_rel_l2 = diff_sq.sqrt() / cpu_sq.sqrt().max(1.0e-12);
+            let grad_cos = dot_cg / (cpu_sq.sqrt() * gpu_sq.sqrt()).max(1.0e-12);
+            let pass = loss_diff < loss_tol && max_logit_diff < logit_tol && grad_rel_l2 < grad_tol;
+
+            println!("  [{}] (B={} S={} = {} tokens):", m_name, b_par, s_par, b_par * s_par);
+            println!(
+                "    Loss   : CPU={:.7} | GPU={:.7} | abs_diff={:.3e}",
+                cpu_res.loss, gpu_loss, loss_diff
+            );
+            println!(
+                "    Logits : max_abs_diff={:.3e} | Grads: max_abs={:.3e}, rel_L2={:.3e}, cos={:.9} | PASS={}",
+                max_logit_diff, max_grad_diff, grad_rel_l2, grad_cos, pass
+            );
+            if !pass {
+                panic!("CPU-vs-GPU numerical parity FAILED for {}!", m_name);
+            }
+        }
+    }
+
+    // 5. Apples-to-Apples Full Training Step Timing (B=32, S=128 = 4,096 tok/step)
+    println!(
+        "\n=== [5/7] Apples-to-Apples Full Training Step Timing (B={} S={} = {} tok/step) ===",
+        batch_size, cfg.t_max, batch_size * cfg.t_max
+    );
+    {
+        let mut bench_inp = vec![0u32; batch_size * cfg.t_max];
+        let mut bench_tgt = vec![0u32; batch_size * cfg.t_max];
+        fill_sequential_batch(&train_tokens, 0, batch_size, cfg.t_max, &mut bench_inp, &mut bench_tgt);
+        let tok_per_step = (batch_size * cfg.t_max) as f64;
+        let v1_gpu_ms: f64 = 36.14;
+
+        let cpu_ms: f64 = if skip_cpu_bench {
+            5653.62
+        } else {
+            let mut cpu_p = init_params.clone();
+            let mut cpu_m = vec![0.0f32; layout.total_params];
+            let mut cpu_v = vec![0.0f32; layout.total_params];
+            let t_cpu0 = Instant::now();
+            let fb_cpu = cpu_forward_backward(&cfg, &layout, &cpu_p, &bench_inp, &bench_tgt, batch_size, cfg.t_max);
+            let _gn_cpu = cpu_adamw_step(
+                &mut cpu_p, &fb_cpu.grads, &mut cpu_m, &mut cpu_v, &decay_mask,
+                1, 3.0e-3, 0.9, 0.999, 1.0e-8, 0.01, 1.0,
+            );
+            t_cpu0.elapsed().as_secs_f64() * 1000.0
+        };
+        println!(
+            "  Rattle -O3 CPU     : {:8.2} ms/step ({:9.1} tok/s){}",
+            cpu_ms, tok_per_step / (cpu_ms / 1000.0),
+            if skip_cpu_bench { " [v1 reference]" } else { " [freshly measured]" }
+        );
+        println!(
+            "  v1 OpenCL FP32 GPU : {:8.2} ms/step ({:9.1} tok/s) [{:6.1}x vs CPU | 1.00x vs v1]",
+            v1_gpu_ms, tok_per_step / (v1_gpu_ms / 1000.0), cpu_ms / v1_gpu_ms
+        );
+
+        let bench_modes: Vec<(i32, &str)> = vec![
+            (0, "v2 Pure FP32  "),
+            (1, "v2 TC-FP16 MMA"),
+        ];
+        let warmup_iters: i32 = 5;
+        let bench_iters: i32 = 50;
+
+        for mi in 0..bench_modes.len() {
+            let (m_id, m_name) = bench_modes[mi];
+            unsafe { rattle_gpu_set_mode(ctx, m_id); }
+            reset_gpu_state(ctx, &init_params, &decay_mask);
+
+            // Warmup (also captures CUDA Graphs)
+            let mut l_tmp: f32 = 0.0;
+            let mut g_tmp: f32 = 0.0;
+            for w in 1..(warmup_iters + 1) {
+                unsafe {
+                    rattle_gpu_train_step(
+                        ctx, bench_inp.as_ptr(), bench_tgt.as_ptr(),
+                        batch_size as i32, cfg.t_max as i32, w,
+                        3.0e-3, 0.9, 0.999, 1.0e-8, 0.01, 1.0,
+                        &mut l_tmp as *mut f32, &mut g_tmp as *mut f32,
+                    );
+                }
+            }
+            unsafe { rattle_gpu_sync(ctx); }
+
+            // (A) Synced-per-step timing (exact apples-to-apples with v1)
+            let t0 = Instant::now();
+            for it in 0..bench_iters {
+                unsafe {
+                    rattle_gpu_train_step(
+                        ctx, bench_inp.as_ptr(), bench_tgt.as_ptr(),
+                        batch_size as i32, cfg.t_max as i32, warmup_iters + 1 + it,
+                        3.0e-3, 0.9, 0.999, 1.0e-8, 0.01, 1.0,
+                        &mut l_tmp as *mut f32, &mut g_tmp as *mut f32,
+                    );
+                }
+            }
+            unsafe { rattle_gpu_sync(ctx); }
+            let sync_ms = (t0.elapsed().as_secs_f64() * 1000.0) / (bench_iters as f64);
+
+            // (B) Pipelined 4-slot CUDA Graph burst timing (50 steps + single final sync)
+            let t1 = Instant::now();
+            for it in 0..bench_iters {
+                unsafe {
+                    rattle_gpu_train_step(
+                        ctx, bench_inp.as_ptr(), bench_tgt.as_ptr(),
+                        batch_size as i32, cfg.t_max as i32, warmup_iters + bench_iters + 1 + it,
+                        3.0e-3, 0.9, 0.999, 1.0e-8, 0.01, 1.0,
+                        0 as *mut f32, 0 as *mut f32,
+                    );
+                }
+            }
+            unsafe { rattle_gpu_sync(ctx); }
+            let pipe_ms = (t1.elapsed().as_secs_f64() * 1000.0) / (bench_iters as f64);
+
+            println!(
+                "  {} (sync) : {:8.3} ms/step ({:9.1} tok/s) [{:6.1}x vs CPU | {:5.2}x vs v1]",
+                m_name, sync_ms, tok_per_step / (sync_ms / 1000.0), cpu_ms / sync_ms, v1_gpu_ms / sync_ms
+            );
+            println!(
+                "  {} (pipe) : {:8.3} ms/step ({:9.1} tok/s) [{:6.1}x vs CPU | {:5.2}x vs v1]",
+                m_name, pipe_ms, tok_per_step / (pipe_ms / 1000.0), cpu_ms / pipe_ms, v1_gpu_ms / pipe_ms
+            );
+
+            // Per-op CUDA Event breakdown
+            reset_gpu_state(ctx, &init_params, &decay_mask);
+            let prof = gpu_profile_step_string(ctx, &bench_inp, &bench_tgt, batch_size, cfg.t_max);
+            println!("    [Profile {}] {}", m_name, prof);
+        }
+
+        // Restore clean initial state
+        unsafe { rattle_gpu_set_mode(ctx, 0); }
+        reset_gpu_state(ctx, &init_params, &decay_mask);
+    }
+
+    // 6. Before-Training Baseline Evaluation & Generation
+    println!("\n=== [6/7] Before-Training Baseline Evaluation & Generation Samples ===");
+    let (init_train_loss, init_train_toks) = eval_split_gpu(ctx, &train_tokens, batch_size, cfg.t_max, 1024);
+    let (init_val_loss, init_val_toks) = eval_split_gpu(ctx, &val_tokens, batch_size, cfg.t_max, 0);
+    println!(
+        "  Initial Train Eval ({} tokens) : loss={:.4} | ppl={:.2}",
+        init_train_toks, init_train_loss, init_train_loss.exp()
+    );
+    println!(
+        "  Initial Held-Out Val ({} tokens): loss={:.4} | ppl={:.2}",
+        init_val_toks, init_val_loss, init_val_loss.exp()
+    );
+
+    let prompts: Vec<String> = vec![
+        String::from("Once upon a time, "),
+        String::from("One day, a little "),
+        val_prompt.clone(),
+    ];
+    let prompt_labels: Vec<&str> = vec![
+        "Prompt 1 (English standard)",
+        "Prompt 2 (English standard)",
+        "Prompt 3 (Held-out validation story prefix)",
+    ];
+    let gen_chars: usize = 160;
+
+    println!("\n--- BEFORE-TRAINING GENERATION SAMPLES ({} generated chars) ---", gen_chars);
+    for pi in 0..prompts.len() {
+        let g_greedy = generate_gpu(ctx, &vocab, cfg.t_max, &prompts[pi], gen_chars, 0.0, 2026u64 + pi as u64);
+        let g_temp = generate_gpu(ctx, &vocab, cfg.t_max, &prompts[pi], gen_chars, 0.75, 2026u64 + pi as u64);
+        println!("[{}] Prompt: {:?}", prompt_labels[pi], prompts[pi]);
+        println!("  BEFORE [greedy]   : {:?}", g_greedy);
+        println!("  BEFORE [T=0.75]   : {:?}", g_temp);
+    }
+
+    // 7. Real RTX 2060 GPU Training (FP32 and/or TC-FP16)
+    println!("\n=== [7/7] Real RTX 2060 GPU Training ({} steps, mode={}) ===", total_steps, train_mode);
+    let mut trained_fp32: Option<Vec<f32>> = None;
+    let mut trained_tc: Option<Vec<f32>> = None;
+
+    if train_mode == "both" || train_mode == "fp32" {
+        let (_sec, _tps, _tr, _vl, params_fp32) = run_training_run(
+            "v2 Pure FP32 (pipelined CUDA Graph)",
+            0, true, ctx, &cfg, &layout, &init_params, &decay_mask,
+            &train_tokens, &val_tokens, batch_size, total_steps, &ckpt_fp32_path,
+        );
+        trained_fp32 = Some(params_fp32);
+    }
+
+    if train_mode == "both" || train_mode == "tc-fp16" {
+        let (_sec, _tps, _tr, _vl, params_tc) = run_training_run(
+            "v2 TC-FP16 MMA (pipelined CUDA Graph)",
+            1, true, ctx, &cfg, &layout, &init_params, &decay_mask,
+            &train_tokens, &val_tokens, batch_size, total_steps, &ckpt_tc_path,
+        );
+        trained_tc = Some(params_tc);
+    }
+
+    // Cross-verify trained weights on Pure-Rattle CPU vs RTX 2060 GPU (FP32 eval)
+    println!("\n=== POST-TRAINING CPU-vs-GPU EVAL PARITY (Trained Weights on Held-Out Val) ===");
+    {
+        let b_v: usize = 2;
+        let s_v: usize = cfg.t_max;
+        let mut val_inp = vec![0u32; b_v * s_v];
+        let mut val_tgt = vec![0u32; b_v * s_v];
+        fill_sequential_batch(&val_tokens, 0, b_v, s_v, &mut val_inp, &mut val_tgt);
+
+        let check_list: Vec<(&str, &Option<Vec<f32>>)> = vec![
+            ("v2 Pure FP32 ", &trained_fp32),
+            ("v2 TC-FP16   ", &trained_tc),
+        ];
+        for ci in 0..check_list.len() {
+            let (tag, opt_p) = check_list[ci];
+            if let Some(ref pvec) = *opt_p {
+                unsafe {
+                    rattle_gpu_set_mode(ctx, 0);
+                    rattle_gpu_upload_params(ctx, pvec.as_ptr(), layout.total_params as i32);
+                }
+                let cpu_ev = cpu_forward_eval(&cfg, &layout, pvec, &val_inp, Some(&val_tgt), b_v, s_v);
+                let mut gpu_logits = vec![0.0f32; b_v * s_v * cfg.v];
+                let mut gpu_loss: f32 = 0.0;
+                unsafe {
+                    if rattle_gpu_forward(
+                        ctx, val_inp.as_ptr(), val_tgt.as_ptr(),
+                        b_v as i32, s_v as i32, gpu_logits.as_mut_ptr(), &mut gpu_loss as *mut f32,
+                    ) != 0 {
+                        panic!("Post-training GPU eval failed: {}", last_gpu_error_string());
+                    }
+                }
+                let loss_diff = (cpu_ev.loss - gpu_loss).abs();
+                let mut max_logit_diff: f32 = 0.0;
+                for i in 0..gpu_logits.len() {
+                    let df = (cpu_ev.logits[i] - gpu_logits[i]).abs();
+                    if df > max_logit_diff { max_logit_diff = df; }
+                }
+                let post_ok = loss_diff < 1.0e-4 && max_logit_diff < 5.0e-4;
+                println!(
+                    "  [{}] Val Batch (B={} S={}): CPU_loss={:.6} (ppl {:.2}) | GPU_FP32_loss={:.6} (ppl {:.2}) | abs_loss_diff={:.3e} | max_logit_diff={:.3e} | PASS={}",
+                    tag, b_v, s_v, cpu_ev.loss, cpu_ev.loss.exp(), gpu_loss, gpu_loss.exp(), loss_diff, max_logit_diff, post_ok
+                );
+                if !post_ok {
+                    panic!("Post-training CPU-vs-GPU eval parity FAILED for {}!", tag);
+                }
+            }
+        }
+    }
+
+    // Load final TC-FP16 (or FP32) trained weights for generation samples
+    let gen_label = if let Some(ref pvec) = trained_tc {
+        unsafe {
+            rattle_gpu_set_mode(ctx, 0);
+            rattle_gpu_upload_params(ctx, pvec.as_ptr(), layout.total_params as i32);
+        }
+        "v2 TC-FP16 trained weights"
+    } else if let Some(ref pvec) = trained_fp32 {
+        unsafe {
+            rattle_gpu_set_mode(ctx, 0);
+            rattle_gpu_upload_params(ctx, pvec.as_ptr(), layout.total_params as i32);
+        }
+        "v2 Pure FP32 trained weights"
+    } else {
+        "initial weights"
+    };
+
+    println!("\n--- AFTER-TRAINING GENERATION SAMPLES ({}, {} generated chars) ---", gen_label, gen_chars);
+    for pi in 0..prompts.len() {
+        let g_greedy = generate_gpu(ctx, &vocab, cfg.t_max, &prompts[pi], gen_chars, 0.0, 2026u64 + pi as u64);
+        let g_temp = generate_gpu(ctx, &vocab, cfg.t_max, &prompts[pi], gen_chars, 0.75, 2026u64 + pi as u64);
+        println!("[{}] Prompt: {:?}", prompt_labels[pi], prompts[pi]);
+        println!("  AFTER  [greedy]   : {:?}", g_greedy);
+        println!("  AFTER  [T=0.75]   : {:?}", g_temp);
+    }
+
+    unsafe { rattle_gpu_destroy(ctx); }
+    println!("\n[DONE] Rattle v2 verification, benchmarking, training, and generation completed successfully.");
+}
