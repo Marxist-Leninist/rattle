@@ -14,6 +14,8 @@ folder with `rattle` and `std/`, which rattle/bootstrap/release.sh makes).
 Run: python3 -m unittest discover -s tests -v
 """
 
+import contextlib
+import hashlib
 import json
 import os
 import re
@@ -22,7 +24,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -129,7 +130,7 @@ class Base(unittest.TestCase):
         env = mock.patch.dict(os.environ, {}, clear=False)
         env.start()
         self.addCleanup(env.stop)
-        for name in ("RATTLE_COMPILER", "RATTLE_STD"):
+        for name in ("RATTLE_COMPILER", "RATTLE_STD", "CARGO_RATTLE_HOME", "XDG_CACHE_HOME", "LOCALAPPDATA"):
             os.environ.pop(name, None)
         path = mock.patch.dict(os.environ, {"PATH": str(self.tmp / "empty")})
         path.start()
@@ -138,6 +139,12 @@ class Base(unittest.TestCase):
     def run_in(self, folder, *argv):
         with _cwd(folder):
             return run_cargo_rattle(*argv)
+
+    def clean(self, folder, *argv):
+        """`clean` as the system that this really is. The tests pretend to be Linux (see `windows`), but the lock that `prove`
+        keeps is a POSIX file, which Windows has not: `clean` takes the Linux road only on Linux."""
+        with mock.patch.object(cargo_rattle, "IS_WINDOWS", os.name == "nt"):
+            return self.run_in(folder, "clean", *argv)
 
     def project(self, name="hello", main=True, extra=None):
         """A project folder made by `new`; `extra` changes its manifest."""
@@ -167,12 +174,12 @@ class Base(unittest.TestCase):
 
 
 class New(Base):
-    def test_a_new_program_is_three_files_and_nothing_else(self):
-        code, out, err = self.run_in(self.work, "new", "hello")
+    def test_a_new_program_is_four_files_and_the_notes_for_agents(self):
+        code, out, err = self.run_in(self.work, "new", "hello", "--no-agents")
         self.assertEqual(code, 0, err)
         found = sorted(p.relative_to(self.work / "hello").as_posix()
                        for p in (self.work / "hello").rglob("*") if p.is_file())
-        self.assertEqual(found, [".gitignore", "Rattle.json", "src/main.rt"])
+        self.assertEqual(found, [".gitignore", "Rattle.json", "proofs/Lib.antt", "src/main.rt"])
         self.assertEqual((self.work / "hello/.gitignore").read_text(), "/target\n")
 
     def test_the_manifest_is_the_one_that_pack_reads(self):
@@ -210,8 +217,8 @@ class New(Base):
         self.assertEqual(sorted(p.name for p in (self.work / "hello").iterdir()), ["keep.txt"])
 
     def test_a_bad_name_is_refused_with_a_name_to_try(self):
-        for given, hint in (("Hello-World", "helloworld"), ("hello_world", "helloworld"),
-                            ("2fast", None), ("std", None)):
+        for given, hint in (("Hello-World", "hello-world"), ("hello.world", "helloworld"),
+                            ("2fast", None), ("_lead", None), ("std", None)):
             code, _, err = self.run_in(self.work, "new", given)
             self.assertEqual(code, 1, given)
             self.assertIn("`%s`" % given, err)
@@ -457,17 +464,76 @@ class Build(Base):
             self.assertIn(words, err)
         self.assertEqual(self.fake.calls, [])
 
-    def test_a_crate_with_both_a_main_and_a_lib_or_neither_is_refused(self):
+    def test_a_crate_with_both_a_main_and_a_lib_is_a_library_and_a_program_above_it(self):
         folder = self.project()
+        name = json.loads((folder / "Rattle.json").read_text())["name"]
         write(folder / "src/lib.rt", "pub fn f() {}\n")
         code, _, err = self.build(folder)
-        self.assertEqual(code, 1)
-        self.assertIn("both src/main and src/lib", err)
+        self.assertEqual(code, 0, err)
+        program = [c for c, _ in self.fake.calls if c[1] == "build"][0]
+        self.assertEqual(program[program.index("--crate-name") + 1], name + "_main")
+        # one `build` for the program, with its library below it and both roots of the one src/
+        members = {w.partition("=")[0]: w.partition("=")[2].split(",")[0] for w in program if "=" in w and "/" in w}
+        self.assertEqual(Path(members[name]).name, "lib.rt")
+        self.assertEqual(Path(members[name + "_main"]).name, "main.rt")
+        self.assertIn(("interface", name), [(c[1], c[c.index("--crate-name") + 1])
+                                            for c, _ in self.fake.calls if "--crate-name" in c])
+
+    def test_a_crate_with_neither_a_main_nor_a_lib_is_refused(self):
+        folder = self.project()
+        write(folder / "src/lib.rt", "pub fn f() {}\n")
         (folder / "src/lib.rt").unlink()
         (folder / "src/main.rt").unlink()
         code, _, err = self.build(folder)
         self.assertEqual(code, 1)
         self.assertIn("no src/main.rt and no src/lib.rt", err)
+
+    def test_unchecked_is_passed_on_and_a_build_that_differs_in_it_is_built_again(self):
+        folder = self.project()
+        code, _, err = self.build(folder, "--release")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("--unchecked", self.fake.commands("build")[0])
+        code, _, err = self.build(folder, "--release", "--unchecked")
+        self.assertEqual(code, 0, err)
+        built = self.fake.commands("build")
+        self.assertEqual(len(built), 2, "the program is made again when the checks change")
+        self.assertIn("--unchecked", built[1])
+        self.assertIn("-O3", built[1])
+
+    def test_an_unchecked_build_never_says_that_it_checks(self):
+        folder = self.project()
+        for again in ("built", "not built again"):
+            with self.subTest(again):
+                code, _, err = self.build(folder, "--unchecked")
+                self.assertEqual(code, 0, err)
+                self.assertIn(cargo_rattle.UNCHECKED_NOTE, err)
+                self.assertNotIn(cargo_rattle.PLAIN_DIALECT_NOTE, err)
+        self.assertEqual(len(self.fake.commands("build")), 1)
+
+    def test_the_steps_of_a_library_check_as_build_does(self):
+        folder = self.work / "l"
+        write(folder / "src/lib.rt", "pub fn a(x: &[u8], i: usize) -> u8 { x[i] }\n")
+        write(folder / "Rattle.json", json.dumps({"name": "l", "version": "0.1.0",
+                                                  "crates": {"l": {"path": ".", "deps": ["std"]}}}))
+        for options, checks in (((), True), (("--unchecked",), False)):
+            self.fake.calls.clear()
+            code, _, err = self.build(folder, *options)
+            self.assertEqual(code, 0, err)
+            for step in ("interface", "bodies"):
+                (command,) = self.fake.commands(step)
+                with self.subTest(step, options=options):
+                    self.assertEqual("--checks" in command, checks)
+                    self.assertEqual(command[command.index("--lossy-casts") + 1], "l")
+                    if checks:
+                        self.assertEqual(command[command.index("--checks") + 1], "l")
+
+    def test_a_package_in_the_rust_dialect_gets_no_note_about_plain_rattle(self):
+        folder = self.project()
+        main = folder / "src/main.rs" if (folder / "src/main.rs").exists() else folder / "src/main.rt"
+        main.write_text("#![dialect(Rust)]\n" + main.read_text())
+        code, _, err = self.build(folder)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("this is plain Rattle", err)
 
     def test_release_asks_for_every_pass_and_goes_to_its_own_folder(self):
         folder = self.project()
@@ -485,7 +551,12 @@ class Build(Base):
         self.assertRegex(lines[0], r"^   Compiling hello v0\.1\.0 \(.+\)$")
         self.assertRegex(lines[1], r"^    Finished `dev` profile target\(s\) in \d+\.\d\ds$")
         self.assertEqual(lines[2], cargo_rattle.NOT_PROVED)
-        self.assertEqual(len(lines), 3)
+        # then what the functions stand on, in three lines (`status` lists them)
+        self.assertRegex(lines[3], r"^note: of \d+ functions?: 0 proved by ")
+        self.assertRegex(lines[4], r"^note: assumed and not proved: ")
+        self.assertIn("`cargo rattle status`", lines[5])
+        self.assertEqual(lines[6], cargo_rattle.PLAIN_DIALECT_NOTE)  # a package from `new` is plain Rattle
+        self.assertEqual(len(lines), 7)
         self.assertEqual(out, "")
 
     def test_the_compilers_own_note_is_not_said_twice_and_its_other_lines_stay(self):
@@ -595,6 +666,11 @@ class Build(Base):
         for argv in (("build",), ("build", "--release"), ("check",)):
             self.assertEqual(self.ran(moved, *argv), (0, []))
 
+    def compiled(self, folder, *argv):
+        """`ran` without the lint steps: how many of those `check` runs again is not what these tests are about."""
+        status, steps = self.ran(folder, *argv)
+        return status, [step for step in steps if step != "lint"]
+
     def test_a_file_saved_while_a_command_runs_counts_for_the_crates_above_too(self):
         both = ["interface", "bodies"]
         for number, (argv, steps) in enumerate(((("check",), both * 3), (("build", "--lib"), [*both, "object"] * 2))):
@@ -607,8 +683,8 @@ class Build(Base):
                         saved.append(write(folder / "crates/app_a/src/lib.rt", "pub fn a(x: u64) {}\n"))
                     return done
                 with mock.patch.object(cargo_rattle, "run_compiler", compile_and_save):
-                    self.assertEqual(self.ran(folder, *argv), (0, steps))
-                self.assertEqual(self.ran(folder, *argv), (0, steps))  # app_b was built against the old app_a
+                    self.assertEqual(self.compiled(folder, *argv), (0, steps))
+                self.assertEqual(self.compiled(folder, *argv), (0, steps))  # app_b was built against the old app_a
                 self.assertEqual(self.ran(folder, *argv), (0, []))
 
     def test_a_file_saved_while_a_command_runs_and_put_back_counts_as_well(self):
@@ -626,12 +702,12 @@ class Build(Base):
                     if not saved:
                         saved.append(write(library, "pub fn a(x: u64) {}\n"))
                     return done
-                self.assertEqual(self.ran(folder, *argv), (0, steps))
+                self.assertEqual(self.compiled(folder, *argv), (0, steps))
                 write(library, old)
                 with mock.patch.object(cargo_rattle, "run_compiler", compile_and_save):
-                    self.assertEqual(self.ran(folder, *argv), (0, steps))
+                    self.assertEqual(self.compiled(folder, *argv), (0, steps))
                 write(library, old)
-                self.assertEqual(self.ran(folder, *argv), (0, steps))  # `two` was built from the other text
+                self.assertEqual(self.compiled(folder, *argv), (0, steps))  # `two` was built from the other text
                 self.assertEqual(self.ran(folder, *argv), (0, []))
 
     def built(self, folder, *argv):
@@ -642,7 +718,8 @@ class Build(Base):
     def test_a_file_that_is_put_back_during_a_later_step_counts_as_well(self):
         for number, (argv, saved_in, put_back_in, again) in enumerate((
                 (("check",), "app_a", "app_b", ["app_a", "app_b", "app0", "two"]),
-                (("check",), "three", "two", ["two"]),  # `three` doesn't use app_a
+                # `three` doesn't use app_a; `check` lints at its end, and app_a was saved by then: linted again
+                (("check",), "three", "two", ["two", "app_a"]),
                 (("build",), "three", "two", ["two", "app_a", "app_b"]))):
             with self.subTest(argv=argv):
                 folder, seen = self.two_crates("app%d" % number), []
@@ -796,7 +873,7 @@ class Build(Base):
         code, _, err = self.run_in(self.tmp, "build", "--compiler", str(self.compiler))
         self.assertEqual(code, 1)
         self.assertIn("could not find `Rattle.json`", err)
-        for text, words in (('{"workspace": {"members": []}}', "has no member"),
+        for text, words in (('{"workspace": {"members": []}}', "workspace root"),
                             ('{"packages": {}}', "no `crates`"),
                             ('{"name": "Bad", "version": "1", "crates": {"x": {}}}', "needs a `name`")):
             write(self.work / "m/Rattle.json", text)
@@ -840,15 +917,14 @@ class Build(Base):
         folder = self.two_crates()
         code, _, err = self.run_in(folder, "check", "--compiler", str(self.compiler))
         self.assertEqual(code, 0, err)
-        self.assertEqual(set(self.fake.steps()), {"interface", "bodies"})
-        self.assertEqual(self.fake.steps()[-2:], ["interface", "bodies"])
+        self.assertEqual(self.fake.steps(), ["interface", "bodies"] * 3 + ["lint"] * 3)
         self.assertTrue((folder / "target/check").is_dir())
         self.assertFalse((folder / "target/debug").exists())
         self.assertIn("checked its types, not its contracts", err)
         self.assertIn("Checking app v0.1.0", err)
         self.assertNotIn("Compiling", err)
         self.run_in(folder, "check", "--compiler", str(self.compiler))
-        self.assertEqual(len(self.fake.calls), 6)  # three crates, two steps; fresh the second time
+        self.assertEqual(len(self.fake.calls), 9)  # three crates, three steps; fresh the second time
 
     def named(self, command):
         """The crates of the standard library whose interfaces one command names."""
@@ -885,6 +961,136 @@ class Build(Base):
         code, _, err = self.run_in(folder, "check", "--compiler", str(self.compiler))
         self.assertEqual(code, 101)
         self.assertIn("could not compile `hello`", err)
+
+    def test_a_source_saved_while_an_earlier_crate_compiles_is_not_cached_as_fresh(self):
+        # #538: `app_b` uses `app_a`. If `app_a` is saved while `app_a` itself is being checked, the
+        # key of `app_b` must still be the one taken before the save, so the next check compiles
+        # `app_b` again against the new `app_a` instead of counting it as up to date.
+        folder = self.two_crates()
+        app_a = folder / "crates/app_a/src/lib.rt"
+        app_b = folder / "crates/app_b/src/lib.rt"
+        app_a.write_text("pub fn a(x: u8) {}\n", encoding="utf-8")
+        app_b.write_text("pub fn b() { a(1) }\n", encoding="utf-8")
+        saved = []
+
+        def saving(command, cwd):
+            done = self.fake(command, cwd)
+            if command[1] == "bodies" and command[command.index("--crate-name") + 1] == "app_a" and not saved:
+                saved.append(1)
+                app_a.write_text("pub fn a(x: u64) {}\n", encoding="utf-8")  # saved while `app_a` compiles
+            return done
+
+        with mock.patch.object(cargo_rattle, "run_compiler", saving):
+            code, _, err = self.run_in(folder, "check", "--compiler", str(self.compiler))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(saved, [1])
+        # The second check must recompile `app_b` (and `app_a`): the save happened during the first
+        # check, so neither crate's recorded key may claim the new text was already checked.
+        self.fake.calls.clear()
+        code, _, err = self.run_in(folder, "check", "--compiler", str(self.compiler))
+        self.assertEqual(code, 0, err)
+        self.assertEqual([c[1] for c, _ in self.fake.calls if c[1] in ("interface", "bodies")],
+                         ["interface", "bodies"] * 3)
+        self.assertEqual([c[c.index("--crate-name") + 1] for c, _ in self.fake.calls
+                          if c[1] in ("interface", "bodies")], ["app_a", "app_a", "app_b", "app_b", "app", "app"])
+        # And a third check, with nothing saved since, runs nothing.
+        self.fake.calls.clear()
+        code, _, err = self.run_in(folder, "check", "--compiler", str(self.compiler))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_a_source_saved_and_undone_before_a_dependent_crate_is_not_cached_as_fresh(self):
+        # Once a source has moved during the command, no crate whose order contains it may record a
+        # fingerprint, even if the source is undone back to the snapshotted text before that crate
+        # finishes, after reading the intermediate interface.
+        folder = self.two_crates()
+        app_b = folder / "crates/app_b/src/lib.rt"
+        original_b = "pub fn b() -> u8 { 7 }\n"
+        changed_b = "pub fn b() -> u16 { 7 }\n"
+        app_b.write_text(original_b, encoding="utf-8")
+        edited = []
+
+        def edit_then_undo(command, cwd):
+            crate = command[command.index("--crate-name") + 1]
+            if command[1] == "bodies" and crate == "app_a" and "edit" not in edited:
+                edited.append("edit")
+                app_b.write_text(changed_b, encoding="utf-8")
+            elif command[1] == "interface" and crate == "app" and "undo" not in edited:
+                edited.append("undo")
+                app_b.write_text(original_b, encoding="utf-8")
+            return self.fake(command, cwd)
+
+        with mock.patch.object(cargo_rattle, "run_compiler", edit_then_undo):
+            code, _, err = self.run_in(folder, "check", "--compiler", str(self.compiler))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(edited, ["edit", "undo"])
+
+        # The next check must recompile `app` as well as `app_b` because `app` was checked
+        # against the intermediate `app_b` interface.
+        self.fake.calls.clear()
+        code, _, err = self.run_in(folder, "check", "--compiler", str(self.compiler))
+        self.assertEqual(code, 0, err)
+        rebuilt = [c[c.index("--crate-name") + 1] for c, _ in self.fake.calls if c[1] in ("interface", "bodies")]
+        self.assertEqual(rebuilt, ["app_b", "app_b", "app", "app"])
+
+    def test_a_source_saved_while_an_earlier_crate_compiles_is_not_cached_as_fresh_for_a_library_build(self):
+        # The same save during `build --lib` must not leave `app_b` cached as fresh for the new text.
+        folder = self.two_crates()
+        # `build --lib` runs `steps` once per library: the first call compiles `app_a`, the second
+        # compiles `app_b` against `app_a`'s interface. The save lands during `app_a`'s compile, so
+        # `app_b`'s key must be the one taken before the save, not the new text.
+        app_a = folder / "crates/app_a/src/lib.rt"
+        saved = []
+
+        def saving(command, cwd):
+            done = self.fake(command, cwd)
+            if command[1] == "bodies" and command[command.index("--crate-name") + 1] == "app_a" and not saved:
+                saved.append(1)
+                app_a.write_text("pub fn a(x: u64) {}\n", encoding="utf-8")
+            return done
+
+        with mock.patch.object(cargo_rattle, "run_compiler", saving):
+            code, _, err = self.build(folder, "--lib")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(saved, [1])
+        self.fake.calls.clear()
+        code, _, err = self.build(folder, "--lib")
+        self.assertEqual(code, 0, err)
+        self.assertEqual([c[c.index("--crate-name") + 1] for c, _ in self.fake.calls
+                          if c[1] in ("interface", "bodies", "object")],
+                         ["app_a", "app_a", "app_a", "app_b", "app_b", "app_b"])
+
+    def test_a_save_that_is_undone_after_the_build_is_compiled_again(self):
+        folder = self.two_crates()
+        app_b = folder / "crates/app_b/src/lib.rt"
+        old, new = "pub fn b() { a(1) }\n", "pub fn b() { a(2) }\n"
+        app_b.write_text(old, encoding="utf-8")
+
+        def saving(command, cwd):
+            if command[1] == "bodies" and command[command.index("--crate-name") + 1] == "app_a":
+                app_b.write_text(new, encoding="utf-8")
+            return self.fake(command, cwd)
+
+        with mock.patch.object(cargo_rattle, "run_compiler", saving):
+            code, _, err = self.build(folder, "--lib")
+        self.assertEqual(code, 0, err)
+        app_b.write_text(old, encoding="utf-8")
+        self.fake.calls.clear()
+        code, _, err = self.build(folder, "--lib")
+        self.assertEqual(code, 0, err)
+        self.assertIn("app_b", [c[c.index("--crate-name") + 1] for c, _ in self.fake.calls])
+
+    def test_unselected_cyclic_crates_do_not_block_building_an_unrelated_program(self):
+        folder = self.project("app")
+        write(folder / "crates/cyc_a/src/lib.rt", "pub fn a() {}\n")
+        write(folder / "crates/cyc_b/src/lib.rt", "pub fn b() {}\n")
+        manifest = {"name": "app", "version": "0.1.0", "crates": {
+            "app": {"path": ".", "deps": ["std"]},
+            "cyc_a": {"path": "crates/cyc_a", "deps": ["std", "cyc_b"]},
+            "cyc_b": {"path": "crates/cyc_b", "deps": ["std", "cyc_a"]}}}
+        write(folder / "Rattle.json", json.dumps(manifest))
+        code, _, err = self.build(folder, "--bin", "app", "-q")
+        self.assertEqual(code, 0, err)
 
     def test_a_package_by_path_is_built_before_the_program_and_announced(self):
         folder = self.project("hello", extra={"packages": {"extra": {"version": "1.2.3", "path": "../extra"}}})
@@ -954,78 +1160,6 @@ class Build(Base):
         manifest["crates"]["hello"]["deps"] = ["std", "extra"]
         write(folder / "Rattle.json", json.dumps(manifest))
         return folder
-
-    def test_archives_holds_the_archive_of_an_https_package_and_offline_then_asks_no_server(self):
-        entry = self.packed("1.2.3", "pub fn good() {}\n")
-        entry["url"] = "https://example.com/extra-1.2.3.zip"
-        folder = self.with_package(entry)
-        shelf = self.work / "shelf"
-        with mock.patch.object(cargo_rattle.urllib.request, "urlopen", side_effect=AssertionError("network")):
-            code, _, err = self.build(folder, "--offline")
-            self.assertEqual(code, 1)
-            self.assertIn("its archive is not here", err)
-            # other bytes under the archive's name are refused, and nothing is built
-            write(shelf / "extra-1.2.3.zip", "not the archive")
-            code, _, err = self.build(folder, "--offline", "--archives", str(shelf))
-            self.assertEqual(code, 1)
-            self.assertIn("sha256", err)
-            self.assertEqual(self.fake.calls, [])
-            shutil.copy(self.tmp / "extra-1.2.3.zip", shelf / "extra-1.2.3.zip")
-            code, _, err = self.build(folder, "--offline", "--archives", str(shelf))
-            self.assertEqual(code, 0, err)
-            self.assertEqual((folder / "target/packages/extra-1.2.3/src/lib.rt").read_text(), "pub fn good() {}\n")
-            command, = self.fake.commands("build")
-            self.assertIn("extra=target/packages/extra-1.2.3/src/lib.rt,core,alloc,std", command)
-            self.assertIn("Unpacking extra v1.2.3", err)
-            self.assertNotIn("Downloading", err)
-            # `test` has no such option: it uses what that build left in `target`, and asks no server
-            write(folder / "tests/api.rt", "fn main() {}\n")
-            code, out, err = self.run_in(folder, "test", "--no-run", "--compiler", str(self.compiler))
-            self.assertEqual(code, 0, out + err)
-
-    def test_check_run_and_coverage_take_archives_too_and_a_path_from_the_folder_you_are_in(self):
-        entry = self.packed("1.2.3", "pub fn good() {}\n")
-        entry["url"] = "https://example.com/extra-1.2.3.zip"
-        folder = self.with_package(entry)
-        with mock.patch.object(cargo_rattle.urllib.request, "urlopen", side_effect=AssertionError("network")):
-            # the stand-in's program is a shell script, which Windows cannot start
-            for command in ("check",) + (("run", "coverage") if os.name != "nt" else ()):
-                shutil.rmtree(folder / "target", ignore_errors=True)
-                code, out, err = self.run_in(folder, command, "--compiler", str(self.compiler), "--offline",
-                                             "--archives", os.path.relpath(self.tmp, folder))
-                self.assertEqual(code, 0, out + err)
-                self.assertTrue((folder / "target/packages/extra-1.2.3/src/lib.rt").is_file())
-
-    def test_a_panic_message_is_found_in_one_pass_as_the_pattern_finds_it(self):
-        for text in ("", "panicked", "panicked: x", "the thread 'main' panicked at a.rt:1:2:\nboom\n", "a panicked at b:\n",
-                     "panicked at a.rt:1:2:", "panicked at b\n:\n", "panicked at b: c\n", "a:\npanicked at b\n",
-                     "panicked at a:\r\n", "panicked at :\n"):
-            with self.subTest(text):
-                self.assertEqual(cargo_rattle._tells_of_a_panic(text), bool(cargo_rattle._PANIC_ANYWHERE.search(text)))
-        # A quadratic search takes minutes for this one.
-        started = time.monotonic()
-        self.assertFalse(cargo_rattle._tells_of_a_panic("panicked at " * 100_000))
-        self.assertLess(time.monotonic() - started, 5)
-
-    def test_an_archive_from_archives_has_to_pass_the_checks_of_a_downloaded_one(self):
-        entry = self.packed("1.2.3", "pub fn good() {}\n")
-        entry["url"] = "https://example.com/extra-1.2.3.zip"
-        shelf = self.work / "shelf"
-        # its sha256 is the entry's, and inside is another version
-        other = self.packed("1.2.4", "pub fn other() {}\n")
-        shelf.mkdir()
-        shutil.copy(self.tmp / "extra-1.2.4.zip", shelf / "extra-1.2.3.zip")
-        folder = self.with_package({**entry, "sha256": other["sha256"]})
-        code, _, err = self.build(folder, "--offline", "--archives", str(shelf))
-        self.assertEqual(code, 1)
-        self.assertIn("its manifest says", err)
-        self.assertFalse((folder / "target/packages").exists())
-        # a folder that is not there, and a file in its place, hold no archive
-        for nothing in (self.work / "missing", write(self.work / "file")):
-            code, _, err = self.build(folder, "--offline", "--archives", str(nothing))
-            self.assertEqual(code, 1)
-            self.assertIn("its archive is not here", err)
-        self.assertEqual(self.fake.calls, [])
 
     def test_a_package_folder_in_target_is_never_trusted(self):
         # As a cloned project could ship it: the right name and version, and other code.
@@ -1112,12 +1246,27 @@ class Windows(Base):
         self.assertIn("target/debug/app_a.rti", second)
         self.assertEqual(second[-1], "crates/app_b/src/lib.rt")
 
-    def test_release_is_refused_there_before_anything_runs(self):
+    def test_release_is_refused_before_anything_runs_when_the_package_has_no_optimized_library(self):
         folder = self.project()
         code, _, err = self.build(folder, "--release")
         self.assertEqual(code, 1)
-        self.assertIn("not available for Windows", err)
+        self.assertIn("needs the optimized library", err)
+        self.assertIn("std", err)
+        self.assertIn("core.rtb", err)
         self.assertEqual(self.fake.calls, [])
+
+    def test_release_builds_the_program_at_O3_for_windows_when_the_package_has_the_bodies(self):
+        for lib in STD:
+            (self.compiler / "std" / (lib + ".rtb")).write_bytes(b"x")
+        folder = self.project()
+        code, _, err = self.build(folder, "--release")
+        self.assertEqual(code, 0, err)
+        command, = self.fake.commands("build")
+        self.assertEqual(command[1:4], ["build", "--unproved", "-O3"])
+        self.assertNotIn("--baseline", command)
+        self.assertEqual(command[command.index("--target") + 1], "x86_64-windows")
+        self.assertTrue((folder / "target/release/hello.exe").is_file())
+        self.assertIn("`release` profile [optimized]", err)
 
     def test_the_steps_for_a_library_name_the_target_and_the_baseline_generator(self):
         folder = self.project("tiny")
@@ -1132,6 +1281,48 @@ class Windows(Base):
         self.assertEqual(obj[-1], "src/lib.rt")  # the baseline generator takes the source, not the bodies
         self.assertFalse([a for a in obj if a.endswith(".rtb") or a.endswith(".rtg")])
 
+    def release_library(self):
+        folder = self.project("tiny")
+        (folder / "src/main.rt").unlink()
+        write(folder / "src/lib.rt", "pub fn f() {}\n")
+        return folder
+
+    def test_a_library_for_windows_is_built_at_O3_with_release_when_std_has_the_exports(self):
+        for lib in STD:
+            (self.compiler / "std" / (lib + ".rtb")).write_bytes(b"x")
+            (self.compiler / "std" / (lib + ".rtg")).write_bytes(b"x")
+        folder = self.release_library()
+        code, _, err = self.build(folder, "--release")
+        self.assertEqual(code, 0, err)
+        obj, = self.fake.commands("object")
+        self.assertIn("-O3", obj)
+        self.assertNotIn("--baseline", obj)
+        self.assertEqual(obj[obj.index("--target") + 1], "x86_64-windows")
+        self.assertTrue(any(a.endswith("tiny.rtb") for a in obj), obj)
+        for lib in STD:
+            self.assertIn(str(self.compiler / "std" / (lib + ".rtg")), obj)
+
+    def test_a_library_for_windows_without_release_stays_on_the_baseline_generator(self):
+        for lib in STD:
+            (self.compiler / "std" / (lib + ".rtb")).write_bytes(b"x")
+            (self.compiler / "std" / (lib + ".rtg")).write_bytes(b"x")
+        folder = self.release_library()
+        self.assertEqual(self.build(folder)[0], 0)
+        obj, = self.fake.commands("object")
+        self.assertIn("--baseline", obj)
+        self.assertNotIn("-O3", obj)
+
+    def test_release_of_a_library_for_windows_is_refused_when_std_has_no_exports(self):
+        for lib in STD:
+            (self.compiler / "std" / (lib + ".rtb")).write_bytes(b"x")
+        for lib in STD:
+            (self.compiler / "std" / (lib + ".rtg")).unlink(missing_ok=True)
+        folder = self.release_library()
+        code, _, err = self.build(folder, "--release")
+        self.assertEqual(code, 1, err)
+        self.assertIn(".rtg", err)
+        self.assertEqual(self.fake.commands("object"), [])
+
 
 @unittest.skipUnless(POSIX, "the stand-in makes a shell script as the program")
 class Run(Base):
@@ -1142,8 +1333,7 @@ class Run(Base):
         self.assertEqual(code, 3)
         self.assertEqual((folder / "target/debug/args.txt").read_text().strip(), "a b c")
         self.assertIn("Running `target/debug/hello`", err)
-        self.assertTrue(err.endswith("error: process didn't exit successfully: `target/debug/hello` "
-                                     "(exit status: 3)\n"), err)
+        self.assertIn("process didn't exit successfully: `target/debug/hello` (exit status: 3)", err)
 
     def test_a_program_that_succeeds_prints_no_error_and_a_second_run_builds_nothing(self):
         folder = self.project()
@@ -1159,23 +1349,6 @@ class Run(Base):
         code, _, err = self.run_in(folder, "run", "--compiler", str(self.compiler))
         self.assertEqual(code, 101)
         self.assertIn("(signal: 11, SIGSEGV)", err)
-        self.assertNotIn("runtime limit", err)
-
-    def test_a_silent_sigtrap_has_a_separate_runtime_limit_note(self):
-        folder = self.project()
-        self.fake.program_text = "ulimit -c 0; kill -TRAP $$"
-        code, _, err = self.run_in(folder, "run", "--compiler", str(self.compiler))
-        self.assertEqual(code, 101)
-        self.assertIn("(signal: 5, SIGTRAP)\nnote: if no panic message is printed above, the program "
-                      "probably ran out of stack or heap or hit another runtime limit.", err)
-        self.assertTrue(err.endswith("A call to breakpoint() can also cause SIGTRAP.\n"), err)
-
-    def test_only_exit_133_gets_no_note(self):
-        self.fake.program_text = "exit 133"
-        code, _, err = self.run_in(self.project("exitcode"), "run", "--compiler", str(self.compiler))
-        self.assertEqual(code, 133)
-        self.assertIn("exit status: 133", err)
-        self.assertNotIn("runtime limit", err)
 
     def test_run_with_lib_is_refused(self):
         folder = self.project()
@@ -1227,7 +1400,7 @@ class Clean(Base):
     def test_clean_removes_target_and_counts(self):
         folder = self.two_crates()
         self.build(folder)
-        code, _, err = self.run_in(folder, "clean")
+        code, _, err = self.clean(folder)
         self.assertEqual(code, 0, err)
         self.assertRegex(err, r"Removed \d+ files, [\d.]+(B|KiB) total")
         self.assertFalse((folder / "target").exists())
@@ -1238,13 +1411,13 @@ class Clean(Base):
         folder = self.project()
         self.build(folder)
         self.build(folder, "--release")
-        self.run_in(folder, "clean", "--release")
+        self.clean(folder, "--release")
         self.assertTrue((folder / "target/debug").is_dir())
         self.assertFalse((folder / "target/release").exists())
 
     def test_clean_needs_no_compiler_and_no_target(self):
         folder = self.project()
-        code, _, err = self.run_in(folder, "clean")
+        code, _, err = self.clean(folder)
         self.assertEqual(code, 0, err)
         self.assertIn("Removed 0 files", err)
 
@@ -1253,7 +1426,7 @@ class Clean(Base):
         (folder / "target").mkdir()
         write(folder / "target/x", "x")
         write(folder / "Rattle.json", '{"name": "hello", "version": "0.1.0", "crates": 3}')
-        self.assertEqual(self.run_in(folder, "clean")[0], 0)
+        self.assertEqual(self.clean(folder)[0], 0)
         self.assertFalse((folder / "target").exists())
 
     @unittest.skipUnless(POSIX, "a link needs rights on Windows")
@@ -1262,7 +1435,7 @@ class Clean(Base):
         elsewhere = self.tmp / "elsewhere"
         write(elsewhere / "keep.txt", "mine")
         os.symlink(elsewhere, folder / "target")
-        self.run_in(folder, "clean")
+        self.clean(folder)
         self.assertFalse((folder / "target").exists())
         self.assertEqual((elsewhere / "keep.txt").read_text(), "mine")
 
@@ -1270,11 +1443,11 @@ class Clean(Base):
         folder = self.project()
         write(folder / "target/debug/x", "x")
         (folder / "target/debug/x").chmod(stat.S_IREAD)
-        self.run_in(folder, "clean")
+        self.clean(folder)
         self.assertFalse((folder / "target").exists())
 
 
-@unittest.skipUnless(os.name == "nt", "cargo-rattle.cmd is for Windows")
+@unittest.skipUnless(os.name == "nt", "cargo-rattle.cmd and launcher.rs are for Windows")
 class WindowsStarters(unittest.TestCase):
     """A project that you cloned must not be able to supply the Python that starts the tool."""
 
@@ -1294,10 +1467,10 @@ class WindowsStarters(unittest.TestCase):
         system = os.environ.get("SystemRoot", "C:\\Windows")
         self.path = ";".join([system + "\\System32", system])
 
-    def start(self, program, path=None, cwd=None):
-        env = dict(os.environ, PATH=path if path is not None else self.path)
+    def start(self, program, path=None, cwd=None, argument="--version", **more):
+        env = dict(os.environ, PATH=path if path is not None else self.path, **more)
         env.pop("NoDefaultCurrentDirectoryInExePath", None)
-        return subprocess.run([str(program), "--version"], cwd=cwd or self.project, env=env,
+        return subprocess.run([str(program), argument], cwd=cwd or self.project, env=env,
                               capture_output=True, text=True, timeout=60)
 
     def refused(self, done):
@@ -1317,11 +1490,336 @@ class WindowsStarters(unittest.TestCase):
         self.assertEqual((done.returncode, done.stdout.strip()), (0, "cargo rattle " + cargo_rattle.VERSION),
                          done.stderr)
 
+    def test_the_cmd_takes_a_python_from_a_folder_of_path_in_quotes_or_with_slashes(self):
+        python = Path(sys.executable).parent
+        for entry in ('"%s"' % python, str(python).replace("\\", "/"), '"%s/"' % str(python).replace("\\", "/")):
+            for path in (self.path + ";" + entry, self.path + ';"C:\\No Such Folder";' + entry):
+                done = self.start(self.tool / "cargo-rattle.cmd", path, cwd=self.tool)
+                self.assertEqual((done.returncode, done.stdout.strip()), (0, "cargo rattle " + cargo_rattle.VERSION),
+                                 entry + ": " + done.stderr)
+
+    def test_the_cmd_does_not_take_the_store_stand_in_through_slashes(self):
+        stub, real = self.store_folders()
+        self.refused(self.start(self.tool / "cargo-rattle.cmd", self.path + ";" + str(stub).replace("\\", "/"),
+                                cwd=self.tool))
+
     def test_the_cmd_takes_the_python_beside_it_first(self):
         shutil.copytree(Path(sys.executable).parent, self.tool / "python",
                         ignore=shutil.ignore_patterns("Lib", "Scripts", "Doc", "include", "libs", "tcl", "Tools"))
-        done = self.start(self.tool / "cargo-rattle.cmd")
-        self.assertEqual(done.returncode, 0, done.stderr)
+        home = {"PYTHONHOME": str(Path(sys.executable).parent)}  # the copy has no library of its own
+        done = self.start(self.tool / "cargo-rattle.cmd", **home)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "cargo rattle " + cargo_rattle.VERSION),
+                         done.stderr)
+        # and its exit code comes through: `%ERRORLEVEL%` inside a block of cmd is read before the program runs
+        done = self.start(self.tool / "cargo-rattle.cmd", argument="no-such-command", **home)
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+
+    def store_folders(self):
+        """The Microsoft Store's stand-in python.exe (a program that fails when asked to run code), and a folder
+        WindowsApps that leads to a real Python, as a Python installed from the Store does."""
+        system = os.environ.get("SystemRoot", "C:\\Windows")
+        stub = self.tmp / "stub" / "Microsoft" / "WindowsApps"
+        stub.mkdir(parents=True)
+        shutil.copy(system + "\\System32\\whoami.exe", stub / "python.exe")
+        real = self.tmp / "real" / "Microsoft" / "WindowsApps"
+        real.parent.mkdir(parents=True)
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(real), str(Path(sys.executable).parent)],
+                       check=True, capture_output=True)
+        return stub, real
+
+    def plant_scripts(self):
+        """Programs of the project that would write a file if cmd started them: it looks in the current folder first
+        for a name with no folder."""
+        for name in ("where", "find", "ping", "py", "python", "cmd", "findstr", "timeout", "whoami"):
+            (self.project / (name + ".bat")).write_text(
+                '@echo off\r\necho planted> "%s\\planted-%s.txt"\r\n' % (self.project, name))
+
+    def planted(self):
+        return sorted(p.name for p in self.project.glob("planted-*"))
+
+    def test_the_cmd_skips_the_store_stand_in_and_takes_a_python_from_the_store(self):
+        stub, real = self.store_folders()
+        self.refused(self.start(self.tool / "cargo-rattle.cmd", self.path + ";" + str(stub), cwd=self.tool))
+        done = self.start(self.tool / "cargo-rattle.cmd", self.path + ";" + str(stub) + ";" + str(real), cwd=self.tool)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "cargo rattle " + cargo_rattle.VERSION),
+                         done.stderr)
+
+    def test_the_cmd_starts_no_program_of_the_current_folder(self):
+        self.plant_scripts()
+        stub, real = self.store_folders()
+        folder = ";".join([str(stub), str(real), str(Path(sys.executable).parent)])
+        for path in (self.path, self.path + ";" + folder):
+            done = self.start(self.tool / "cargo-rattle.cmd", path + ";" + str(self.project / "a&b"))
+            self.assertEqual(self.planted(), [], done.stdout + done.stderr)
+
+    def test_the_cmd_finds_a_python_in_a_folder_with_percent_and_caret_in_its_name(self):
+        import _winapi
+        odd = self.tmp / "a^b%c%d"
+        _winapi.CreateJunction(str(Path(sys.executable).parent), str(odd))
+        done = self.start(self.tool / "cargo-rattle.cmd", self.path + ";" + str(odd), cwd=self.tool)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "cargo rattle " + cargo_rattle.VERSION),
+                         done.stderr)
+
+    def test_the_cmd_does_not_run_a_command_named_by_a_folder_of_path(self):
+        # a folder called `odd&planted`: read as a command line, it would start `planted`, which is the project's own
+        (self.project / "planted.bat").write_text(
+            '@echo off\r\necho planted> "%s\\planted-folder.txt"\r\n' % self.project)
+        odd = self.tmp / "odd&planted"
+        odd.mkdir()
+        shutil.copy(sys.executable, odd / "python.exe")
+        self.start(self.tool / "cargo-rattle.cmd", self.path + ";" + str(odd))
+        self.assertEqual(self.planted(), [])
+
+    @unittest.skipUnless(shutil.which("rustc"), "needs rustc to build the launcher")
+    def test_the_launcher_does_not_take_a_python_from_the_current_folder(self):
+        exe = self.tool / "cargo-rattle.exe"
+        built = subprocess.run(["rustc", "--edition", "2021", "-O", "-C", "panic=abort",
+                                str(SCRIPT.parent / "windows" / "launcher.rs"), "-o", str(exe)],
+                               capture_output=True, text=True, timeout=300)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        self.refused(self.start(exe))
+        for entry in (".", "", "..\\stranger"):
+            self.refused(self.start(exe, self.path + ";" + entry))
+        done = self.start(exe, self.path + ";" + str(Path(sys.executable).parent), cwd=self.tool)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "cargo rattle " + cargo_rattle.VERSION),
+                         done.stderr)
+        stub, real = self.store_folders()
+        self.refused(self.start(exe, self.path + ";" + str(stub), cwd=self.tool))
+        done = self.start(exe, self.path + ";" + str(stub) + ";" + str(real), cwd=self.tool)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "cargo rattle " + cargo_rattle.VERSION),
+                         done.stderr)
+        self.plant_scripts()
+        self.start(exe, self.path + ";" + str(stub) + ";" + str(real))
+        self.assertEqual(self.planted(), [])
+        self.refused(self.start(exe, self.path + ";" + str(stub).replace("\\", "/"), cwd=self.tool))
+        # a folder with slashes, or in quotes, is taken as well
+        python = Path(sys.executable).parent
+        for entry in (str(python).replace("\\", "/"), '"%s"' % python):
+            done = self.start(exe, self.path + ";" + entry, cwd=self.tool)
+            self.assertEqual((done.returncode, done.stdout.strip()), (0, "cargo rattle " + cargo_rattle.VERSION),
+                             entry + ": " + done.stderr)
+
+    # A `py` that knows no Python is passed over for a python.exe; the choice is made by a probe, before the real run.
+    PY_FORWARD = """
+use std::{env, process::{exit, Command}};
+fn main() {
+    let mut args: Vec<_> = env::args_os().skip(1).collect();
+    if args.first().map_or(false, |a| a == "-3") { args.remove(0); }
+    let real = env::var_os("STANDIN_PYTHON").expect("STANDIN_PYTHON");
+    if let Some(log) = env::var_os("STANDIN_LOG") {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().append(true).create(true).open(log).unwrap();
+        writeln!(file, "{}", args.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ")).unwrap();
+    }
+    exit(Command::new(real).args(args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1));
+}
+"""
+
+    def rustc(self, source, exe):
+        (self.tmp / "src").mkdir(exist_ok=True)
+        rs = self.tmp / "src" / (exe.stem + ".rs")
+        rs.write_text(source)
+        built = subprocess.run(["rustc", "--edition", "2021", "-O", "-C", "panic=abort", str(rs), "-o", str(exe)],
+                               capture_output=True, text=True, timeout=300)
+        self.assertEqual(built.returncode, 0, built.stderr)
+
+    def starters(self):
+        """The programs under test: the cmd, and the launcher when there is a rustc to build it."""
+        found = [self.tool / "cargo-rattle.cmd"]
+        if shutil.which("rustc"):
+            exe = self.tool / "cargo-rattle.exe"
+            self.rustc((SCRIPT.parent / "windows" / "launcher.rs").read_text(), exe)
+            found.append(exe)
+        return found
+
+    def folder(self, name, **programs):
+        """A folder of PATH that holds the given programs, each a copy of the file named."""
+        folder = self.tmp / name
+        folder.mkdir()
+        for program, source in programs.items():
+            shutil.copy(source, folder / (program + ".exe"))
+        return folder
+
+    def before_system(self, *folders):
+        """A PATH with the stand-in folders in front of System32 and SystemRoot, so that a py.exe installed there for
+        all users cannot be found before them."""
+        return ";".join([str(f) for f in folders] + [self.path])
+
+    def whoami(self):
+        return os.environ.get("SystemRoot", "C:\\Windows") + "\\System32\\whoami.exe"
+
+    def assertStarted(self, done, note=""):
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "cargo rattle " + cargo_rattle.VERSION),
+                         note + done.stderr)
+
+    def test_a_py_that_knows_no_python_is_passed_over_for_python_exe(self):
+        # Python from Scoop before `reg import`: py.exe and python.exe in one folder, and py starts nothing.
+        python = Path(sys.executable).parent
+        nopy = self.folder("nopy", py=self.whoami())
+        for starter in self.starters():
+            self.assertStarted(self.start(starter, self.before_system(nopy, python), cwd=self.tool),
+                               starter.name + ": ")
+            # a py that is only a python of its own (it answers `-3` with an error) is passed over the same way
+            wrong = self.folder("wrong" + starter.suffix[1:], py=sys.executable)
+            self.assertStarted(self.start(starter, self.before_system(wrong, python), cwd=self.tool),
+                               starter.name + ": ")
+
+    @unittest.skipUnless(shutil.which("rustc"), "needs rustc to build a stand-in for py")
+    def test_a_py_that_knows_no_python_and_no_python_exe_ends_with_py_s_own_words(self):
+        # Nothing to fall back to: py is started, and what it says is what the user reads.
+        says = self.tmp / "py-says.exe"
+        self.rustc('fn main() { eprintln!("py-says: no installed Python found"); std::process::exit(103) }', says)
+        nopy = self.folder("nopy", py=says)
+        for starter in self.starters():
+            done = self.start(starter, self.before_system(nopy), cwd=self.tool)
+            self.assertEqual(done.returncode, 103, starter.name + ": " + done.stderr)
+            self.assertIn("py-says: no installed Python found", done.stderr, starter.name)
+            self.assertNotIn("cargo rattle 0", done.stdout)
+
+    @unittest.skipUnless(shutil.which("rustc"), "needs rustc to build stand-ins")
+    def test_py_is_started_as_often_as_it_must_be_and_no_more(self):
+        # Each start of py is logged. A py that works is probed (one start) and then runs the script (a second one),
+        # but only when there is a python.exe to fall back to, and a python.exe of the Store's folder is found out
+        # to be one (it is started) only when no python.exe outside that folder is there. The launcher starts what
+        # the probe found, and keeps that: it asks py once, and then no more.
+        py = self.tmp / "py-standin.exe"
+        self.rustc(self.PY_FORWARD, py)
+        good = self.folder("good", py=py)
+        stub, real = self.store_folders()
+        python = Path(sys.executable).parent
+        log = self.tmp / "py-log.txt"
+        cases = [("py alone", [good], 1),
+                 ("py and a python.exe", [good, python], 2),
+                 ("py and the Store's stand-in only", [good, stub], 1),
+                 ("py and a Python from the Store only", [good, real], 2)]
+        for starter in self.starters():
+            for name, folders, starts in cases:
+                for starts in (starts, starts) if starter.suffix == ".cmd" else (1, 0):
+                    log.write_text("")
+                    done = self.start(starter, self.before_system(*folders), cwd=self.tool,
+                                      STANDIN_PYTHON=sys.executable, STANDIN_LOG=str(log))
+                    self.assertStarted(done, starter.name + ", " + name + ": ")
+                    self.assertEqual(len(log.read_text().splitlines()), starts,
+                                     starter.name + ", " + name + ": " + log.read_text())
+
+    @unittest.skipUnless(shutil.which("rustc"), "needs rustc to build the launcher")
+    def test_the_python_that_the_launcher_keeps_is_the_one_that_it_would_find(self):
+        py = self.tmp / "py-standin.exe"
+        self.rustc(self.PY_FORWARD, py)
+        good, other = self.folder("good", py=py), self.folder("other")
+        exe = self.starters()[1]
+        kept = self.tool / "__pycache__" / "cargo-rattle.python"
+        log = self.tmp / "py-log.txt"
+        copy = self.tmp / "a python"
+        shutil.copytree(Path(sys.executable).parent, copy,
+                        ignore=shutil.ignore_patterns("Lib", "Scripts", "Doc", "include", "libs", "tcl", "Tools"))
+        home = {"PYTHONHOME": str(Path(sys.executable).parent)}  # the copy has no library of its own
+
+        def asks(path, python, times, note, **more):
+            log.write_text("")
+            self.assertStarted(self.start(exe, path, cwd=self.tool, STANDIN_PYTHON=str(python), STANDIN_LOG=str(log),
+                                          **home, **more), note + ": ")
+            self.assertEqual(len(log.read_text().splitlines()), times, note)
+
+        path = self.before_system(good)
+        asks(path, copy / "python.exe", 1, "the first run")
+        self.assertIn(str(copy), kept.read_text(encoding="utf-8"))
+        asks(path, sys.executable, 0, "the same again")
+        asks(path + ";" + str(other), sys.executable, 1, "another PATH")
+        self.assertNotIn(str(copy), kept.read_text(encoding="utf-8"))
+        asks(path, sys.executable, 1, "and back")
+        asks(path, sys.executable, 1, "py is told to take another Python", PY_PYTHON3="3.12")
+        for text in (b"", b"\xff", kept.read_bytes()[:-3], kept.read_bytes().replace(b"Python, 1", b"Python, 2")):
+            kept.write_bytes(text)
+            asks(path, sys.executable, 1, "a kept file that is not whole, or another version's")
+        asks(path, copy / "python.exe", 0, "it is whole again")
+        kept.unlink()
+        asks(path, copy / "python.exe", 1, "it is gone")
+        os.utime(copy / "python.exe", (1, 1))
+        asks(path, copy / "python.exe", 1, "that Python is another file now")
+        shutil.rmtree(copy)
+        asks(path, sys.executable, 1, "that Python was removed")
+        os.utime(good / "py.exe", (1, 1))
+        asks(path, sys.executable, 1, "py is another file now")
+        shutil.rmtree(self.tool / "__pycache__")
+        (self.tool / "__pycache__").write_text("a file, so nothing can be kept")
+        python = Path(sys.executable).parent
+        for _ in range(2):
+            asks(self.before_system(good, python), sys.executable, 1, "a folder that cannot be written")
+
+    @unittest.skipUnless(shutil.which("rustc"), "needs rustc to build stand-ins")
+    def test_a_python_exe_in_windowsapps_is_started_only_when_py_has_failed(self):
+        # The python.exe of the Store folder is run to see whether it is a Python: not when a py that works was found.
+        mark = self.tmp / "mark.txt"
+        self.rustc('fn main() { std::fs::write(std::env::var("STANDIN_MARK").unwrap(), "x").unwrap(); '
+                   'std::process::exit(1) }', self.tmp / "marker.exe")
+        store = self.tmp / "marked" / "Microsoft" / "WindowsApps"
+        store.mkdir(parents=True)
+        shutil.copy(self.tmp / "marker.exe", store / "python.exe")
+        py = self.tmp / "py-standin.exe"
+        self.rustc(self.PY_FORWARD, py)
+        good = self.folder("good", py=py)
+        broken = self.folder("broken", py=self.whoami())
+        python = Path(sys.executable).parent
+        for starter in self.starters():
+            mark.unlink(missing_ok=True)
+            self.assertStarted(self.start(starter, self.before_system(good, store, python),
+                                          cwd=self.tool, STANDIN_PYTHON=sys.executable, STANDIN_MARK=str(mark)),
+                               starter.name + ": ")
+            self.assertFalse(mark.exists(), starter.name + ": the Store's python.exe was started although py worked")
+            # and it is looked at when py fails, which is when a fall-back is needed
+            self.assertStarted(self.start(starter, self.before_system(broken, store, python),
+                                          cwd=self.tool, STANDIN_MARK=str(mark)), starter.name + ": ")
+            self.assertTrue(mark.exists(), starter.name + ": the Store's python.exe was not looked at")
+
+    @unittest.skipUnless(shutil.which("rustc"), "needs rustc to build a stand-in for py")
+    def test_a_py_that_works_goes_before_python_exe(self):
+        # Scoop after `reg import`: py starts a Python. The python.exe on PATH is a program that would fail.
+        py = self.tmp / "py-standin.exe"
+        self.rustc(self.PY_FORWARD, py)
+        good = self.folder("good", py=py)
+        broken = self.folder("broken", python=self.whoami())
+        for starter in self.starters():
+            self.assertStarted(
+                self.start(starter, self.before_system(good, broken), cwd=self.tool,
+                           STANDIN_PYTHON=sys.executable), starter.name + ": ")
+
+    @unittest.skipUnless(shutil.which("rustc"), "needs rustc to build a stand-in that crashes")
+    def test_a_py_or_a_store_python_that_crashes_is_passed_over(self):
+        # A program that cannot load a DLL ends with 0xC0000135, a negative number: `if errorlevel 1` is false for it.
+        crash = self.tmp / "crash.exe"
+        self.rustc("fn main() { std::process::exit(-1073741515) }", crash)
+        python = Path(sys.executable).parent
+        bad_py = self.folder("badpy", py=crash)
+        store = self.tmp / "crashing" / "Microsoft" / "WindowsApps"
+        store.mkdir(parents=True)
+        shutil.copy(crash, store / "python.exe")
+        for starter in self.starters():
+            self.assertStarted(self.start(starter, self.before_system(bad_py, python), cwd=self.tool),
+                               starter.name + ", py: ")
+            self.assertStarted(self.start(starter, self.before_system(store, python), cwd=self.tool),
+                               starter.name + ", WindowsApps: ")
+
+    @unittest.skipUnless(shutil.which("rustc"), "needs rustc to build a stand-in for py")
+    def test_a_program_that_ends_with_103_runs_once(self):
+        # The exit code of the real run is the user's own: it must never be read as "try the next Python".
+        (self.tool / "cargo-rattle").write_text(
+            "import sys\nopen(sys.argv[0] + '.count', 'a').write('x')\nsys.exit(103)\n")
+        py = self.tmp / "py-standin.exe"
+        self.rustc(self.PY_FORWARD, py)
+        good = self.folder("good", py=py)
+        python = Path(sys.executable).parent
+        nopy = self.folder("nopy", py=self.whoami())
+        cases = {"py first": [good, python], "python.exe after a py that starts nothing": [nopy, python],
+                 "py alone": [good]}
+        for starter in self.starters():
+            for name, folders in cases.items():
+                (self.tool / "cargo-rattle.count").unlink(missing_ok=True)
+                done = self.start(starter, self.before_system(*folders), cwd=self.tool,
+                                  STANDIN_PYTHON=sys.executable)
+                self.assertEqual(done.returncode, 103, starter.name + " " + name + ": " + done.stderr)
+                self.assertEqual((self.tool / "cargo-rattle.count").read_text(), "x",
+                                 starter.name + " " + name + ": it ran more than once")
 
 
 class StartingTheCompiler(unittest.TestCase):

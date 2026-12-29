@@ -31,6 +31,7 @@ import shutil
 import struct
 import subprocess
 import sys
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 
 LIBRARIES = "core,os,access,heap,global,alloc,std"
@@ -335,7 +336,16 @@ def prepare_sources_native(rattle_dir: Path, build_dir: Path, staged_dir: Path) 
     return staged_dir
 
 
-def run_stage(seed_dir: Path, staged_dir: Path, out_dir: Path, whole: bool = False, check_dir: Path | None = None) -> None:
+def run_stage(
+    seed_dir: Path,
+    staged_dir: Path,
+    out_dir: Path,
+    whole: bool = False,
+    check_dir: Path | None = None,
+    jobs: int = 1,
+    rattle_version: str | None = None,
+    rattle_commit: str | None = None,
+) -> None:
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -343,28 +353,62 @@ def run_stage(seed_dir: Path, staged_dir: Path, out_dir: Path, whole: bool = Fal
     dll = out_dir / "rattle_host.dll"
     shutil.copy2(seed_dir / "rattle_host.dll", dll)
     code_step = "bodies" if whole else "object"
-    inputs: list[str] = []
 
     def check_eq(fname: str) -> None:
         if check_dir is not None and not filecmp.cmp(check_dir / fname, out_dir / fname, shallow=False):
             raise RuntimeError(f"Self-host byte mismatch: {check_dir / fname} != {out_dir / fname}")
 
+    plan: list[tuple[str, str, list[str]]] = []
+    deps_map: dict[str, set[str]] = {}
     for row in (staged_dir / "plan").read_text(encoding="utf-8").splitlines():
         crate, root_rel, *deps = row.split()
-        print(f"  [{out_dir.name}] {crate}", flush=True)
+        plan.append((crate, root_rel, deps))
+        deps_map[crate] = set(deps)
+
+    def compile_one(crate: str, root_rel: str, deps: list[str]) -> str:
         dep_args: list[str] = []
         for d in deps:
             dep_args.extend(["--interface", f"{d}.interface", "--codegen-interface", f"{d}.codegen-interface"])
+        env_args: list[str] = []
+        if crate == "cli":
+            if rattle_version:
+                env_args.extend(["--env", f"cli/RATTLE_VERSION={rattle_version}"])
+            if rattle_commit:
+                env_args.extend(["--env", f"cli/RATTLE_COMMIT={rattle_commit}"])
         for step in ("interface", "codegen-interface", code_step):
             fname = f"{crate}.{step}"
             flags = ["--baseline"] if step == "object" else []
             subprocess.run(
                 [str(compiler), step, *TARGET_FLAGS, "--crate-name", crate, "--output", fname,
-                 *dep_args, *flags, str(staged_dir / root_rel)],
+                 *env_args, *dep_args, *flags, str(staged_dir / root_rel)],
                 cwd=out_dir, check=True,
             )
             check_eq(fname)
-        inputs.append(f"{crate}.{code_step}")
+        return crate
+
+    if jobs <= 1:
+        for crate, root_rel, deps in plan:
+            print(f"  [{out_dir.name}] {crate}", flush=True)
+            compile_one(crate, root_rel, deps)
+    else:
+        waiting = {c: (root_rel, deps) for c, root_rel, deps in plan}
+        done: set[str] = set()
+        running = {}
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            while waiting or running:
+                ready = [c for c in list(waiting) if deps_map[c] <= done]
+                for c in ready[: max(0, jobs - len(running))]:
+                    root_rel, deps = waiting.pop(c)
+                    running[pool.submit(compile_one, c, root_rel, deps)] = c
+                finished, _ = wait(running, return_when=FIRST_COMPLETED)
+                for fut in finished:
+                    c = running.pop(fut)
+                    fut.result()
+                    done.add(c)
+                    if len(done) % 30 == 0 or len(done) == len(plan):
+                        print(f"  [{out_dir.name}] {len(done)}/{len(plan)} crates", flush=True)
+
+    inputs = [f"{crate}.{code_step}" for crate, _, _ in plan]
 
     inputs.remove(f"rattle.{code_step}")
     objects = sorted(inputs)
@@ -508,6 +552,9 @@ def main() -> int:
     ap.add_argument("--whole-program", action="store_true", help="Compile compiler crates with -O3 --whole-program")
     ap.add_argument("--verify-self-host", action="store_true", help="Run 2-generation build and verify byte-identical rattle.exe")
     ap.add_argument("--rebuild-host-dll", action="store_true", help="Also rebuild rattle_host.dll natively on Windows via build.ps1")
+    ap.add_argument("--jobs", type=int, default=1, help="Parallel crate workers respecting dependency DAG (default: 1)")
+    ap.add_argument("--rattle-version", default=None, help="Version string stamped into cli/RATTLE_VERSION")
+    ap.add_argument("--rattle-commit", default=None, help="Commit hash stamped into cli/RATTLE_COMMIT (defaults to git HEAD)")
     args = ap.parse_args()
 
     rattle_dir = Path(__file__).resolve().parents[1]
@@ -540,12 +587,38 @@ def main() -> int:
         shutil.copy2(dll_work / "rattle_host.dll", effective_seed / "rattle_host.dll")
         host_backend = "native-windows-msvc"
 
+    rattle_commit = args.rattle_commit
+    if rattle_commit is None:
+        try:
+            rattle_commit = subprocess.check_output(
+                ["git", "-C", str(rattle_dir.parent), "rev-parse", "HEAD"], text=True
+            ).strip()
+        except Exception:
+            rattle_commit = None
+
     stage1 = work_root / "stage1"
-    run_stage(effective_seed, staged_dir, stage1, whole=args.whole_program)
+    run_stage(
+        effective_seed,
+        staged_dir,
+        stage1,
+        whole=args.whole_program,
+        jobs=args.jobs,
+        rattle_version=args.rattle_version,
+        rattle_commit=rattle_commit,
+    )
     final_stage = stage1
     if args.verify_self_host:
         stage2 = work_root / "stage2"
-        run_stage(stage1, staged_dir, stage2, whole=args.whole_program, check_dir=stage1)
+        run_stage(
+            stage1,
+            staged_dir,
+            stage2,
+            whole=args.whole_program,
+            check_dir=stage1,
+            jobs=args.jobs,
+            rattle_version=args.rattle_version,
+            rattle_commit=rattle_commit,
+        )
         print("windows_native: Stage 1 and Stage 2 wrote byte-identical interfaces, objects, and rattle.exe!", flush=True)
         final_stage = stage2
 

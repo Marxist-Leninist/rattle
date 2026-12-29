@@ -96,7 +96,7 @@ class AddByNameTests(unittest.TestCase):
 
     def test_what_is_not_a_url_or_a_name_is_refused_and_nothing_is_written(self):
         self.index.add("tiny", {"0.1.0": {}})
-        for text in ("Tiny", "tiny-text", "tiny@1.0", "tiny@", "http://example.org/t.zip",
+        for text in ("Tiny", "tiny.text", "tiny@1.0", "tiny@", "http://example.org/t.zip",
                      "../tiny", "ftp://x/y.zip", ""):
             with self.subTest(text=text):
                 _, err = self.run_add(text, code=1)

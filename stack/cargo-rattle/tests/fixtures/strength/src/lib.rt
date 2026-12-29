@@ -1,0 +1,191 @@
+//! Twenty functions for `cargo rattle strength`: ten whose contracts are lax and ten whose contracts fix the
+//! result. Each lax one says in its comment what the contract leaves open. `tests/test_strength.py` checks
+//! the verdicts.
+#![targets("x86_64-linux")]
+
+pub mod carried;
+pub mod limits;
+pub mod made;
+
+#[derive(Drop)]
+pub struct Pair { pub low: u32, pub high: u32 }
+
+pub const LIMIT: u32 = 7;
+
+// --- lax -------------------------------------------------------------------------------------------------
+
+/// Any number at least as large as both.
+#[total]
+pub fn lax_max(a: u32, b: u32) -> u32
+    ensures { a ≤ result }
+    ensures { b ≤ result }
+{
+    if a < b { b } else { a }
+}
+
+/// True by the type of a `u8`.
+#[total]
+pub fn lax_by_type(a: u8) -> u8
+    ensures { result ≤ 255 }
+{
+    a
+}
+
+/// Says only what the answer is at least.
+#[total]
+pub fn lax_lower_bound(a: u32) -> u32
+    requires { a < 100 }
+    ensures { a ≤ result }
+{
+    a + 1
+}
+
+/// `-` stops at 0 in a clause, so the clause says `0 ≤ result` when `a < b`.
+#[total]
+pub fn lax_truncated(a: u32, b: u32) -> u32
+    requires { a ≤ b }
+    ensures { a - b ≤ result }
+{
+    b - a
+}
+
+/// Says nothing of the new value.
+#[total]
+pub fn lax_forgets_new(v: &mut u32)
+    requires { v.old < 10 }
+    ensures { v.old < 10 }
+{
+    *v += 1;
+}
+
+/// Only the hit, not the miss.
+#[total]
+pub fn lax_hit_only(a: u32, key: u32) -> Option<u32>
+    ensures { result ≡ Some a → a ≡ key }
+{
+    if a == key { Some(a) } else { None }
+}
+
+/// Only in one direction.
+#[total]
+pub fn lax_one_way(a: u32, b: u32) -> bool
+    ensures { result ≡ true → a ≡ b }
+{
+    a == b
+}
+
+/// Only the length of what comes out.
+#[total]
+pub fn lax_length_only(a: u32) -> Vec<u32>
+    ensures { length result ≡ 2 }
+{
+    let mut out = Vec::new();
+    out.push(a);
+    out.push(a);
+    out
+}
+
+/// Only one field.
+#[total]
+pub fn lax_one_field(a: u32, b: u32) -> Pair
+    ensures { result.low ≡ min a b }
+{
+    if a < b { Pair { low: a, high: b } } else { Pair { low: b, high: a } }
+}
+
+/// `Some N` binds a new variable, so this says only that the answer is a `Some`.
+#[total]
+pub fn lax_shadowed(a: u32) -> Option<u32>
+    requires { a < 5 }
+    ensures { elim result [ None ↦ ⊥ | Some N ↦ ⊤ ] }
+{
+    Some(a)
+}
+
+// --- fixed -----------------------------------------------------------------------------------------------
+
+#[total]
+pub fn fixed_max(a: u32, b: u32) -> u32
+    ensures { result ≡ max a b }
+{
+    if a < b { b } else { a }
+}
+
+#[total]
+pub fn fixed_or(a: u32, b: u32) -> u32
+    ensures { a ≤ result }
+    ensures { b ≤ result }
+    ensures { result ≡ a ⊎ result ≡ b }
+{
+    if a < b { b } else { a }
+}
+
+#[total]
+pub fn fixed_spec(low: u32, high: u32, x: u32) -> u32
+    requires { low ≤ high }
+    ensures { result ≡ specs.capped low high x }
+{
+    let y = if x < low { low } else { x };
+    if high < y { high } else { y }
+}
+
+#[total]
+pub fn fixed_bool(a: u32, b: u32) -> bool
+    ensures { result ≡ leb a b }
+{
+    a <= b
+}
+
+#[total]
+pub fn fixed_bump(v: &mut u32)
+    requires { v.old < 10 }
+    ensures { v.new ≡ v.old + 1 }
+{
+    *v += 1;
+}
+
+#[total]
+pub fn fixed_option(a: u32) -> Option<u32>
+    requires { a < 5 }
+    ensures { result ≡ Some (a + 1) }
+{
+    Some(a + 1)
+}
+
+#[total]
+pub fn fixed_length(items: &[u32]) -> usize
+    ensures { result ≡ length items.now }
+{
+    items.len()
+}
+
+#[total]
+pub fn fixed_vec(a: u32) -> Vec<u32>
+    requires { a < 100 }
+    ensures { result ≡ a ∷ (a + 1) ∷ [] }
+{
+    let mut out = Vec::new();
+    out.push(a);
+    out.push(a + 1);
+    out
+}
+
+impl Pair {
+    #[total]
+    pub fn fixed_swap(&mut self)
+        ensures { self.new.low ≡ self.old.high }
+        ensures { self.new.high ≡ self.old.low }
+    {
+        let low = self.low;
+        self.low = self.high;
+        self.high = low;
+    }
+
+    #[total]
+    pub fn fixed_width(&self) -> u32
+        requires { self.now.low ≤ self.now.high }
+        ensures { result ≡ self.now.high - self.now.low }
+    {
+        self.high - self.low
+    }
+}

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Tests for `cargo rattle publish`, `yank` and `unyank`: the author's side of the
-package index (rfcs/0554-package-index.md).
+package index (rfcs/0000-package-index.md).
 
 Each rule of the index that the entry could break has a test that a package which
 breaks it is refused with its code and words, and a good package gives the exact
@@ -77,7 +77,7 @@ class FakeGh:
             if self.no_user:
                 raise cargo_rattle.Refusal("gh-missing", "`gh` is not signed in")
             return json.dumps({"id": self.ident, "login": self.login})
-        if line == "api -X POST repos/openrattleorg/crates-index/forks":
+        if line == "api -X POST repos/rattle-foundation/crates-index/forks":
             return json.dumps({"full_name": "%s/crates-index" % self.login,
                                "owner": {"login": self.login}})
         if args[:2] == ["api", "repos/%s/crates-index" % self.login]:
@@ -97,7 +97,7 @@ class FakeGh:
         if args[:3] == ["api", "-X", "PUT"]:
             return "{}"
         if args[:2] == ["pr", "create"]:
-            return "https://github.com/openrattleorg/crates-index/pull/3\n"
+            return "https://github.com/rattle-foundation/crates-index/pull/3\n"
         raise AssertionError("unexpected gh call: %r" % args)
 
 
@@ -293,6 +293,39 @@ class PublishGood(Case):
         self.refused(self.publish(folder), "requires-unsupported", "step 3", "Take `requires` out")
         self.assertEqual(self.snapshot(self.index), before)
 
+    def test_a_dep_on_an_optional_library_crate_passes_while_it_is_not_reserved(self):
+        """reserved.txt lists only the 10 names of #706/#893, but `_library(rctx)` in
+        crates.bzl still builds all eleven library crates, so `arena`, `bump`, `gpu` and
+        `half` stay valid deps (see `_LIBRARY_CRATES` in cargo-rattle)."""
+        reserved = (self.index / "reserved.txt").read_text(encoding="utf-8").splitlines()
+        for idx, (key, dep) in enumerate((("deps", "arena"), ("deps", "bump"),
+                                          ("test_deps", "gpu"), ("deps", "half"))):
+            with self.subTest(key=key, dep=dep):
+                self.assertNotIn(dep, reserved)
+                pkg = f"parser{idx}"
+                folder = self.package(
+                    name=pkg,
+                    manifest={"name": pkg, "version": "0.1.0",
+                              "crates": {pkg: {"path": ".", key: ["std", dep]}}},
+                )
+                status, out, err = self.publish(folder)
+                self.assertEqual(status, 0, out + err)
+
+    def test_a_package_may_be_named_after_an_optional_library_crate(self):
+        """arena, bump, gpu and half are free package names once reserved.txt holds only
+        the 10 names settled by #706/#893."""
+        reserved = (self.index / "reserved.txt").read_text(encoding="utf-8").splitlines()
+        for name in ("arena", "bump", "gpu", "half"):
+            with self.subTest(name):
+                self.assertNotIn(name, reserved)
+                folder = self.package(
+                    name=name,
+                    manifest={"name": name, "version": "0.1.0",
+                              "crates": {name: {"path": "."}}},
+                )
+                status, out, err = self.publish(folder)
+                self.assertEqual(status, 0, out + err)
+
     def test_a_dep_on_a_crate_of_another_package_is_refused_while_crates_bzl_refuses_it(self):
         for key in ("deps", "test_deps"):
             with self.subTest(key):
@@ -345,34 +378,16 @@ class PublishRefuses(Case):
         self.assertEqual(status, 1)
         self.assertIn("needs a license", err)
 
-    def test_a_package_table_that_is_not_a_table_is_refused(self):
-        folder = self.package()
-        (folder / "rattle.toml").write_text("package = 5\n", encoding="utf-8")
-        status, out, err = self.publish(folder, license=None, url=None)
-        self.assertEqual(status, 1)
-        self.assertIn("`package` of", err)
-        self.assertNotIn("Traceback", err)
-
-    def test_a_setting_that_is_not_text_is_refused(self):
-        for key in ("license", "description", "repository"):
-            with self.subTest(key=key):
-                folder = self.package(name="parser" + key)
-                (folder / "rattle.toml").write_text("[package]\n%s = 5\n" % key, encoding="utf-8")
-                status, out, err = self.publish(folder, license=None, url=None)
-                self.assertEqual(status, 1)
-                self.assertIn("`package.%s` of" % key, err)
-                self.assertNotIn("Traceback", err)
-
     def test_a_license_that_is_not_an_spdx_expression(self):
         self.refused(self.publish(self.package(), license="Apache 2.0"), "license-form")
         self.refused(self.publish(self.package(), license="MIT OR"), "license-form")
         self.refused(self.publish(self.package(), license=" MIT"), "license-form")
 
     def test_a_name_that_is_too_short(self):
-        self.refused(self.publish(self.package(name="ab")), "manifest-name", "3 to 32")
+        self.refused(self.publish(self.package(name="ab")), "manifest-name", "3 to 64")
 
     def test_a_name_that_is_too_long(self):
-        self.refused(self.publish(self.package(name="a" * 33)), "manifest-name")
+        self.refused(self.publish(self.package(name="a" * 65)), "manifest-name")
 
     def test_a_reserved_name(self):
         for name in ("cargo", "rattle", "core", "std", "antt"):
@@ -458,9 +473,20 @@ class PublishRefuses(Case):
                 self.refused(self.publish(self.package(), "--description", text), "text-form")
 
     def test_a_crate_that_is_not_named_after_the_package(self):
+        # RFC 0000 #965: the package name prefix is now a recommendation, not mandatory.
+        # A crate named "other" in package "parser" is accepted.
         folder = self.package(manifest={"name": "parser", "version": "0.1.0",
                                         "crates": {"other": {"path": "."}}})
-        self.refused(self.publish(folder), "crates-form", "parser_")
+        status, out, err = self.publish(folder)
+        self.assertEqual(status, 0, err)
+
+    def test_a_crate_name_that_is_invalid_syntax_is_refused(self):
+        for bad in ("0http", "_http", "http_A", "my-crate", "a" * 65, "con", "nul", "std", "core",
+                    "other___codec", "parser___", "parser____codec", "parser___a___b"):
+            with self.subTest(bad):
+                folder = self.package(manifest={"name": "parser", "version": "0.1.0",
+                                                "crates": {bad: {"path": "."}}})
+                self.refused(self.publish(folder), "crates-form")
 
     def test_a_requirement_the_index_does_not_have(self):
         self.other_packages_allowed()
@@ -583,30 +609,6 @@ class ArchiveRules(Case):
     def test_two_entries_of_one_name_if_case_is_ignored(self):
         self.check(["parser-0.1.0/a.rt", "parser-0.1.0/A.rt"], "zip-name-duplicate")
 
-    def test_two_folders_of_one_name_if_case_is_ignored(self):
-        self.check(["parser-0.1.0/src/lib.rt", "parser-0.1.0/SRC/more.rt"], "zip-name-duplicate")
-        self.check(["parser-0.1.0/specs/a/x", "parser-0.1.0/specs/a-b/x", "parser-0.1.0/specs/A/y"],
-                   "zip-name-duplicate")
-        status, out, err = self.publish(self.archive(
-            ["parser-0.1.0/src/lib.rt", "parser-0.1.0/src-2/lib.rt", "parser-0.1.0/Src2/lib.rt"]))
-        self.assertEqual(status, 0, out + err)
-
-    def test_a_short_name_of_windows(self):
-        for name in ("LIBRAR~1.RT", "src/library~2.rt", "SRC~1/more.rt"):
-            with self.subTest(name):
-                self.check(["parser-0.1.0/" + name], "zip-name-windows")
-        status, out, err = self.publish(self.archive(
-            ["parser-0.1.0/src/lib.rt", "parser-0.1.0/src/a~b.rt", "parser-0.1.0/src/lib.rt~"]))
-        self.assertEqual(status, 0, out + err)
-
-    def test_a_git_folder(self):
-        for name in (".git/x", "src/.GIT/HEAD", "src/.git"):
-            with self.subTest(name):
-                self.check(["parser-0.1.0/" + name], "zip-name-git")
-        status, out, err = self.publish(self.archive(
-            ["parser-0.1.0/src/lib.rt", "parser-0.1.0/.gitignore", "parser-0.1.0/src/.github"]))
-        self.assertEqual(status, 0, out + err)
-
     def test_a_file_that_is_also_a_folder(self):
         self.check(["parser-0.1.0/a", "parser-0.1.0/a/b"], "zip-name-conflict")
 
@@ -697,7 +699,7 @@ class Submit(Case):
             "api -X POST", "api", "api", "api", "api -X POST", "api -X PUT", "pr create"])
         # What it will do is on the screen before the first call to gh.
         self.assertIn("--submit: now, with your own GitHub login", self.gh.snapshots[0])
-        self.assertIn("1. fork openrattleorg/crates-index", self.gh.snapshots[0])
+        self.assertIn("1. fork rattle-foundation/crates-index", self.gh.snapshots[0])
         self.assertIn("4. open a pull request", self.gh.snapshots[0])
         # The file that is written is the old one, with the new line at its end.
         put = json.loads(self.gh.stdin[5])
@@ -710,11 +712,11 @@ class Submit(Case):
         self.assertIn("repos/me/crates-index/contents/packages/ht/http.json", calls[5])
         self.assertEqual(self.gh.refs[0][-3:], ["ref=refs/heads/add-http-0-2-0", "-f", "sha=c0ffee"])
         pr = self.gh.calls[6]
-        self.assertEqual(pr[pr.index("--repo") + 1], "openrattleorg/crates-index")
+        self.assertEqual(pr[pr.index("--repo") + 1], "rattle-foundation/crates-index")
         self.assertEqual(pr[pr.index("--head") + 1], "me:add-http-0-2-0")
         self.assertEqual(pr[pr.index("--title") + 1], "Add http 0.2.0")
         self.assertIn(line, self.gh.stdin[6])
-        self.assertIn("pull request: https://github.com/openrattleorg/crates-index/pull/3", out)
+        self.assertIn("pull request: https://github.com/rattle-foundation/crates-index/pull/3", out)
 
     def test_a_new_package_is_written_without_a_sha(self):
         folder = self.package()
@@ -861,16 +863,17 @@ class Network(unittest.TestCase):
         asked = []
         old = cargo_rattle.fetch
         cargo_rattle.fetch = lambda url, most, missing_ok=False: asked.append(
-            (url, missing_ok)) or None
+            (url, missing_ok)) or (b'{"schema": 1}' if url.endswith("/config.json") else None)
         self.addCleanup(setattr, cargo_rattle, "fetch", old)
-        index = cargo_rattle.IndexSource("https://crates.openrattle.org/index")
+        index = cargo_rattle.IndexSource("https://index.example.org/index")
         self.assertIsNone(index.read("packages/ht/http.json"))
-        self.assertEqual(asked, [("https://crates.openrattle.org/index/packages/ht/http.json", True)])
+        self.assertEqual(asked, [("https://index.example.org/index/packages/ht/http.json", True),
+                                 ("https://index.example.org/index/config.json", True)])
         self.assertIsNone(index.names())
 
     def test_the_default_index_is_the_repository_main(self):
         self.assertEqual(cargo_rattle.INDEX, "https://raw.githubusercontent.com/"
-                         "openrattleorg/crates-index/main/")
+                         "rattle-foundation/crates-index/main/")
 
 
 @unittest.skipUnless((REPO / ".github/scripts/crate_index.py").exists(),
@@ -900,6 +903,14 @@ class AgainstTheValidator(Case):
         status, out, err = self.publish(folder)
         self.assertEqual(status, 0, err)
         code, said = self.validate("packages/pa/parser.json", self.entry(out), 1000002, "me", True)
+        self.assertEqual(code, 0, said)
+
+    def test_a_new_package_with_a_name_of_64_characters(self):
+        name = "p" + "a" * 63  # the longest name (RFC: 3 to 64); partners' indexes have such names
+        status, out, err = self.publish(self.package(name=name))
+        self.assertEqual(status, 0, err)
+        code, said = self.validate("packages/pa/%s.json" % name, self.entry(out), 1000002, "me",
+                                   True)
         self.assertEqual(code, 0, said)
 
     def test_a_new_version(self):

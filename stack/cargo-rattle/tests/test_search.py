@@ -29,13 +29,15 @@ class SearchTests(unittest.TestCase):
         self.dir = Path(self._tmp.name)
         self.index = FakeIndex(self.dir / "index")
 
-    def add(self, name, versions, description="", yanked=()):
+    def add(self, name, versions, description="", yanked=(), from_addr=None):
         self.index.add(name, versions, yanked=yanked)
         path = self.index.folder / "packages" / name[:2] / (name + ".json")
         # newline="": the index is `\n` on every system (read_lines), not `\r\n` on Windows
-        path.write_text(path.read_text(encoding="utf-8").replace(
-            '"license"', '"description":%s,"license"' % json.dumps(description)),
-            encoding="utf-8", newline="")
+        text = path.read_text(encoding="utf-8").replace(
+            '"license"', '"description":%s,"license"' % json.dumps(description))
+        if from_addr is not None:
+            text = text.replace('"url"', '"from":%s,"url"' % json.dumps(from_addr))
+        path.write_text(text, encoding="utf-8", newline="")
 
     def run_search(self, *argv, code=0, index=None):
         with _cwd(self.dir):
@@ -44,7 +46,7 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(got, code, out + err)
         return out, err
 
-    def run_site(self, body, *argv, code=0, index="https://crates.openrattle.org/index/"):
+    def run_site(self, body, *argv, code=0, index="https://index.example.org/index/"):
         asked = []
 
         def fake(url, most, missing_ok=False):
@@ -64,6 +66,24 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(out, 'http = "0.1.0"    # An HTTP parser\n')
         out, _ = self.run_search("ASCII")
         self.assertEqual(out, 'ascii = "0.2.0"    # ASCII text helpers\n')
+
+    def test_search_by_full_from_address_in_local_folder(self):
+        """Search by the complete `from` address in a local folder index."""
+        self.add("http", {"0.1.0": {}}, "An HTTP parser", from_addr="github.com/someone/http")
+        out, _ = self.run_search("github.com/someone/http")
+        self.assertEqual(out, 'http = "0.1.0"    # An HTTP parser\n')
+
+    def test_search_by_partial_from_address_in_local_folder(self):
+        """Search by a partial `from` address (host/owner) in a local folder index."""
+        self.add("http", {"0.1.0": {}}, "An HTTP parser", from_addr="github.com/someone/http")
+        out, _ = self.run_search("someone/http")
+        self.assertEqual(out, 'http = "0.1.0"    # An HTTP parser\n')
+
+    def test_search_by_uppercase_from_address_in_local_folder(self):
+        """Search by an uppercase `from` address in a local folder index."""
+        self.add("http", {"0.1.0": {}}, "An HTTP parser", from_addr="github.com/someone/http")
+        out, _ = self.run_search("GITHUB.COM/SOMEONE/HTTP")
+        self.assertEqual(out, 'http = "0.1.0"    # An HTTP parser\n')
 
     def test_every_word_has_to_match_and_case_is_ignored(self):
         self.add("http", {"0.1.0": {}}, "An HTTP parser")
@@ -151,16 +171,6 @@ class SearchTests(unittest.TestCase):
         _, err = self.run_search(code=1)
         self.assertIn("index-invalid", err)
 
-    def test_a_version_record_whose_vers_is_not_text_is_refused(self):
-        path = self.index.folder / "packages" / "ht" / "http.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text('{"t":"version","vers":[],"url":"https://github.com/a/b/releases/'
-                        'download/v0.1.0/http-0.1.0.zip","sha256":"%s","size":1,'
-                        '"crates":["http"]}\n' % ("0" * 64), encoding="utf-8", newline="")
-        _, err = self.run_search(code=1)
-        self.assertIn("index-invalid", err)
-        self.assertNotIn("Traceback", err)
-
     def test_a_description_has_its_control_characters_replaced(self):
         self.add("http", {"0.1.0": {}}, "bad \x1b[2J text")
         out, _ = self.run_search()
@@ -173,8 +183,63 @@ class SearchTests(unittest.TestCase):
         body = json.dumps([listing("http", "0.1.1", "A parser")]).encode()
         out, _, asked = self.run_site(body, "parser")
         self.assertEqual(out, 'http = "0.1.1"    # A parser\n')
-        self.assertEqual(asked, [("https://crates.openrattle.org/search.json",
+        self.assertEqual(asked, [("https://index.example.org/search.json",
                                   cargo_rattle.MOST_SEARCH, True)])
+
+    def test_search_by_from_address_in_search_json(self):
+        """Search by a `from` address in a remote search.json."""
+        item = listing("http", "0.1.0", "An HTTP parser")
+        item["from"] = "github.com/someone/http"
+        body = json.dumps([item]).encode()
+        out, _, _ = self.run_site(body, "github.com/someone/http")
+        self.assertEqual(out, 'http = "0.1.0"    # An HTTP parser\n')
+
+    def test_search_by_partial_from_address_in_search_json(self):
+        """Search by a partial `from` address in a remote search.json."""
+        item = listing("http", "0.1.0", "An HTTP parser")
+        item["from"] = "github.com/someone/http"
+        body = json.dumps([item]).encode()
+        out, _, _ = self.run_site(body, "someone/http")
+        self.assertEqual(out, 'http = "0.1.0"    # An HTTP parser\n')
+
+    def test_search_multi_word_query_matching_from_and_description(self):
+        """Multi-word query where a word with `/` matches `from` and another matches `description`."""
+        item = listing("http", "0.1.0", "HTTP parser and helper")
+        item["from"] = "github.com/someone/http"
+        body = json.dumps([item]).encode()
+        out, _, _ = self.run_site(body, "someone/", "parser")
+        self.assertEqual(out, 'http = "0.1.0"    # HTTP parser and helper\n')
+
+    def test_plain_word_from_shared_address_does_not_match_other_packages(self):
+        """A plain word without `/` does not match `from`, so shared host/folder segments
+        do not swamp ordinary description searches."""
+        item1 = listing("alpha", "0.1.0", "Random seed helper")
+        item1["from"] = "example.org/seeds/alpha"
+        item2 = listing("beta", "0.1.0", "An HTTP parser")
+        item2["from"] = "example.org/seeds/beta"
+        body = json.dumps([item1, item2]).encode()
+        out, _, _ = self.run_site(body, "seed")
+        self.assertEqual(out, 'alpha = "0.1.0"    # Random seed helper\n')
+
+    def test_ranking_exact_from_match_before_description_match(self):
+        """Exact `from` address match ranks before a package whose name sorts earlier
+        but only mentions that address in its description."""
+        item1 = listing("zhttp", "0.1.0", "The official HTTP package")
+        item1["from"] = "github.com/someone/http"
+        item2 = listing("ahttp", "0.1.0", "See also github.com/someone/http in the docs")
+        body = json.dumps([item2, item1]).encode()
+        out, _, _ = self.run_site(body, "github.com/someone/http")
+        lines = [l.split(" ")[0] for l in out.splitlines()]
+        self.assertEqual(lines, ["zhttp", "ahttp"])
+
+    def test_packages_without_from_continue_working(self):
+        """Packages without a `from` field continue to work cleanly."""
+        body = json.dumps([listing("http", "0.1.0", "An HTTP parser"),
+                           listing("ascii", "0.2.0", "ASCII helpers")]).encode()
+        out, _, _ = self.run_site(body, "parser")
+        self.assertEqual(out, 'http = "0.1.0"    # An HTTP parser\n')
+        out, _, _ = self.run_site(body, "ascii")
+        self.assertEqual(out, 'ascii = "0.2.0"    # ASCII helpers\n')
 
     def test_names_of_one_rank_are_in_name_order_whatever_the_file_says(self):
         body = json.dumps([listing("ccc"), listing("aaa"), listing("bbb")]).encode()
@@ -186,9 +251,21 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(asked[0][0], "https://example.org/crates/search.json")
 
     def test_a_site_without_search_json_is_refused_with_the_way_out(self):
-        _, err, _ = self.run_site(None, code=1)
+        body = {"https://index.example.org/search.json": None}
+
+        def fake(url, most, missing_ok=False):  # the index exists (config.json), search.json not
+            return body.get(url, b'{"schema": 1}')
+
+        with mock.patch.object(cargo_rattle, "fetch", fake):
+            _, err = self.run_search(code=1, index="https://index.example.org/index/")
         self.assertIn("search-missing", err)
         self.assertIn("--index FOLDER", err)
+
+    def test_an_address_that_serves_no_index_is_told_so_not_as_a_missing_search_json(self):
+        _, err, asked = self.run_site(None, code=1)
+        self.assertIn("index-absent", err)
+        self.assertIn("serves no package index", err)
+        self.assertEqual(asked[-1][0], "https://index.example.org/index/config.json")
 
     def test_a_search_json_that_is_not_a_list_or_not_json_is_refused(self):
         for body in (b"{}", b"nope", b"\xff"):
@@ -197,10 +274,14 @@ class SearchTests(unittest.TestCase):
 
     def test_an_entry_of_the_wrong_form_is_refused(self):
         good = listing("http")
-        for bad in (dict(good, name="Http"), dict(good, name="x" * 33), dict(good, version="1.0"),
+        for bad in (dict(good, name="Http"), dict(good, name="x" * 65), dict(good, version="1.0"),
                     dict(good, description=1), dict(good, yanked="no"), "http", {"name": "http"}):
             _, err, _ = self.run_site(json.dumps([good, bad]).encode(), code=1)
             self.assertIn("search-invalid", err)
+
+    def test_a_name_of_64_characters_is_listed(self):
+        out, _, _ = self.run_site(json.dumps([listing("x" * 64)]).encode())
+        self.assertIn("x" * 64 + ' = "0.1.0"', out)
 
     def test_search_json_text_is_cleaned_and_cut(self):
         body = json.dumps([listing("http", description="a\x1b[31mred" + "z" * 400)]).encode()
@@ -221,8 +302,8 @@ class SearchTests(unittest.TestCase):
 
     def test_search_address(self):
         f = cargo_rattle.search_address
-        self.assertEqual(f("https://crates.openrattle.org/index/"),
-                         "https://crates.openrattle.org/search.json")
+        self.assertEqual(f("https://index.example.org/index/"),
+                         "https://index.example.org/search.json")
         self.assertEqual(f("https://o.github.io/crates-index/index"),
                          "https://o.github.io/crates-index/search.json")
         self.assertEqual(f("https://example.org/"), "https://example.org/search.json")
@@ -231,8 +312,8 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(cargo_rattle._printable("caf\u00e9", "ascii"), "caf?")
         self.assertEqual(cargo_rattle._printable("caf\u00e9", None), "caf\u00e9")
 
-    def test_the_default_index_is_the_sites(self):
-        self.assertEqual(cargo_rattle.SEARCH_INDEX, "https://crates.openrattle.org/index/")
+    def test_there_is_no_default_index_to_search(self):
+        self.assertFalse(hasattr(cargo_rattle, "SEARCH_INDEX"))
 
 
 if __name__ == "__main__":

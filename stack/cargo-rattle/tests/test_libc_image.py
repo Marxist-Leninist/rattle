@@ -111,6 +111,15 @@ class Link(ForeignBase):
         self.assertNotIn("--image`", err)  # the compiler's refusal is not shown: it was answered
         self.assertNotIn("error", err)
 
+    def test_the_longer_way_checks_at_run_time_as_build_does(self):
+        folder = self.libc_program()
+        self.build(folder)
+        for step in ("interface", "bodies"):
+            (command,) = self.fake.commands(step)
+            with self.subTest(step):
+                self.assertEqual(command[command.index("--checks") + 1], "hello")
+                self.assertEqual(command[command.index("--lossy-casts") + 1], "hello")
+
     def test_the_c_compiler_gets_only_the_imports_and_libc(self):
         folder = self.libc_program()
         self.build(folder)
@@ -235,7 +244,7 @@ class Link(ForeignBase):
         folder = self.libc_program()
         code, _, err = self.run_in(folder, "check", "--compiler", str(self.compiler))
         self.assertEqual(code, 0, err)
-        self.assertEqual(self.fake.tools(), ["interface", "bodies"])
+        self.assertEqual(self.fake.tools(), ["interface", "bodies", "lint"])
 
     @unittest.skipUnless(POSIX, "the stand-in makes a shell script as the program")
     def test_run_starts_the_program_that_was_linked(self):
@@ -342,6 +351,145 @@ class Failures(ForeignBase):
         self.assertEqual(code, 101)
         self.assertIn("core.rts is missing from the compiler package", err)
 
+    def test_a_source_saved_while_a_foreign_program_compiles_is_not_cached_as_fresh(self):
+        folder = self.two_crates("hello")
+        write(folder / "src/main.rt",
+              'unsafe extern "C" { fn getpid() -> i32; }\nfn main() { println!("{}", unsafe { getpid() }); }\n')
+        # First build completes cleanly and records the foreign marker.
+        code, _, err = self.build(folder)
+        self.assertEqual(code, 0, err)
+        app_b = folder / "crates/app_b/src/lib.rt"
+        old, new = "pub fn b() { a(1) }\n", "pub fn b() { a(2) }\n"
+        app_b.write_text(old, encoding="utf-8")
+        # Rebuild once to warm cache on `old`.
+        code, _, err = self.build(folder)
+        self.assertEqual(code, 0, err)
+        # Change `app_a` so it compiles, and save `app_b` while `app_a` compiles in `steps("object")`:
+        # `hello` must NOT be recorded under the new text, and the next build must recompile `app_b`
+        # and relink `hello`.
+        app_a = folder / "crates/app_a/src/lib.rt"
+        app_a.write_text("pub fn a() { 1 }\n", encoding="utf-8")
+        saved = []
+
+        def saving(command, cwd):
+            done = self.fake(command, cwd)
+            if command[1] == "bodies" and command[command.index("--crate-name") + 1] == "app_a" and not saved:
+                saved.append(1)
+                app_b.write_text(new, encoding="utf-8")
+            return done
+
+        with mock.patch.object(cargo_rattle, "run_compiler", saving):
+            code, _, err = self.build(folder)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(saved, [1])
+        self.fake.calls.clear()
+        code, _, err = self.build(folder)
+        self.assertEqual(code, 0, err)
+        self.assertIn("link", self.fake.tools())
+        self.assertIn("app_b", [c[c.index("--crate-name") + 1] for c, _ in self.fake.calls
+                                if c[1] in ("interface", "bodies", "object")])
+        # Undoing `app_b` back to the snapshotted text after a mid-build save must also rebuild.
+        app_b.write_text(old, encoding="utf-8")
+        app_a.write_text("pub fn a() { 2 }\n", encoding="utf-8")
+        saved.clear()
+        with mock.patch.object(cargo_rattle, "run_compiler", saving):
+            code, _, err = self.build(folder)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(saved, [1])
+        app_b.write_text(old, encoding="utf-8")
+        self.fake.calls.clear()
+        code, _, err = self.build(folder)
+        self.assertEqual(code, 0, err)
+        self.assertIn("link", self.fake.tools())
+        self.assertIn("app_b", [c[c.index("--crate-name") + 1] for c, _ in self.fake.calls
+                                if c[1] in ("interface", "bodies", "object")])
+
+
+class SavedDuringAnotherProgram(ForeignBase):
+    """Two programs, `app` and then `tool`, and `tool`'s source is saved while `app` compiles."""
+
+    PLAIN = "fn main() {}\n"
+    CALLS_C = 'unsafe extern "C" { fn getpid() -> i32; }\nfn main() { println!("{}", unsafe { getpid() }); }\n'
+
+    def two_programs(self):
+        folder = self.project("app")
+        write(folder / "tool/src/main.rt", self.PLAIN)
+        write(folder / "Rattle.json", json.dumps({"name": "app", "version": "0.1.0", "crates": {
+            "app": {"path": ".", "deps": ["std"]}, "tool": {"path": "tool", "deps": ["std"]}}}))
+        return folder
+
+    def compiler_saving(self, tool, text):
+        """The stand-in, which refuses `build` only for a program that calls C and saves `tool` as `app` compiles."""
+        def run(command, cwd):
+            step = command[1] if Path(command[0]).name not in ("cc", "gcc", "clang") else None
+            crate = command[command.index("--crate-name") + 1] if step and "--crate-name" in command else None
+            if step == "build":
+                root = tool if crate == "tool" else tool.parents[2] / "src/main.rt"
+                self.fake.refusal = NEEDS_IMAGE if "getpid" in root.read_text(encoding="utf-8") else None
+            done = self.fake(command, cwd)
+            if step == "build" and crate == "app" and text is not None:
+                tool.write_text(text, encoding="utf-8")
+            return done
+        return mock.patch.object(cargo_rattle, "run_compiler", run)
+
+    def built(self):
+        return [(c[1], c[c.index("--crate-name") + 1]) for c, _ in self.fake.calls
+                if Path(c[0]).name not in ("cc", "gcc", "clang") and c[1] == "build"]
+
+    def test_a_marker_is_not_left_for_the_text_that_was_there_before(self):
+        folder = self.two_programs()
+        tool = folder / "tool/src/main.rt"
+        with self.compiler_saving(tool, self.CALLS_C):
+            code, _, err = self.build(folder)
+        self.assertEqual(code, 0, err)
+        self.assertIn("link", self.fake.tools())  # `tool` was read with its foreign call
+        tool.write_text(self.PLAIN, encoding="utf-8")
+        os.environ["PATH"] = str(self.tmp / "empty")  # no C compiler: the image route would fail
+        self.fake.calls.clear()
+        with self.compiler_saving(tool, None):
+            code, _, err = self.build(folder)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.built(), [("build", "tool")])
+        self.assertNotIn("link", self.fake.tools())
+
+    def test_a_program_saved_during_an_earlier_one_is_recorded_as_what_was_compiled(self):
+        folder = self.two_programs()
+        tool = folder / "tool/src/main.rt"
+        with self.compiler_saving(tool, "fn main() { }\n"):
+            code, _, err = self.build(folder)
+        self.assertEqual(code, 0, err)
+        self.fake.calls.clear()
+        with self.compiler_saving(tool, None):
+            code, _, err = self.build(folder)
+        self.assertEqual((code, self.built()), (0, []), err)  # the output is of the saved text
+        tool.write_text(self.PLAIN, encoding="utf-8")
+        with self.compiler_saving(tool, None):
+            code, _, err = self.build(folder)
+        self.assertEqual((code, self.built()), (0, [("build", "tool")]), err)
+
+    def test_no_marker_is_left_by_a_save_that_is_undone(self):
+        """Found by oxura on #559: a program saved during its build, and put back, left `.fingerprint/NAME.foreign`,
+        and the next build asked for a C compiler."""
+        folder = self.two_programs()
+        tool = folder / "tool/src/main.rt"
+        os.environ["PATH"] = str(self.tmp / "empty")  # no C compiler
+
+        def saving(command, cwd):
+            if command[1] == "build" and command[command.index("--crate-name") + 1] == "tool":
+                tool.write_text(self.CALLS_C, encoding="utf-8")  # as the compiler is about to read it
+                self.fake.refusal = NEEDS_IMAGE
+            else:
+                self.fake.refusal = None
+            return self.fake(command, cwd)
+
+        with mock.patch.object(cargo_rattle, "run_compiler", saving):
+            code, _, err = self.build(folder)
+        self.assertNotEqual(code, 0, err)  # the text in between calls C, and there is no C compiler
+        tool.write_text(self.PLAIN, encoding="utf-8")
+        with self.compiler_saving(tool, None):
+            code, _, err = self.build(folder, "--bin", "tool")
+        self.assertEqual(code, 0, err)
+
 
 class Windows(ForeignBase):
     windows = True
@@ -363,8 +511,7 @@ def have_cc():
                if os.path.isabs(d) for n in ("cc", "gcc", "clang"))
 
 
-@unittest.skipUnless(REAL and sys.platform.startswith("linux") and have_cc(),
-                     "needs $RATTLE_COMPILER (a Linux package) and cc")
+@unittest.skipUnless(REAL and POSIX and have_cc(), "needs $RATTLE_COMPILER (a Linux package) and cc")
 class RealCompiler(unittest.TestCase):
     """The real compiler and the real C compiler: getpid, then errno, at the dev level and at -O3."""
 
