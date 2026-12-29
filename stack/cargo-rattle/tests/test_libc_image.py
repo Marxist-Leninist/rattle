@@ -500,7 +500,81 @@ class Windows(ForeignBase):
         code, _, err = self.build(folder)
         self.assertEqual(code, 101, err)
         self.assertIn("needs an image, and `cargo rattle` makes none for Windows yet", err)
+        self.assertIn("--image", err)
         self.assertEqual([t for t in self.fake.tools() if t == "cc"], [])
+
+    def test_windows_explicit_cli_image_passes_dll_and_stages_side_by_side(self):
+        self.fake.refusal = None
+        folder = self.libc_program()
+        dll = folder / "native/gpu.dll"
+        dll.parent.mkdir(parents=True, exist_ok=True)
+        dll.write_bytes(b"MZ_FAKE_DLL_V1")
+        code, _, err = self.build(folder, "--image", str(dll))
+        self.assertEqual(code, 0, err)
+        (cmd,) = self.fake.commands("build")
+        self.assertIn("--image", cmd)
+        self.assertEqual(Path(cmd[cmd.index("--image") + 1]).resolve(), dll.resolve())
+        self.assertTrue((folder / "target/debug/hello.exe").is_file())
+        self.assertEqual((folder / "target/debug/gpu.dll").read_bytes(), b"MZ_FAKE_DLL_V1")
+        self.assertIn("Linking `hello` with Windows DLL image gpu.dll", err)
+
+    def test_windows_manifest_image_links_and_rebuilds_when_dll_changes(self):
+        self.fake.refusal = None
+        folder = self.libc_program()
+        dll = folder / "bin/custom.dll"
+        dll.parent.mkdir(parents=True, exist_ok=True)
+        dll.write_bytes(b"MZ_V1")
+        manifest = json.loads((folder / "Rattle.json").read_text(encoding="utf-8"))
+        manifest["image"] = "bin/custom.dll"
+        write(folder / "Rattle.json", json.dumps(manifest))
+        code, _, err = self.build(folder)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.fake.commands("build")), 1)
+        self.assertEqual((folder / "target/debug/custom.dll").read_bytes(), b"MZ_V1")
+
+        # Second build with unchanged DLL hits cache.
+        self.fake.calls.clear()
+        code, _, err = self.build(folder)
+        self.assertEqual((code, self.fake.calls), (0, []), err)
+
+        # Updating DLL bytes invalidates cache, relinks, and updates staged DLL.
+        dll.write_bytes(b"MZ_V2_UPDATED")
+        code, _, err = self.build(folder)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.fake.commands("build")), 1)
+        self.assertEqual((folder / "target/debug/custom.dll").read_bytes(), b"MZ_V2_UPDATED")
+
+    def test_windows_missing_image_fails_cleanly(self):
+        self.fake.refusal = None
+        folder = self.libc_program()
+        code, _, err = self.build(folder, "--image", str(folder / "nope.dll"))
+        self.assertNotEqual(code, 0)
+        self.assertIn("does not exist", err)
+
+    def test_ptx_subcommand_emits_sm75_ptx(self):
+        self.fake.refusal = None
+        folder = self.project("kernels")
+        write(folder / "src/lib.rt", '#[kernel] pub unsafe fn vadd() {}\n')
+        os.unlink(folder / "src/main.rt")
+        emit_ptx = self.compiler / "emit_ptx.exe"
+        emit_ptx.write_bytes(b"MZ")
+        (self.compiler / "std/core.rtb").write_bytes(b"bodies")
+        seen = []
+
+        def fake_with_ptx(command, cwd):
+            if Path(command[0]).name == "emit_ptx.exe":
+                seen.append(list(command))
+                Path(command[command.index("--output") + 1]).write_text(".version 8.0\n.target sm_75\n", encoding="utf-8")
+                return 0, "", ""
+            return self.fake(command, cwd)
+
+        with mock.patch.object(cargo_rattle, "run_compiler", fake_with_ptx):
+            code, _, err = self.run_in(folder, "ptx", "--compiler", str(self.compiler), "--target", "sm_75")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][seen[0].index("--target") + 1], "sm_75")
+        self.assertEqual(seen[0][seen[0].index("--crate-name") + 1], "kernels")
+        self.assertTrue((folder / "target/ptx/kernels.ptx").is_file())
 
 
 REAL = os.environ.get("RATTLE_COMPILER")

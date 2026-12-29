@@ -99,19 +99,36 @@ echo "=== [5/5] Package versioned Linux & Windows release bundles ==="
 # --- Linux bundle ---
 lin_dir="$out_dist/rattle-linux-x86_64"
 rm -rf "$lin_dir"
-mkdir -p "$lin_dir"
+mkdir -p "$lin_dir/std"
 cp "$linux_compiler" "$lin_dir/rattle"
 chmod 755 "$lin_dir/rattle"
+if [ -x "$PWD/build/emit_ptx" ]; then
+  cp "$PWD/build/emit_ptx" "$lin_dir/emit_ptx"
+  chmod 755 "$lin_dir/emit_ptx"
+fi
+if [ -x "$PWD/build/gpu" ]; then
+  cp "$PWD/build/gpu" "$lin_dir/gpu"
+  chmod 755 "$lin_dir/gpu"
+fi
+if [ -f "$repo_root/stack/cargo-rattle/cargo-rattle" ]; then
+  cp "$repo_root/stack/cargo-rattle/starter.py" "$lin_dir/cargo-rattle"
+  cp "$repo_root/stack/cargo-rattle/cargo-rattle" "$lin_dir/cargo_rattle.py"
+  chmod 755 "$lin_dir/cargo-rattle"
+fi
+if [ -d "$PWD/build/linux-std" ]; then
+  cp -R "$PWD/build/linux-std/." "$lin_dir/std/"
+fi
 cat > "$lin_dir/VERSION.txt" <<EOF
 product=$product_label
 platform=linux-x86_64
 commit=$commit
 branch=$branch
+gpu_tools=emit_ptx(sm_70,sm_75,sm_80,sm_90),gpu(CUDA-driver+CUDA-graphs),cargo-rattle(--image+ptx+prove)
 built_utc=$built_utc
 proof_status=linux-x86_64-supported (theorem -> typing -> verdict supported for x86_64-linux; compiler binary itself built with --unproved self-host stages 4==5)
 EOF
 chmod 644 "$lin_dir/VERSION.txt"
-(cd "$lin_dir" && sha256sum rattle VERSION.txt > SHA256SUMS)
+(cd "$lin_dir" && find . -maxdepth 2 -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS)
 chmod 644 "$lin_dir/SHA256SUMS"
 tar -C "$out_dist" -czf "$out_dist/rattle-linux-x86_64.tar.gz" rattle-linux-x86_64
 

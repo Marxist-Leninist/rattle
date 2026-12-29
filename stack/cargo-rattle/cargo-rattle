@@ -14,8 +14,10 @@ the index, by name (`cargo rattle add http`, rfcs/0000-packages.md, step 5).
   cargo rattle init [PATH]      start a package in the folder you are in
   cargo rattle import-bazel [PATH]  write Rattle.json for the crates of a Bazel project
   cargo rattle build            build the package with its dependencies (no proofs)
-                                (--lib --shared: also a shared object of a library)
-  cargo rattle run [-- ARGS]    build the program and run it
+                                (--lib --shared: also a shared object of a library;
+                                --image FILE: link against a Windows DLL or foreign image)
+  cargo rattle run [-- ARGS]    build the program and run it (--image FILE supported)
+  cargo rattle ptx              compile `#[kernel]` functions to NVIDIA PTX via `emit_ptx`
   cargo rattle prove            prove the package with the compiler package's proof kit
   cargo rattle antt-lsp         edit handwritten proofs with the crate's generated modules (Linux only)
   cargo rattle check            check the package and make no program
@@ -273,11 +275,11 @@ def refuse_network_path(text):
 
 
 def refuse_network_paths(data):
-    """The same for every place of a manifest or a lock that holds a path: a `path` anywhere in it, and the
-    `members` and `exclude` lists of a workspace."""
+    """The same for every place of a manifest or a lock that holds a path: a `path` or `image` anywhere in it,
+    and the `members` and `exclude` lists of a workspace."""
     if isinstance(data, dict):
         for key, value in data.items():
-            if key in ("path", "members", "exclude"):
+            if key in ("path", "members", "exclude", "image"):
                 for text in value if isinstance(value, list) else [value]:
                     if isinstance(text, str):
                         refuse_network_path(text)
@@ -8532,10 +8534,11 @@ class Crate:
 
 
 class Package:
-    def __init__(self, name, version, folder, source, features=None, dep_specs=None):
+    def __init__(self, name, version, folder, source, features=None, dep_specs=None, image=None):
         self.name, self.version, self.folder, self.source = name, version, folder, source
         self.features = features or {}
         self.dep_specs = dep_specs or {}
+        self.image = image
 
 
 class Project:
@@ -8751,6 +8754,10 @@ def _read_crates(project, package, manifest, manifest_file):
         for kind, root in found:
             kinds.setdefault(kind, root)
         settings = {k: v for k, v in entry.items() if k not in ("path", "deps")}
+        if "image" in settings:
+            if type(settings["image"]) is not str or not settings["image"].strip():
+                die("`image` of %s has to be a non-empty path text" % where)
+            refuse_network_path(settings["image"])
         if len(kinds) == 2:
             # As in Cargo: the library is the crate, and the program is a crate above it, `NAME_main`, that
             # names it. Both read the same src/. The proofs (specs/, lemmas/, proofs/) are the library's:
@@ -8763,6 +8770,8 @@ def _read_crates(project, package, manifest, manifest_file):
             program_settings = {k: v for k, v in settings.items() if k in _PROVE_TIME_SETTINGS}
             if "axioms" in settings:
                 program_settings["axioms"] = settings["axioms"]
+            if "image" in settings:
+                program_settings["image"] = settings["image"]
             project.crates[program] = Crate(program, folder, kinds["bin"], "bin", [name] + [d for d in deps if d != name],
                                             package, program_settings)
             project.crates[program].program_of = name
@@ -8983,7 +8992,7 @@ def target_dir(project, args, check=True):
 # (preview 1 to 3 alike): `.fingerprint` for a build or a check, `record.json`, `crates`, `in` or `recheck` for a proof.
 # Cargo's own build folders have a `.fingerprint` too, and its `.cargo-lock` beside it.
 _TARGET_SIGNS = {"check": (".fingerprint",), "debug": (".fingerprint",), "release": (".fingerprint",),
-                 "prove": ("record.json", "crates", "in", "recheck")}
+                 "ptx": (".fingerprint",), "prove": ("record.json", "crates", "in", "recheck")}
 # Two folders of ours have no sign, but nothing in them has a name of another kind: the packages of an index that a build
 # unpacked (`http-1.2.0` and `http-1.2.0.zip`), and the copies that `try` made (`01-NAME-lib-NAME`).
 _TARGET_NAMES = {"packages": re.compile(r"[a-z][a-z0-9_-]*-\d+\.\d+\.\d+(?:\.zip)?"),
@@ -9057,8 +9066,13 @@ def load_project(args):
             "`version`, both text" % file)
     root_dep_specs = _read_package_deps(manifest, file, is_root=True)
     root_features = _read_package_features(manifest, file, root_dep_specs)
+    root_image = manifest.get("image")
+    if root_image is not None:
+        if type(root_image) is not str or not root_image.strip():
+            die("`image` of %s has to be a non-empty path text" % file)
+        refuse_network_path(root_image)
     project = Project(file.parent, Package(name, version, file.parent, "path",
-                                           features=root_features, dep_specs=root_dep_specs))
+                                           features=root_features, dep_specs=root_dep_specs, image=root_image))
     packages = manifest.get("packages", {})
     if type(packages) is not dict:
         die("`packages` of %s has to be an object" % file)
@@ -9408,7 +9422,8 @@ class Build:
                     "folder has none: use a package that has std\\*.rtb" % (self.compiler.std / "core.rtb"))
         self.profile = "release" if self.release else "debug"
         self.target = target_dir(self.project, args)
-        self.out = self.target / ("check" if mode == "check" else self.profile)
+        self.out = self.target / ("check" if mode == "check" else "ptx" if mode == "ptx" else self.profile)
+        self.image_dirs = []
         guard(self.project, self.out / ".fingerprint")  # the folders that a build writes in, each part of the path
         if mode != "check":  # a check gives the compiler no such word; a build says now what it could not take
             for lib in self.libraries():
@@ -9555,6 +9570,48 @@ class Build:
             h.update(part.encode("utf-8") + b"\0")
         return h.hexdigest()
 
+    def explicit_image(self, crate):
+        """(resolved Path, sha256) of a user-specified foreign image (`--image` or `Rattle.json` `"image"`), or None."""
+        cli_img = getattr(self.args, "image", None)
+        if cli_img:
+            refuse_network_path(cli_img)
+            img = Path(cli_img)
+            if not img.is_absolute():
+                img = (Path.cwd() / img).resolve()
+        else:
+            raw = crate.settings.get("image")
+            if raw is None:
+                raw = crate.package.image
+            if not raw:
+                return None
+            refuse_network_path(raw)
+            img = Path(raw)
+            if not img.is_absolute():
+                img = (crate.package.folder / img).resolve()
+        if not os.path.isfile(img):
+            die("the foreign image %s does not exist (pass a built Windows x86-64 DLL or Linux linked image)" % img)
+        return img, _hash_file(img)
+
+    def stage_image_dll(self, image_path):
+        """Keep a linked Windows DLL reachable next to the output binary and on PATH during `run`."""
+        parent = str(image_path.parent)
+        if parent not in self.image_dirs:
+            self.image_dirs.append(parent)
+        if image_path.suffix.lower() != ".dll":
+            return
+        try:
+            if image_path.parent.resolve() == self.out.resolve():
+                return
+        except OSError:
+            pass
+        dst = self.out / image_path.name
+        try:
+            if dst.is_file() and _hash_file(dst) == _hash_file(image_path):
+                return
+            shutil.copy2(image_path, dst)
+        except OSError as e:
+            print("warning: could not copy %s beside %s: %s" % (image_path.name, self.out, e), file=sys.stderr)
+
     # one program, in one `rattle build`
     def build_program(self, crate):
         """Build the program `crate` and every crate below it. The program is made under a
@@ -9563,8 +9620,14 @@ class Build:
         order = crate_order(self.project, [crate.name])
         suffix = ".exe" if self.compiler.windows else ""
         final = self.out / (crate.name + suffix)
-        key = self.key(order, ["program", crate.name] + (["unchecked"] if self.unchecked else []))
+        explicit = self.explicit_image(crate)
+        extra_key = ["program", crate.name] + (["unchecked"] if self.unchecked else [])
+        if explicit is not None:
+            extra_key += ["image", explicit[0].name, explicit[1]]
+        key = self.key(order, extra_key)
         if self.is_fresh(crate.name, key, [final]):
+            if explicit is not None and self.compiler.windows:
+                self.stage_image_dll(explicit[0])
             return final
         self.out.mkdir(parents=True, exist_ok=True)
         part = self.out / (".%s.part%s" % (crate.name, suffix))
@@ -9574,6 +9637,8 @@ class Build:
             command.append("--unchecked")
         if self.compiler.windows:
             command += ["-O3" if self.release else "--baseline"] + self.target_flags()
+            if explicit is not None:
+                command += ["--image", str(explicit[0])]
         elif self.release:
             command += ["-O3"]
         if getattr(self.args, "jobs", None):
@@ -9588,30 +9653,54 @@ class Build:
                                          self.visible(member) + self.own_deps(member)))
         self.announce(order)
         self.unchanged(order)  # notes a source that was saved before the compiler reads it
-        foreign = self.known_foreign(crate, key)
+        foreign = None if explicit is not None else self.known_foreign(crate, key)
         try:
-            if foreign is None:
-                status, out, err = self.run(command)
-                found = next(filter(None, (m.search(err) for m in _NEEDS_IMAGE)), None) \
-                    if status != 0 else None
-                if found is None:  # the usual way: nothing changes for a program with no foreign code
-                    self.show_output(out, err)
-                    if status != 0:
-                        explain_missing_main(self.project, out + err, only=crate.name)
-                        self.fail(crate)
-                        return None
-                else:
-                    foreign = found.group(1).rpartition("::")[2]
-            if foreign is not None:
-                if self.unchanged(order):
-                    self.mark_foreign(crate, key, foreign)
-                if not self.build_with_image(crate, order, part, foreign):
+            if explicit is not None and not self.compiler.windows:
+                if not self.steps(order, "object"):
                     return None
+                libs, std = self.libraries(), self.compiler.std
+                objects = [str(self.out / (n + ".rto")) for n in reversed(order)]
+                objects += [str(std / (lib + ".rts")) for lib in libs]
+                missing = [o for o in objects if not Path(o).is_file()]
+                if missing:
+                    print("error: %s is missing from the compiler package" % missing[0], file=sys.stderr)
+                    self.fail(crate)
+                    return None
+                common = ["--library-crates", ",".join(libs), "--crate-name", crate.name]
+                if getattr(self.args, "jobs", None):
+                    common += ["--threads", str(self.args.jobs)]
+                say("Linking", "`%s` with foreign image %s" % (crate.name, explicit[0].name), self.quiet)
+                if not self.compile([str(self.compiler.exe), "link", "--unproved"] + common
+                                    + ["--image", str(explicit[0]), "--output", self.path(part)] + objects):
+                    self.fail(crate)
+                    return None
+            else:
+                if explicit is not None and self.compiler.windows:
+                    say("Linking", "`%s` with Windows DLL image %s" % (crate.name, explicit[0].name), self.quiet)
+                if foreign is None:
+                    status, out, err = self.run(command)
+                    found = next(filter(None, (m.search(err) for m in _NEEDS_IMAGE)), None) \
+                        if (status != 0 and explicit is None) else None
+                    if found is None:  # the usual way: nothing changes for a program with no foreign code
+                        self.show_output(out, err)
+                        if status != 0:
+                            explain_missing_main(self.project, out + err, only=crate.name)
+                            self.fail(crate)
+                            return None
+                    else:
+                        foreign = found.group(1).rpartition("::")[2]
+                if foreign is not None:
+                    if self.unchanged(order):
+                        self.mark_foreign(crate, key, foreign)
+                    if not self.build_with_image(crate, order, part, foreign):
+                        return None
             try:
                 os.replace(part, final)
             except PermissionError:
                 die("cannot replace %s: is the program still running? Stop it and build again"
                     % self.path(final))
+            if explicit is not None and self.compiler.windows:
+                self.stage_image_dll(explicit[0])
         finally:
             if part.exists():
                 part.unlink()  # a stopped or failed build leaves no half of a program
@@ -9656,8 +9745,9 @@ class Build:
         """The C compiler for the image of the program `name`, which calls `function`, or None."""
         asked = "the program calls foreign code through `%s`" % function
         if self.compiler.windows:
-            print("error: %s, so it needs an image, and `cargo rattle` makes none for Windows yet"
-                  % asked, file=sys.stderr)
+            print("error: %s, so it needs an image, and `cargo rattle` makes none for Windows yet\n"
+                  "help: pass --image PATH\\TO\\FOREIGN.dll (or set \"image\" in Rattle.json) to link "
+                  "against a Windows x86-64 DLL" % asked, file=sys.stderr)
             return None
         cc = find_c_compiler()
         if cc is None:
@@ -11344,6 +11434,72 @@ def run_build(args, mode):
         sys.exit(FAILED)
     job.finish()
     return job, programs
+
+
+def locate_emit_ptx(compiler):
+    """Locate `emit_ptx` / `emit_ptx.exe`: $RATTLE_EMIT_PTX, beside `compiler.exe`, or on absolute PATH."""
+    env_ptx = os.environ.get("RATTLE_EMIT_PTX")
+    if env_ptx:
+        p = Path(env_ptx)
+        if os.path.isfile(p):
+            return p.resolve()
+        die("$RATTLE_EMIT_PTX names %s, which does not exist" % env_ptx)
+    name = "emit_ptx.exe" if compiler.windows else "emit_ptx"
+    beside = compiler.exe.parent / name
+    if os.path.isfile(beside):
+        return beside
+    found = which_on_path(name)
+    if found is not None and (IS_WINDOWS or os.access(found, os.X_OK)):
+        return found
+    die("could not find `%s` beside %s or on PATH: use a compiler package that bundles %s or set $RATTLE_EMIT_PTX"
+        % (name, compiler.exe, name))
+
+
+def cmd_ptx(args):
+    """Compile a crate's `#[kernel]` functions to NVIDIA PTX using `rattle bodies` + `emit_ptx`."""
+    job = Build(args, "ptx")
+    emit_ptx = locate_emit_ptx(job.compiler)
+    project = job.project
+    crate_name = getattr(args, "crate", None)
+    if crate_name:
+        if crate_name not in project.crates:
+            die("this package has no crate `%s` (available: %s)"
+                % (crate_name, ", ".join(sorted(project.crates))))
+        crate = project.crates[crate_name]
+    else:
+        libs = [c for c in project.crates.values() if c.package is project.package and c.kind == "lib"]
+        own = [c for c in project.crates.values() if c.package is project.package]
+        if len(libs) == 1:
+            crate = libs[0]
+        elif len(own) == 1:
+            crate = own[0]
+        else:
+            die("this package has several crates (%s): choose one with --crate NAME"
+                % ", ".join(sorted(c.name for c in own)))
+    order = crate_order(project, [crate.name])
+    if not job.steps(order, "bodies"):
+        sys.exit(FAILED)
+    std = job.compiler.std
+    std_bodies = []
+    for lib in job.libraries():
+        for ext in (".rtb", ".bodies"):
+            cand = std / (lib + ext)
+            if cand.is_file():
+                std_bodies.append(str(cand))
+                break
+        else:
+            if lib == "core":
+                die("`cargo rattle ptx` needs %s (or core.bodies) in %s: use a compiler package that bundles std bodies"
+                    % (std / "core.rtb", std))
+    bodies = [str(job.out / (n + ".rtb")) for n in reversed(order)] + std_bodies
+    out_ptx = Path(args.output).resolve() if getattr(args, "output", None) else (job.out / (crate.name + ".ptx"))
+    out_ptx.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [str(emit_ptx), "--target", args.target, "--crate-name", crate.name, "--output", str(out_ptx)] + bodies
+    say("Emitting PTX", "`%s` (%s) -> %s" % (crate.name, args.target, job.path(out_ptx)), job.quiet)
+    if not job.compile(cmd):
+        job.fail(crate)
+        sys.exit(FAILED)
+    say("Finished", "PTX %s (%s, unproved)" % (job.path(out_ptx), args.target), job.quiet)
 
 
 def cmd_build(args):
@@ -15749,8 +15905,13 @@ def cmd_run(args):
     program = programs[0]
     shown = os.path.relpath(program) if _same_drive(program) else str(program)
     say("Running", "`%s`" % shown, job.quiet)
+    run_env = None
+    if IS_WINDOWS and getattr(job, "image_dirs", None):
+        run_env = dict(os.environ)
+        extra = [str(program.parent)] + [d for d in job.image_dirs if d != str(program.parent)]
+        run_env["PATH"] = os.pathsep.join(extra + ([run_env["PATH"]] if run_env.get("PATH") else []))
     try:
-        proc = subprocess.Popen([str(program)] + list(args.rest))
+        proc = subprocess.Popen([str(program)] + list(args.rest), env=run_env)
     except OSError as e:
         if getattr(e, "winerror", None) == 206:  # Windows starts no program by a path of 260 characters or more
             die("could not start %s: its path is %d characters long, which is too long. Move the project to a "
@@ -23636,6 +23797,8 @@ def main():
                     "Nothing is proved: the compiler packages hold no proofs, and the build "
                     "says so. A build whose sources did not change is not run again.")
     build_flags(p)
+    p.add_argument("--image", metavar="FILE", help="link the program against a foreign image "
+                   "(an x86-64 Windows DLL or Linux linked image); overrides `image` in Rattle.json")
     p.add_argument("--shared", action="store_true", help="also link each library into "
                    "target/debug/libNAME.so, a shared object that C or Rust code can load. It "
                    "needs a C compiler, and no verdict covers it")
@@ -23646,7 +23809,20 @@ def main():
         description="Build the package's program, as `build` does, and run it. Arguments after "
                     "`--` go to the program, whose exit status is this command's.")
     build_flags(p)
+    p.add_argument("--image", metavar="FILE", help="link the program against a foreign image "
+                   "(an x86-64 Windows DLL or Linux linked image); overrides `image` in Rattle.json")
     p.set_defaults(fn=cmd_run)
+
+    p = sub.add_parser(
+        "ptx", help="compile `#[kernel]` functions to NVIDIA PTX via `emit_ptx`",
+        description="Compile a crate's `#[kernel]` / exported `extern \"C\"` GPU kernels to NVIDIA PTX "
+                    "(unproved) using `rattle bodies` and `emit_ptx`.")
+    build_flags(p, programs=False)
+    p.add_argument("--crate", metavar="NAME", help="crate whose GPU kernels to emit (default: the package's library or single crate)")
+    p.add_argument("--target", choices=("sm_70", "sm_75", "sm_80", "sm_90"), default="sm_70",
+                   help="minimum NVIDIA SM target architecture (default: sm_70; use sm_75 for Turing / RTX 2060)")
+    p.add_argument("-o", "--output", metavar="FILE", help="output .ptx path (default: target/ptx/CRATE.ptx)")
+    p.set_defaults(fn=cmd_ptx)
 
     p = sub.add_parser(
         "check", help="read the package and check its types, and make no program",

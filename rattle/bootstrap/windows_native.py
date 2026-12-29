@@ -420,7 +420,7 @@ def run_stage(
         )
         check_eq("rattle.object")
         objects = []
-        # Also emit individual std crate .object files so the packaged bundle has std/*.object + lib/*.rto
+        # Also emit individual std crate .object (baseline) files so the packaged bundle supports both --baseline and -O3
         plan_rows = {r.split()[0]: r.split() for r in (staged_dir / "plan").read_text(encoding="utf-8").splitlines()}
         for sc in STD_CRATES:
             _, root_rel, *deps = plan_rows[sc]
@@ -434,6 +434,29 @@ def run_stage(
             )
             check_eq(f"{sc}.object")
 
+    # Ensure every std crate also has .bodies, .export (.rtg), and -O3 .optimized (.rts) so cargo-rattle --release,
+    # --lib --release, and `cargo-rattle ptx` work out of the box.
+    plan_rows = {r.split()[0]: r.split() for r in (staged_dir / "plan").read_text(encoding="utf-8").splitlines()}
+    std_exports: list[str] = []
+    for sc in STD_CRATES:
+        _, root_rel, *deps = plan_rows[sc]
+        dep_args = []
+        for d in deps:
+            dep_args.extend(["--interface", f"{d}.interface", "--codegen-interface", f"{d}.codegen-interface"])
+        if not (out_dir / f"{sc}.bodies").is_file() or not (out_dir / f"{sc}.rtg").is_file():
+            subprocess.run(
+                [str(compiler), "bodies", *TARGET_FLAGS, "--crate-name", sc,
+                 "--output", f"{sc}.bodies", "--export-output", f"{sc}.rtg",
+                 *dep_args, str(staged_dir / root_rel)],
+                cwd=out_dir, check=True,
+            )
+        subprocess.run(
+            [str(compiler), "object", *TARGET_FLAGS, "--crate-name", sc, "-O3",
+             "--output", f"{sc}.optimized", f"{sc}.bodies", *std_exports],
+            cwd=out_dir, check=True,
+        )
+        std_exports.append(f"{sc}.rtg")
+
     subprocess.run(
         [str(compiler), "link", "--unproved", *TARGET_FLAGS, "--crate-name", "rattle",
          "--image", "rattle_host.dll", "--output", "rattle.exe", "rattle.object", *objects],
@@ -441,6 +464,148 @@ def run_stage(
     )
     subprocess.run([str(out_dir / "rattle.exe"), "--help"], cwd=out_dir, check=True, stdout=subprocess.DEVNULL)
     check_eq("rattle.exe")
+
+
+def build_emit_ptx_native(
+    rattle_dir: Path,
+    build_dir: Path,
+    staged_dir: Path,
+    stage_dir: Path,
+    whole: bool = False,
+    rattle_version: str | None = None,
+    rattle_commit: str | None = None,
+) -> Path:
+    """Build native Windows `emit_ptx.exe` using the freshly built `stage_dir/rattle.exe`."""
+    compiler = stage_dir / "rattle.exe"
+    ptx_work = stage_dir / "_emit_ptx"
+    if ptx_work.exists():
+        shutil.rmtree(ptx_work)
+    ptx_work.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(stage_dir / "rattle_host.dll", ptx_work / "rattle_host.dll")
+
+    labels = ordered_crates(rattle_dir, "compiler/cli/emit_ptx")
+    ptx_staged = ptx_work / "src"
+    ptx_staged.mkdir(parents=True, exist_ok=True)
+    code_step = "bodies" if whole else "object"
+    inputs: list[str] = []
+    for label in labels:
+        name = crate_name(label)
+        root_p = crate_root(rattle_dir, build_dir, label)
+        copy_deref_tree(root_p.parent, ptx_staged / name / "src")
+        deps = [crate_name(d) for d in crate_deps(rattle_dir, label)]
+        for ext in ("interface", "codegen-interface", code_step):
+            src_art = stage_dir / f"{name}.{ext}"
+            if src_art.is_file():
+                shutil.copy2(src_art, ptx_work / f"{name}.{ext}")
+        dep_args: list[str] = []
+        for d in deps:
+            dep_args.extend(["--interface", f"{d}.interface", "--codegen-interface", f"{d}.codegen-interface"])
+        env_args: list[str] = []
+        if name in ("cli", "emit_ptx"):
+            if rattle_version:
+                env_args.extend(["--env", f"{name}/RATTLE_VERSION={rattle_version}"])
+            if rattle_commit:
+                env_args.extend(["--env", f"{name}/RATTLE_COMMIT={rattle_commit}"])
+        for step in ("interface", "codegen-interface", code_step):
+            fname = f"{name}.{step}"
+            if (ptx_work / fname).is_file():
+                continue
+            flags = ["--baseline"] if step == "object" else []
+            subprocess.run(
+                [str(compiler), step, *TARGET_FLAGS, "--crate-name", name, "--output", fname,
+                 *env_args, *dep_args, *flags, str(ptx_staged / name / "src" / root_p.name)],
+                cwd=ptx_work, check=True,
+            )
+        if name != "emit_ptx":
+            inputs.append(f"{name}.{code_step}")
+
+    if whole:
+        subprocess.run(
+            [str(compiler), "object", *TARGET_FLAGS, "--crate-name", "emit_ptx", "--output", "emit_ptx.object",
+             "-O3", "--whole-program", "--no-fallback", "emit_ptx.bodies", *sorted(inputs)],
+            cwd=ptx_work, check=True,
+        )
+        link_objs: list[str] = []
+    else:
+        link_objs = sorted(inputs)
+
+    out_exe = stage_dir / "emit_ptx.exe"
+    subprocess.run(
+        [str(compiler), "link", "--unproved", *TARGET_FLAGS, "--crate-name", "emit_ptx",
+         "--image", "rattle_host.dll", "--output", str(out_exe), "emit_ptx.object", *link_objs],
+        cwd=ptx_work, check=True,
+    )
+    probe = subprocess.run([str(out_exe), "--print", "target-list"], cwd=stage_dir, check=True, capture_output=True, text=True)
+    if "sm_75" not in probe.stdout:
+        raise RuntimeError(f"emit_ptx.exe --print target-list missing sm_75: {probe.stdout!r}")
+    shutil.rmtree(ptx_work, ignore_errors=True)
+    print(f"windows_native: built and verified {out_exe} ({probe.stdout.strip().replace(chr(10), ',')})", flush=True)
+    return out_exe
+
+
+def build_stack_tools_native(repo_root: Path, bundle_dir: Path, version_stamp: str) -> list[str]:
+    """Build native Windows `gpu.exe` (CUDA driver + CUDA Graphs) and `cargo-rattle.exe` + scripts into `bundle_dir`."""
+    added: list[str] = []
+    rustc = shutil.which("rustc")
+    if not rustc:
+        print("windows_native: rustc not on PATH; skipping gpu.exe and cargo-rattle.exe builds", flush=True)
+        return added
+
+    stack_dir = repo_root / "stack"
+    tmp_rust = bundle_dir.parent / "_stack_tools_build"
+    if tmp_rust.exists():
+        shutil.rmtree(tmp_rust)
+    tmp_rust.mkdir(parents=True, exist_ok=True)
+    try:
+        # 1. gpu.exe (stack/gpu-core + stack/gpu with CUDA Graphs)
+        gpu_core_lib = stack_dir / "gpu-core" / "src" / "lib.rs"
+        gpu_lib = stack_dir / "gpu" / "src" / "lib.rs"
+        gpu_main = stack_dir / "gpu" / "src" / "main.rs"
+        if gpu_core_lib.is_file() and gpu_lib.is_file() and gpu_main.is_file():
+            subprocess.run(
+                [rustc, "--edition", "2024", "-O", "-D", "warnings", "--crate-type", "rlib",
+                 "--crate-name", "gpu_core", str(gpu_core_lib), "-o", str(tmp_rust / "libgpu_core.rlib")],
+                check=True,
+            )
+            subprocess.run(
+                [rustc, "--edition", "2024", "-O", "-D", "warnings", "-L", str(tmp_rust),
+                 "--extern", f"gpu_core={tmp_rust / 'libgpu_core.rlib'}", "--crate-type", "rlib",
+                 "--crate-name", "gpu", str(gpu_lib), "-o", str(tmp_rust / "libgpu.rlib")],
+                check=True,
+            )
+            subprocess.run(
+                [rustc, "--edition", "2024", "-O", "-D", "warnings", "-L", str(tmp_rust),
+                 "--extern", f"gpu_core={tmp_rust / 'libgpu_core.rlib'}",
+                 "--extern", f"gpu={tmp_rust / 'libgpu.rlib'}",
+                 "--crate-type", "bin", "--crate-name", "gpu", str(gpu_main),
+                 "-o", str(bundle_dir / "gpu.exe")],
+                check=True,
+            )
+            added.append("gpu.exe")
+            print(f"windows_native: built {bundle_dir / 'gpu.exe'} (stack/gpu + CUDA Graphs)", flush=True)
+
+        # 2. cargo-rattle.exe + cargo-rattle + cargo_rattle.py + cargo-rattle.cmd
+        cr_dir = stack_dir / "cargo-rattle"
+        launcher_rs = cr_dir / "windows" / "launcher.rs"
+        cr_script = cr_dir / "cargo-rattle"
+        if launcher_rs.is_file() and cr_script.is_file():
+            subprocess.run(
+                [rustc, "--edition", "2021", "-O", "-C", "panic=abort", str(launcher_rs),
+                 "-o", str(bundle_dir / "cargo-rattle.exe")],
+                check=True,
+            )
+            script_text = cr_script.read_bytes().decode("utf-8")
+            old_ver = 'VERSION = "0.1.0"\n'
+            if script_text.count(old_ver) == 1:
+                script_text = script_text.replace(old_ver, f'VERSION = "{version_stamp}"\n')
+            (bundle_dir / "cargo_rattle.py").write_bytes(script_text.encode("utf-8"))
+            shutil.copy2(cr_dir / "starter.py", bundle_dir / "cargo-rattle")
+            shutil.copy2(cr_dir / "cargo-rattle.cmd", bundle_dir / "cargo-rattle.cmd")
+            added.extend(["cargo-rattle.exe", "cargo-rattle", "cargo_rattle.py", "cargo-rattle.cmd"])
+            print(f"windows_native: built {bundle_dir / 'cargo-rattle.exe'} + cargo_rattle.py ({version_stamp})", flush=True)
+    finally:
+        shutil.rmtree(tmp_rust, ignore_errors=True)
+    return added
 
 
 def generate_shims_native(seed_dir: Path, staged_dir: Path, out_shims: Path) -> None:
@@ -486,20 +651,43 @@ def generate_shims_native(seed_dir: Path, staged_dir: Path, out_shims: Path) -> 
     print(f"windows_native: wrote {out_shims} natively via rattle.exe", flush=True)
 
 
-def package_windows_bundle(rattle_dir: Path, stage_dir: Path, bundle_dir: Path, host_backend: str) -> None:
+def package_windows_bundle(
+    rattle_dir: Path,
+    stage_dir: Path,
+    bundle_dir: Path,
+    host_backend: str,
+    rattle_version: str | None = None,
+    with_stack_tools: bool = True,
+) -> None:
     if bundle_dir.exists():
         shutil.rmtree(bundle_dir)
     (bundle_dir / "std").mkdir(parents=True, exist_ok=True)
     (bundle_dir / "lib").mkdir(parents=True, exist_ok=True)
     shutil.copy2(stage_dir / "rattle.exe", bundle_dir / "rattle.exe")
     shutil.copy2(stage_dir / "rattle_host.dll", bundle_dir / "rattle_host.dll")
+    if (stage_dir / "emit_ptx.exe").is_file():
+        shutil.copy2(stage_dir / "emit_ptx.exe", bundle_dir / "emit_ptx.exe")
     for c in STD_CRATES:
         shutil.copy2(stage_dir / f"{c}.interface", bundle_dir / "std" / f"{c}.interface")
         shutil.copy2(stage_dir / f"{c}.codegen-interface", bundle_dir / "std" / f"{c}.codegen-interface")
         shutil.copy2(stage_dir / f"{c}.object", bundle_dir / "std" / f"{c}.object")
+        shutil.copy2(stage_dir / f"{c}.interface", bundle_dir / "std" / f"{c}.rti")
+        shutil.copy2(stage_dir / f"{c}.codegen-interface", bundle_dir / "std" / f"{c}.rtc")
+        shutil.copy2(stage_dir / f"{c}.object", bundle_dir / "std" / f"{c}.rto")
         shutil.copy2(stage_dir / f"{c}.interface", bundle_dir / "lib" / f"{c}.rti")
         shutil.copy2(stage_dir / f"{c}.codegen-interface", bundle_dir / "lib" / f"{c}.rtc")
         shutil.copy2(stage_dir / f"{c}.object", bundle_dir / "lib" / f"{c}.rto")
+        if (stage_dir / f"{c}.bodies").is_file():
+            shutil.copy2(stage_dir / f"{c}.bodies", bundle_dir / "std" / f"{c}.bodies")
+            shutil.copy2(stage_dir / f"{c}.bodies", bundle_dir / "std" / f"{c}.rtb")
+            shutil.copy2(stage_dir / f"{c}.bodies", bundle_dir / "lib" / f"{c}.rtb")
+        if (stage_dir / f"{c}.rtg").is_file():
+            shutil.copy2(stage_dir / f"{c}.rtg", bundle_dir / "std" / f"{c}.rtg")
+            shutil.copy2(stage_dir / f"{c}.rtg", bundle_dir / "lib" / f"{c}.rtg")
+        if (stage_dir / f"{c}.optimized").is_file():
+            shutil.copy2(stage_dir / f"{c}.optimized", bundle_dir / "std" / f"{c}.optimized")
+            shutil.copy2(stage_dir / f"{c}.optimized", bundle_dir / "std" / f"{c}.rts")
+            shutil.copy2(stage_dir / f"{c}.optimized", bundle_dir / "lib" / f"{c}.rts")
 
     win_img = rattle_dir / "bootstrap" / "image" / "windows"
     for helper in ("rattle-win.ps1", "install.ps1"):
@@ -515,33 +703,36 @@ def package_windows_bundle(rattle_dir: Path, stage_dir: Path, bundle_dir: Path, 
         branch = subprocess.check_output(["git", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
     except Exception:
         pass
+    short_commit = commit[:12] if commit != "unknown" else "unknown"
+    ver_stamp = f"{rattle_version or '0.1.0'}+{short_commit}"
+    extra_tools = build_stack_tools_native(repo_root, bundle_dir, ver_stamp) if with_stack_tools else []
     version_txt = (
-        f"product=ScAGI/Rattle (Marxist-Leninist/rattle-private)\n"
+        f"product=ScAGI/Rattle (Marxist-Leninist/rattle)\n"
         f"platform=windows-x86_64\n"
+        f"version={rattle_version or '0.1.0'}\n"
         f"commit={commit}\n"
         f"branch={branch}\n"
         f"host_dll_backend={host_backend}\n"
+        f"gpu_tools=emit_ptx.exe(sm_70,sm_75,sm_80,sm_90),gpu.exe(CUDA-driver+CUDA-graphs),cargo-rattle(--image+ptx+prove)\n"
         f"built_utc={datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}\n"
-        f"proof_status=unproved-preview (x86_64-windows ABI/syscalls not yet formally modeled; use --unproved)\n"
+        f"proof_status=unproved-preview (Windows executables use --unproved; Linux-target proof-kit replay supported via cargo-rattle prove)\n"
     )
     (bundle_dir / "VERSION.txt").write_text(version_txt, encoding="utf-8")
 
-    # Complete SHA256SUMS keeping .exe, rattle_host.dll, std/*, lib/*, VERSION.txt, helpers together
-    files_to_hash: list[Path] = [
-        bundle_dir / "rattle.exe",
-        bundle_dir / "rattle_host.dll",
-        bundle_dir / "VERSION.txt",
+    # Complete SHA256SUMS keeping all executables, DLL, std/*, lib/*, VERSION.txt, helpers together
+    top_names = [
+        "rattle.exe", "rattle_host.dll", "emit_ptx.exe", "gpu.exe",
+        "cargo-rattle.exe", "cargo-rattle", "cargo_rattle.py", "cargo-rattle.cmd",
+        "VERSION.txt", "rattle-win.ps1", "install.ps1",
     ]
-    for h in ("rattle-win.ps1", "install.ps1"):
-        if (bundle_dir / h).is_file():
-            files_to_hash.append(bundle_dir / h)
+    files_to_hash: list[Path] = [bundle_dir / n for n in top_names if (bundle_dir / n).is_file()]
     for sub in ("std", "lib"):
         for p in sorted((bundle_dir / sub).iterdir()):
             if p.is_file():
                 files_to_hash.append(p)
     sum_lines = [f"{sha256_file(p)}  {p.relative_to(bundle_dir).as_posix()}" for p in files_to_hash]
     (bundle_dir / "SHA256SUMS").write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
-    print(f"windows_native: packaged complete Windows bundle in {bundle_dir} ({len(sum_lines)} hashed files)", flush=True)
+    print(f"windows_native: packaged complete Windows bundle in {bundle_dir} ({len(sum_lines)} hashed files; tools={extra_tools})", flush=True)
 
 
 def main() -> int:
@@ -555,6 +746,7 @@ def main() -> int:
     ap.add_argument("--jobs", type=int, default=1, help="Parallel crate workers respecting dependency DAG (default: 1)")
     ap.add_argument("--rattle-version", default=None, help="Version string stamped into cli/RATTLE_VERSION")
     ap.add_argument("--rattle-commit", default=None, help="Commit hash stamped into cli/RATTLE_COMMIT (defaults to git HEAD)")
+    ap.add_argument("--no-gpu-tools", action="store_true", help="Skip building emit_ptx.exe, gpu.exe, and cargo-rattle.exe")
     args = ap.parse_args()
 
     rattle_dir = Path(__file__).resolve().parents[1]
@@ -622,7 +814,25 @@ def main() -> int:
         print("windows_native: Stage 1 and Stage 2 wrote byte-identical interfaces, objects, and rattle.exe!", flush=True)
         final_stage = stage2
 
-    package_windows_bundle(rattle_dir, final_stage, out_bundle, host_backend=host_backend)
+    if not args.no_gpu_tools:
+        build_emit_ptx_native(
+            rattle_dir,
+            build_dir,
+            staged_dir,
+            final_stage,
+            whole=args.whole_program,
+            rattle_version=args.rattle_version,
+            rattle_commit=rattle_commit,
+        )
+
+    package_windows_bundle(
+        rattle_dir,
+        final_stage,
+        out_bundle,
+        host_backend=host_backend,
+        rattle_version=args.rattle_version,
+        with_stack_tools=not args.no_gpu_tools,
+    )
     return 0
 
 

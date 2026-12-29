@@ -6,11 +6,13 @@
     .\rattle-win.ps1 check-hashes
     .\rattle-win.ps1 build hello.rt -Out hello.exe
     .\rattle-win.ps1 build hello.rt -Out hello.exe -Optimize
+    .\rattle-win.ps1 build app.rt -Out app.exe -Optimize -Image bin\gpu.dll
     .\rattle-win.ps1 run hello.rt
+    .\rattle-win.ps1 ptx kernel.rt -Target sm_75 -Out kernel.ptx
 #>
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('build', 'run', 'check-hashes', 'version', 'help')]
+    [ValidateSet('build', 'run', 'ptx', 'check-hashes', 'version', 'help')]
     [string]$Command = 'help',
 
     [Parameter(Position = 1)]
@@ -18,12 +20,16 @@ param(
 
     [string]$Out = '',
     [string]$CrateName = 'app',
+    [string]$Image = '',
+    [ValidateSet('sm_70', 'sm_75', 'sm_80', 'sm_90')]
+    [string]$Target = 'sm_75',
     [switch]$Optimize
 )
 $ErrorActionPreference = 'Stop'
 
 $root = $PSScriptRoot
 $rattleExe = Join-Path $root 'rattle.exe'
+$emitPtxExe = Join-Path $root 'emit_ptx.exe'
 $hostDll   = Join-Path $root 'rattle_host.dll'
 $stdDir    = Join-Path $root 'std'
 $libDir    = Join-Path $root 'lib'
@@ -64,8 +70,9 @@ switch ($Command) {
         Write-Host "ScAGI / Rattle Windows CLI Wrapper (pure Windows native, zero WSL)"
         Write-Host "  .\rattle-win.ps1 version                                  Show build commit, target, and proof status"
         Write-Host "  .\rattle-win.ps1 check-hashes                             Verify SHA256SUMS of .exe, DLL, std, and lib"
-        Write-Host "  .\rattle-win.ps1 build FILE.rt [-Out app.exe] [-Optimize] Compile a Windows x86-64 executable (--unproved)"
-        Write-Host "  .\rattle-win.ps1 run FILE.rt [-Optimize]                  Compile to temp .exe and run immediately"
+        Write-Host "  .\rattle-win.ps1 build FILE.rt [-Out app.exe] [-Optimize] [-Image foo.dll] Compile a Windows x86-64 executable (--unproved)"
+        Write-Host "  .\rattle-win.ps1 run FILE.rt [-Optimize] [-Image foo.dll]                  Compile to temp .exe and run immediately"
+        Write-Host "  .\rattle-win.ps1 ptx KERNEL.rt [-Target sm_75] [-Out out.ptx]              Compile Rattle #[kernel] functions to NVIDIA PTX"
         Write-Host ""
         Write-Host "Raw compiler help:"
         & $rattleExe --help | Select-Object -First 20
@@ -129,7 +136,12 @@ switch ($Command) {
             $optFlags = @('--baseline')
             $modeNote = '--baseline'
         }
-        $argList = @('build', '--unproved') + $optFlags + @('--target', 'x86_64-windows',
+        $imgFlags = @()
+        if ($Image) {
+            $imgFull = (Resolve-Path $Image).Path
+            $imgFlags = @('--image', $imgFull)
+        }
+        $argList = @('build', '--unproved') + $optFlags + @('--target', 'x86_64-windows') + $imgFlags + @(
             '--library-crates', $libsCsv, '--crate-name', $CrateName, '--output', $outExe) + $built + @("$CrateName=$srcFull,$libsCsv")
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
@@ -148,16 +160,48 @@ switch ($Command) {
         if ($rc -ne 0) { exit $rc }
         Write-Host "Built $outExe (x86_64-windows, $modeNote, --unproved preview)"
     }
+    'ptx' {
+        if (-not $Source) { throw "Specify a .rt kernel source file: .\rattle-win.ps1 ptx kernel.rt [-Target sm_75] [-Out kernel.ptx]" }
+        if (-not (Test-Path $emitPtxExe)) { throw "emit_ptx.exe not found beside rattle.exe ($emitPtxExe)" }
+        $srcFull = (Resolve-Path $Source).Path
+        $outPtx  = if ($Out) { $Out } else { [System.IO.Path]::ChangeExtension($srcFull, '.ptx') }
+        $names   = Ensure-LibDir
+        $coreBodies = Join-Path $libDir 'core.rtb'
+        if (-not (Test-Path $coreBodies)) { throw "core.rtb not found in $libDir (needed for PTX emission)" }
+        $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("rattle_ptx_" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Force $tmpDir | Out-Null
+        try {
+            $bodiesPath = Join-Path $tmpDir "$CrateName.rtb"
+            $coreRti = Join-Path $libDir 'core.rti'
+            $coreRtc = Join-Path $libDir 'core.rtc'
+            & $rattleExe bodies --target x86_64-windows --library-crates core --crate-name $CrateName --lossy-casts $CrateName `
+                --interface $coreRti --codegen-interface $coreRtc --output $bodiesPath $srcFull
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $emitPtxExe --target $Target --crate-name $CrateName --output $outPtx $bodiesPath $coreBodies
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Write-Host "Emitted $outPtx (PTX $Target, unproved)"
+        } finally {
+            Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+        }
+    }
     'run' {
         if (-not $Source) { throw "Specify a .rt or .rs source file: .\rattle-win.ps1 run hello.rt" }
-        $tmpExe = Join-Path ([System.IO.Path]::GetTempPath()) ("rattle_run_" + [guid]::NewGuid().ToString('N').Substring(0, 8) + ".exe")
+        $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("rattle_run_" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Force $tmpDir | Out-Null
+        $tmpExe = Join-Path $tmpDir "$CrateName.exe"
         try {
-            & $PSCommandPath build $Source -Out $tmpExe -CrateName $CrateName -Optimize:$Optimize
+            $buildParams = @{ Source = $Source; Out = $tmpExe; CrateName = $CrateName; Optimize = $Optimize }
+            if ($Image) {
+                $imgFull = (Resolve-Path $Image).Path
+                $buildParams['Image'] = $imgFull
+                Copy-Item -Force $imgFull (Join-Path $tmpDir (Split-Path -Leaf $imgFull))
+            }
+            & $PSCommandPath build @buildParams
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & $tmpExe
             exit $LASTEXITCODE
         } finally {
-            if (Test-Path $tmpExe) { Remove-Item -Force $tmpExe -ErrorAction SilentlyContinue }
+            Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
         }
     }
 }

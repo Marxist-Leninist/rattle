@@ -24,7 +24,7 @@ New-Item -ItemType Directory -Force $Dest | Out-Null
 $dstResolved = (Resolve-Path $Dest).Path.TrimEnd('\')
 
 if ($srcResolved -ine $dstResolved) {
-    foreach ($item in 'rattle.exe', 'rattle_host.dll', 'VERSION.txt', 'SHA256SUMS', 'rattle-win.ps1', 'install.ps1') {
+    foreach ($item in 'rattle.exe', 'rattle_host.dll', 'emit_ptx.exe', 'gpu.exe', 'cargo-rattle.exe', 'cargo-rattle', 'cargo_rattle.py', 'cargo-rattle.cmd', 'VERSION.txt', 'SHA256SUMS', 'rattle-win.ps1', 'install.ps1') {
         $p = Join-Path $src $item
         if (Test-Path $p) { Copy-Item -Force $p (Join-Path $Dest $item) }
     }
@@ -42,6 +42,10 @@ Write-Host "Verifying installed bundle in $Dest..."
 & (Join-Path $Dest 'rattle-win.ps1') check-hashes
 & (Join-Path $Dest 'rattle.exe') --help | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Installed rattle.exe --help failed with exit code $LASTEXITCODE" }
+if (Test-Path (Join-Path $Dest 'emit_ptx.exe')) {
+    & (Join-Path $Dest 'emit_ptx.exe') --print target-list | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Installed emit_ptx.exe --print target-list failed with exit code $LASTEXITCODE" }
+}
 
 if ($AddToPath) {
     $cur = [Environment]::GetEnvironmentVariable('Path', 'User')
