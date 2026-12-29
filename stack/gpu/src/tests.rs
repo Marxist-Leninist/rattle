@@ -139,3 +139,120 @@ fn what_cannot_be_right_is_refused_before_the_driver_runs_it() {
     assert!(gpu.buffer::<f32>(0).unwrap().is_empty());
     assert!(gpu.pinned::<f32>(0).unwrap().is_empty());
 }
+
+#[test]
+fn a_graph_captures_and_replays_across_updated_pinned_inputs() {
+    let Some(gpu) = first() else { return };
+    let module = gpu.load(ADD).unwrap();
+    let count = 16_384;
+    let mut host_in = gpu.pinned::<f32>(count).unwrap();
+    let mut host_out = gpu.pinned::<f32>(count).unwrap();
+    let a = gpu.buffer::<f32>(count).unwrap();
+    let mid = gpu.buffer::<f32>(count).unwrap();
+    let out = gpu.buffer::<f32>(count).unwrap();
+    let stream = gpu.stream().unwrap();
+    let launch = Launch::over(count as u32, 256).unwrap();
+
+    // Capture a multi-step sequence: H2D -> mid = a + a -> out = mid + a (= 3*a) -> D2H.
+    let graph = stream
+        .capture(|cap| {
+            cap.write(&a, &host_in)?;
+            // SAFETY: each buffer holds `count` elements and stays live across every replay.
+            unsafe {
+                cap.launch(&module, "vector_add", &launch, &add_arguments(&a, &a, &mid, count))?;
+                cap.launch(&module, "vector_add", &launch, &add_arguments(&mid, &a, &out, count))?;
+            }
+            cap.read(&out, &mut host_out)
+        })
+        .unwrap();
+
+    // Nothing ran during capture.
+    assert!(host_out.iter().all(|&x| x == 0.0));
+
+    // Replay 1 via `Stream::replay` + `Event` timing.
+    host_in.copy_from_slice(&numbers(count, 1.0));
+    let (before, after) = (gpu.event().unwrap(), gpu.event().unwrap());
+    stream.record(&before).unwrap();
+    // SAFETY: `module`, `a`, `mid`, `out`, `host_in`, `host_out` are live and untouched until synchronized.
+    unsafe { stream.replay(&graph).unwrap() };
+    stream.record(&after).unwrap();
+    after.synchronize().unwrap();
+    assert_eq!(&host_out[..], &numbers(count, 3.0)[..]);
+    assert!(after.since(&before).unwrap() >= 0.0);
+
+    // Replay 2 on a second stream of the same GPU, via `Scope::replay`, with updated pinned inputs.
+    host_in.copy_from_slice(&numbers(count, 2.5));
+    let other_stream = gpu.stream().unwrap();
+    other_stream
+        .scope(|scope| {
+            // SAFETY: all captured resources stay live until `scope` synchronizes.
+            unsafe { scope.replay(&graph) }
+        })
+        .unwrap();
+    assert_eq!(&host_out[..], &numbers(count, 7.5)[..]);
+}
+
+#[test]
+fn a_failed_or_panicking_capture_leaves_the_stream_usable_and_cross_gpu_is_refused() {
+    let Some(gpu) = first() else { return };
+    let module = gpu.load(ADD).unwrap();
+    let count = 256;
+    let a = gpu.buffer::<f32>(count).unwrap();
+    let out = gpu.buffer::<f32>(count).unwrap();
+    let mut host_in = gpu.pinned::<f32>(count).unwrap();
+    let mut host_out = gpu.pinned::<f32>(count).unwrap();
+    let wrong_len = gpu.pinned::<f32>(count + 1).unwrap();
+    let stream = gpu.stream().unwrap();
+    let launch = Launch::over(count as u32, 64).unwrap();
+
+    // Error during capture must end capture cleanly without poisoning the stream.
+    let err = stream.capture(|cap| cap.write(&a, &wrong_len));
+    assert!(matches!(err, Err(Error::Lengths { buffer: 256, slice: 257 })));
+
+    // Calling `gpu.synchronize()` inside capture returns a CUDA error instead of deadlocking.
+    assert!(matches!(stream.capture(|_| gpu.synchronize()), Err(Error::Driver { call: "cuCtxSynchronize", .. })));
+
+    // Panic during capture must also end capture cleanly via the drop guard.
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = stream.capture(|cap| {
+            cap.write(&a, &host_in)?;
+            panic!("abort capture");
+        });
+    }));
+    assert!(panicked.is_err());
+
+    // Cross-GPU resources are refused in both capture and replay.
+    let other = Gpu::new(0).unwrap();
+    let other_buf = other.buffer::<f32>(count).unwrap();
+    let other_pinned = other.pinned::<f32>(count).unwrap();
+    let other_module = other.load(ADD).unwrap();
+    let other_stream = other.stream().unwrap();
+    assert!(matches!(stream.capture(|cap| cap.write(&other_buf, &host_in)), Err(Error::OtherGpu)));
+    assert!(matches!(stream.capture(|cap| cap.write(&a, &other_pinned)), Err(Error::OtherGpu)));
+    assert!(matches!(
+        stream.capture(|cap| unsafe { cap.launch(&other_module, "vector_add", &launch, &add_arguments(&a, &a, &out, count)) }),
+        Err(Error::OtherGpu)
+    ));
+
+    // After all those aborted captures, the same stream still captures and replays cleanly.
+    let graph = stream
+        .capture(|cap| {
+            cap.write(&a, &host_in)?;
+            // SAFETY: `a` and `out` hold `count` elements.
+            unsafe { cap.launch(&module, "vector_add", &launch, &add_arguments(&a, &a, &out, count))? };
+            cap.read(&out, &mut host_out)
+        })
+        .unwrap();
+
+    // Replaying on another `Gpu` instance is refused.
+    assert!(matches!(unsafe { other_stream.replay(&graph) }, Err(Error::OtherGpu)));
+
+    host_in.copy_from_slice(&numbers(count, 4.0));
+    stream
+        .scope(|scope| {
+            // SAFETY: captured resources stay live until `scope` synchronizes.
+            unsafe { scope.replay(&graph) }
+        })
+        .unwrap();
+    assert_eq!(&host_out[..], &numbers(count, 8.0)[..]);
+}

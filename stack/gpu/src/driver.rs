@@ -2,7 +2,7 @@
 //! a machine with no driver. **Each declaration here is taken from `cuda.h` and trusted**, as is the driver.
 
 use crate::Error;
-use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void};
 
 pub type Handle = *mut c_void;
 /// An address in the device's memory.
@@ -131,6 +131,12 @@ api! {
     stream_create = "cuStreamCreate"(*mut Handle, c_uint);
     stream_synchronize = "cuStreamSynchronize"(Handle);
     stream_destroy = "cuStreamDestroy_v2"(Handle);
+    stream_begin_capture = "cuStreamBeginCapture_v2"(Handle, c_int);
+    stream_end_capture = "cuStreamEndCapture"(Handle, *mut Handle);
+    graph_instantiate = "cuGraphInstantiateWithFlags"(*mut Handle, Handle, c_ulonglong);
+    graph_launch = "cuGraphLaunch"(Handle, Handle);
+    graph_destroy = "cuGraphDestroy"(Handle);
+    graph_exec_destroy = "cuGraphExecDestroy"(Handle);
     event_create = "cuEventCreate"(*mut Handle, c_uint);
     event_record = "cuEventRecord"(Handle, Handle);
     event_synchronize = "cuEventSynchronize"(Handle);
