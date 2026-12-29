@@ -484,28 +484,7 @@ def run_stage(
         subprocess.run([str(out_dir / "rattle.exe"), "--help"], cwd=out_dir, check=True, stdout=subprocess.DEVNULL)
         check_eq("rattle.exe")
         print(f"  [{out_dir.name}] linked -O3 rattle.exe ({(out_dir / 'rattle.exe').stat().st_size:,} bytes)", flush=True)
-
-        # Use the freshly built -O3 rattle.exe (much faster than a baseline seed!) to emit clean
-        # baseline std/*.object and unprofiled -O3 std/*.optimized for user builds.
-        fast_compiler = out_dir / "rattle.exe"
-        plan_rows = {r.split()[0]: r.split() for r in (staged_dir / "plan").read_text(encoding="utf-8").splitlines()}
-        std_exports: list[str] = []
-        for sc in STD_CRATES:
-            _, root_rel, *deps = plan_rows[sc]
-            dep_args = []
-            for d in deps:
-                dep_args.extend(["--interface", f"{d}.interface", "--codegen-interface", f"{d}.codegen-interface"])
-            subprocess.run(
-                [str(fast_compiler), "object", *TARGET_FLAGS, "--crate-name", sc, "--output", f"{sc}.object",
-                 *dep_args, "--baseline", str(staged_dir / root_rel)],
-                cwd=out_dir, check=True,
-            )
-            subprocess.run(
-                [str(fast_compiler), "object", *TARGET_FLAGS, "--crate-name", sc, "-O3",
-                 "--output", f"{sc}.optimized", f"{sc}.bodies", *std_exports],
-                cwd=out_dir, check=True,
-            )
-            std_exports.append(f"{sc}.rtg")
+        build_bundle_std_native(staged_dir, out_dir)
         return
 
     inputs = [f"{crate}.{code_step}" for crate, _, _ in plan]
@@ -520,42 +499,6 @@ def run_stage(
         )
         check_eq("rattle.object")
         objects = []
-        # Also emit individual std crate .object (baseline) files so the packaged bundle supports both --baseline and -O3
-        plan_rows = {r.split()[0]: r.split() for r in (staged_dir / "plan").read_text(encoding="utf-8").splitlines()}
-        for sc in STD_CRATES:
-            _, root_rel, *deps = plan_rows[sc]
-            dep_args = []
-            for d in deps:
-                dep_args.extend(["--interface", f"{d}.interface", "--codegen-interface", f"{d}.codegen-interface"])
-            subprocess.run(
-                [str(compiler), "object", *TARGET_FLAGS, "--crate-name", sc, "--output", f"{sc}.object",
-                 *dep_args, "--baseline", str(staged_dir / root_rel)],
-                cwd=out_dir, check=True,
-            )
-            check_eq(f"{sc}.object")
-
-    # Ensure every std crate also has .bodies, .export (.rtg), and -O3 .optimized (.rts) so cargo-rattle --release,
-    # --lib --release, and `cargo-rattle ptx` work out of the box.
-    plan_rows = {r.split()[0]: r.split() for r in (staged_dir / "plan").read_text(encoding="utf-8").splitlines()}
-    std_exports = []
-    for sc in STD_CRATES:
-        _, root_rel, *deps = plan_rows[sc]
-        dep_args = []
-        for d in deps:
-            dep_args.extend(["--interface", f"{d}.interface", "--codegen-interface", f"{d}.codegen-interface"])
-        if not (out_dir / f"{sc}.bodies").is_file() or not (out_dir / f"{sc}.rtg").is_file():
-            subprocess.run(
-                [str(compiler), "bodies", *TARGET_FLAGS, "--crate-name", sc,
-                 "--output", f"{sc}.bodies", "--export-output", f"{sc}.rtg",
-                 *dep_args, str(staged_dir / root_rel)],
-                cwd=out_dir, check=True,
-            )
-        subprocess.run(
-            [str(compiler), "object", *TARGET_FLAGS, "--crate-name", sc, "-O3",
-             "--output", f"{sc}.optimized", f"{sc}.bodies", *std_exports],
-            cwd=out_dir, check=True,
-        )
-        std_exports.append(f"{sc}.rtg")
 
     subprocess.run(
         [str(compiler), "link", "--unproved", *TARGET_FLAGS, "--crate-name", "rattle",
@@ -564,6 +507,52 @@ def run_stage(
     )
     subprocess.run([str(out_dir / "rattle.exe"), "--help"], cwd=out_dir, check=True, stdout=subprocess.DEVNULL)
     check_eq("rattle.exe")
+    build_bundle_std_native(staged_dir, out_dir)
+
+
+def build_bundle_std_native(staged_dir: Path, stage_dir: Path) -> Path:
+    """Compile all 7 STD_CRATES with the freshly built `stage_dir/rattle.exe` into `stage_dir/_bundle_std`.
+
+    Ensures every std/*.{interface,codegen-interface,object,bodies,rtg,optimized} file carries
+    the exact compiler source-hash of the newly built `rattle.exe` (never the older seed's hash).
+    """
+    fast_compiler = stage_dir / "rattle.exe"
+    std_dir = stage_dir / "_bundle_std"
+    if std_dir.exists():
+        shutil.rmtree(std_dir)
+    std_dir.mkdir(parents=True, exist_ok=True)
+    plan_rows = {r.split()[0]: r.split() for r in (staged_dir / "plan").read_text(encoding="utf-8").splitlines()}
+    std_exports: list[str] = []
+    for sc in STD_CRATES:
+        _, root_rel, *deps = plan_rows[sc]
+        dep_args: list[str] = []
+        for d in deps:
+            dep_args.extend(["--interface", f"{d}.interface", "--codegen-interface", f"{d}.codegen-interface"])
+        for step in ("interface", "codegen-interface"):
+            subprocess.run(
+                [str(fast_compiler), step, *TARGET_FLAGS, "--crate-name", sc, "--output", f"{sc}.{step}",
+                 *dep_args, str(staged_dir / root_rel)],
+                cwd=std_dir, check=True,
+            )
+        subprocess.run(
+            [str(fast_compiler), "object", *TARGET_FLAGS, "--crate-name", sc, "--output", f"{sc}.object",
+             *dep_args, "--baseline", str(staged_dir / root_rel)],
+            cwd=std_dir, check=True,
+        )
+        subprocess.run(
+            [str(fast_compiler), "bodies", *TARGET_FLAGS, "--crate-name", sc,
+             "--output", f"{sc}.bodies", "--export-output", f"{sc}.rtg",
+             *dep_args, str(staged_dir / root_rel)],
+            cwd=std_dir, check=True,
+        )
+        subprocess.run(
+            [str(fast_compiler), "object", *TARGET_FLAGS, "--crate-name", sc, "-O3",
+             "--output", f"{sc}.optimized", f"{sc}.bodies", *std_exports],
+            cwd=std_dir, check=True,
+        )
+        std_exports.append(f"{sc}.rtg")
+    print(f"windows_native: built matching std/ artifacts with new rattle.exe in {std_dir}", flush=True)
+    return std_dir
 
 
 def build_emit_ptx_native(
@@ -573,6 +562,7 @@ def build_emit_ptx_native(
     stage_dir: Path,
     whole: bool = False,
     optimize: bool = False,
+    jobs: int = 1,
     rattle_version: str | None = None,
     rattle_commit: str | None = None,
 ) -> Path:
@@ -589,9 +579,29 @@ def build_emit_ptx_native(
     ptx_staged.mkdir(parents=True, exist_ok=True)
     code_step = "bodies" if (whole or optimize) else "object"
 
-    # Transitive dependencies for per-crate -O3
     ptx_names = [crate_name(l) for l in labels]
-    ptx_deps_map = {crate_name(l): [crate_name(d) for d in crate_deps(rattle_dir, l)] for l in labels}
+    ptx_roots: dict[str, Path] = {}
+    ptx_deps_map: dict[str, list[str]] = {}
+    for label in labels:
+        name = crate_name(label)
+        root_p = crate_root(rattle_dir, build_dir, label)
+        copy_deref_tree(root_p.parent, ptx_staged / name / "src")
+        ptx_roots[name] = ptx_staged / name / "src" / root_p.name
+        ptx_deps_map[name] = [crate_name(d) for d in crate_deps(rattle_dir, label)]
+
+    # Reuse matching _bundle_std artifacts (compiled by the exact same `stage_dir/rattle.exe`)
+    bundle_std = stage_dir / "_bundle_std"
+    if bundle_std.is_dir():
+        for sc in STD_CRATES:
+            for ext in ("interface", "codegen-interface", "bodies", "rtg"):
+                src = bundle_std / f"{sc}.{ext}"
+                if src.is_file():
+                    shutil.copy2(src, ptx_work / f"{sc}.{ext}")
+            if optimize and (bundle_std / f"{sc}.optimized").is_file():
+                shutil.copy2(bundle_std / f"{sc}.optimized", ptx_work / f"{sc}.object")
+            elif not (whole or optimize) and (bundle_std / f"{sc}.object").is_file():
+                shutil.copy2(bundle_std / f"{sc}.object", ptx_work / f"{sc}.object")
+
     ptx_trans: dict[str, list[str]] = {}
     for nm in ptx_names:
         seen: set[str] = set()
@@ -603,18 +613,9 @@ def build_emit_ptx_native(
         _walk(nm)
         ptx_trans[nm] = [k for k in ptx_names if k in seen]
 
-    inputs: list[str] = []
-    for label in labels:
-        name = crate_name(label)
-        root_p = crate_root(rattle_dir, build_dir, label)
-        copy_deref_tree(root_p.parent, ptx_staged / name / "src")
-        deps = ptx_deps_map[name]
-        for ext in ("interface", "codegen-interface", code_step, "rtg", "object"):
-            src_art = stage_dir / f"{name}.compiler.object" if (ext == "object" and optimize and name in STD_CRATES) else (stage_dir / f"{name}.{ext}")
-            if src_art.is_file():
-                shutil.copy2(src_art, ptx_work / f"{name}.{ext}")
+    def compile_ptx_crate(name: str) -> str:
         dep_args: list[str] = []
-        for d in deps:
+        for d in ptx_deps_map[name]:
             dep_args.extend(["--interface", f"{d}.interface", "--codegen-interface", f"{d}.codegen-interface"])
         env_args: list[str] = []
         if name in ("cli", "emit_ptx"):
@@ -629,33 +630,69 @@ def build_emit_ptx_native(
             flags = ["--baseline"] if step == "object" else (["--export-output", f"{name}.rtg"] if (step == "bodies" and optimize) else [])
             subprocess.run(
                 [str(compiler), step, *TARGET_FLAGS, "--crate-name", name, "--output", fname,
-                 *env_args, *dep_args, *flags, str(ptx_staged / name / "src" / root_p.name)],
+                 *env_args, *dep_args, *flags, str(ptx_roots[name])],
                 cwd=ptx_work, check=True,
             )
-        if optimize and not (ptx_work / f"{name}.object").is_file():
-            exports = [f"{d}.rtg" for d in ptx_trans[name]]
-            subprocess.run(
-                [str(compiler), "object", *TARGET_FLAGS, "--crate-name", name,
-                 "--output", f"{name}.object", "-O3", f"{name}.bodies", *exports],
-                cwd=ptx_work, check=True,
-            )
-        if name != "emit_ptx":
-            inputs.append(f"{name}.object" if optimize else f"{name}.{code_step}")
+        return name
 
-    if whole:
+    print(f"windows_native: compiling {len(ptx_names)} emit_ptx crates with new rattle.exe (jobs={jobs})...", flush=True)
+    if jobs <= 1:
+        for nm in ptx_names:
+            compile_ptx_crate(nm)
+    else:
+        waiting = set(ptx_names)
+        done: set[str] = set()
+        running = {}
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            while waiting or running:
+                ready = [c for c in ptx_names if c in waiting and set(ptx_deps_map[c]) <= done]
+                for c in ready[: max(0, jobs - len(running))]:
+                    waiting.remove(c)
+                    running[pool.submit(compile_ptx_crate, c)] = c
+                finished, _ = wait(running, return_when=FIRST_COMPLETED)
+                for fut in finished:
+                    c = running.pop(fut)
+                    fut.result()
+                    done.add(c)
+
+    if optimize:
+        to_opt = sorted(
+            [nm for nm in ptx_names if not (ptx_work / f"{nm}.object").is_file()],
+            key=lambda c: (ptx_work / f"{c}.bodies").stat().st_size,
+            reverse=True,
+        )
+        print(f"windows_native: optimizing {len(to_opt)} emit_ptx crates with -O3 (jobs={jobs})...", flush=True)
+        def opt_ptx(nm: str) -> str:
+            exports = [f"{d}.rtg" for d in ptx_trans[nm]]
+            subprocess.run(
+                [str(compiler), "object", *TARGET_FLAGS, "--crate-name", nm,
+                 "--output", f"{nm}.object", "-O3", f"{nm}.bodies", *exports],
+                cwd=ptx_work, check=True,
+            )
+            return nm
+        if jobs <= 1:
+            for nm in to_opt:
+                opt_ptx(nm)
+        else:
+            with ThreadPoolExecutor(max_workers=jobs) as pool:
+                for fut in [pool.submit(opt_ptx, nm) for nm in to_opt]:
+                    fut.result()
+        link_objs = sorted(f"{nm}.object" for nm in ptx_names if nm != "emit_ptx")
+    elif whole:
+        inputs = sorted(f"{nm}.bodies" for nm in ptx_names if nm != "emit_ptx")
         subprocess.run(
             [str(compiler), "object", *TARGET_FLAGS, "--crate-name", "emit_ptx", "--output", "emit_ptx.object",
-             "-O3", "--whole-program", "--no-fallback", "emit_ptx.bodies", *sorted(inputs)],
+             "-O3", "--whole-program", "--no-fallback", "emit_ptx.bodies", *inputs],
             cwd=ptx_work, check=True,
         )
-        link_objs: list[str] = []
+        link_objs = []
     else:
-        link_objs = sorted(inputs)
+        link_objs = sorted(f"{nm}.object" for nm in ptx_names if nm != "emit_ptx")
 
     out_exe = stage_dir / "emit_ptx.exe"
     subprocess.run(
         [str(compiler), "link", "--unproved", *TARGET_FLAGS, "--crate-name", "emit_ptx",
-         "--image", "rattle_host.dll", "--output", str(out_exe), "emit_ptx.object", *link_objs],
+         "--output", str(out_exe), "emit_ptx.object", *link_objs],
         cwd=ptx_work, check=True,
     )
     probe = subprocess.run([str(out_exe), "--print", "target-list"], cwd=stage_dir, check=True, capture_output=True, text=True)
@@ -790,27 +827,28 @@ def package_windows_bundle(
     shutil.copy2(stage_dir / "rattle_host.dll", bundle_dir / "rattle_host.dll")
     if (stage_dir / "emit_ptx.exe").is_file():
         shutil.copy2(stage_dir / "emit_ptx.exe", bundle_dir / "emit_ptx.exe")
+    std_src = (stage_dir / "_bundle_std") if (stage_dir / "_bundle_std").is_dir() else stage_dir
     for c in STD_CRATES:
-        shutil.copy2(stage_dir / f"{c}.interface", bundle_dir / "std" / f"{c}.interface")
-        shutil.copy2(stage_dir / f"{c}.codegen-interface", bundle_dir / "std" / f"{c}.codegen-interface")
-        shutil.copy2(stage_dir / f"{c}.object", bundle_dir / "std" / f"{c}.object")
-        shutil.copy2(stage_dir / f"{c}.interface", bundle_dir / "std" / f"{c}.rti")
-        shutil.copy2(stage_dir / f"{c}.codegen-interface", bundle_dir / "std" / f"{c}.rtc")
-        shutil.copy2(stage_dir / f"{c}.object", bundle_dir / "std" / f"{c}.rto")
-        shutil.copy2(stage_dir / f"{c}.interface", bundle_dir / "lib" / f"{c}.rti")
-        shutil.copy2(stage_dir / f"{c}.codegen-interface", bundle_dir / "lib" / f"{c}.rtc")
-        shutil.copy2(stage_dir / f"{c}.object", bundle_dir / "lib" / f"{c}.rto")
-        if (stage_dir / f"{c}.bodies").is_file():
-            shutil.copy2(stage_dir / f"{c}.bodies", bundle_dir / "std" / f"{c}.bodies")
-            shutil.copy2(stage_dir / f"{c}.bodies", bundle_dir / "std" / f"{c}.rtb")
-            shutil.copy2(stage_dir / f"{c}.bodies", bundle_dir / "lib" / f"{c}.rtb")
-        if (stage_dir / f"{c}.rtg").is_file():
-            shutil.copy2(stage_dir / f"{c}.rtg", bundle_dir / "std" / f"{c}.rtg")
-            shutil.copy2(stage_dir / f"{c}.rtg", bundle_dir / "lib" / f"{c}.rtg")
-        if (stage_dir / f"{c}.optimized").is_file():
-            shutil.copy2(stage_dir / f"{c}.optimized", bundle_dir / "std" / f"{c}.optimized")
-            shutil.copy2(stage_dir / f"{c}.optimized", bundle_dir / "std" / f"{c}.rts")
-            shutil.copy2(stage_dir / f"{c}.optimized", bundle_dir / "lib" / f"{c}.rts")
+        shutil.copy2(std_src / f"{c}.interface", bundle_dir / "std" / f"{c}.interface")
+        shutil.copy2(std_src / f"{c}.codegen-interface", bundle_dir / "std" / f"{c}.codegen-interface")
+        shutil.copy2(std_src / f"{c}.object", bundle_dir / "std" / f"{c}.object")
+        shutil.copy2(std_src / f"{c}.interface", bundle_dir / "std" / f"{c}.rti")
+        shutil.copy2(std_src / f"{c}.codegen-interface", bundle_dir / "std" / f"{c}.rtc")
+        shutil.copy2(std_src / f"{c}.object", bundle_dir / "std" / f"{c}.rto")
+        shutil.copy2(std_src / f"{c}.interface", bundle_dir / "lib" / f"{c}.rti")
+        shutil.copy2(std_src / f"{c}.codegen-interface", bundle_dir / "lib" / f"{c}.rtc")
+        shutil.copy2(std_src / f"{c}.object", bundle_dir / "lib" / f"{c}.rto")
+        if (std_src / f"{c}.bodies").is_file():
+            shutil.copy2(std_src / f"{c}.bodies", bundle_dir / "std" / f"{c}.bodies")
+            shutil.copy2(std_src / f"{c}.bodies", bundle_dir / "std" / f"{c}.rtb")
+            shutil.copy2(std_src / f"{c}.bodies", bundle_dir / "lib" / f"{c}.rtb")
+        if (std_src / f"{c}.rtg").is_file():
+            shutil.copy2(std_src / f"{c}.rtg", bundle_dir / "std" / f"{c}.rtg")
+            shutil.copy2(std_src / f"{c}.rtg", bundle_dir / "lib" / f"{c}.rtg")
+        if (std_src / f"{c}.optimized").is_file():
+            shutil.copy2(std_src / f"{c}.optimized", bundle_dir / "std" / f"{c}.optimized")
+            shutil.copy2(std_src / f"{c}.optimized", bundle_dir / "std" / f"{c}.rts")
+            shutil.copy2(std_src / f"{c}.optimized", bundle_dir / "lib" / f"{c}.rts")
 
     win_img = rattle_dir / "bootstrap" / "image" / "windows"
     for helper in ("rattle-win.ps1", "install.ps1"):
@@ -961,6 +999,7 @@ def main() -> int:
             final_stage,
             whole=args.whole_program,
             optimize=args.optimize,
+            jobs=args.jobs,
             rattle_version=args.rattle_version,
             rattle_commit=rattle_commit,
         )
