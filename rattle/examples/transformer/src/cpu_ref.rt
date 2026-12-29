@@ -1,0 +1,1257 @@
+// Pure-Rattle CPU reference implementation of the Rattle causal Transformer LM.
+// Matches the exact flat fp32 parameter layout and equations of gpu/rattle_lm_gpu.c.
+
+pub const LN_EPS_F32: f32 = 1.0e-5;
+pub const LN_EPS_F64: f64 = 1.0e-5;
+
+#[derive(Drop)]
+pub struct Config {
+    pub v: usize,
+    pub t_max: usize,
+    pub l: usize,
+    pub d: usize,
+    pub h: usize,
+    pub hd: usize,
+    pub d_ff: usize,
+}
+
+#[derive(Drop)]
+pub struct LayerOffsets {
+    pub off_ln1_g: usize,
+    pub off_ln1_b: usize,
+    pub off_wqkv: usize,
+    pub off_bqkv: usize,
+    pub off_wo: usize,
+    pub off_bo: usize,
+    pub off_ln2_g: usize,
+    pub off_ln2_b: usize,
+    pub off_w1: usize,
+    pub off_b1: usize,
+    pub off_w2: usize,
+    pub off_b2: usize,
+}
+
+#[derive(Drop)]
+pub struct ParamLayout {
+    pub off_wte: usize,
+    pub off_wpe: usize,
+    pub layers: Vec<LayerOffsets>,
+    pub off_lnf_g: usize,
+    pub off_lnf_b: usize,
+    pub off_lm_w: usize,
+    pub off_lm_b: usize,
+    pub total_params: usize,
+}
+
+#[derive(Drop)]
+pub struct Rng {
+    pub state: u64,
+}
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng { state: seed }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e3779b97f4a7c15u64);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9u64);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111ebu64);
+        z ^ (z >> 31)
+    }
+
+    pub fn next_f64_open01(&mut self) -> f64 {
+        let u = (self.next_u64() >> 11) as f64;
+        (u + 0.5) * (1.0 / 9007199254740992.0)
+    }
+
+    pub fn next_normal_f32(&mut self, std: f32) -> f32 {
+        let u1 = self.next_f64_open01();
+        let u2 = self.next_f64_open01();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = 6.2831853071795864769 * u2;
+        (r * theta.cos()) as f32 * std
+    }
+}
+
+pub fn build_layout(cfg: &Config) -> ParamLayout {
+    let mut p: usize = 0;
+    let off_wte = p;
+    p += cfg.v * cfg.d;
+    let off_wpe = p;
+    p += cfg.t_max * cfg.d;
+
+    let mut layers: Vec<LayerOffsets> = Vec::new();
+    for _ in 0..cfg.l {
+        let off_ln1_g = p; p += cfg.d;
+        let off_ln1_b = p; p += cfg.d;
+        let off_wqkv = p; p += cfg.d * (3 * cfg.d);
+        let off_bqkv = p; p += 3 * cfg.d;
+        let off_wo = p; p += cfg.d * cfg.d;
+        let off_bo = p; p += cfg.d;
+        let off_ln2_g = p; p += cfg.d;
+        let off_ln2_b = p; p += cfg.d;
+        let off_w1 = p; p += cfg.d * cfg.d_ff;
+        let off_b1 = p; p += cfg.d_ff;
+        let off_w2 = p; p += cfg.d_ff * cfg.d;
+        let off_b2 = p; p += cfg.d;
+        layers.push(LayerOffsets {
+            off_ln1_g, off_ln1_b, off_wqkv, off_bqkv, off_wo, off_bo,
+            off_ln2_g, off_ln2_b, off_w1, off_b1, off_w2, off_b2,
+        });
+    }
+
+    let off_lnf_g = p; p += cfg.d;
+    let off_lnf_b = p; p += cfg.d;
+    let off_lm_w = p; p += cfg.d * cfg.v;
+    let off_lm_b = p; p += cfg.v;
+
+    ParamLayout {
+        off_wte,
+        off_wpe,
+        layers,
+        off_lnf_g,
+        off_lnf_b,
+        off_lm_w,
+        off_lm_b,
+        total_params: p,
+    }
+}
+
+pub fn init_params_and_mask(cfg: &Config, layout: &ParamLayout, seed: u64) -> (Vec<f32>, Vec<u8>) {
+    let mut params = vec![0.0f32; layout.total_params];
+    let mut mask = vec![0u8; layout.total_params];
+    let mut rng = Rng::new(seed);
+
+    let std_base: f32 = 0.02;
+    let std_resid: f32 = 0.02 / ((2.0 * (cfg.l as f32)).sqrt());
+
+    for i in 0..(cfg.v * cfg.d) {
+        params[layout.off_wte + i] = rng.next_normal_f32(std_base);
+    }
+    for i in 0..(cfg.t_max * cfg.d) {
+        params[layout.off_wpe + i] = rng.next_normal_f32(std_base);
+    }
+
+    for l in 0..cfg.l {
+        let lo = &layout.layers[l];
+        for i in 0..cfg.d {
+            params[lo.off_ln1_g + i] = 1.0;
+            params[lo.off_ln2_g + i] = 1.0;
+        }
+        for i in 0..(cfg.d * 3 * cfg.d) {
+            params[lo.off_wqkv + i] = rng.next_normal_f32(std_base);
+            mask[lo.off_wqkv + i] = 1u8;
+        }
+        for i in 0..(cfg.d * cfg.d) {
+            params[lo.off_wo + i] = rng.next_normal_f32(std_resid);
+            mask[lo.off_wo + i] = 1u8;
+        }
+        for i in 0..(cfg.d * cfg.d_ff) {
+            params[lo.off_w1 + i] = rng.next_normal_f32(std_base);
+            mask[lo.off_w1 + i] = 1u8;
+        }
+        for i in 0..(cfg.d_ff * cfg.d) {
+            params[lo.off_w2 + i] = rng.next_normal_f32(std_resid);
+            mask[lo.off_w2 + i] = 1u8;
+        }
+    }
+
+    for i in 0..cfg.d {
+        params[layout.off_lnf_g + i] = 1.0;
+    }
+    for i in 0..(cfg.d * cfg.v) {
+        params[layout.off_lm_w + i] = rng.next_normal_f32(std_base);
+        mask[layout.off_lm_w + i] = 1u8;
+    }
+
+    (params, mask)
+}
+
+#[derive(Drop)]
+struct LayerActCpu {
+    x_in: Vec<f32>,
+    ln1_out: Vec<f32>,
+    ln1_mean: Vec<f32>,
+    ln1_rstd: Vec<f32>,
+    qkv: Vec<f32>,
+    att_probs: Vec<f32>,
+    att_out: Vec<f32>,
+    x_mid: Vec<f32>,
+    ln2_out: Vec<f32>,
+    ln2_mean: Vec<f32>,
+    ln2_rstd: Vec<f32>,
+    ff1_pre: Vec<f32>,
+    ff1_act: Vec<f32>,
+}
+
+#[derive(Drop)]
+pub struct CpuFwdResult {
+    pub logits: Vec<f32>,
+    pub loss: f32,
+    pub max_upper_tri_attn: f32,
+}
+
+#[derive(Drop)]
+pub struct CpuFwdBwdResult {
+    pub logits: Vec<f32>,
+    pub loss: f32,
+    pub grads: Vec<f32>,
+    pub max_upper_tri_attn: f32,
+}
+
+fn layernorm_fwd_cpu(
+    x: &[f32],
+    g: &[f32],
+    b: &[f32],
+    y: &mut [f32],
+    mean_out: &mut [f32],
+    rstd_out: &mut [f32],
+    n_rows: usize,
+    d: usize,
+) {
+    let inv_d = 1.0f32 / (d as f32);
+    for r in 0..n_rows {
+        let base = r * d;
+        let mut sum = 0.0f32;
+        for i in 0..d {
+            sum += x[base + i];
+        }
+        let mean = sum * inv_d;
+        let mut vsum = 0.0f32;
+        for i in 0..d {
+            let diff = x[base + i] - mean;
+            vsum += diff * diff;
+        }
+        let rstd = 1.0f32 / (vsum * inv_d + LN_EPS_F32).sqrt();
+        mean_out[r] = mean;
+        rstd_out[r] = rstd;
+        for i in 0..d {
+            y[base + i] = (x[base + i] - mean) * rstd * g[i] + b[i];
+        }
+    }
+}
+
+fn layernorm_bwd_cpu(
+    dy: &[f32],
+    x: &[f32],
+    mean_buf: &[f32],
+    rstd_buf: &[f32],
+    g: &[f32],
+    dg: &mut [f32],
+    db: &mut [f32],
+    dx: &mut [f32],
+    add_to_dx: bool,
+    n_rows: usize,
+    d: usize,
+) {
+    let df = d as f32;
+    for r in 0..n_rows {
+        let base = r * d;
+        let mean = mean_buf[r];
+        let rstd = rstd_buf[r];
+        let mut sum_dyg = 0.0f32;
+        let mut sum_dyg_xhat = 0.0f32;
+        for i in 0..d {
+            let xhat = (x[base + i] - mean) * rstd;
+            let d_val = dy[base + i];
+            dg[i] += d_val * xhat;
+            db[i] += d_val;
+            let dyg = d_val * g[i];
+            sum_dyg += dyg;
+            sum_dyg_xhat += dyg * xhat;
+        }
+        let inv_d = rstd / df;
+        for i in 0..d {
+            let xhat = (x[base + i] - mean) * rstd;
+            let dyg = dy[base + i] * g[i];
+            let v = inv_d * (df * dyg - sum_dyg - xhat * sum_dyg_xhat);
+            if add_to_dx {
+                dx[base + i] += v;
+            } else {
+                dx[base + i] = v;
+            }
+        }
+    }
+}
+
+// Y[m, n] = A[m, k] @ B[k, n] + bias[n] (+ res[m, n])
+fn linear_fwd_cpu(
+    a: &[f32],
+    w: &[f32],
+    bias: &[f32],
+    res: Option<&[f32]>,
+    out: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) {
+    for r in 0..m {
+        let a_base = r * k;
+        let o_base = r * n;
+        match res {
+            Some(rv) => {
+                for c in 0..n {
+                    out[o_base + c] = bias[c] + rv[o_base + c];
+                }
+            }
+            None => {
+                for c in 0..n {
+                    out[o_base + c] = bias[c];
+                }
+            }
+        }
+        for j in 0..k {
+            let a_rj = a[a_base + j];
+            let w_base = j * n;
+            for c in 0..n {
+                out[o_base + c] += a_rj * w[w_base + c];
+            }
+        }
+    }
+}
+
+// dX[m, k] = dY[m, n] @ W[k, n]^T
+// dW[k, n] += X[m, k]^T @ dY[m, n]
+// db[n] += sum_m dY[m, n]
+fn linear_bwd_cpu(
+    x: &[f32],
+    w: &[f32],
+    dy: &[f32],
+    dx: &mut [f32],
+    dw: &mut [f32],
+    db: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) {
+    for i in 0..(m * k) {
+        dx[i] = 0.0;
+    }
+    for r in 0..m {
+        let x_base = r * k;
+        let dy_base = r * n;
+        for c in 0..n {
+            db[c] += dy[dy_base + c];
+        }
+        for j in 0..k {
+            let x_rj = x[x_base + j];
+            let w_base = j * n;
+            let mut acc_dx = 0.0f32;
+            for c in 0..n {
+                let d_rc = dy[dy_base + c];
+                acc_dx += d_rc * w[w_base + c];
+                dw[w_base + c] += x_rj * d_rc;
+            }
+            dx[x_base + j] = acc_dx;
+        }
+    }
+}
+
+pub fn cpu_forward_eval(
+    cfg: &Config,
+    layout: &ParamLayout,
+    params: &[f32],
+    inp: &[u32],
+    tgt: Option<&[u32]>,
+    b: usize,
+    s: usize,
+) -> CpuFwdResult {
+    let n = b * s;
+    let d = cfg.d;
+    let h = cfg.h;
+    let hd = cfg.hd;
+    let d_ff = cfg.d_ff;
+    let v = cfg.v;
+    let scale = 1.0f32 / (hd as f32).sqrt();
+
+    let mut x = vec![0.0f32; n * d];
+    for bi in 0..b {
+        for t in 0..s {
+            let row = bi * s + t;
+            let tok = inp[row] as usize;
+            for i in 0..d {
+                x[row * d + i] = params[layout.off_wte + tok * d + i]
+                    + params[layout.off_wpe + t * d + i];
+            }
+        }
+    }
+
+    let mut ln_out = vec![0.0f32; n * d];
+    let mut ln_mean = vec![0.0f32; n];
+    let mut ln_rstd = vec![0.0f32; n];
+    let mut qkv = vec![0.0f32; n * 3 * d];
+    let mut att_out = vec![0.0f32; n * d];
+    let mut x_mid = vec![0.0f32; n * d];
+    let mut ff1_pre = vec![0.0f32; n * d_ff];
+    let mut ff1_act = vec![0.0f32; n * d_ff];
+    let mut scores = vec![0.0f32; s];
+    let mut max_upper: f32 = 0.0;
+
+    for l in 0..cfg.l {
+        let lo = &layout.layers[l];
+        layernorm_fwd_cpu(
+            &x,
+            &params[lo.off_ln1_g..(lo.off_ln1_g + d)],
+            &params[lo.off_ln1_b..(lo.off_ln1_b + d)],
+            &mut ln_out,
+            &mut ln_mean,
+            &mut ln_rstd,
+            n,
+            d,
+        );
+        linear_fwd_cpu(
+            &ln_out,
+            &params[lo.off_wqkv..(lo.off_wqkv + d * 3 * d)],
+            &params[lo.off_bqkv..(lo.off_bqkv + 3 * d)],
+            None,
+            &mut qkv,
+            n,
+            d,
+            3 * d,
+        );
+
+        // Strictly causal multi-head attention
+        for bi in 0..b {
+            for hi in 0..h {
+                for q in 0..s {
+                    let q_row = (bi * s + q) * (3 * d) + hi * hd;
+                    let mut m_sc = -1.0e30f32;
+                    for k in 0..(q + 1) {
+                        let k_row = (bi * s + k) * (3 * d) + d + hi * hd;
+                        let mut dot = 0.0f32;
+                        for i in 0..hd {
+                            dot += qkv[q_row + i] * qkv[k_row + i];
+                        }
+                        let sc = dot * scale;
+                        scores[k] = sc;
+                        if sc > m_sc {
+                            m_sc = sc;
+                        }
+                    }
+                    let mut sum_e = 0.0f32;
+                    for k in 0..(q + 1) {
+                        let e = (scores[k] - m_sc).exp();
+                        scores[k] = e;
+                        sum_e += e;
+                    }
+                    let inv_sum = 1.0f32 / sum_e;
+                    for k in 0..(q + 1) {
+                        scores[k] *= inv_sum;
+                    }
+                    // Strictly 0.0 for k > q
+                    for k in (q + 1)..s {
+                        scores[k] = 0.0;
+                        if scores[k].abs() > max_upper {
+                            max_upper = scores[k].abs();
+                        }
+                    }
+                    let out_row = (bi * s + q) * d + hi * hd;
+                    for i in 0..hd {
+                        let mut acc = 0.0f32;
+                        for k in 0..(q + 1) {
+                            let v_row = (bi * s + k) * (3 * d) + 2 * d + hi * hd;
+                            acc += scores[k] * qkv[v_row + i];
+                        }
+                        att_out[out_row + i] = acc;
+                    }
+                }
+            }
+        }
+
+        linear_fwd_cpu(
+            &att_out,
+            &params[lo.off_wo..(lo.off_wo + d * d)],
+            &params[lo.off_bo..(lo.off_bo + d)],
+            Some(&x),
+            &mut x_mid,
+            n,
+            d,
+            d,
+        );
+        layernorm_fwd_cpu(
+            &x_mid,
+            &params[lo.off_ln2_g..(lo.off_ln2_g + d)],
+            &params[lo.off_ln2_b..(lo.off_ln2_b + d)],
+            &mut ln_out,
+            &mut ln_mean,
+            &mut ln_rstd,
+            n,
+            d,
+        );
+        linear_fwd_cpu(
+            &ln_out,
+            &params[lo.off_w1..(lo.off_w1 + d * d_ff)],
+            &params[lo.off_b1..(lo.off_b1 + d_ff)],
+            None,
+            &mut ff1_pre,
+            n,
+            d,
+            d_ff,
+        );
+        for i in 0..(n * d_ff) {
+            let z = ff1_pre[i];
+            ff1_act[i] = z / (1.0f32 + (-z).exp());
+        }
+        linear_fwd_cpu(
+            &ff1_act,
+            &params[lo.off_w2..(lo.off_w2 + d_ff * d)],
+            &params[lo.off_b2..(lo.off_b2 + d)],
+            Some(&x_mid),
+            &mut x,
+            n,
+            d_ff,
+            d,
+        );
+    }
+
+    layernorm_fwd_cpu(
+        &x,
+        &params[layout.off_lnf_g..(layout.off_lnf_g + d)],
+        &params[layout.off_lnf_b..(layout.off_lnf_b + d)],
+        &mut ln_out,
+        &mut ln_mean,
+        &mut ln_rstd,
+        n,
+        d,
+    );
+    let mut logits = vec![0.0f32; n * v];
+    linear_fwd_cpu(
+        &ln_out,
+        &params[layout.off_lm_w..(layout.off_lm_w + d * v)],
+        &params[layout.off_lm_b..(layout.off_lm_b + v)],
+        None,
+        &mut logits,
+        n,
+        d,
+        v,
+    );
+
+    let mut loss = 0.0f32;
+    if let Some(t_slice) = tgt {
+        let mut total_loss = 0.0f64;
+        for r in 0..n {
+            let base = r * v;
+            let mut m = logits[base];
+            for c in 1..v {
+                if logits[base + c] > m {
+                    m = logits[base + c];
+                }
+            }
+            let mut sum_e = 0.0f32;
+            for c in 0..v {
+                sum_e += (logits[base + c] - m).exp();
+            }
+            let lse = m + sum_e.ln();
+            let y = t_slice[r] as usize;
+            total_loss += (lse - logits[base + y]) as f64;
+        }
+        loss = (total_loss / (n as f64)) as f32;
+    }
+
+    CpuFwdResult {
+        logits,
+        loss,
+        max_upper_tri_attn: max_upper,
+    }
+}
+
+pub fn cpu_forward_backward(
+    cfg: &Config,
+    layout: &ParamLayout,
+    params: &[f32],
+    inp: &[u32],
+    tgt: &[u32],
+    b: usize,
+    s: usize,
+) -> CpuFwdBwdResult {
+    let n = b * s;
+    let d = cfg.d;
+    let h = cfg.h;
+    let hd = cfg.hd;
+    let d_ff = cfg.d_ff;
+    let v = cfg.v;
+    let scale = 1.0f32 / (hd as f32).sqrt();
+
+    let mut x = vec![0.0f32; n * d];
+    for bi in 0..b {
+        for t in 0..s {
+            let row = bi * s + t;
+            let tok = inp[row] as usize;
+            for i in 0..d {
+                x[row * d + i] = params[layout.off_wte + tok * d + i]
+                    + params[layout.off_wpe + t * d + i];
+            }
+        }
+    }
+
+    let mut acts: Vec<LayerActCpu> = Vec::new();
+    let mut max_upper: f32 = 0.0;
+
+    for l in 0..cfg.l {
+        let lo = &layout.layers[l];
+        let x_in = x.clone();
+        let mut ln1_out = vec![0.0f32; n * d];
+        let mut ln1_mean = vec![0.0f32; n];
+        let mut ln1_rstd = vec![0.0f32; n];
+        layernorm_fwd_cpu(
+            &x_in,
+            &params[lo.off_ln1_g..(lo.off_ln1_g + d)],
+            &params[lo.off_ln1_b..(lo.off_ln1_b + d)],
+            &mut ln1_out,
+            &mut ln1_mean,
+            &mut ln1_rstd,
+            n,
+            d,
+        );
+
+        let mut qkv = vec![0.0f32; n * 3 * d];
+        linear_fwd_cpu(
+            &ln1_out,
+            &params[lo.off_wqkv..(lo.off_wqkv + d * 3 * d)],
+            &params[lo.off_bqkv..(lo.off_bqkv + 3 * d)],
+            None,
+            &mut qkv,
+            n,
+            d,
+            3 * d,
+        );
+
+        let mut att_probs = vec![0.0f32; b * h * s * s];
+        let mut att_out = vec![0.0f32; n * d];
+        for bi in 0..b {
+            for hi in 0..h {
+                for q in 0..s {
+                    let q_row = (bi * s + q) * (3 * d) + hi * hd;
+                    let p_base = ((bi * h + hi) * s + q) * s;
+                    let mut m_sc = -1.0e30f32;
+                    for k in 0..(q + 1) {
+                        let k_row = (bi * s + k) * (3 * d) + d + hi * hd;
+                        let mut dot = 0.0f32;
+                        for i in 0..hd {
+                            dot += qkv[q_row + i] * qkv[k_row + i];
+                        }
+                        let sc = dot * scale;
+                        att_probs[p_base + k] = sc;
+                        if sc > m_sc {
+                            m_sc = sc;
+                        }
+                    }
+                    let mut sum_e = 0.0f32;
+                    for k in 0..(q + 1) {
+                        let e = (att_probs[p_base + k] - m_sc).exp();
+                        att_probs[p_base + k] = e;
+                        sum_e += e;
+                    }
+                    let inv_sum = 1.0f32 / sum_e;
+                    for k in 0..(q + 1) {
+                        att_probs[p_base + k] *= inv_sum;
+                    }
+                    for k in (q + 1)..s {
+                        att_probs[p_base + k] = 0.0;
+                        let a = att_probs[p_base + k].abs();
+                        if a > max_upper {
+                            max_upper = a;
+                        }
+                    }
+                    let out_row = (bi * s + q) * d + hi * hd;
+                    for i in 0..hd {
+                        let mut acc = 0.0f32;
+                        for k in 0..(q + 1) {
+                            let v_row = (bi * s + k) * (3 * d) + 2 * d + hi * hd;
+                            acc += att_probs[p_base + k] * qkv[v_row + i];
+                        }
+                        att_out[out_row + i] = acc;
+                    }
+                }
+            }
+        }
+
+        let mut x_mid = vec![0.0f32; n * d];
+        linear_fwd_cpu(
+            &att_out,
+            &params[lo.off_wo..(lo.off_wo + d * d)],
+            &params[lo.off_bo..(lo.off_bo + d)],
+            Some(&x_in),
+            &mut x_mid,
+            n,
+            d,
+            d,
+        );
+
+        let mut ln2_out = vec![0.0f32; n * d];
+        let mut ln2_mean = vec![0.0f32; n];
+        let mut ln2_rstd = vec![0.0f32; n];
+        layernorm_fwd_cpu(
+            &x_mid,
+            &params[lo.off_ln2_g..(lo.off_ln2_g + d)],
+            &params[lo.off_ln2_b..(lo.off_ln2_b + d)],
+            &mut ln2_out,
+            &mut ln2_mean,
+            &mut ln2_rstd,
+            n,
+            d,
+        );
+
+        let mut ff1_pre = vec![0.0f32; n * d_ff];
+        linear_fwd_cpu(
+            &ln2_out,
+            &params[lo.off_w1..(lo.off_w1 + d * d_ff)],
+            &params[lo.off_b1..(lo.off_b1 + d_ff)],
+            None,
+            &mut ff1_pre,
+            n,
+            d,
+            d_ff,
+        );
+
+        let mut ff1_act = vec![0.0f32; n * d_ff];
+        for i in 0..(n * d_ff) {
+            let z = ff1_pre[i];
+            ff1_act[i] = z / (1.0f32 + (-z).exp());
+        }
+
+        linear_fwd_cpu(
+            &ff1_act,
+            &params[lo.off_w2..(lo.off_w2 + d_ff * d)],
+            &params[lo.off_b2..(lo.off_b2 + d)],
+            Some(&x_mid),
+            &mut x,
+            n,
+            d_ff,
+            d,
+        );
+
+        acts.push(LayerActCpu {
+            x_in,
+            ln1_out,
+            ln1_mean,
+            ln1_rstd,
+            qkv,
+            att_probs,
+            att_out,
+            x_mid,
+            ln2_out,
+            ln2_mean,
+            ln2_rstd,
+            ff1_pre,
+            ff1_act,
+        });
+    }
+
+    let x_final = x;
+    let mut lnf_out = vec![0.0f32; n * d];
+    let mut lnf_mean = vec![0.0f32; n];
+    let mut lnf_rstd = vec![0.0f32; n];
+    layernorm_fwd_cpu(
+        &x_final,
+        &params[layout.off_lnf_g..(layout.off_lnf_g + d)],
+        &params[layout.off_lnf_b..(layout.off_lnf_b + d)],
+        &mut lnf_out,
+        &mut lnf_mean,
+        &mut lnf_rstd,
+        n,
+        d,
+    );
+
+    let mut logits = vec![0.0f32; n * v];
+    linear_fwd_cpu(
+        &lnf_out,
+        &params[layout.off_lm_w..(layout.off_lm_w + d * v)],
+        &params[layout.off_lm_b..(layout.off_lm_b + v)],
+        None,
+        &mut logits,
+        n,
+        d,
+        v,
+    );
+
+    // Cross-entropy forward + backward
+    let mut d_logits = vec![0.0f32; n * v];
+    let mut total_loss = 0.0f64;
+    let inv_n = 1.0f32 / (n as f32);
+    for r in 0..n {
+        let base = r * v;
+        let mut m = logits[base];
+        for c in 1..v {
+            if logits[base + c] > m {
+                m = logits[base + c];
+            }
+        }
+        let mut sum_e = 0.0f32;
+        for c in 0..v {
+            sum_e += (logits[base + c] - m).exp();
+        }
+        let lse = m + sum_e.ln();
+        let y = tgt[r] as usize;
+        total_loss += (lse - logits[base + y]) as f64;
+        for c in 0..v {
+            let p = (logits[base + c] - lse).exp();
+            let g = if c == y { p - 1.0f32 } else { p };
+            d_logits[base + c] = g * inv_n;
+        }
+    }
+    let loss = (total_loss / (n as f64)) as f32;
+
+    // Analytical Backward Pass
+    let mut grads = vec![0.0f32; layout.total_params];
+    let mut dx_tmp = vec![0.0f32; n * d];
+    let mut dx = vec![0.0f32; n * d];
+
+    // LM Head backward
+    {
+        let (left, right) = grads.split_at_mut(layout.off_lm_b);
+        let d_lm_w = &mut left[layout.off_lm_w..(layout.off_lm_w + d * v)];
+        let d_lm_b = &mut right[0..v];
+        linear_bwd_cpu(
+            &lnf_out,
+            &params[layout.off_lm_w..(layout.off_lm_w + d * v)],
+            &d_logits,
+            &mut dx_tmp,
+            d_lm_w,
+            d_lm_b,
+            n,
+            d,
+            v,
+        );
+    }
+
+    // Final LN backward
+    {
+        let (left, right) = grads.split_at_mut(layout.off_lnf_b);
+        let d_lnf_g = &mut left[layout.off_lnf_g..(layout.off_lnf_g + d)];
+        let d_lnf_b = &mut right[0..d];
+        layernorm_bwd_cpu(
+            &dx_tmp,
+            &x_final,
+            &lnf_mean,
+            &lnf_rstd,
+            &params[layout.off_lnf_g..(layout.off_lnf_g + d)],
+            d_lnf_g,
+            d_lnf_b,
+            &mut dx,
+            false,
+            n,
+            d,
+        );
+    }
+
+    let mut d_ff1_act = vec![0.0f32; n * d_ff];
+    let mut d_ff1_pre = vec![0.0f32; n * d_ff];
+    let mut d_att_out = vec![0.0f32; n * d];
+    let mut d_qkv = vec![0.0f32; n * 3 * d];
+    let mut dp_row = vec![0.0f32; s];
+    let mut ds_row = vec![0.0f32; s];
+
+    let mut l_rev = cfg.l;
+    while l_rev > 0 {
+        l_rev -= 1;
+        let lo = &layout.layers[l_rev];
+        let a = &acts[l_rev];
+
+        // FFN 2 backward
+        {
+            let (left, right) = grads.split_at_mut(lo.off_b2);
+            let dw2 = &mut left[lo.off_w2..(lo.off_w2 + d_ff * d)];
+            let db2 = &mut right[0..d];
+            linear_bwd_cpu(
+                &a.ff1_act,
+                &params[lo.off_w2..(lo.off_w2 + d_ff * d)],
+                &dx,
+                &mut d_ff1_act,
+                dw2,
+                db2,
+                n,
+                d_ff,
+                d,
+            );
+        }
+
+        // SiLU backward
+        for i in 0..(n * d_ff) {
+            let z = a.ff1_pre[i];
+            let sig = 1.0f32 / (1.0f32 + (-z).exp());
+            d_ff1_pre[i] = d_ff1_act[i] * sig * (1.0f32 + z * (1.0f32 - sig));
+        }
+
+        // FFN 1 backward
+        {
+            let (left, right) = grads.split_at_mut(lo.off_b1);
+            let dw1 = &mut left[lo.off_w1..(lo.off_w1 + d * d_ff)];
+            let db1 = &mut right[0..d_ff];
+            linear_bwd_cpu(
+                &a.ln2_out,
+                &params[lo.off_w1..(lo.off_w1 + d * d_ff)],
+                &d_ff1_pre,
+                &mut dx_tmp,
+                dw1,
+                db1,
+                n,
+                d,
+                d_ff,
+            );
+        }
+
+        // Pre-LN 2 backward + residual merge into dx
+        {
+            let (left, right) = grads.split_at_mut(lo.off_ln2_b);
+            let dg = &mut left[lo.off_ln2_g..(lo.off_ln2_g + d)];
+            let db = &mut right[0..d];
+            layernorm_bwd_cpu(
+                &dx_tmp,
+                &a.x_mid,
+                &a.ln2_mean,
+                &a.ln2_rstd,
+                &params[lo.off_ln2_g..(lo.off_ln2_g + d)],
+                dg,
+                db,
+                &mut dx,
+                true,
+                n,
+                d,
+            );
+        }
+
+        // Attention output projection backward
+        {
+            let (left, right) = grads.split_at_mut(lo.off_bo);
+            let dwo = &mut left[lo.off_wo..(lo.off_wo + d * d)];
+            let dbo = &mut right[0..d];
+            linear_bwd_cpu(
+                &a.att_out,
+                &params[lo.off_wo..(lo.off_wo + d * d)],
+                &dx,
+                &mut d_att_out,
+                dwo,
+                dbo,
+                n,
+                d,
+                d,
+            );
+        }
+
+        // Causal attention backward
+        for i in 0..(n * 3 * d) {
+            d_qkv[i] = 0.0;
+        }
+        for bi in 0..b {
+            for hi in 0..h {
+                for q in 0..s {
+                    let p_base = ((bi * h + hi) * s + q) * s;
+                    let dout_row = (bi * s + q) * d + hi * hd;
+                    let mut dot_q = 0.0f32;
+                    for k in 0..(q + 1) {
+                        let v_row = (bi * s + k) * (3 * d) + 2 * d + hi * hd;
+                        let mut dp = 0.0f32;
+                        for i in 0..hd {
+                            dp += d_att_out[dout_row + i] * a.qkv[v_row + i];
+                        }
+                        dp_row[k] = dp;
+                        dot_q += a.att_probs[p_base + k] * dp;
+                    }
+                    for k in 0..(q + 1) {
+                        ds_row[k] = a.att_probs[p_base + k] * (dp_row[k] - dot_q) * scale;
+                    }
+
+                    let q_row = (bi * s + q) * (3 * d) + hi * hd;
+                    for k in 0..(q + 1) {
+                        let p_qk = a.att_probs[p_base + k];
+                        let ds_qk = ds_row[k];
+                        let k_row = (bi * s + k) * (3 * d) + d + hi * hd;
+                        let v_row = (bi * s + k) * (3 * d) + 2 * d + hi * hd;
+                        for i in 0..hd {
+                            d_qkv[q_row + i] += ds_qk * a.qkv[k_row + i];
+                            d_qkv[k_row + i] += ds_qk * a.qkv[q_row + i];
+                            d_qkv[v_row + i] += p_qk * d_att_out[dout_row + i];
+                        }
+                    }
+                }
+            }
+        }
+
+        // QKV projection backward
+        {
+            let (left, right) = grads.split_at_mut(lo.off_bqkv);
+            let dwqkv = &mut left[lo.off_wqkv..(lo.off_wqkv + d * 3 * d)];
+            let dbqkv = &mut right[0..(3 * d)];
+            linear_bwd_cpu(
+                &a.ln1_out,
+                &params[lo.off_wqkv..(lo.off_wqkv + d * 3 * d)],
+                &d_qkv,
+                &mut dx_tmp,
+                dwqkv,
+                dbqkv,
+                n,
+                d,
+                3 * d,
+            );
+        }
+
+        // Pre-LN 1 backward + residual merge into dx
+        {
+            let (left, right) = grads.split_at_mut(lo.off_ln1_b);
+            let dg = &mut left[lo.off_ln1_g..(lo.off_ln1_g + d)];
+            let db = &mut right[0..d];
+            layernorm_bwd_cpu(
+                &dx_tmp,
+                &a.x_in,
+                &a.ln1_mean,
+                &a.ln1_rstd,
+                &params[lo.off_ln1_g..(lo.off_ln1_g + d)],
+                dg,
+                db,
+                &mut dx,
+                true,
+                n,
+                d,
+            );
+        }
+    }
+
+    // Embeddings backward
+    for bi in 0..b {
+        for t in 0..s {
+            let row = bi * s + t;
+            let tok = inp[row] as usize;
+            for i in 0..d {
+                let g = dx[row * d + i];
+                grads[layout.off_wte + tok * d + i] += g;
+                grads[layout.off_wpe + t * d + i] += g;
+            }
+        }
+    }
+
+    CpuFwdBwdResult {
+        logits,
+        loss,
+        grads,
+        max_upper_tri_attn: max_upper,
+    }
+}
+
+// Pure-Rattle CPU AdamW step (exact match with GPU adamw_update kernel)
+pub fn cpu_adamw_step(
+    params: &mut [f32],
+    grads: &[f32],
+    m_buf: &mut [f32],
+    v_buf: &mut [f32],
+    decay_mask: &[u8],
+    step_num: i32,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    weight_decay: f32,
+    grad_clip: f32,
+) -> f32 {
+    let mut gsq = 0.0f64;
+    for i in 0..grads.len() {
+        let g = grads[i] as f64;
+        gsq += g * g;
+    }
+    let gnorm = gsq.sqrt() as f32;
+    let gscale = if grad_clip > 0.0 && gnorm > grad_clip {
+        grad_clip / gnorm
+    } else {
+        1.0
+    };
+    let inv_bc1 = (1.0 / (1.0 - (beta1 as f64).powi(step_num))) as f32;
+    let inv_bc2 = (1.0 / (1.0 - (beta2 as f64).powi(step_num))) as f32;
+
+    for i in 0..params.len() {
+        let g = grads[i] * gscale;
+        let m = beta1 * m_buf[i] + (1.0 - beta1) * g;
+        let v = beta2 * v_buf[i] + (1.0 - beta2) * g * g;
+        m_buf[i] = m;
+        v_buf[i] = v;
+        let m_hat = m * inv_bc1;
+        let v_hat = v * inv_bc2;
+        let mut w = params[i];
+        if decay_mask[i] != 0 {
+            w -= lr * weight_decay * w;
+        }
+        params[i] = w - lr * m_hat / (v_hat.sqrt() + eps);
+    }
+    gnorm
+}
+
+// High-precision f64 forward loss for exact central finite-difference gradient verification.
+pub fn cpu_forward_loss_f64(
+    cfg: &Config,
+    layout: &ParamLayout,
+    params: &[f64],
+    inp: &[u32],
+    tgt: &[u32],
+    b: usize,
+    s: usize,
+) -> f64 {
+    let n = b * s;
+    let d = cfg.d;
+    let h = cfg.h;
+    let hd = cfg.hd;
+    let d_ff = cfg.d_ff;
+    let v = cfg.v;
+    let scale = 1.0f64 / (hd as f64).sqrt();
+
+    let mut x = vec![0.0f64; n * d];
+    for bi in 0..b {
+        for t in 0..s {
+            let row = bi * s + t;
+            let tok = inp[row] as usize;
+            for i in 0..d {
+                x[row * d + i] = params[layout.off_wte + tok * d + i]
+                    + params[layout.off_wpe + t * d + i];
+            }
+        }
+    }
+
+    let mut ln_out = vec![0.0f64; n * d];
+    let mut qkv = vec![0.0f64; n * 3 * d];
+    let mut att_out = vec![0.0f64; n * d];
+    let mut x_mid = vec![0.0f64; n * d];
+    let mut ff1_pre = vec![0.0f64; n * d_ff];
+    let mut ff1_act = vec![0.0f64; n * d_ff];
+    let mut scores = vec![0.0f64; s];
+
+    for l in 0..cfg.l {
+        let lo = &layout.layers[l];
+        // Pre-LN 1
+        for r in 0..n {
+            let base = r * d;
+            let mut sum = 0.0f64;
+            for i in 0..d { sum += x[base + i]; }
+            let mean = sum / (d as f64);
+            let mut vsum = 0.0f64;
+            for i in 0..d { let df = x[base + i] - mean; vsum += df * df; }
+            let rstd = 1.0f64 / (vsum / (d as f64) + LN_EPS_F64).sqrt();
+            for i in 0..d {
+                ln_out[base + i] = (x[base + i] - mean) * rstd * params[lo.off_ln1_g + i]
+                    + params[lo.off_ln1_b + i];
+            }
+        }
+        // QKV
+        for r in 0..n {
+            for c in 0..(3 * d) {
+                let mut acc = params[lo.off_bqkv + c];
+                for j in 0..d {
+                    acc += ln_out[r * d + j] * params[lo.off_wqkv + j * (3 * d) + c];
+                }
+                qkv[r * (3 * d) + c] = acc;
+            }
+        }
+        // Causal Attention
+        for bi in 0..b {
+            for hi in 0..h {
+                for q in 0..s {
+                    let q_row = (bi * s + q) * (3 * d) + hi * hd;
+                    let mut m_sc = -1.0e300f64;
+                    for k in 0..(q + 1) {
+                        let k_row = (bi * s + k) * (3 * d) + d + hi * hd;
+                        let mut dot = 0.0f64;
+                        for i in 0..hd { dot += qkv[q_row + i] * qkv[k_row + i]; }
+                        let sc = dot * scale;
+                        scores[k] = sc;
+                        if sc > m_sc { m_sc = sc; }
+                    }
+                    let mut sum_e = 0.0f64;
+                    for k in 0..(q + 1) {
+                        let e = (scores[k] - m_sc).exp();
+                        scores[k] = e;
+                        sum_e += e;
+                    }
+                    for k in 0..(q + 1) { scores[k] /= sum_e; }
+                    let out_row = (bi * s + q) * d + hi * hd;
+                    for i in 0..hd {
+                        let mut acc = 0.0f64;
+                        for k in 0..(q + 1) {
+                            let v_row = (bi * s + k) * (3 * d) + 2 * d + hi * hd;
+                            acc += scores[k] * qkv[v_row + i];
+                        }
+                        att_out[out_row + i] = acc;
+                    }
+                }
+            }
+        }
+        // Out proj + residual
+        for r in 0..n {
+            for c in 0..d {
+                let mut acc = params[lo.off_bo + c] + x[r * d + c];
+                for j in 0..d {
+                    acc += att_out[r * d + j] * params[lo.off_wo + j * d + c];
+                }
+                x_mid[r * d + c] = acc;
+            }
+        }
+        // Pre-LN 2
+        for r in 0..n {
+            let base = r * d;
+            let mut sum = 0.0f64;
+            for i in 0..d { sum += x_mid[base + i]; }
+            let mean = sum / (d as f64);
+            let mut vsum = 0.0f64;
+            for i in 0..d { let df = x_mid[base + i] - mean; vsum += df * df; }
+            let rstd = 1.0f64 / (vsum / (d as f64) + LN_EPS_F64).sqrt();
+            for i in 0..d {
+                ln_out[base + i] = (x_mid[base + i] - mean) * rstd * params[lo.off_ln2_g + i]
+                    + params[lo.off_ln2_b + i];
+            }
+        }
+        // FFN 1 + SiLU
+        for r in 0..n {
+            for c in 0..d_ff {
+                let mut acc = params[lo.off_b1 + c];
+                for j in 0..d {
+                    acc += ln_out[r * d + j] * params[lo.off_w1 + j * d_ff + c];
+                }
+                ff1_pre[r * d_ff + c] = acc;
+                ff1_act[r * d_ff + c] = acc / (1.0f64 + (-acc).exp());
+            }
+        }
+        // FFN 2 + residual
+        for r in 0..n {
+            for c in 0..d {
+                let mut acc = params[lo.off_b2 + c] + x_mid[r * d + c];
+                for j in 0..d_ff {
+                    acc += ff1_act[r * d_ff + j] * params[lo.off_w2 + j * d + c];
+                }
+                x[r * d + c] = acc;
+            }
+        }
+    }
+
+    // Final LN
+    for r in 0..n {
+        let base = r * d;
+        let mut sum = 0.0f64;
+        for i in 0..d { sum += x[base + i]; }
+        let mean = sum / (d as f64);
+        let mut vsum = 0.0f64;
+        for i in 0..d { let df = x[base + i] - mean; vsum += df * df; }
+        let rstd = 1.0f64 / (vsum / (d as f64) + LN_EPS_F64).sqrt();
+        for i in 0..d {
+            ln_out[base + i] = (x[base + i] - mean) * rstd * params[layout.off_lnf_g + i]
+                + params[layout.off_lnf_b + i];
+        }
+    }
+
+    // LM Head + CE
+    let mut total_loss = 0.0f64;
+    let mut row_logits = vec![0.0f64; v];
+    for r in 0..n {
+        let mut m = -1.0e300f64;
+        for c in 0..v {
+            let mut acc = params[layout.off_lm_b + c];
+            for j in 0..d {
+                acc += ln_out[r * d + j] * params[layout.off_lm_w + j * v + c];
+            }
+            row_logits[c] = acc;
+            if acc > m { m = acc; }
+        }
+        let mut sum_e = 0.0f64;
+        for c in 0..v { sum_e += (row_logits[c] - m).exp(); }
+        let lse = m + sum_e.ln();
+        total_loss += lse - row_logits[tgt[r] as usize];
+    }
+    total_loss / (n as f64)
+}
