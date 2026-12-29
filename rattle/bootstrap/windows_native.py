@@ -723,24 +723,25 @@ def build_stack_tools_native(repo_root: Path, bundle_dir: Path, version_stamp: s
         gpu_main = stack_dir / "gpu" / "src" / "main.rs"
         if gpu_core_lib.is_file() and gpu_lib.is_file() and gpu_main.is_file():
             subprocess.run(
-                [rustc, "--edition", "2024", "-O", "-D", "warnings", "--crate-type", "rlib",
+                [rustc, "--edition", "2024", "-O", "-C", "debuginfo=0", "-D", "warnings", "--crate-type", "rlib",
                  "--crate-name", "gpu_core", str(gpu_core_lib), "-o", str(tmp_rust / "libgpu_core.rlib")],
                 check=True,
             )
             subprocess.run(
-                [rustc, "--edition", "2024", "-O", "-D", "warnings", "-L", str(tmp_rust),
+                [rustc, "--edition", "2024", "-O", "-C", "debuginfo=0", "-D", "warnings", "-L", str(tmp_rust),
                  "--extern", f"gpu_core={tmp_rust / 'libgpu_core.rlib'}", "--crate-type", "rlib",
                  "--crate-name", "gpu", str(gpu_lib), "-o", str(tmp_rust / "libgpu.rlib")],
                 check=True,
             )
             subprocess.run(
-                [rustc, "--edition", "2024", "-O", "-D", "warnings", "-L", str(tmp_rust),
+                [rustc, "--edition", "2024", "-O", "-C", "debuginfo=0", "-D", "warnings", "-L", str(tmp_rust),
                  "--extern", f"gpu_core={tmp_rust / 'libgpu_core.rlib'}",
                  "--extern", f"gpu={tmp_rust / 'libgpu.rlib'}",
                  "--crate-type", "bin", "--crate-name", "gpu", str(gpu_main),
                  "-o", str(bundle_dir / "gpu.exe")],
                 check=True,
             )
+            (bundle_dir / "gpu.pdb").unlink(missing_ok=True)
             added.append("gpu.exe")
             print(f"windows_native: built {bundle_dir / 'gpu.exe'} (stack/gpu + CUDA Graphs)", flush=True)
 
@@ -750,10 +751,11 @@ def build_stack_tools_native(repo_root: Path, bundle_dir: Path, version_stamp: s
         cr_script = cr_dir / "cargo-rattle"
         if launcher_rs.is_file() and cr_script.is_file():
             subprocess.run(
-                [rustc, "--edition", "2021", "-O", "-C", "panic=abort", str(launcher_rs),
+                [rustc, "--edition", "2021", "-O", "-C", "debuginfo=0", "-C", "panic=abort", str(launcher_rs),
                  "-o", str(bundle_dir / "cargo-rattle.exe")],
                 check=True,
             )
+            (bundle_dir / "cargo-rattle.pdb").unlink(missing_ok=True)
             script_text = cr_script.read_bytes().decode("utf-8")
             old_ver = 'VERSION = "0.1.0"\n'
             if script_text.count(old_ver) == 1:
