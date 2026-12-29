@@ -209,9 +209,6 @@ fn a_failed_or_panicking_capture_leaves_the_stream_usable_and_cross_gpu_is_refus
     let err = stream.capture(|cap| cap.write(&a, &wrong_len));
     assert!(matches!(err, Err(Error::Lengths { buffer: 256, slice: 257 })));
 
-    // Calling `gpu.synchronize()` inside capture returns a CUDA error instead of deadlocking.
-    assert!(matches!(stream.capture(|_| gpu.synchronize()), Err(Error::Driver { call: "cuCtxSynchronize", .. })));
-
     // Panic during capture must also end capture cleanly via the drop guard.
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = stream.capture(|cap| {
@@ -255,4 +252,43 @@ fn a_failed_or_panicking_capture_leaves_the_stream_usable_and_cross_gpu_is_refus
         })
         .unwrap();
     assert_eq!(&host_out[..], &numbers(count, 8.0)[..]);
+
+    // A normal stream preserves implicit ordering with default-stream copies (`Buffer::read`) inside `scope`.
+    let mut observed = vec![0.0f32; count];
+    host_in.copy_from_slice(&numbers(count, 3.0));
+    stream
+        .scope(|scope| {
+            scope.write(&a, &host_in)?;
+            // SAFETY: `a` and `out` hold `count` elements.
+            unsafe { scope.launch(&module, "vector_add", &launch, &add_arguments(&a, &a, &out, count))? };
+            out.read(&mut observed)
+        })
+        .unwrap();
+    assert_eq!(&observed[..], &numbers(count, 6.0)[..]);
+
+    // A capture closure joining a worker thread that launches a kernel on its own `Gpu` does not deadlock.
+    let graph2 = stream
+        .capture(|cap| {
+            let worker = std::thread::spawn(|| {
+                let worker_gpu = Gpu::new(0).unwrap();
+                let worker_mod = worker_gpu.load(ADD).unwrap();
+                let x = worker_gpu.buffer_from(&[1.0f32, 2.0, 3.0, 4.0]).unwrap();
+                let y = worker_gpu.buffer::<f32>(4).unwrap();
+                let l = Launch::over(4, 4).unwrap();
+                // SAFETY: buffers hold 4 elements.
+                unsafe { worker_mod.launch("vector_add", &l, &add_arguments(&x, &x, &y, 4)).unwrap() };
+                let mut r = [0.0f32; 4];
+                y.read(&mut r).unwrap();
+                assert_eq!(r, [2.0, 4.0, 6.0, 8.0]);
+            });
+            worker.join().unwrap();
+            cap.write(&a, &host_in)?;
+            // SAFETY: `a` and `out` hold `count` elements.
+            unsafe { cap.launch(&module, "vector_add", &launch, &add_arguments(&a, &a, &out, count))? };
+            cap.read(&out, &mut host_out)
+        })
+        .unwrap();
+    host_in.copy_from_slice(&numbers(count, 5.0));
+    stream.scope(|scope| unsafe { scope.replay(&graph2) }).unwrap();
+    assert_eq!(&host_out[..], &numbers(count, 10.0)[..]);
 }

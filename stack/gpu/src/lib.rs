@@ -32,23 +32,9 @@ mod tests;
 pub use memory::{Buffer, Element, Pinned};
 pub use stream::{Capture, Event, Graph, Scope, Stream};
 
-use driver::{Api, Handle};
+use driver::{Api, GraphApi, Handle};
 use gpu_core::{Arg, ArgError, Launch, LaunchError};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::sync::{RwLock, RwLockReadGuard};
-
-/// Serializes context-wide synchronizing driver calls on other threads against an active `Stream::capture`.
-pub(crate) static CAPTURE: RwLock<()> = RwLock::new(());
-
-/// Holds the shared side of `CAPTURE` unless this thread is already inside `Stream::capture` (so a disallowed call
-/// inside a capture closure returns a CUDA error instead of deadlocking).
-pub(crate) fn outside_capture() -> Option<RwLockReadGuard<'static, ()>> {
-    if stream::is_capturing() {
-        None
-    } else {
-        Some(CAPTURE.read().unwrap_or_else(|poisoned| poisoned.into_inner()))
-    }
-}
 
 #[derive(Debug)]
 pub enum Error {
@@ -146,10 +132,13 @@ impl Gpu {
 
     /// Waits for all that has been launched or copied.
     pub fn synchronize(&self) -> Result<(), Error> {
-        let _capture = outside_capture();
         self.enter()?;
         // SAFETY: there is a current context.
         result("cuCtxSynchronize", unsafe { (self.api.context_synchronize)() })
+    }
+
+    pub(crate) fn graphs(&self) -> Result<&GraphApi, Error> {
+        self.api.graphs.as_ref().map_err(|&name| Error::OldDriver(name))
     }
 
     /// Has the driver compile a module of PTX for this GPU.
@@ -198,7 +187,9 @@ impl Module<'_> {
     pub unsafe fn launch(&self, kernel: &str, launch: &Launch, arguments: &[Arg]) -> Result<(), Error> {
         // SAFETY: as the caller says.
         unsafe { self.start(kernel, launch, arguments, std::ptr::null_mut())? };
-        self.gpu.synchronize()
+        self.gpu.enter()?;
+        // SAFETY: the null handle names the legacy default stream of the current context.
+        result("cuStreamSynchronize", unsafe { (self.gpu.api.stream_synchronize)(std::ptr::null_mut()) })
     }
 
     /// Puts a launch on a stream, or runs it on the default one.
@@ -245,7 +236,6 @@ impl Module<'_> {
 
 impl Drop for Module<'_> {
     fn drop(&mut self) {
-        let _capture = outside_capture();
         if self.gpu.enter().is_ok() {
             // SAFETY: the module was loaded once, and nothing of it is kept.
             unsafe { (self.gpu.api.module_unload)(self.handle) };
