@@ -2,9 +2,10 @@
 .SYNOPSIS
     Download and SHA-256-verify prebuilt Rattle Windows x86-64 binaries from GitHub Releases (ZERO WSL).
 .DESCRIPTION
-    Fetches rattle-windows-x86_64.zip + SHA256SUMS from Marxist-Leninist/rattle (or public mirror
-    Marxist-Leninist/rattle), verifies SHA-256 hashes, unpacks rattle.exe, rattle_host.dll, std\, lib\,
-    VERSION.txt, SHA256SUMS, rattle-win.ps1, and install.ps1 together, and checks rattle.exe --help.
+    Fetches rattle-windows-x86_64.zip + SHA256SUMS from Marxist-Leninist/rattle (or Marxist-Leninist/rattle-private
+    / Marxist-Leninist/raf), verifies SHA-256 hashes, unpacks rattle.exe, rattle_host.dll, emit_ptx.exe (sm_70/sm_75/sm_80/sm_90),
+    gpu.exe (CUDA driver + CUDA Graphs), cargo-rattle.exe + scripts (--image <DLL>, ptx, prove), std\, lib\,
+    VERSION.txt, SHA256SUMS, rattle-win.ps1, and install.ps1 together, and verifies rattle.exe + emit_ptx.exe.
     Pass -Tag rattle-f to fetch the LatentHorizonAI/rattle-f@4a0e471720 MSVC -O3 bundle
     (rattle-f-2026.12.29-win-linux, with .bodies/.optimized std + Wine 11.23 verification).
 .EXAMPLE

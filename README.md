@@ -14,7 +14,7 @@
 | Target or area | Status and honest proof boundary |
 | --- | --- |
 | **Linux x86-64 (AVX2)** | **Supported & verified on `main`:** Full Stage 0→5 `-O3` self-host verified (`Stage 4 == Stage 5` byte-for-byte), native Linux execution verified, and full `logic → contracts → theorem → verdict` formal proof pipeline + negative false-claim rejection verified. See [compiler guide](rattle/README.md). |
-| **Windows x86-64 (Native, zero WSL)** | **Supported & verified preview (`--unproved`) on `main`:** Ships prebuilt `rattle.exe` + `rattle_host.dll` (Windows OS DLLs only) + `std/` + `lib/` + `rattle-win.ps1` + `install.ps1` + `VERSION.txt` + `SHA256SUMS`. Supports **zero-WSL native Windows compilation and native Windows self-building** via `rattle/bootstrap/windows-native.ps1` (`windows_native.py` + verified `listings_lib.rt` cache) and auto-dereferencing Git text-symlinks in `rattle/bootstrap/image/windows/build.ps1`. **Proof boundary:** `x86_64-windows` ABI/syscalls are not yet formally modeled, so Windows target executables require `--unproved` (the compiler explicitly refuses Windows executables without `--unproved`); `rattle_host.dll` embeds AnTT for Linux-target checks. |
+| **Windows x86-64 (Native, zero WSL + GPU PTX/CUDA + Foreign DLLs)** | **Supported & verified preview (`--unproved`) on `main`:** Ships prebuilt `-O3 --profile` `rattle.exe` (`39.1 MiB`, with `@FILE`, `--version`, `--image <DLL>`) + native MSVC 2022 `/Brepro` `rattle_host.dll` (`57.2 MiB`, 141 shims) + standalone pure-Rattle `-O3` **`emit_ptx.exe`** (`sm_70`, `sm_75` Turing/RTX 2060, `sm_80`, `sm_90` + warp-shuffle/`dp4a`/`rsqrt`/`ex2` builtins) + **`gpu.exe`** (`stack/gpu` CUDA driver + lock-free CUDA Graph capture/replay) + **`cargo-rattle.exe`** (`--image <DLL>`, `Rattle.json` `"image"`, `ptx`, `prove`) + complete `std/` & `lib/` (`.rti`/`.rtc`/`.rto`/`.rtb`/`.rtg`/`.rts`) + `rattle-win.ps1` + `install.ps1` + `VERSION.txt` + `SHA256SUMS` (130 verified files). Verified live on Windows 11 + NVIDIA GeForce RTX 2060 (`rattle/tests/ptx/run.py`: `10,153,074` results / `0` differences across all 28 kernels bit-for-bit vs CPU; new `sm_75` builtins + Windows MSVC GPU DLL linking via `cargo-rattle run --release --image <DLL>`). **Proof boundary:** `x86_64-windows` ABI/syscalls and PTX kernels are not yet formally modeled, so Windows target executables require `--unproved`; `rattle_host.dll` embeds AnTT for Linux-target proof-kit replay (`cargo-rattle prove`). |
 | **Other OS and CPU targets** | Not established for `main`; documented targets are x86-64 Linux (AVX2) and x86-64 Windows (`--unproved` preview). |
 | **NVIDIA GPU training** | Experimental: small manual-gradient training is reported; attention qualification and full native transformer training remain under active experiment. See the [report](experiments/rattle-training-e2e-20261227/). |
 | **Other GPUs, Python and cloud integrations** | Not assessed for this snapshot; no support or proof claim without target-specific evidence. |
@@ -25,17 +25,20 @@ Prebuilt binaries (so you never have to recompile from scratch) are published on
 
 - **Windows 10/11 (PowerShell, zero WSL):**
   ```powershell
-  # 1. Download & SHA-256-verify prebuilt rattle.exe + rattle_host.dll + std + lib
+  # 1. Download & SHA-256-verify prebuilt rattle.exe + rattle_host.dll + emit_ptx.exe + gpu.exe + cargo-rattle.exe + std + lib
   .\tools\fetch-prebuilt.ps1 -Dest D:\SG\rattle-windows
 
-  # 2. Compile & run a native Windows .exe (no WSL needed)
+  # 2. Compile & run a native Windows .exe, emit sm_75 PTX, or link a Windows GPU/C DLL (no WSL needed)
   D:\SG\rattle-windows\rattle-win.ps1 version
   D:\SG\rattle-windows\rattle-win.ps1 check-hashes
-  D:\SG\rattle-windows\rattle-win.ps1 run rattle\tests\windows\src\hello.rt
+  D:\SG\rattle-windows\rattle-win.ps1 run rattle\tests\windows\src\hello.rt -Optimize
+  D:\SG\rattle-windows\emit_ptx.exe --print target-list
+  D:\SG\rattle-windows\cargo-rattle.exe ptx --target sm_75
+  D:\SG\rattle-windows\cargo-rattle.exe run --release --image path\to\my_gpu.dll
 
-  # 3. Rebuild rattle.exe natively on Windows from source (zero WSL, pure Python + rattle.exe)
-  .\rattle\bootstrap\windows-native.ps1 -Seed D:\SG\rattle-windows -VerifySelfHost
-  # Add -RebuildHostDll (with Rust + VS Build Tools on Windows) to also rebuild rattle_host.dll natively.
+  # 3. Rebuild rattle.exe + emit_ptx.exe + gpu.exe + cargo-rattle.exe natively on Windows from source (zero WSL)
+  python rattle\bootstrap\windows_native.py --seed D:\SG\rattle-windows --optimize --jobs 8
+  # Add --rebuild-host-dll (with Rust + VS Build Tools on Windows) to also rebuild MSVC rattle_host.dll natively.
   ```
 - **Linux x86-64:**
   ```bash
