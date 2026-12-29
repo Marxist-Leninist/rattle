@@ -24,7 +24,7 @@ New-Item -ItemType Directory -Force $Dest | Out-Null
 $dstResolved = (Resolve-Path $Dest).Path.TrimEnd('\')
 
 if ($srcResolved -ine $dstResolved) {
-    foreach ($item in 'rattle.exe', 'rattle_host.dll', 'emit_ptx.exe', 'gpu.exe', 'cargo-rattle.exe', 'cargo-rattle', 'cargo_rattle.py', 'cargo-rattle.cmd', 'VERSION.txt', 'SHA256SUMS', 'rattle-win.ps1', 'install.ps1') {
+    foreach ($item in 'rattle.exe', 'rattle_host.dll', 'emit_ptx.exe', 'gpu.exe', 'cargo-rattle.exe', 'cargo-rattle', 'cargo_rattle.py', 'cargo-rattle.cmd', 'VERSION.txt', 'SHA256SUMS', 'rattle-win.ps1', 'install.ps1', 'windows_prove.py') {
         $p = Join-Path $src $item
         if (Test-Path $p) { Copy-Item -Force $p (Join-Path $Dest $item) }
     }
