@@ -341,18 +341,21 @@ def run_stage(
     staged_dir: Path,
     out_dir: Path,
     whole: bool = False,
+    optimize: bool = False,
+    profile_path: Path | None = None,
+    reuse_existing: bool = False,
     check_dir: Path | None = None,
     jobs: int = 1,
     rattle_version: str | None = None,
     rattle_commit: str | None = None,
 ) -> None:
-    if out_dir.exists():
+    if not reuse_existing and out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     compiler = seed_dir / "rattle.exe"
     dll = out_dir / "rattle_host.dll"
     shutil.copy2(seed_dir / "rattle_host.dll", dll)
-    code_step = "bodies" if whole else "object"
+    code_step = "bodies" if (whole or optimize) else "object"
 
     def check_eq(fname: str) -> None:
         if check_dir is not None and not filecmp.cmp(check_dir / fname, out_dir / fname, shallow=False):
@@ -364,6 +367,19 @@ def run_stage(
         crate, root_rel, *deps = row.split()
         plan.append((crate, root_rel, deps))
         deps_map[crate] = set(deps)
+
+    # Topological transitive dependencies per crate (for per-crate -O3 inlining via .rtg)
+    plan_order = [c for c, _, _ in plan]
+    trans_deps: dict[str, list[str]] = {}
+    for c, _, deps in plan:
+        seen: set[str] = set()
+        def _collect(x: str) -> None:
+            for d in deps_map[x]:
+                if d not in seen:
+                    seen.add(d)
+                    _collect(d)
+        _collect(c)
+        trans_deps[c] = [k for k in plan_order if k in seen]
 
     def compile_one(crate: str, root_rel: str, deps: list[str]) -> str:
         dep_args: list[str] = []
@@ -377,7 +393,17 @@ def run_stage(
                 env_args.extend(["--env", f"cli/RATTLE_COMMIT={rattle_commit}"])
         for step in ("interface", "codegen-interface", code_step):
             fname = f"{crate}.{step}"
+            if reuse_existing and (out_dir / fname).is_file():
+                if step == "bodies" and optimize and not (out_dir / f"{crate}.rtg").is_file():
+                    subprocess.run(
+                        [str(compiler), "export", "--library-crates", ",".join(STD_CRATES),
+                         "--crate-name", crate, "--output", f"{crate}.rtg", fname],
+                        cwd=out_dir, check=True,
+                    )
+                continue
             flags = ["--baseline"] if step == "object" else []
+            if step == "bodies" and optimize:
+                flags = ["--export-output", f"{crate}.rtg"]
             subprocess.run(
                 [str(compiler), step, *TARGET_FLAGS, "--crate-name", crate, "--output", fname,
                  *env_args, *dep_args, *flags, str(staged_dir / root_rel)],
@@ -408,6 +434,80 @@ def run_stage(
                     if len(done) % 30 == 0 or len(done) == len(plan):
                         print(f"  [{out_dir.name}] {len(done)}/{len(plan)} crates", flush=True)
 
+    if optimize:
+        # Parallel per-crate -O3 (--profile) matching bootstrap.sh Stage 4/5.
+        # All 213 crates are completely independent once *.bodies + *.rtg exist; sort largest-first to eliminate tail lag.
+        opt_order = sorted(plan_order, key=lambda c: (out_dir / f"{c}.bodies").stat().st_size, reverse=True)
+        prof_args = ["--profile", str(profile_path)] if (profile_path and profile_path.is_file()) else []
+
+        def opt_one(crate: str) -> str:
+            out_obj = f"{crate}.compiler.object" if crate in STD_CRATES else f"{crate}.object"
+            if reuse_existing and (out_dir / out_obj).is_file():
+                return crate
+            exports = [f"{d}.rtg" for d in trans_deps[crate]]
+            subprocess.run(
+                [str(compiler), "object", *TARGET_FLAGS, "--crate-name", crate,
+                 "--output", out_obj, "-O3", *prof_args, f"{crate}.bodies", *exports],
+                cwd=out_dir, check=True,
+            )
+            check_eq(out_obj)
+            return crate
+
+        print(f"  [{out_dir.name}] optimizing {len(opt_order)} crates with -O3 (jobs={jobs})...", flush=True)
+        if jobs <= 1:
+            for idx, c in enumerate(opt_order, 1):
+                opt_one(c)
+                if idx % 20 == 0 or idx == len(opt_order):
+                    print(f"  [{out_dir.name} -O3] {idx}/{len(opt_order)} crates", flush=True)
+        else:
+            done_n = 0
+            with ThreadPoolExecutor(max_workers=jobs) as pool:
+                futs = {pool.submit(opt_one, c): c for c in opt_order}
+                while futs:
+                    finished, _ = wait(futs, return_when=FIRST_COMPLETED)
+                    for fut in finished:
+                        futs.pop(fut)
+                        fut.result()
+                        done_n += 1
+                        if done_n % 20 == 0 or done_n == len(opt_order):
+                            print(f"  [{out_dir.name} -O3] {done_n}/{len(opt_order)} crates", flush=True)
+
+        objects = sorted(
+            f"{c}.compiler.object" if c in STD_CRATES else f"{c}.object"
+            for c in plan_order if c != "rattle"
+        )
+        subprocess.run(
+            [str(compiler), "link", "--unproved", *TARGET_FLAGS, "--crate-name", "rattle",
+             "--image", "rattle_host.dll", "--output", "rattle.exe", "rattle.object", *objects],
+            cwd=out_dir, check=True,
+        )
+        subprocess.run([str(out_dir / "rattle.exe"), "--help"], cwd=out_dir, check=True, stdout=subprocess.DEVNULL)
+        check_eq("rattle.exe")
+        print(f"  [{out_dir.name}] linked -O3 rattle.exe ({(out_dir / 'rattle.exe').stat().st_size:,} bytes)", flush=True)
+
+        # Use the freshly built -O3 rattle.exe (much faster than a baseline seed!) to emit clean
+        # baseline std/*.object and unprofiled -O3 std/*.optimized for user builds.
+        fast_compiler = out_dir / "rattle.exe"
+        plan_rows = {r.split()[0]: r.split() for r in (staged_dir / "plan").read_text(encoding="utf-8").splitlines()}
+        std_exports: list[str] = []
+        for sc in STD_CRATES:
+            _, root_rel, *deps = plan_rows[sc]
+            dep_args = []
+            for d in deps:
+                dep_args.extend(["--interface", f"{d}.interface", "--codegen-interface", f"{d}.codegen-interface"])
+            subprocess.run(
+                [str(fast_compiler), "object", *TARGET_FLAGS, "--crate-name", sc, "--output", f"{sc}.object",
+                 *dep_args, "--baseline", str(staged_dir / root_rel)],
+                cwd=out_dir, check=True,
+            )
+            subprocess.run(
+                [str(fast_compiler), "object", *TARGET_FLAGS, "--crate-name", sc, "-O3",
+                 "--output", f"{sc}.optimized", f"{sc}.bodies", *std_exports],
+                cwd=out_dir, check=True,
+            )
+            std_exports.append(f"{sc}.rtg")
+        return
+
     inputs = [f"{crate}.{code_step}" for crate, _, _ in plan]
 
     inputs.remove(f"rattle.{code_step}")
@@ -437,7 +537,7 @@ def run_stage(
     # Ensure every std crate also has .bodies, .export (.rtg), and -O3 .optimized (.rts) so cargo-rattle --release,
     # --lib --release, and `cargo-rattle ptx` work out of the box.
     plan_rows = {r.split()[0]: r.split() for r in (staged_dir / "plan").read_text(encoding="utf-8").splitlines()}
-    std_exports: list[str] = []
+    std_exports = []
     for sc in STD_CRATES:
         _, root_rel, *deps = plan_rows[sc]
         dep_args = []
@@ -472,6 +572,7 @@ def build_emit_ptx_native(
     staged_dir: Path,
     stage_dir: Path,
     whole: bool = False,
+    optimize: bool = False,
     rattle_version: str | None = None,
     rattle_commit: str | None = None,
 ) -> Path:
@@ -486,15 +587,30 @@ def build_emit_ptx_native(
     labels = ordered_crates(rattle_dir, "compiler/cli/emit_ptx")
     ptx_staged = ptx_work / "src"
     ptx_staged.mkdir(parents=True, exist_ok=True)
-    code_step = "bodies" if whole else "object"
+    code_step = "bodies" if (whole or optimize) else "object"
+
+    # Transitive dependencies for per-crate -O3
+    ptx_names = [crate_name(l) for l in labels]
+    ptx_deps_map = {crate_name(l): [crate_name(d) for d in crate_deps(rattle_dir, l)] for l in labels}
+    ptx_trans: dict[str, list[str]] = {}
+    for nm in ptx_names:
+        seen: set[str] = set()
+        def _walk(x: str) -> None:
+            for d in ptx_deps_map[x]:
+                if d not in seen:
+                    seen.add(d)
+                    _walk(d)
+        _walk(nm)
+        ptx_trans[nm] = [k for k in ptx_names if k in seen]
+
     inputs: list[str] = []
     for label in labels:
         name = crate_name(label)
         root_p = crate_root(rattle_dir, build_dir, label)
         copy_deref_tree(root_p.parent, ptx_staged / name / "src")
-        deps = [crate_name(d) for d in crate_deps(rattle_dir, label)]
-        for ext in ("interface", "codegen-interface", code_step):
-            src_art = stage_dir / f"{name}.{ext}"
+        deps = ptx_deps_map[name]
+        for ext in ("interface", "codegen-interface", code_step, "rtg", "object"):
+            src_art = stage_dir / f"{name}.compiler.object" if (ext == "object" and optimize and name in STD_CRATES) else (stage_dir / f"{name}.{ext}")
             if src_art.is_file():
                 shutil.copy2(src_art, ptx_work / f"{name}.{ext}")
         dep_args: list[str] = []
@@ -510,14 +626,21 @@ def build_emit_ptx_native(
             fname = f"{name}.{step}"
             if (ptx_work / fname).is_file():
                 continue
-            flags = ["--baseline"] if step == "object" else []
+            flags = ["--baseline"] if step == "object" else (["--export-output", f"{name}.rtg"] if (step == "bodies" and optimize) else [])
             subprocess.run(
                 [str(compiler), step, *TARGET_FLAGS, "--crate-name", name, "--output", fname,
                  *env_args, *dep_args, *flags, str(ptx_staged / name / "src" / root_p.name)],
                 cwd=ptx_work, check=True,
             )
+        if optimize and not (ptx_work / f"{name}.object").is_file():
+            exports = [f"{d}.rtg" for d in ptx_trans[name]]
+            subprocess.run(
+                [str(compiler), "object", *TARGET_FLAGS, "--crate-name", name,
+                 "--output", f"{name}.object", "-O3", f"{name}.bodies", *exports],
+                cwd=ptx_work, check=True,
+            )
         if name != "emit_ptx":
-            inputs.append(f"{name}.{code_step}")
+            inputs.append(f"{name}.object" if optimize else f"{name}.{code_step}")
 
     if whole:
         subprocess.run(
@@ -740,9 +863,13 @@ def main() -> int:
     ap.add_argument("--seed", type=Path, required=True, help="Directory holding prebuilt rattle.exe and rattle_host.dll")
     ap.add_argument("--out", type=Path, default=None, help="Output bundle directory (default: rattle/build/windows-native)")
     ap.add_argument("--antt", type=Path, default=None, help="Optional native antt.exe to regenerate listings/src/lib.rt")
-    ap.add_argument("--whole-program", action="store_true", help="Compile compiler crates with -O3 --whole-program")
+    ap.add_argument("--whole-program", action="store_true", help="Compile compiler crates as a single -O3 --whole-program object")
+    ap.add_argument("--optimize", action="store_true", help="Compile each crate in parallel with -O3 --profile (matches bootstrap.sh Stage 4/5)")
     ap.add_argument("--verify-self-host", action="store_true", help="Run 2-generation build and verify byte-identical rattle.exe")
     ap.add_argument("--rebuild-host-dll", action="store_true", help="Also rebuild rattle_host.dll natively on Windows via build.ps1")
+    ap.add_argument("--host-dll", type=Path, default=None, help="Use a prebuilt verified rattle_host.dll instead of seed's DLL")
+    ap.add_argument("--host-backend", default=None, help="Host DLL backend label for VERSION.txt")
+    ap.add_argument("--reuse-stage1", action="store_true", help="Reuse existing stage1 artifacts in work dir when present")
     ap.add_argument("--jobs", type=int, default=1, help="Parallel crate workers respecting dependency DAG (default: 1)")
     ap.add_argument("--rattle-version", default=None, help="Version string stamped into cli/RATTLE_VERSION")
     ap.add_argument("--rattle-commit", default=None, help="Commit hash stamped into cli/RATTLE_COMMIT (defaults to git HEAD)")
@@ -762,8 +889,14 @@ def main() -> int:
     prepare_sources_native(rattle_dir, build_dir, staged_dir)
 
     effective_seed = seed_dir
-    host_backend = "inherited-from-seed"
-    if args.rebuild_host_dll:
+    host_backend = args.host_backend or "inherited-from-seed"
+    if args.host_dll is not None:
+        effective_seed = work_root / "seed-with-new-dll"
+        effective_seed.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(seed_dir / "rattle.exe", effective_seed / "rattle.exe")
+        shutil.copy2(args.host_dll.resolve(), effective_seed / "rattle_host.dll")
+        host_backend = args.host_backend or "native-windows-msvc"
+    elif args.rebuild_host_dll:
         shims_path = work_root / "antt.shims"
         generate_shims_native(seed_dir, staged_dir, shims_path)
         dll_work = work_root / "host-dll"
@@ -777,7 +910,7 @@ def main() -> int:
         effective_seed.mkdir(parents=True, exist_ok=True)
         shutil.copy2(seed_dir / "rattle.exe", effective_seed / "rattle.exe")
         shutil.copy2(dll_work / "rattle_host.dll", effective_seed / "rattle_host.dll")
-        host_backend = "native-windows-msvc"
+        host_backend = args.host_backend or "native-windows-msvc"
 
     rattle_commit = args.rattle_commit
     if rattle_commit is None:
@@ -788,12 +921,16 @@ def main() -> int:
         except Exception:
             rattle_commit = None
 
+    profile_path = rattle_dir / "compiler" / "cli" / "rattle" / "profile.txt"
     stage1 = work_root / "stage1"
     run_stage(
         effective_seed,
         staged_dir,
         stage1,
         whole=args.whole_program,
+        optimize=args.optimize,
+        profile_path=profile_path if args.optimize else None,
+        reuse_existing=args.reuse_stage1,
         jobs=args.jobs,
         rattle_version=args.rattle_version,
         rattle_commit=rattle_commit,
@@ -806,6 +943,8 @@ def main() -> int:
             staged_dir,
             stage2,
             whole=args.whole_program,
+            optimize=args.optimize,
+            profile_path=profile_path if args.optimize else None,
             check_dir=stage1,
             jobs=args.jobs,
             rattle_version=args.rattle_version,
@@ -821,6 +960,7 @@ def main() -> int:
             staged_dir,
             final_stage,
             whole=args.whole_program,
+            optimize=args.optimize,
             rattle_version=args.rattle_version,
             rattle_commit=rattle_commit,
         )
