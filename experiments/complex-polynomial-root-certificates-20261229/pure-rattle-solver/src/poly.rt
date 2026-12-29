@@ -1,0 +1,546 @@
+// Copyright 2026 Rattle Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Exact univariate polynomials over Q(i)[x], Euclidean GCD, square-free
+//! decomposition, strict Cauchy L1 root bound, exact complex interval Horner
+//! and shifted Taylor-Horner enclosures, and integrated proved ray-crossing.
+
+use crate::bigint::{exact_det_sign, Gaussian, Nat, Rat};
+use crate::proved_core::{box_excludes_zero_signs, ray_crossing_code};
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub(crate) struct Poly {
+    pub(crate) coeffs: Vec<Gaussian>,
+}
+
+impl Poly {
+    pub(crate) fn trim(mut coeffs: Vec<Gaussian>) -> Poly {
+        loop {
+            let n = coeffs.len();
+            if n == 0 {
+                break;
+            }
+            let last_idx = n - 1;
+            let is_z = match coeffs.get(last_idx) {
+                Some(c) => c.is_zero(),
+                None => break,
+            };
+            if is_z {
+                let _ = coeffs.pop();
+            } else {
+                break;
+            }
+        }
+        Poly { coeffs }
+    }
+
+    pub(crate) fn zero() -> Poly {
+        Poly { coeffs: Vec::new() }
+    }
+
+    pub(crate) fn one() -> Poly {
+        Poly {
+            coeffs: vec![Gaussian::one()],
+        }
+    }
+
+    pub(crate) fn is_zero(&self) -> bool {
+        self.coeffs.is_empty()
+    }
+
+    pub(crate) fn is_one(&self) -> bool {
+        if self.coeffs.len() != 1 {
+            return false;
+        }
+        match self.coeffs.get(0) {
+            Some(c) => c.is_one(),
+            None => false,
+        }
+    }
+
+    pub(crate) fn degree(&self) -> usize {
+        let n = self.coeffs.len();
+        if n == 0 { 0 } else { n - 1 }
+    }
+
+    pub(crate) fn coeff(&self, i: usize) -> Gaussian {
+        match self.coeffs.get(i) {
+            Some(c) => c.clone(),
+            None => Gaussian::zero(),
+        }
+    }
+
+    pub(crate) fn leading(&self) -> Option<Gaussian> {
+        let n = self.coeffs.len();
+        if n == 0 {
+            return None;
+        }
+        match self.coeffs.get(n - 1) {
+            Some(c) => Some(c.clone()),
+            None => None,
+        }
+    }
+
+    pub(crate) fn monic(&self) -> Option<Poly> {
+        let lead = self.leading()?;
+        if lead.is_zero() {
+            return None;
+        }
+        let mut out: Vec<Gaussian> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.coeffs.len() {
+            let q = self.coeff(i).div(&lead)?;
+            out.push(q);
+            i = match i.checked_add(1) {
+                Some(next) => next,
+                None => return None,
+            };
+        }
+        Some(Self::trim(out))
+    }
+
+    pub(crate) fn mul(&self, b: &Poly) -> Poly {
+        if self.is_zero() || b.is_zero() {
+            return Self::zero();
+        }
+        let na = self.coeffs.len();
+        let nb = b.coeffs.len();
+        let sum_len = match na.checked_add(nb) {
+            Some(s) => s,
+            None => return Self::zero(),
+        };
+        if sum_len == 0 {
+            return Self::zero();
+        }
+        let out_len = sum_len - 1;
+        let mut out: Vec<Gaussian> = Vec::new();
+        let mut k: usize = 0;
+        while k < out_len {
+            out.push(Gaussian::zero());
+            k = match k.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        let mut i: usize = 0;
+        while i < na {
+            let ci = self.coeff(i);
+            let mut j: usize = 0;
+            while j < nb {
+                let idx = match i.checked_add(j) {
+                    Some(x) => x,
+                    None => break,
+                };
+                let prod = ci.mul(&b.coeff(j));
+                let cur = match out.get(idx) {
+                    Some(v) => v.clone(),
+                    None => Gaussian::zero(),
+                };
+                let updated = cur.add(&prod);
+                if let Some(slot) = out.get_mut(idx) {
+                    *slot = updated;
+                }
+                j = match j.checked_add(1) {
+                    Some(next) => next,
+                    None => break,
+                };
+            }
+            i = match i.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        Self::trim(out)
+    }
+
+    pub(crate) fn pow_u64(&self, mut exp: u64) -> Poly {
+        let mut res = Self::one();
+        let mut base = self.clone();
+        while exp > 0 {
+            if (exp & 1u64) == 1 {
+                res = res.mul(&base);
+            }
+            exp = exp >> 1;
+            if exp > 0 {
+                base = base.mul(&base);
+            }
+        }
+        res
+    }
+
+    pub(crate) fn deriv(&self) -> Poly {
+        let n = self.coeffs.len();
+        if n <= 1 {
+            return Self::zero();
+        }
+        let mut out: Vec<Gaussian> = Vec::new();
+        let mut i: usize = 1;
+        while i < n {
+            let factor = Gaussian::from_rat(Rat::from_u64(i as u64));
+            out.push(self.coeff(i).mul(&factor));
+            i = match i.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        Self::trim(out)
+    }
+
+    pub(crate) fn div_rem(&self, b: &Poly) -> Option<(Poly, Poly)> {
+        if b.is_zero() {
+            return None;
+        }
+        let nb = b.coeffs.len();
+        let b_lead = b.leading()?;
+        let mut x = self.clone();
+        let q_len = if self.coeffs.len() >= nb {
+            match (self.coeffs.len() - nb).checked_add(1) {
+                Some(v) => v,
+                None => return None,
+            }
+        } else {
+            0
+        };
+        let mut q: Vec<Gaussian> = Vec::new();
+        let mut k: usize = 0;
+        while k < q_len {
+            q.push(Gaussian::zero());
+            k = match k.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        while x.coeffs.len() >= nb {
+            let nx = x.coeffs.len();
+            let shift = nx - nb;
+            let x_lead = x.leading()?;
+            let t = x_lead.div(&b_lead)?;
+            if let Some(slot) = q.get_mut(shift) {
+                *slot = t.clone();
+            }
+            let mut i: usize = 0;
+            while i < nb {
+                let idx = match i.checked_add(shift) {
+                    Some(v) => v,
+                    None => break,
+                };
+                let sub_val = t.mul(&b.coeff(i));
+                let cur = x.coeff(idx);
+                let updated = cur.sub(&sub_val);
+                if let Some(slot) = x.coeffs.get_mut(idx) {
+                    *slot = updated;
+                }
+                i = match i.checked_add(1) {
+                    Some(next) => next,
+                    None => break,
+                };
+            }
+            x = Self::trim(x.coeffs);
+        }
+        Some((Self::trim(q), x))
+    }
+
+    pub(crate) fn div_exact(&self, b: &Poly) -> Option<Poly> {
+        let (q, r) = self.div_rem(b)?;
+        if !r.is_zero() {
+            return None;
+        }
+        Some(q)
+    }
+
+    pub(crate) fn gcd(mut a: Poly, mut b: Poly) -> Option<Poly> {
+        while !b.is_zero() {
+            let (_, r) = a.div_rem(&b)?;
+            a = b;
+            b = r;
+        }
+        if a.is_zero() {
+            Some(Self::zero())
+        } else {
+            a.monic()
+        }
+    }
+
+    /// Yun/Musser exact square-free decomposition over Q(i)[x].
+    pub(crate) fn squarefree_factors(&self) -> Option<Vec<(Poly, u64)>> {
+        let p = self.monic()?;
+        if p.coeffs.len() <= 1 {
+            return Some(Vec::new());
+        }
+        let dp = p.deriv();
+        let mut c = Self::gcd(p.clone(), dp)?;
+        let mut w = p.div_exact(&c)?;
+        let mut i: u64 = 1;
+        let mut factors: Vec<(Poly, u64)> = Vec::new();
+        while w.coeffs.len() > 1 {
+            let y = Self::gcd(w.clone(), c.clone())?;
+            let z = w.div_exact(&y)?;
+            if z.coeffs.len() > 1 {
+                let zm = z.monic()?;
+                factors.push((zm, i));
+            }
+            w = y.clone();
+            c = c.div_exact(&y)?;
+            i = match i.checked_add(1) {
+                Some(next) => next,
+                None => return None,
+            };
+        }
+        Some(factors)
+    }
+
+    /// Strict leading-term Cauchy L1 root bound: smallest power of two B >= 1
+    /// such that sum_{i=0}^{n-1} (|Re(p_i)| + |Im(p_i)|) * B^i < B^n.
+    pub(crate) fn strict_bound_check(&self, b_nat: &Nat) -> Option<bool> {
+        let p = self.monic()?;
+        let n = p.degree();
+        let b_rat = Rat::from_nat(b_nat.clone());
+        let mut b_pow = Rat::one();
+        let mut acc = Rat::zero();
+        let mut i: usize = 0;
+        while i < n {
+            let term = p.coeff(i).l1_bound().mul(&b_pow);
+            acc = acc.add(&term);
+            b_pow = b_pow.mul(&b_rat);
+            i = match i.checked_add(1) {
+                Some(next) => next,
+                None => return None,
+            };
+        }
+        Some(acc.lt(&b_pow))
+    }
+
+    pub(crate) fn root_bound(&self) -> Option<Nat> {
+        let p = self.monic()?;
+        let mut b = Nat::one();
+        let mut guard: usize = 0;
+        while guard < 8192 {
+            if p.strict_bound_check(&b)? {
+                return Some(b);
+            }
+            b = b.shl1();
+            guard = match guard.checked_add(1) {
+                Some(next) => next,
+                None => return None,
+            };
+        }
+        None
+    }
+
+    pub(crate) fn eval_at(&self, z: &Gaussian) -> Gaussian {
+        let mut v = Gaussian::zero();
+        let mut i = self.coeffs.len();
+        while i > 0 {
+            i = i - 1;
+            v = v.mul(z).add(&self.coeff(i));
+        }
+        v
+    }
+
+    /// Exact synthetic Taylor expansion P(center + u) over Q(i).
+    pub(crate) fn shift_coeffs(&self, center: &Gaussian) -> Vec<Gaussian> {
+        let mut co: Vec<Gaussian> = Vec::new();
+        let mut idx = self.coeffs.len();
+        while idx > 0 {
+            idx = idx - 1;
+            let new_len = match co.len().checked_add(1) {
+                Some(v) => v,
+                None => break,
+            };
+            let mut next_co: Vec<Gaussian> = Vec::new();
+            let mut k: usize = 0;
+            while k < new_len {
+                next_co.push(Gaussian::zero());
+                k = match k.checked_add(1) {
+                    Some(v) => v,
+                    None => break,
+                };
+            }
+            let mut i: usize = 0;
+            while i < co.len() {
+                let ci = match co.get(i) {
+                    Some(c) => c.clone(),
+                    None => Gaussian::zero(),
+                };
+                let prod = center.mul(&ci);
+                let cur_i = match next_co.get(i) {
+                    Some(v) => v.clone(),
+                    None => Gaussian::zero(),
+                };
+                if let Some(slot) = next_co.get_mut(i) {
+                    *slot = cur_i.add(&prod);
+                }
+                if let Some(i1) = i.checked_add(1) {
+                    let cur_i1 = match next_co.get(i1) {
+                        Some(v) => v.clone(),
+                        None => Gaussian::zero(),
+                    };
+                    if let Some(slot) = next_co.get_mut(i1) {
+                        *slot = cur_i1.add(&ci);
+                    }
+                }
+                i = match i.checked_add(1) {
+                    Some(v) => v,
+                    None => break,
+                };
+            }
+            let a_val = self.coeff(idx);
+            let cur0 = match next_co.get(0) {
+                Some(v) => v.clone(),
+                None => Gaussian::zero(),
+            };
+            if let Some(slot) = next_co.get_mut(0) {
+                *slot = cur0.add(&a_val);
+            }
+            co = next_co;
+        }
+        co
+    }
+}
+
+// =========================================================================
+// Exact rational interval arithmetic & complex interval Horner
+// =========================================================================
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub(crate) struct Interval {
+    pub(crate) lo: Rat,
+    pub(crate) hi: Rat,
+}
+
+impl Interval {
+    pub(crate) fn point(x: Rat) -> Interval {
+        Interval {
+            lo: x.clone(),
+            hi: x,
+        }
+    }
+
+    pub(crate) fn from_endpoints(a: &Rat, b: &Rat) -> Interval {
+        if a.le(b) {
+            Interval {
+                lo: a.clone(),
+                hi: b.clone(),
+            }
+        } else {
+            Interval {
+                lo: b.clone(),
+                hi: a.clone(),
+            }
+        }
+    }
+
+    pub(crate) fn add(&self, b: &Interval) -> Interval {
+        Interval {
+            lo: self.lo.add(&b.lo),
+            hi: self.hi.add(&b.hi),
+        }
+    }
+
+    pub(crate) fn sub(&self, b: &Interval) -> Interval {
+        Interval {
+            lo: self.lo.sub(&b.hi),
+            hi: self.hi.sub(&b.lo),
+        }
+    }
+
+    pub(crate) fn mul(&self, b: &Interval) -> Interval {
+        let p1 = self.lo.mul(&b.lo);
+        let p2 = self.lo.mul(&b.hi);
+        let p3 = self.hi.mul(&b.lo);
+        let p4 = self.hi.mul(&b.hi);
+        let lo = Rat::min_of(&Rat::min_of(&p1, &p2), &Rat::min_of(&p3, &p4));
+        let hi = Rat::max_of(&Rat::max_of(&p1, &p2), &Rat::max_of(&p3, &p4));
+        Interval { lo, hi }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub(crate) struct ComplexBox {
+    pub(crate) re: Interval,
+    pub(crate) im: Interval,
+}
+
+impl ComplexBox {
+    /// Checks zero-exclusion via the formally proved `box_excludes_zero_signs` kernel.
+    pub(crate) fn excludes_zero_flag(&self) -> u64
+        ensures bound { result ≤ 1 }
+    {
+        box_excludes_zero_signs(
+            self.re.lo.sign_code(),
+            self.re.hi.sign_code(),
+            self.im.lo.sign_code(),
+            self.im.hi.sign_code(),
+        )
+    }
+}
+
+pub(crate) fn interval_horner(coeffs: &[Gaussian], zr: &Interval, zi: &Interval) -> ComplexBox {
+    let mut vr = Interval::point(Rat::zero());
+    let mut vi = Interval::point(Rat::zero());
+    let mut i = coeffs.len();
+    while i > 0 {
+        i = i - 1;
+        let c = match coeffs.get(i) {
+            Some(v) => v.clone(),
+            None => Gaussian::zero(),
+        };
+        let wr = vr.mul(zr).sub(&vi.mul(zi)).add(&Interval::point(c.re));
+        let wi = vr.mul(zi).add(&vi.mul(zr)).add(&Interval::point(c.im));
+        vr = wr;
+        vi = wi;
+    }
+    ComplexBox { re: vr, im: vi }
+}
+
+/// Exact interval enclosure for P(z) on the segment [a, b]. Uses direct interval
+/// Horner first, then exact shifted Taylor-Horner centered at the midpoint and
+/// intersects both enclosures to cancel dependency near clustered roots.
+pub(crate) fn enclosure(p: &Poly, a: &Gaussian, b: &Gaussian) -> Option<ComplexBox> {
+    let zr = Interval::from_endpoints(&a.re, &b.re);
+    let zi = Interval::from_endpoints(&a.im, &b.im);
+    let direct = interval_horner(&p.coeffs, &zr, &zi);
+    if direct.excludes_zero_flag() == 1 {
+        return Some(direct);
+    }
+    let m = Gaussian::from_pair(a.re.add(&b.re).half(), a.im.add(&b.im).half());
+    let dr = Interval {
+        lo: zr.lo.sub(&m.re),
+        hi: zr.hi.sub(&m.re),
+    };
+    let di = Interval {
+        lo: zi.lo.sub(&m.im),
+        hi: zi.hi.sub(&m.im),
+    };
+    let shifted_coeffs = p.shift_coeffs(&m);
+    let shifted = interval_horner(&shifted_coeffs, &dr, &di);
+    let re_lo = Rat::max_of(&direct.re.lo, &shifted.re.lo);
+    let re_hi = Rat::min_of(&direct.re.hi, &shifted.re.hi);
+    let im_lo = Rat::max_of(&direct.im.lo, &shifted.im.lo);
+    let im_hi = Rat::min_of(&direct.im.hi, &shifted.im.hi);
+    if re_lo.gt(&re_hi) || im_lo.gt(&im_hi) {
+        return None;
+    }
+    Some(ComplexBox {
+        re: Interval {
+            lo: re_lo,
+            hi: re_hi,
+        },
+        im: Interval {
+            lo: im_lo,
+            hi: im_hi,
+        },
+    })
+}
+
+/// Integrated proved ray-crossing code for directed image segment za -> zb.
+/// Computes exact determinant sign via `exact_det_sign` -> `proved_core::det_sign_from_cross`,
+/// then evaluates crossing via `proved_core::ray_crossing_code`.
+pub(crate) fn segment_ray_code(za: &Gaussian, zb: &Gaussian) -> u64
+    ensures bound { result ≤ 2 }
+{
+    let y0 = za.im.sign_code();
+    let y1 = zb.im.sign_code();
+    let det = exact_det_sign(za, zb);
+    ray_crossing_code(y0, y1, det)
+}

@@ -1,0 +1,1284 @@
+// Copyright 2026 Rattle Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure-Rattle arbitrary-precision natural numbers (radix 2^64), signed
+//! integers, exact rationals Q, and Gaussian rationals Q(i).
+//!
+//! Every limb carry, borrow, multiply-add, division, right-shift, and sign
+//! algebra step delegates to the formally proved total kernels in `proved_core`.
+
+use crate::proved_core::{
+    add_carry, det_sign_from_cross, diff_sign_ordered, div_limb, mul_add, product_sign, shr1_limb,
+    sub_borrow,
+};
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub(crate) struct Nat {
+    pub(crate) v: Vec<u64>,
+}
+
+impl Nat {
+    pub(crate) fn normalized(mut v: Vec<u64>) -> Nat {
+        loop {
+            let n = v.len();
+            if n == 0 {
+                break;
+            }
+            let last_idx = n - 1;
+            let last_val = match v.get(last_idx) {
+                Some(x) => *x,
+                None => break,
+            };
+            if last_val == 0 {
+                let _ = v.pop();
+            } else {
+                break;
+            }
+        }
+        Nat { v }
+    }
+
+    pub(crate) fn zero() -> Nat {
+        Nat { v: Vec::new() }
+    }
+
+    pub(crate) fn one() -> Nat {
+        Nat { v: vec![1u64] }
+    }
+
+    pub(crate) fn word(a: u64) -> Nat {
+        if a == 0 {
+            Self::zero()
+        } else {
+            Nat { v: vec![a] }
+        }
+    }
+
+    pub(crate) fn is_zero(&self) -> bool {
+        self.v.is_empty()
+    }
+
+    pub(crate) fn is_one(&self) -> bool {
+        if self.v.len() != 1 {
+            return false;
+        }
+        match self.v.get(0) {
+            Some(x) => *x == 1,
+            None => false,
+        }
+    }
+
+    pub(crate) fn is_even(&self) -> bool {
+        match self.v.get(0) {
+            Some(x) => (*x & 1u64) == 0,
+            None => true,
+        }
+    }
+
+    pub(crate) fn limb(&self, i: usize) -> u64 {
+        match self.v.get(i) {
+            Some(x) => *x,
+            None => 0,
+        }
+    }
+
+    /// Compare magnitudes: 0 => equal, 1 => self < other, 2 => self > other.
+    pub(crate) fn cmp_code(&self, b: &Nat) -> u64
+        ensures bound { result ≤ 2 }
+    {
+        let na = self.v.len();
+        let nb = b.v.len();
+        if na < nb {
+            return 1;
+        }
+        if na > nb {
+            return 2;
+        }
+        let mut i = na;
+        while i > 0 {
+            i = i - 1;
+            let a_i = self.limb(i);
+            let b_i = b.limb(i);
+            if a_i < b_i {
+                return 1;
+            }
+            if a_i > b_i {
+                return 2;
+            }
+        }
+        0
+    }
+
+    pub(crate) fn add(&self, b: &Nat) -> Nat {
+        let na = self.v.len();
+        let nb = b.v.len();
+        let n = if na > nb { na } else { nb };
+        let mut out: Vec<u64> = Vec::new();
+        let mut carry: u64 = 0;
+        let mut i: usize = 0;
+        while i < n {
+            let c = if carry <= 1 { carry } else { 0 };
+            let (lo, hi) = add_carry(self.limb(i), b.limb(i), c);
+            out.push(lo);
+            carry = hi;
+            i = match i.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        if carry > 0 {
+            out.push(carry);
+        }
+        Self::normalized(out)
+    }
+
+    pub(crate) fn sub_checked(&self, b: &Nat) -> Option<Nat> {
+        if self.cmp_code(b) == 1 {
+            return None;
+        }
+        let n = self.v.len();
+        let mut out: Vec<u64> = Vec::new();
+        let mut borrow: u64 = 0;
+        let mut i: usize = 0;
+        while i < n {
+            let br = if borrow <= 1 { borrow } else { 0 };
+            let (lo, hi) = sub_borrow(self.limb(i), b.limb(i), br);
+            out.push(lo);
+            borrow = hi;
+            i = match i.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        if borrow != 0 {
+            return None;
+        }
+        Some(Self::normalized(out))
+    }
+
+    pub(crate) fn mul(&self, b: &Nat) -> Nat {
+        if self.is_zero() || b.is_zero() {
+            return Self::zero();
+        }
+        let na = self.v.len();
+        let nb = b.v.len();
+        let total_len = match na.checked_add(nb) {
+            Some(t) => t,
+            None => return Self::zero(),
+        };
+        let mut out: Vec<u64> = Vec::new();
+        let mut k: usize = 0;
+        while k < total_len {
+            out.push(0u64);
+            k = match k.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        let mut i: usize = 0;
+        while i < na {
+            let ai = self.limb(i);
+            let mut carry: u64 = 0;
+            let mut j: usize = 0;
+            while j < nb {
+                let idx = match i.checked_add(j) {
+                    Some(x) => x,
+                    None => break,
+                };
+                let cur = match out.get(idx) {
+                    Some(v) => *v,
+                    None => 0,
+                };
+                let (lo, hi) = mul_add(ai, b.limb(j), cur, carry);
+                if let Some(slot) = out.get_mut(idx) {
+                    *slot = lo;
+                }
+                carry = hi;
+                j = match j.checked_add(1) {
+                    Some(next) => next,
+                    None => break,
+                };
+            }
+            if let Some(end_idx) = i.checked_add(nb) {
+                if let Some(slot) = out.get_mut(end_idx) {
+                    *slot = carry;
+                }
+            }
+            i = match i.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        Self::normalized(out)
+    }
+
+    pub(crate) fn mul_word(&self, b: u64) -> Nat {
+        if b == 0 || self.is_zero() {
+            return Self::zero();
+        }
+        let n = self.v.len();
+        let mut out: Vec<u64> = Vec::new();
+        let mut carry: u64 = 0;
+        let mut i: usize = 0;
+        while i < n {
+            let (lo, hi) = mul_add(self.limb(i), b, 0, carry);
+            out.push(lo);
+            carry = hi;
+            i = match i.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        if carry > 0 {
+            out.push(carry);
+        }
+        Self::normalized(out)
+    }
+
+    pub(crate) fn shl1(&self) -> Nat {
+        if self.is_zero() {
+            return Self::zero();
+        }
+        let n = self.v.len();
+        let mut out: Vec<u64> = Vec::new();
+        let mut carry: u64 = 0;
+        let mut i: usize = 0;
+        while i < n {
+            let c = if carry <= 1 { carry } else { 0 };
+            let x = self.limb(i);
+            let (lo, hi) = add_carry(x, x, c);
+            out.push(lo);
+            carry = hi;
+            i = match i.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        if carry > 0 {
+            out.push(carry);
+        }
+        Self::normalized(out)
+    }
+
+    pub(crate) fn shr1(&self) -> Nat {
+        if self.is_zero() {
+            return Self::zero();
+        }
+        let n = self.v.len();
+        let mut out: Vec<u64> = Vec::new();
+        let mut k: usize = 0;
+        while k < n {
+            out.push(0u64);
+            k = match k.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        let mut hi_bit: u64 = 0;
+        let mut i = n;
+        while i > 0 {
+            i = i - 1;
+            let hb = if hi_bit <= 1 { hi_bit } else { 0 };
+            let (q, r) = shr1_limb(self.limb(i), hb);
+            if let Some(slot) = out.get_mut(i) {
+                *slot = q;
+            }
+            hi_bit = r;
+        }
+        Self::normalized(out)
+    }
+
+    pub(crate) fn pow2(bits: usize) -> Nat {
+        let words = bits / 64;
+        let rem_bits = bits % 64;
+        let mut v: Vec<u64> = Vec::new();
+        let mut i: usize = 0;
+        while i < words {
+            v.push(0u64);
+            i = match i.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        let top = if rem_bits < 64 {
+            1u64 << rem_bits
+        } else {
+            1u64
+        };
+        v.push(top);
+        Nat { v }
+    }
+
+    pub(crate) fn shift_add_bit(&mut self, bit: u64) {
+        let mut carry = if bit <= 1 { bit } else { 0 };
+        let n = self.v.len();
+        let mut i: usize = 0;
+        while i < n {
+            let x = self.limb(i);
+            let c = if carry <= 1 { carry } else { 0 };
+            let (lo, hi) = add_carry(x, x, c);
+            if let Some(slot) = self.v.get_mut(i) {
+                *slot = lo;
+            }
+            carry = hi;
+            i = match i.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        if carry > 0 {
+            self.v.push(carry);
+        }
+    }
+
+    pub(crate) fn div_word(&self, d: u64) -> Option<(Nat, u64)> {
+        if d == 0 {
+            return None;
+        }
+        if self.is_zero() {
+            return Some((Self::zero(), 0));
+        }
+        let n = self.v.len();
+        let mut out: Vec<u64> = Vec::new();
+        let mut k: usize = 0;
+        while k < n {
+            out.push(0u64);
+            k = match k.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        let mut rem: u64 = 0;
+        let mut i = n;
+        while i > 0 {
+            i = i - 1;
+            let hi = if rem < d { rem } else { 0 };
+            let (q, r) = div_limb(hi, self.limb(i), d);
+            if let Some(slot) = out.get_mut(i) {
+                *slot = q;
+            }
+            rem = r;
+        }
+        Some((Self::normalized(out), rem))
+    }
+
+    pub(crate) fn div_rem(&self, b: &Nat) -> Option<(Nat, Nat)> {
+        if b.is_zero() {
+            return None;
+        }
+        let ord = self.cmp_code(b);
+        if ord == 1 {
+            return Some((Self::zero(), self.clone()));
+        }
+        if ord == 0 {
+            return Some((Self::one(), Self::zero()));
+        }
+        if b.v.len() == 1 {
+            let d = b.limb(0);
+            let (q, r) = self.div_word(d)?;
+            return Some((q, Self::word(r)));
+        }
+        let n = self.v.len();
+        let mut rem = Self::zero();
+        let mut quotient: Vec<u64> = Vec::new();
+        let mut k: usize = 0;
+        while k < n {
+            quotient.push(0u64);
+            k = match k.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        let mut i = n;
+        while i > 0 {
+            i = i - 1;
+            let word_i = self.limb(i);
+            let mut bit: usize = 64;
+            while bit > 0 {
+                bit = bit - 1;
+                let bval = if bit < 64 { (word_i >> bit) & 1u64 } else { 0 };
+                rem.shift_add_bit(bval);
+                if rem.cmp_code(b) != 1 {
+                    rem = rem.sub_checked(b)?;
+                    if bit < 64 {
+                        let mask = 1u64 << bit;
+                        if let Some(slot) = quotient.get_mut(i) {
+                            *slot = *slot | mask;
+                        }
+                    }
+                }
+            }
+        }
+        Some((Self::normalized(quotient), rem))
+    }
+
+    pub(crate) fn trailing_zeros_u64(mut x: u64) -> usize {
+        if x == 0 {
+            return 64;
+        }
+        let mut c: usize = 0;
+        while (x & 1u64) == 0 && c < 64 {
+            x = x >> 1;
+            c = match c.checked_add(1) {
+                Some(v) => v,
+                None => break,
+            };
+        }
+        c
+    }
+
+    pub(crate) fn trailing_zeros(&self) -> usize {
+        let mut i: usize = 0;
+        while i < self.v.len() {
+            let w = self.limb(i);
+            if w != 0 {
+                let w_bits = match i.checked_mul(64) {
+                    Some(v) => v,
+                    None => return 0,
+                };
+                return match w_bits.checked_add(Self::trailing_zeros_u64(w)) {
+                    Some(v) => v,
+                    None => w_bits,
+                };
+            }
+            i = match i.checked_add(1) {
+                Some(v) => v,
+                None => break,
+            };
+        }
+        0
+    }
+
+    /// Returns Some(k) iff self == 2^k, else None. O(limbs) with early exit.
+    pub(crate) fn pow2_exp(&self) -> Option<usize> {
+        let n = self.v.len();
+        if n == 0 {
+            return None;
+        }
+        let last_idx = n - 1;
+        let top = self.limb(last_idx);
+        if top == 0 || (top & (top - 1)) != 0 {
+            return None;
+        }
+        let mut i: usize = 0;
+        while i < last_idx {
+            if self.limb(i) != 0 {
+                return None;
+            }
+            i = i.checked_add(1)?;
+        }
+        let base = last_idx.checked_mul(64)?;
+        base.checked_add(Self::trailing_zeros_u64(top))
+    }
+
+    pub(crate) fn shr_bits(&self, shift: usize) -> Nat {
+        if shift == 0 || self.is_zero() {
+            return self.clone();
+        }
+        let word_shift = shift / 64;
+        let bit_shift = shift % 64;
+        let n = self.v.len();
+        if word_shift >= n {
+            return Self::zero();
+        }
+        let out_len = n - word_shift;
+        let mut out: Vec<u64> = Vec::new();
+        let mut i: usize = 0;
+        while i < out_len {
+            let src = match i.checked_add(word_shift) {
+                Some(v) => v,
+                None => break,
+            };
+            let lo = self.limb(src);
+            let val = if bit_shift == 0 {
+                lo
+            } else if bit_shift < 64 {
+                let inv = 64 - bit_shift;
+                let hi = match src.checked_add(1) {
+                    Some(s1) => self.limb(s1),
+                    None => 0,
+                };
+                let hi_part = if inv < 64 { hi << inv } else { 0 };
+                (lo >> bit_shift) | hi_part
+            } else {
+                0
+            };
+            out.push(val);
+            i = match i.checked_add(1) {
+                Some(v) => v,
+                None => break,
+            };
+        }
+        Self::normalized(out)
+    }
+
+    pub(crate) fn shl_bits(&self, shift: usize) -> Nat {
+        if shift == 0 || self.is_zero() {
+            return self.clone();
+        }
+        let word_shift = shift / 64;
+        let bit_shift = shift % 64;
+        let n = self.v.len();
+        let mut out: Vec<u64> = Vec::new();
+        let mut z: usize = 0;
+        while z < word_shift {
+            out.push(0u64);
+            z = match z.checked_add(1) {
+                Some(v) => v,
+                None => break,
+            };
+        }
+        let mut carry: u64 = 0;
+        let mut i: usize = 0;
+        while i < n {
+            let w = self.limb(i);
+            if bit_shift == 0 {
+                out.push(w);
+            } else if bit_shift < 64 {
+                let inv = 64 - bit_shift;
+                let shifted = (w << bit_shift) | carry;
+                out.push(shifted);
+                carry = if inv < 64 { w >> inv } else { 0 };
+            }
+            i = match i.checked_add(1) {
+                Some(v) => v,
+                None => break,
+            };
+        }
+        if carry != 0 {
+            out.push(carry);
+        }
+        Self::normalized(out)
+    }
+
+    /// Binary Stein's GCD: zero multi-word divisions, O(bits * limbs) shifts & subtractions.
+    pub(crate) fn gcd(mut a: Nat, mut b: Nat) -> Nat {
+        if a.is_zero() {
+            return b;
+        }
+        if b.is_zero() {
+            return a;
+        }
+        if a.v.len() <= 1 && b.v.len() <= 1 {
+            let mut x = a.limb(0);
+            let mut y = b.limb(0);
+            while y != 0 {
+                let (_, r) = div_limb(0, x, y);
+                x = y;
+                y = r;
+            }
+            return Self::word(x);
+        }
+        let za = a.trailing_zeros();
+        let zb = b.trailing_zeros();
+        let common = if za < zb { za } else { zb };
+        a = a.shr_bits(za);
+        b = b.shr_bits(zb);
+        loop {
+            if a.v.len() <= 1 && b.v.len() <= 1 {
+                let mut x = a.limb(0);
+                let mut y = b.limb(0);
+                while y != 0 {
+                    let (_, r) = div_limb(0, x, y);
+                    x = y;
+                    y = r;
+                }
+                return Self::word(x).shl_bits(common);
+            }
+            let ord = a.cmp_code(&b);
+            if ord == 0 {
+                return a.shl_bits(common);
+            }
+            if ord == 1 {
+                let diff = match b.sub_checked(&a) {
+                    Some(d) => d,
+                    None => return Self::one(),
+                };
+                let tz = diff.trailing_zeros();
+                b = diff.shr_bits(tz);
+            } else {
+                let diff = match a.sub_checked(&b) {
+                    Some(d) => d,
+                    None => return Self::one(),
+                };
+                let tz = diff.trailing_zeros();
+                a = diff.shr_bits(tz);
+            }
+        }
+    }
+
+    pub(crate) fn pow_u64(&self, mut exp: u64) -> Nat {
+        let mut res = Self::one();
+        let mut base = self.clone();
+        while exp > 0 {
+            if (exp & 1u64) == 1 {
+                res = res.mul(&base);
+            }
+            exp = exp >> 1;
+            if exp > 0 {
+                base = base.mul(&base);
+            }
+        }
+        res
+    }
+
+    pub(crate) fn parse_bytes(bytes: &[u8]) -> Option<Nat> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let mut n = Self::zero();
+        let mut i: usize = 0;
+        while i < bytes.len() {
+            let ch = match bytes.get(i) {
+                Some(c) => *c,
+                None => return None,
+            };
+            if ch < b'0' || ch > b'9' {
+                return None;
+            }
+            let d = (ch - b'0') as u64;
+            n = n.mul_word(10).add(&Self::word(d));
+            i = match i.checked_add(1) {
+                Some(next) => next,
+                None => return None,
+            };
+        }
+        Some(n)
+    }
+
+    pub(crate) fn to_decimal(&self) -> String {
+        if self.is_zero() {
+            return String::from("0");
+        }
+        let mut chunks: Vec<u64> = Vec::new();
+        let mut cur = self.clone();
+        while !cur.is_zero() {
+            match cur.div_word(1_000_000_000u64) {
+                Some((q, r)) => {
+                    chunks.push(r);
+                    cur = q;
+                }
+                None => break,
+            }
+        }
+        let mut out = String::new();
+        let mut idx = chunks.len();
+        let mut first = true;
+        while idx > 0 {
+            idx = idx - 1;
+            let val = match chunks.get(idx) {
+                Some(x) => *x,
+                None => 0,
+            };
+            if first {
+                push_u64_dec(&mut out, val);
+                first = false;
+            } else {
+                push_u64_dec_padded9(&mut out, val);
+            }
+        }
+        out
+    }
+}
+
+pub(crate) fn push_u64_dec(out: &mut String, mut val: u64) {
+    if val == 0 {
+        out.push('0');
+        return;
+    }
+    let mut digits: Vec<u8> = Vec::new();
+    while val > 0 {
+        let (q, r) = div_limb(0, val, 10);
+        let b = if r < 10 { b'0' + (r as u8) } else { b'0' };
+        digits.push(b);
+        val = q;
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i = i - 1;
+        if let Some(d) = digits.get(i) {
+            out.push(*d as char);
+        }
+    }
+}
+
+fn push_u64_dec_padded9(out: &mut String, mut val: u64) {
+    let mut digits: [u8; 9] = [b'0'; 9];
+    let mut pos: usize = 9;
+    while pos > 0 {
+        pos = pos - 1;
+        let (q, r) = div_limb(0, val, 10);
+        let b = if r < 10 { b'0' + (r as u8) } else { b'0' };
+        if pos < 9 {
+            digits[pos] = b;
+        }
+        val = q;
+    }
+    let mut i: usize = 0;
+    while i < 9 {
+        out.push(digits[i] as char);
+        i = match i.checked_add(1) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+}
+
+// =========================================================================
+// Signed arbitrary-precision integer Int
+// =========================================================================
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub(crate) struct Int {
+    pub(crate) neg: bool,
+    pub(crate) mag: Nat,
+}
+
+impl Int {
+    pub(crate) fn new(neg: bool, mag: Nat) -> Int {
+        if mag.is_zero() {
+            Int { neg: false, mag }
+        } else {
+            Int { neg, mag }
+        }
+    }
+
+    pub(crate) fn zero() -> Int {
+        Int {
+            neg: false,
+            mag: Nat::zero(),
+        }
+    }
+
+    pub(crate) fn one() -> Int {
+        Int {
+            neg: false,
+            mag: Nat::one(),
+        }
+    }
+
+    pub(crate) fn from_i64(x: i64) -> Int {
+        if x == 0 {
+            Self::zero()
+        } else if x > 0 {
+            Int {
+                neg: false,
+                mag: Nat::word(x as u64),
+            }
+        } else {
+            let abs_u: u64 = if x == i64::MIN {
+                9223372036854775808u64
+            } else {
+                (-x) as u64
+            };
+            Int {
+                neg: true,
+                mag: Nat::word(abs_u),
+            }
+        }
+    }
+
+    pub(crate) fn from_u64(x: u64) -> Int {
+        Self::new(false, Nat::word(x))
+    }
+
+    pub(crate) fn is_zero(&self) -> bool {
+        self.mag.is_zero()
+    }
+
+    /// Sign code compatible with `proved_core`: 0=zero, 1=neg, 2=pos.
+    pub(crate) fn sign_code(&self) -> u64
+        ensures bound { result ≤ 2 }
+    {
+        if self.mag.is_zero() {
+            0
+        } else if self.neg {
+            1
+        } else {
+            2
+        }
+    }
+
+    pub(crate) fn negated(&self) -> Int {
+        if self.mag.is_zero() {
+            Self::zero()
+        } else {
+            Int {
+                neg: !self.neg,
+                mag: self.mag.clone(),
+            }
+        }
+    }
+
+    pub(crate) fn add(&self, b: &Int) -> Int {
+        if self.neg == b.neg {
+            return Self::new(self.neg, self.mag.add(&b.mag));
+        }
+        let ord = self.mag.cmp_code(&b.mag);
+        if ord == 0 {
+            Self::zero()
+        } else if ord == 2 {
+            match self.mag.sub_checked(&b.mag) {
+                Some(diff) => Self::new(self.neg, diff),
+                None => Self::zero(),
+            }
+        } else {
+            match b.mag.sub_checked(&self.mag) {
+                Some(diff) => Self::new(b.neg, diff),
+                None => Self::zero(),
+            }
+        }
+    }
+
+    pub(crate) fn sub(&self, b: &Int) -> Int {
+        self.add(&b.negated())
+    }
+
+    pub(crate) fn mul(&self, b: &Int) -> Int {
+        let s = product_sign(self.sign_code(), b.sign_code());
+        if s == 0 {
+            Self::zero()
+        } else {
+            Self::new(s == 1, self.mag.mul(&b.mag))
+        }
+    }
+
+    /// Compare via proved `diff_sign_ordered`: 0 => ==, 1 => self < b, 2 => self > b.
+    pub(crate) fn cmp_code(&self, b: &Int) -> u64 {
+        let sa = self.sign_code();
+        let sb = b.sign_code();
+        let mc = self.mag.cmp_code(&b.mag);
+        diff_sign_ordered(sa, sb, mc)
+    }
+
+    pub(crate) fn parse_bytes(bytes: &[u8]) -> Option<Int> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let first = match bytes.get(0) {
+            Some(c) => *c,
+            None => return None,
+        };
+        if first == b'-' {
+            if bytes.len() <= 1 {
+                return None;
+            }
+            let mag = Nat::parse_bytes(&bytes[1..])?;
+            Some(Self::new(true, mag))
+        } else if first == b'+' {
+            if bytes.len() <= 1 {
+                return None;
+            }
+            let mag = Nat::parse_bytes(&bytes[1..])?;
+            Some(Self::new(false, mag))
+        } else {
+            let mag = Nat::parse_bytes(bytes)?;
+            Some(Self::new(false, mag))
+        }
+    }
+
+    pub(crate) fn to_decimal(&self) -> String {
+        if self.neg && !self.mag.is_zero() {
+            let mut s = String::from("-");
+            s.push_str(&self.mag.to_decimal());
+            s
+        } else {
+            self.mag.to_decimal()
+        }
+    }
+}
+
+// =========================================================================
+// Exact reduced rational Rat = n / d, d >= 1, gcd(|n|, d) == 1
+// =========================================================================
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub(crate) struct Rat {
+    pub(crate) n: Int,
+    pub(crate) d: Nat,
+}
+
+impl Rat {
+    pub(crate) fn zero() -> Rat {
+        Rat {
+            n: Int::zero(),
+            d: Nat::one(),
+        }
+    }
+
+    pub(crate) fn one() -> Rat {
+        Rat {
+            n: Int::one(),
+            d: Nat::one(),
+        }
+    }
+
+    pub(crate) fn from_i64(x: i64) -> Rat {
+        Rat {
+            n: Int::from_i64(x),
+            d: Nat::one(),
+        }
+    }
+
+    pub(crate) fn from_u64(x: u64) -> Rat {
+        Rat {
+            n: Int::from_u64(x),
+            d: Nat::one(),
+        }
+    }
+
+    pub(crate) fn from_nat(x: Nat) -> Rat {
+        Rat {
+            n: Int::new(false, x),
+            d: Nat::one(),
+        }
+    }
+
+    pub(crate) fn new(n: Int, d: Nat) -> Option<Rat> {
+        if d.is_zero() {
+            return None;
+        }
+        if n.is_zero() {
+            return Some(Self::zero());
+        }
+        if d.is_one() {
+            return Some(Rat { n, d });
+        }
+        // Fast O(limbs) exact dyadic reduction when denominator is 2^k (no GCD or division!)
+        if let Some(k) = d.pow2_exp() {
+            let tz = n.mag.trailing_zeros();
+            if tz == 0 {
+                return Some(Rat { n, d });
+            }
+            let shift = if tz < k { tz } else { k };
+            return Some(Rat {
+                n: Int::new(n.neg, n.mag.shr_bits(shift)),
+                d: d.shr_bits(shift),
+            });
+        }
+        let g = Nat::gcd(n.mag.clone(), d.clone());
+        if g.is_one() {
+            return Some(Rat { n, d });
+        }
+        let (a, ar) = n.mag.div_rem(&g)?;
+        let (b, br) = d.div_rem(&g)?;
+        if !ar.is_zero() || !br.is_zero() || b.is_zero() {
+            return None;
+        }
+        Some(Rat {
+            n: Int::new(n.neg, a),
+            d: b,
+        })
+    }
+
+    pub(crate) fn from_nonzero(n: Int, d: Nat) -> Rat {
+        match Self::new(n, d) {
+            Some(r) => r,
+            None => Self::zero(),
+        }
+    }
+
+    pub(crate) fn inv_pow2(bits: usize) -> Rat {
+        Rat {
+            n: Int::one(),
+            d: Nat::pow2(bits),
+        }
+    }
+
+    pub(crate) fn is_zero(&self) -> bool {
+        self.n.is_zero()
+    }
+
+    pub(crate) fn is_one(&self) -> bool {
+        !self.n.neg && self.n.mag.is_one() && self.d.is_one()
+    }
+
+    pub(crate) fn sign_code(&self) -> u64
+        ensures bound { result ≤ 2 }
+    {
+        self.n.sign_code()
+    }
+
+    pub(crate) fn abs(&self) -> Rat {
+        Rat {
+            n: Int::new(false, self.n.mag.clone()),
+            d: self.d.clone(),
+        }
+    }
+
+    pub(crate) fn neg(&self) -> Rat {
+        Rat {
+            n: self.n.negated(),
+            d: self.d.clone(),
+        }
+    }
+
+    /// Exact division by 2 without running GCD (maintains canonical reduced form).
+    pub(crate) fn half(&self) -> Rat {
+        if self.n.is_zero() {
+            return Self::zero();
+        }
+        if self.n.mag.is_even() {
+            Rat {
+                n: Int::new(self.n.neg, self.n.mag.shr1()),
+                d: self.d.clone(),
+            }
+        } else {
+            Rat {
+                n: self.n.clone(),
+                d: self.d.shl1(),
+            }
+        }
+    }
+
+    pub(crate) fn add(&self, b: &Rat) -> Rat {
+        if self.is_zero() {
+            return b.clone();
+        }
+        if b.is_zero() {
+            return self.clone();
+        }
+        if self.d == b.d {
+            return Self::from_nonzero(self.n.add(&b.n), self.d.clone());
+        }
+        // Fast dyadic add: a/2^ka + b/2^kb without multiplying or running GCD
+        if let (Some(ka), Some(kb)) = (self.d.pow2_exp(), b.d.pow2_exp()) {
+            if ka > kb {
+                let b_scaled = Int::new(b.n.neg, b.n.mag.shl_bits(ka - kb));
+                return Self::from_nonzero(self.n.add(&b_scaled), self.d.clone());
+            } else {
+                let a_scaled = Int::new(self.n.neg, self.n.mag.shl_bits(kb - ka));
+                return Self::from_nonzero(a_scaled.add(&b.n), b.d.clone());
+            }
+        }
+        let l = self.n.mul(&Int::new(false, b.d.clone()));
+        let r = b.n.mul(&Int::new(false, self.d.clone()));
+        Self::from_nonzero(l.add(&r), self.d.mul(&b.d))
+    }
+
+    pub(crate) fn sub(&self, b: &Rat) -> Rat {
+        self.add(&b.neg())
+    }
+
+    pub(crate) fn mul(&self, b: &Rat) -> Rat {
+        if self.is_zero() || b.is_zero() {
+            return Self::zero();
+        }
+        Self::from_nonzero(self.n.mul(&b.n), self.d.mul(&b.d))
+    }
+
+    pub(crate) fn div(&self, b: &Rat) -> Option<Rat> {
+        if b.is_zero() {
+            return None;
+        }
+        if self.is_zero() {
+            return Some(Self::zero());
+        }
+        let s = product_sign(self.sign_code(), b.sign_code());
+        let num = Int::new(s == 1, self.n.mag.mul(&b.d));
+        let den = self.d.mul(&b.n.mag);
+        Self::new(num, den)
+    }
+
+    /// Compare via proved `diff_sign_ordered`: 0 => ==, 1 => self < b, 2 => self > b.
+    pub(crate) fn cmp_code(&self, b: &Rat) -> u64 {
+        let sa = self.sign_code();
+        let sb = b.sign_code();
+        if sa != sb {
+            return diff_sign_ordered(sa, sb, 0);
+        }
+        if sa == 0 {
+            return 0;
+        }
+        let lhs = self.n.mag.mul(&b.d);
+        let rhs = b.n.mag.mul(&self.d);
+        let mc = lhs.cmp_code(&rhs);
+        diff_sign_ordered(sa, sb, mc)
+    }
+
+    pub(crate) fn lt(&self, b: &Rat) -> bool {
+        self.cmp_code(b) == 1
+    }
+
+    pub(crate) fn le(&self, b: &Rat) -> bool {
+        self.cmp_code(b) != 2
+    }
+
+    pub(crate) fn gt(&self, b: &Rat) -> bool {
+        self.cmp_code(b) == 2
+    }
+
+    pub(crate) fn min_of(a: &Rat, b: &Rat) -> Rat {
+        if a.le(b) { a.clone() } else { b.clone() }
+    }
+
+    pub(crate) fn max_of(a: &Rat, b: &Rat) -> Rat {
+        if a.le(b) { b.clone() } else { a.clone() }
+    }
+
+    pub(crate) fn parse_bytes(bytes: &[u8]) -> Option<Rat> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let mut slash_pos: Option<usize> = None;
+        let mut i: usize = 0;
+        while i < bytes.len() {
+            if let Some(ch) = bytes.get(i) {
+                if *ch == b'/' {
+                    if slash_pos.is_some() {
+                        return None;
+                    }
+                    slash_pos = Some(i);
+                }
+            }
+            i = match i.checked_add(1) {
+                Some(next) => next,
+                None => return None,
+            };
+        }
+        match slash_pos {
+            None => {
+                let n = Int::parse_bytes(bytes)?;
+                Some(Rat { n, d: Nat::one() })
+            }
+            Some(pos) => {
+                let after = match pos.checked_add(1) {
+                    Some(x) => x,
+                    None => return None,
+                };
+                if pos == 0 || after >= bytes.len() {
+                    return None;
+                }
+                let num = Int::parse_bytes(&bytes[..pos])?;
+                let den = Int::parse_bytes(&bytes[after..])?;
+                if den.is_zero() {
+                    return None;
+                }
+                let s = product_sign(num.sign_code(), den.sign_code());
+                Self::new(Int::new(s == 1, num.mag), den.mag)
+            }
+        }
+    }
+
+    /// Formats as Python `str(Fraction)`: "p" when d == 1, else "p/q".
+    pub(crate) fn to_str(&self) -> String {
+        if self.d.is_one() {
+            self.n.to_decimal()
+        } else {
+            let mut s = self.n.to_decimal();
+            s.push('/');
+            s.push_str(&self.d.to_decimal());
+            s
+        }
+    }
+}
+
+// =========================================================================
+// Exact Gaussian rational Gaussian = re + im * i over Q(i)
+// =========================================================================
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub(crate) struct Gaussian {
+    pub(crate) re: Rat,
+    pub(crate) im: Rat,
+}
+
+impl Gaussian {
+    pub(crate) fn zero() -> Gaussian {
+        Gaussian {
+            re: Rat::zero(),
+            im: Rat::zero(),
+        }
+    }
+
+    pub(crate) fn one() -> Gaussian {
+        Gaussian {
+            re: Rat::one(),
+            im: Rat::zero(),
+        }
+    }
+
+    pub(crate) fn from_rat(r: Rat) -> Gaussian {
+        Gaussian {
+            re: r,
+            im: Rat::zero(),
+        }
+    }
+
+    pub(crate) fn from_pair(re: Rat, im: Rat) -> Gaussian {
+        Gaussian { re, im }
+    }
+
+    pub(crate) fn is_zero(&self) -> bool {
+        self.re.is_zero() && self.im.is_zero()
+    }
+
+    pub(crate) fn is_one(&self) -> bool {
+        self.re.is_one() && self.im.is_zero()
+    }
+
+    pub(crate) fn neg(&self) -> Gaussian {
+        Gaussian {
+            re: self.re.neg(),
+            im: self.im.neg(),
+        }
+    }
+
+    pub(crate) fn add(&self, b: &Gaussian) -> Gaussian {
+        Gaussian {
+            re: self.re.add(&b.re),
+            im: self.im.add(&b.im),
+        }
+    }
+
+    pub(crate) fn sub(&self, b: &Gaussian) -> Gaussian {
+        Gaussian {
+            re: self.re.sub(&b.re),
+            im: self.im.sub(&b.im),
+        }
+    }
+
+    pub(crate) fn mul(&self, b: &Gaussian) -> Gaussian {
+        let re = self.re.mul(&b.re).sub(&self.im.mul(&b.im));
+        let im = self.re.mul(&b.im).add(&self.im.mul(&b.re));
+        Gaussian { re, im }
+    }
+
+    pub(crate) fn div(&self, b: &Gaussian) -> Option<Gaussian> {
+        let norm = b.re.mul(&b.re).add(&b.im.mul(&b.im));
+        if norm.is_zero() {
+            return None;
+        }
+        let conj = Gaussian {
+            re: b.re.clone(),
+            im: b.im.neg(),
+        };
+        let z = self.mul(&conj);
+        let re = z.re.div(&norm)?;
+        let im = z.im.div(&norm)?;
+        Some(Gaussian { re, im })
+    }
+
+    pub(crate) fn l1_bound(&self) -> Rat {
+        self.re.abs().add(&self.im.abs())
+    }
+}
+
+/// Exact sign of the 2x2 determinant `ax*by - ay*bx` for Gaussian rationals,
+/// cleared of positive denominators and dispatched through `proved_core::det_sign_from_cross`.
+pub(crate) fn exact_det_sign(a: &Gaussian, b: &Gaussian) -> u64
+    ensures bound { result ≤ 2 }
+{
+    let s_ax = a.re.sign_code();
+    let s_by = b.im.sign_code();
+    let s_ay = a.im.sign_code();
+    let s_bx = b.re.sign_code();
+
+    // |a.re * b.im| vs |a.im * b.re| after multiplying by positive common denominator:
+    // lhs = |a.re.n| * |b.im.n| * a.im.d * b.re.d
+    // rhs = |a.im.n| * |b.re.n| * a.re.d * b.im.d
+    let lhs = a.re.n.mag.mul(&b.im.n.mag).mul(&a.im.d).mul(&b.re.d);
+    let rhs = a.im.n.mag.mul(&b.re.n.mag).mul(&a.re.d).mul(&b.im.d);
+    let mag_cmp = lhs.cmp_code(&rhs);
+    det_sign_from_cross(s_ax, s_by, s_ay, s_bx, mag_cmp)
+}

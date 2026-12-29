@@ -1,0 +1,651 @@
+// Copyright 2026 Rattle Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Strict pure-Rattle JSON parser and serializer for polynomial solver inputs
+//! and certificates (wire-compatible with complex_roots.py).
+
+use crate::bigint::{push_u64_dec, Gaussian, Nat, Rat};
+use crate::poly::Poly;
+use crate::solver::{Certificate, FactorCert, RectBox, RootCert};
+
+#[derive(Clone, Drop)]
+pub(crate) enum Json {
+    Null,
+    Bool(bool),
+    IntNum(String),
+    FloatNum,
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+#[derive(Drop)]
+struct Parser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(bytes: &'a [u8]) -> Parser<'a> {
+        Parser { bytes, pos: 0 }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        match self.bytes.get(self.pos) {
+            Some(b) => Some(*b),
+            None => None,
+        }
+    }
+
+    fn bump(&mut self) -> Option<u8> {
+        let b = self.peek()?;
+        self.pos = self.pos.checked_add(1)?;
+        Some(b)
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                match self.pos.checked_add(1) {
+                    Some(v) => self.pos = v,
+                    None => break,
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if self.bump()? != b'"' {
+            return None;
+        }
+        let mut s = String::new();
+        while let Some(b) = self.bump() {
+            if b == b'"' {
+                return Some(s);
+            }
+            if b == b'\\' {
+                let esc = self.bump()?;
+                match esc {
+                    b'"' => s.push('"'),
+                    b'\\' => s.push('\\'),
+                    b'/' => s.push('/'),
+                    b'n' => s.push('\n'),
+                    b'r' => s.push('\r'),
+                    b't' => s.push('\t'),
+                    _ => return None,
+                }
+            } else if b < 0x20 {
+                return None;
+            } else {
+                s.push(b as char);
+            }
+        }
+        None
+    }
+
+    fn parse_number(&mut self) -> Option<Json> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            let _ = self.bump()?;
+        }
+        let mut digits: usize = 0;
+        while let Some(b) = self.peek() {
+            if b >= b'0' && b <= b'9' {
+                let _ = self.bump()?;
+                digits = digits.checked_add(1)?;
+            } else {
+                break;
+            }
+        }
+        if digits == 0 {
+            return None;
+        }
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            let _ = self.bump()?;
+            let mut fdigits: usize = 0;
+            while let Some(b) = self.peek() {
+                if b >= b'0' && b <= b'9' {
+                    let _ = self.bump()?;
+                    fdigits = fdigits.checked_add(1)?;
+                } else {
+                    break;
+                }
+            }
+            if fdigits == 0 {
+                return None;
+            }
+        }
+        if self.peek() == Some(b'e') || self.peek() == Some(b'E') {
+            is_float = true;
+            let _ = self.bump()?;
+            if self.peek() == Some(b'+') || self.peek() == Some(b'-') {
+                let _ = self.bump()?;
+            }
+            let mut edigits: usize = 0;
+            while let Some(b) = self.peek() {
+                if b >= b'0' && b <= b'9' {
+                    let _ = self.bump()?;
+                    edigits = edigits.checked_add(1)?;
+                } else {
+                    break;
+                }
+            }
+            if edigits == 0 {
+                return None;
+            }
+        }
+        if is_float {
+            return Some(Json::FloatNum);
+        }
+        let end = self.pos;
+        let mut s = String::new();
+        let mut i = start;
+        while i < end {
+            if let Some(b) = self.bytes.get(i) {
+                s.push(*b as char);
+            }
+            i = i.checked_add(1)?;
+        }
+        Some(Json::IntNum(s))
+    }
+
+    fn parse_literal(&mut self, lit: &[u8]) -> bool {
+        let mut i: usize = 0;
+        while i < lit.len() {
+            let expected = match lit.get(i) {
+                Some(v) => *v,
+                None => return false,
+            };
+            match self.bump() {
+                Some(b) if b == expected => {}
+                _ => return false,
+            }
+            i = match i.checked_add(1) {
+                Some(v) => v,
+                None => return false,
+            };
+        }
+        true
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<Json> {
+        if depth > 64 {
+            return None;
+        }
+        self.skip_ws();
+        let b = self.peek()?;
+        if b == b'"' {
+            return Some(Json::Str(self.parse_string()?));
+        }
+        if b == b'[' {
+            let _ = self.bump()?;
+            self.skip_ws();
+            let mut items: Vec<Json> = Vec::new();
+            if self.peek() == Some(b']') {
+                let _ = self.bump()?;
+                return Some(Json::Arr(items));
+            }
+            let next_d = depth.checked_add(1)?;
+            loop {
+                let v = self.parse_value(next_d)?;
+                items.push(v);
+                self.skip_ws();
+                let sep = self.bump()?;
+                if sep == b']' {
+                    return Some(Json::Arr(items));
+                }
+                if sep != b',' {
+                    return None;
+                }
+            }
+        }
+        if b == b'{' {
+            let _ = self.bump()?;
+            self.skip_ws();
+            let mut pairs: Vec<(String, Json)> = Vec::new();
+            if self.peek() == Some(b'}') {
+                let _ = self.bump()?;
+                return Some(Json::Obj(pairs));
+            }
+            let next_d = depth.checked_add(1)?;
+            loop {
+                self.skip_ws();
+                let key = self.parse_string()?;
+                self.skip_ws();
+                if self.bump()? != b':' {
+                    return None;
+                }
+                let val = self.parse_value(next_d)?;
+                pairs.push((key, val));
+                self.skip_ws();
+                let sep = self.bump()?;
+                if sep == b'}' {
+                    return Some(Json::Obj(pairs));
+                }
+                if sep != b',' {
+                    return None;
+                }
+            }
+        }
+        if b == b't' {
+            if self.parse_literal(b"true") {
+                return Some(Json::Bool(true));
+            }
+            return None;
+        }
+        if b == b'f' {
+            if self.parse_literal(b"false") {
+                return Some(Json::Bool(false));
+            }
+            return None;
+        }
+        if b == b'n' {
+            if self.parse_literal(b"null") {
+                return Some(Json::Null);
+            }
+            return None;
+        }
+        if b == b'-' || (b >= b'0' && b <= b'9') {
+            return self.parse_number();
+        }
+        None
+    }
+}
+
+pub(crate) fn parse_json(bytes: &[u8]) -> Option<Json> {
+    let mut p = Parser::new(bytes);
+    let val = p.parse_value(0)?;
+    p.skip_ws();
+    if p.pos != bytes.len() {
+        return None;
+    }
+    Some(val)
+}
+
+fn obj_get<'a>(pairs: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
+    let mut i: usize = 0;
+    while i < pairs.len() {
+        if let Some((k, v)) = pairs.get(i) {
+            if k.as_str() == key {
+                return Some(v);
+            }
+        }
+        i = match i.checked_add(1) {
+            Some(v) => v,
+            None => return None,
+        };
+    }
+    None
+}
+
+fn parse_u64_json(j: &Json) -> Option<u64> {
+    let s = match j {
+        Json::IntNum(s) => s,
+        _ => return None,
+    };
+    let nat = Nat::parse_bytes(s.as_bytes())?;
+    if nat.v.len() > 1 {
+        return None;
+    }
+    Some(nat.limb(0))
+}
+
+fn parse_nat_json(j: &Json) -> Option<Nat> {
+    match j {
+        Json::IntNum(s) => Nat::parse_bytes(s.as_bytes()),
+        _ => None,
+    }
+}
+
+fn parse_rat_json(j: &Json) -> Option<Rat> {
+    match j {
+        Json::IntNum(s) => Rat::parse_bytes(s.as_bytes()),
+        Json::Str(s) => Rat::parse_bytes(s.as_bytes()),
+        _ => None,
+    }
+}
+
+fn parse_gaussian_json(j: &Json) -> Option<Gaussian> {
+    match j {
+        Json::IntNum(s) => Some(Gaussian::from_rat(Rat::parse_bytes(s.as_bytes())?)),
+        Json::Str(s) => Some(Gaussian::from_rat(Rat::parse_bytes(s.as_bytes())?)),
+        Json::Arr(items) => {
+            if items.len() != 2 {
+                return None;
+            }
+            let re = parse_rat_json(items.get(0)?)?;
+            let im = parse_rat_json(items.get(1)?)?;
+            Some(Gaussian::from_pair(re, im))
+        }
+        Json::Obj(pairs) => {
+            if pairs.len() != 2 {
+                return None;
+            }
+            let re = parse_rat_json(obj_get(pairs, "re")?)?;
+            let im = parse_rat_json(obj_get(pairs, "im")?)?;
+            Some(Gaussian::from_pair(re, im))
+        }
+        _ => None,
+    }
+}
+
+fn parse_coeffs_json(j: &Json) -> Option<Vec<Gaussian>> {
+    let items = match j {
+        Json::Arr(v) => v,
+        _ => return None,
+    };
+    let mut out: Vec<Gaussian> = Vec::new();
+    let mut i: usize = 0;
+    while i < items.len() {
+        let g = parse_gaussian_json(items.get(i)?)?;
+        out.push(g);
+        i = i.checked_add(1)?;
+    }
+    Some(out)
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct SolveInput {
+    pub(crate) coefficients: Vec<Gaussian>,
+    pub(crate) bits: u64,
+    pub(crate) max_work: u64,
+}
+
+pub(crate) fn decode_solve_input(j: &Json) -> Option<SolveInput> {
+    let pairs = match j {
+        Json::Obj(p) => p,
+        _ => return None,
+    };
+    let coefficients = parse_coeffs_json(obj_get(pairs, "coefficients")?)?;
+    let bits = match obj_get(pairs, "bits") {
+        Some(v) => parse_u64_json(v)?,
+        None => 12u64,
+    };
+    let max_work = match obj_get(pairs, "max_work") {
+        Some(v) => parse_u64_json(v)?,
+        None => 3_000_000u64,
+    };
+    Some(SolveInput {
+        coefficients,
+        bits,
+        max_work,
+    })
+}
+
+fn decode_edges_json(j: &Json) -> Option<Vec<Vec<Rat>>> {
+    let sides = match j {
+        Json::Arr(v) => v,
+        _ => return None,
+    };
+    if sides.len() != 4 {
+        return None;
+    }
+    let mut out: Vec<Vec<Rat>> = Vec::new();
+    let mut s: usize = 0;
+    while s < 4 {
+        let arr = match sides.get(s)? {
+            Json::Arr(v) => v,
+            _ => return None,
+        };
+        let mut pts: Vec<Rat> = Vec::new();
+        let mut i: usize = 0;
+        while i < arr.len() {
+            let r = parse_rat_json(arr.get(i)?)?;
+            pts.push(r);
+            i = i.checked_add(1)?;
+        }
+        out.push(pts);
+        s = s.checked_add(1)?;
+    }
+    Some(out)
+}
+
+pub(crate) fn decode_verify_input(j: &Json) -> Option<(Vec<Gaussian>, Certificate)> {
+    let pairs = match j {
+        Json::Obj(p) => p,
+        _ => return None,
+    };
+    let coefficients = parse_coeffs_json(obj_get(pairs, "coefficients")?)?;
+    let cert_pairs = match obj_get(pairs, "certificate")? {
+        Json::Obj(p) => p,
+        _ => return None,
+    };
+    if cert_pairs.len() != 6 {
+        return None;
+    }
+    let schema = parse_u64_json(obj_get(cert_pairs, "schema")?)?;
+    let bits = parse_u64_json(obj_get(cert_pairs, "bits")?)?;
+    let bound = parse_nat_json(obj_get(cert_pairs, "bound")?)?;
+    let work = parse_u64_json(obj_get(cert_pairs, "work")?)?;
+
+    let f_arr = match obj_get(cert_pairs, "factors")? {
+        Json::Arr(v) => v,
+        _ => return None,
+    };
+    let mut factors: Vec<FactorCert> = Vec::new();
+    let mut fi: usize = 0;
+    while fi < f_arr.len() {
+        let fp = match f_arr.get(fi)? {
+            Json::Obj(p) => p,
+            _ => return None,
+        };
+        if fp.len() != 2 {
+            return None;
+        }
+        let coeffs = parse_coeffs_json(obj_get(fp, "poly")?)?;
+        let mult = parse_u64_json(obj_get(fp, "multiplicity")?)?;
+        factors.push(FactorCert {
+            poly: Poly { coeffs },
+            multiplicity: mult,
+        });
+        fi = fi.checked_add(1)?;
+    }
+
+    let r_arr = match obj_get(cert_pairs, "roots")? {
+        Json::Arr(v) => v,
+        _ => return None,
+    };
+    let mut roots: Vec<RootCert> = Vec::new();
+    let mut ri: usize = 0;
+    while ri < r_arr.len() {
+        let rp = match r_arr.get(ri)? {
+            Json::Obj(p) => p,
+            _ => return None,
+        };
+        if rp.len() != 5 {
+            return None;
+        }
+        let b_arr = match obj_get(rp, "box")? {
+            Json::Arr(v) => v,
+            _ => return None,
+        };
+        if b_arr.len() != 4 {
+            return None;
+        }
+        let rbox = RectBox {
+            x0: parse_rat_json(b_arr.get(0)?)?,
+            x1: parse_rat_json(b_arr.get(1)?)?,
+            y0: parse_rat_json(b_arr.get(2)?)?,
+            y1: parse_rat_json(b_arr.get(3)?)?,
+        };
+        let edges = decode_edges_json(obj_get(rp, "edges")?)?;
+        let factor_edges = decode_edges_json(obj_get(rp, "factor_edges")?)?;
+        let factor_u64 = parse_u64_json(obj_get(rp, "factor")?)?;
+        let mult = parse_u64_json(obj_get(rp, "multiplicity")?)?;
+        roots.push(RootCert {
+            rbox,
+            edges,
+            factor: factor_u64 as usize,
+            factor_edges,
+            multiplicity: mult,
+        });
+        ri = ri.checked_add(1)?;
+    }
+
+    Some((
+        coefficients,
+        Certificate {
+            schema,
+            bits,
+            bound,
+            factors,
+            roots,
+            work,
+        },
+    ))
+}
+
+// =========================================================================
+// Wire-compatible JSON Serializer
+// =========================================================================
+
+fn push_rat_str(out: &mut String, r: &Rat) {
+    out.push('"');
+    out.push_str(&r.to_str());
+    out.push('"');
+}
+
+fn push_gaussian_json(out: &mut String, g: &Gaussian) {
+    if g.im.is_zero() {
+        push_rat_str(out, &g.re);
+    } else {
+        out.push_str("{\"re\":");
+        push_rat_str(out, &g.re);
+        out.push_str(",\"im\":");
+        push_rat_str(out, &g.im);
+        out.push('}');
+    }
+}
+
+fn push_coeffs_json(out: &mut String, coeffs: &[Gaussian]) {
+    out.push('[');
+    let mut i: usize = 0;
+    while i < coeffs.len() {
+        if i > 0 {
+            out.push(',');
+        }
+        if let Some(c) = coeffs.get(i) {
+            push_gaussian_json(out, c);
+        }
+        i = match i.checked_add(1) {
+            Some(v) => v,
+            None => break,
+        };
+    }
+    out.push(']');
+}
+
+fn push_edges_json(out: &mut String, edges: &[Vec<Rat>]) {
+    out.push('[');
+    let mut s: usize = 0;
+    while s < edges.len() {
+        if s > 0 {
+            out.push(',');
+        }
+        out.push('[');
+        if let Some(pts) = edges.get(s) {
+            let mut i: usize = 0;
+            while i < pts.len() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if let Some(r) = pts.get(i) {
+                    push_rat_str(out, r);
+                }
+                i = match i.checked_add(1) {
+                    Some(v) => v,
+                    None => break,
+                };
+            }
+        }
+        out.push(']');
+        s = match s.checked_add(1) {
+            Some(v) => v,
+            None => break,
+        };
+    }
+    out.push(']');
+}
+
+pub(crate) fn format_certificate_output(coeffs: &[Gaussian], cert: &Certificate) -> String {
+    let mut out = String::new();
+    out.push_str("{\"coefficients\":");
+    push_coeffs_json(&mut out, coeffs);
+    out.push_str(",\"certificate\":{\"schema\":");
+    push_u64_dec(&mut out, cert.schema);
+    out.push_str(",\"bits\":");
+    push_u64_dec(&mut out, cert.bits);
+    out.push_str(",\"bound\":");
+    out.push_str(&cert.bound.to_decimal());
+    out.push_str(",\"factors\":[");
+    let mut fi: usize = 0;
+    while fi < cert.factors.len() {
+        if fi > 0 {
+            out.push(',');
+        }
+        if let Some(fc) = cert.factors.get(fi) {
+            out.push_str("{\"poly\":");
+            push_coeffs_json(&mut out, &fc.poly.coeffs);
+            out.push_str(",\"multiplicity\":");
+            push_u64_dec(&mut out, fc.multiplicity);
+            out.push('}');
+        }
+        fi = match fi.checked_add(1) {
+            Some(v) => v,
+            None => break,
+        };
+    }
+    out.push_str("],\"roots\":[");
+    let mut ri: usize = 0;
+    while ri < cert.roots.len() {
+        if ri > 0 {
+            out.push(',');
+        }
+        if let Some(rc) = cert.roots.get(ri) {
+            out.push_str("{\"box\":[");
+            push_rat_str(&mut out, &rc.rbox.x0);
+            out.push(',');
+            push_rat_str(&mut out, &rc.rbox.x1);
+            out.push(',');
+            push_rat_str(&mut out, &rc.rbox.y0);
+            out.push(',');
+            push_rat_str(&mut out, &rc.rbox.y1);
+            out.push_str("],\"edges\":");
+            push_edges_json(&mut out, &rc.edges);
+            out.push_str(",\"factor\":");
+            push_u64_dec(&mut out, rc.factor as u64);
+            out.push_str(",\"factor_edges\":");
+            push_edges_json(&mut out, &rc.factor_edges);
+            out.push_str(",\"multiplicity\":");
+            push_u64_dec(&mut out, rc.multiplicity);
+            out.push('}');
+        }
+        ri = match ri.checked_add(1) {
+            Some(v) => v,
+            None => break,
+        };
+    }
+    out.push_str("],\"work\":");
+    push_u64_dec(&mut out, cert.work);
+    out.push_str("}}\n");
+    out
+}
+
+pub(crate) fn format_unsupported(reason: &str) -> String {
+    let mut out = String::from("{\"status\":\"unsupported\",\"reason\":\"");
+    out.push_str(reason);
+    out.push_str("\"}\n");
+    out
+}
+
+pub(crate) fn format_verified(ok: bool) -> String {
+    if ok {
+        String::from("{\"verified\":true}\n")
+    } else {
+        String::from("{\"verified\":false}\n")
+    }
+}

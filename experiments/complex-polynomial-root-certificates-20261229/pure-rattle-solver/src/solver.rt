@@ -1,0 +1,876 @@
+// Copyright 2026 Rattle Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Complete pure-Rattle exact complex polynomial root isolator over Q(i)
+//! and independent certificate verifier.
+//!
+//! Both contour certification (solver) and contour verification (independent
+//! checker) route every segment enclosure check, ray crossing, zero-exclusion
+//! check, winding tally, box disjointness check, and factor degree step through
+//! the formally proved `#[total]` kernels in `proved_core`.
+
+use crate::bigint::{Gaussian, Nat, Rat};
+use crate::poly::{enclosure, segment_ray_code, Poly};
+use crate::proved_core::{
+    all_segments_exclude_zero, cert_degree_step, net_winding, rect_disjoint_flags,
+    winding_counts_slice,
+};
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub(crate) struct RectBox {
+    pub(crate) x0: Rat,
+    pub(crate) x1: Rat,
+    pub(crate) y0: Rat,
+    pub(crate) y1: Rat,
+}
+
+impl RectBox {
+    pub(crate) fn width(&self) -> Rat {
+        self.x1.sub(&self.x0)
+    }
+
+    pub(crate) fn height(&self) -> Rat {
+        self.y1.sub(&self.y0)
+    }
+
+    pub(crate) fn corners(&self) -> [Gaussian; 5] {
+        let c0 = Gaussian::from_pair(self.x0.clone(), self.y0.clone());
+        let c1 = Gaussian::from_pair(self.x1.clone(), self.y0.clone());
+        let c2 = Gaussian::from_pair(self.x1.clone(), self.y1.clone());
+        let c3 = Gaussian::from_pair(self.x0.clone(), self.y1.clone());
+        let c4 = c0.clone();
+        [c0, c1, c2, c3, c4]
+    }
+}
+
+/// Checks whether two root boxes have disjoint open interiors, delegating the
+/// boolean separation predicate to the formally proved `rect_disjoint_flags`.
+pub(crate) fn rect_disjoint(a: &RectBox, b: &RectBox) -> bool {
+    let x_sep: u64 = if a.x1.le(&b.x0) || b.x1.le(&a.x0) {
+        1
+    } else {
+        0
+    };
+    let y_sep: u64 = if a.y1.le(&b.y0) || b.y1.le(&a.y0) {
+        1
+    } else {
+        0
+    };
+    rect_disjoint_flags(x_sep, y_sep) == 1
+}
+
+pub(crate) fn edge_point(a: &Gaussian, b: &Gaussian, t: &Rat) -> Gaussian {
+    let dx = b.re.sub(&a.re);
+    let dy = b.im.sub(&a.im);
+    Gaussian::from_pair(a.re.add(&t.mul(&dx)), a.im.add(&t.mul(&dy)))
+}
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub(crate) struct FactorCert {
+    pub(crate) poly: Poly,
+    pub(crate) multiplicity: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub(crate) struct RootCert {
+    pub(crate) rbox: RectBox,
+    pub(crate) edges: Vec<Vec<Rat>>,
+    pub(crate) factor: usize,
+    pub(crate) factor_edges: Vec<Vec<Rat>>,
+    pub(crate) multiplicity: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub(crate) struct Certificate {
+    pub(crate) schema: u64,
+    pub(crate) bits: u64,
+    pub(crate) bound: Nat,
+    pub(crate) factors: Vec<FactorCert>,
+    pub(crate) roots: Vec<RootCert>,
+    pub(crate) work: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub(crate) enum SolverError {
+    ZeroPolynomial,
+    InvalidBits,
+    InvalidBudget,
+    BudgetExceeded,
+    BoundaryUncertified,
+    InternalError,
+}
+
+impl SolverError {
+    pub(crate) fn message(&self) -> &'static str {
+        match self {
+            SolverError::ZeroPolynomial => "zero polynomial has infinitely many roots",
+            SolverError::InvalidBits => "bits must be an integer in [0,4096]",
+            SolverError::InvalidBudget => "invalid work budget",
+            SolverError::BudgetExceeded => "exact interval work limit exceeded",
+            SolverError::BoundaryUncertified => "possible boundary root or depth limit",
+            SolverError::InternalError => "internal exact arithmetic or certification error",
+        }
+    }
+}
+
+#[derive(Clone, Drop)]
+struct Budget {
+    max_work: u64,
+    work: u64,
+}
+
+impl Budget {
+    fn tick(&mut self) -> Result<(), SolverError> {
+        let next = match self.work.checked_add(1) {
+            Some(v) => v,
+            None => return Err(SolverError::BudgetExceeded),
+        };
+        self.work = next;
+        if self.work > self.max_work {
+            return Err(SolverError::BudgetExceeded);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Drop)]
+struct ContourResult {
+    rbox: RectBox,
+    edges: Vec<Vec<Rat>>,
+    count: u64,
+}
+
+/// Certifies a rectangular boundary by adaptive interval Horner + shifted
+/// Taylor-Horner subdivision, evaluating exact winding via `proved_core`.
+fn contour(
+    p: &Poly,
+    rbox: &RectBox,
+    budget: &mut Budget,
+    max_depth: u64,
+) -> Result<ContourResult, SolverError> {
+    let cs = rbox.corners();
+    let mut partitions: Vec<Vec<Rat>> = Vec::new();
+    let mut ray_codes: Vec<u64> = Vec::new();
+    let mut excl_flags: Vec<u64> = Vec::new();
+
+    let mut side: usize = 0;
+    while side < 4 {
+        let a = match cs.get(side) {
+            Some(v) => v.clone(),
+            None => return Err(SolverError::InternalError),
+        };
+        let next_side = match side.checked_add(1) {
+            Some(v) => v,
+            None => return Err(SolverError::InternalError),
+        };
+        let b = match cs.get(next_side) {
+            Some(v) => v.clone(),
+            None => return Err(SolverError::InternalError),
+        };
+
+        let mut todo: Vec<(Rat, Rat, u64)> = vec![(Rat::zero(), Rat::one(), 0u64)];
+        let mut edge_pts: Vec<Rat> = vec![Rat::zero()];
+
+        while let Some((lo, hi, depth)) = todo.pop() {
+            budget.tick()?;
+            let x = edge_point(&a, &b, &lo);
+            let y = edge_point(&a, &b, &hi);
+            let enc = match enclosure(p, &x, &y) {
+                Some(e) => e,
+                None => return Err(SolverError::InternalError),
+            };
+            let flag = enc.excludes_zero_flag();
+            if flag == 1 {
+                let za = p.eval_at(&x);
+                let zb = p.eval_at(&y);
+                let code = segment_ray_code(&za, &zb);
+                ray_codes.push(code);
+                excl_flags.push(flag);
+                edge_pts.push(hi);
+            } else {
+                if depth >= max_depth {
+                    return Err(SolverError::BoundaryUncertified);
+                }
+                let m = lo.add(&hi).half();
+                let next_depth = match depth.checked_add(1) {
+                    Some(d) => d,
+                    None => return Err(SolverError::BoundaryUncertified),
+                };
+                todo.push((m.clone(), hi, next_depth));
+                todo.push((lo, m, next_depth));
+            }
+        }
+        partitions.push(edge_pts);
+        side = next_side;
+    }
+
+    if all_segments_exclude_zero(&excl_flags) != 1 {
+        return Err(SolverError::InternalError);
+    }
+    let (up, down) = winding_counts_slice(&ray_codes);
+    if down > up {
+        return Err(SolverError::InternalError);
+    }
+    let winding = net_winding(up, down);
+    let deg = p.degree() as u64;
+    if winding > deg {
+        return Err(SolverError::InternalError);
+    }
+
+    Ok(ContourResult {
+        rbox: rbox.clone(),
+        edges: partitions,
+        count: winding,
+    })
+}
+
+/// Finite distinct rational split fractions in [1/4, 3/4] ordered from midpoint
+/// outward. More than degree `n` choices guarantee at least one root-free line.
+fn split_candidates(deg: usize) -> Vec<Rat> {
+    let m_u64: u64 = match (deg as u64).checked_add(1) {
+        Some(v) => if v >= 2 { v } else { 2 },
+        None => 2,
+    };
+    let d_u64: u64 = match m_u64.checked_mul(4) {
+        Some(v) => v,
+        None => 8,
+    };
+    let center: u64 = match m_u64.checked_mul(2) {
+        Some(v) => v,
+        None => 4,
+    };
+    let mut js: Vec<u64> = Vec::new();
+    js.push(center);
+    let mut offset: u64 = 1;
+    while offset <= m_u64 {
+        if center >= offset {
+            js.push(center - offset);
+        }
+        if let Some(hi) = center.checked_add(offset) {
+            js.push(hi);
+        }
+        offset = match offset.checked_add(1) {
+            Some(v) => v,
+            None => break,
+        };
+    }
+    let mut out: Vec<Rat> = Vec::new();
+    let mut i: usize = 0;
+    while i < js.len() {
+        if let Some(j_val) = js.get(i) {
+            if let Some(r) = Rat::new(crate::bigint::Int::from_u64(*j_val), Nat::word(d_u64)) {
+                out.push(r);
+            }
+        }
+        i = match i.checked_add(1) {
+            Some(v) => v,
+            None => break,
+        };
+    }
+    out
+}
+
+fn split_box(rbox: &RectBox, t: &Rat, axis: u8) -> (RectBox, RectBox) {
+    if axis == 0 {
+        let m = rbox.x0.add(&t.mul(&rbox.width()));
+        let left = RectBox {
+            x0: rbox.x0.clone(),
+            x1: m.clone(),
+            y0: rbox.y0.clone(),
+            y1: rbox.y1.clone(),
+        };
+        let right = RectBox {
+            x0: m,
+            x1: rbox.x1.clone(),
+            y0: rbox.y0.clone(),
+            y1: rbox.y1.clone(),
+        };
+        (left, right)
+    } else {
+        let m = rbox.y0.add(&t.mul(&rbox.height()));
+        let bot = RectBox {
+            x0: rbox.x0.clone(),
+            x1: rbox.x1.clone(),
+            y0: rbox.y0.clone(),
+            y1: m.clone(),
+        };
+        let top = RectBox {
+            x0: rbox.x0.clone(),
+            x1: rbox.x1.clone(),
+            y0: m,
+            y1: rbox.y1.clone(),
+        };
+        (bot, top)
+    }
+}
+
+fn box_less_than(a: &RectBox, b: &RectBox) -> bool {
+    let c0 = a.x0.cmp_code(&b.x0);
+    if c0 != 0 {
+        return c0 == 1;
+    }
+    let c1 = a.x1.cmp_code(&b.x1);
+    if c1 != 0 {
+        return c1 == 1;
+    }
+    let c2 = a.y0.cmp_code(&b.y0);
+    if c2 != 0 {
+        return c2 == 1;
+    }
+    a.y1.cmp_code(&b.y1) == 1
+}
+
+fn sort_roots(roots: &mut Vec<RootCert>) {
+    let n = roots.len();
+    let mut i: usize = 1;
+    while i < n {
+        let mut j = i;
+        while j > 0 {
+            let prev = j - 1;
+            let need_swap = match (roots.get(j), roots.get(prev)) {
+                (Some(rj), Some(rp)) => box_less_than(&rj.rbox, &rp.rbox),
+                _ => false,
+            };
+            if need_swap {
+                roots.swap(prev, j);
+                j = prev;
+            } else {
+                break;
+            }
+        }
+        i = match i.checked_add(1) {
+            Some(v) => v,
+            None => break,
+        };
+    }
+}
+
+/// Complete exact complex root isolator over Q(i).
+/// Produces a self-verified certificate (runs independent `verify` before returning).
+pub(crate) fn isolate(
+    raw_coeffs: &[Gaussian],
+    bits: u64,
+    max_work: u64,
+    max_depth_opt: Option<u64>,
+) -> Result<Certificate, SolverError> {
+    let p = Poly::trim(raw_coeffs.to_vec());
+    if p.is_zero() {
+        return Err(SolverError::ZeroPolynomial);
+    }
+    if bits > 4096 {
+        return Err(SolverError::InvalidBits);
+    }
+    if max_work == 0 {
+        return Err(SolverError::InvalidBudget);
+    }
+
+    let raw_factors = match p.squarefree_factors() {
+        Some(f) => f,
+        None => return Err(SolverError::InternalError),
+    };
+    if raw_factors.is_empty() {
+        return Ok(Certificate {
+            schema: 1,
+            bits,
+            bound: Nat::one(),
+            factors: Vec::new(),
+            roots: Vec::new(),
+            work: 0,
+        });
+    }
+
+    let mut sf = Poly::one();
+    let mut factors: Vec<FactorCert> = Vec::new();
+    let mut fi: usize = 0;
+    while fi < raw_factors.len() {
+        if let Some((f, m)) = raw_factors.get(fi) {
+            sf = sf.mul(f);
+            factors.push(FactorCert {
+                poly: f.clone(),
+                multiplicity: *m,
+            });
+        }
+        fi = match fi.checked_add(1) {
+            Some(v) => v,
+            None => return Err(SolverError::InternalError),
+        };
+    }
+
+    let n = sf.degree();
+    let b_nat = match sf.root_bound() {
+        Some(v) => v,
+        None => return Err(SolverError::InternalError),
+    };
+    let bound_rat = Rat::from_nat(b_nat.clone());
+    let default_depth: u64 = {
+        let two_n = match (n as u64).checked_mul(2) {
+            Some(v) => v,
+            None => 4096,
+        };
+        let s1 = match bits.checked_add(two_n) {
+            Some(v) => v,
+            None => 4096,
+        };
+        let s2 = match s1.checked_add(8) {
+            Some(v) => v,
+            None => 4096,
+        };
+        if s2 > 24 { s2 } else { 24 }
+    };
+    let max_depth = match max_depth_opt {
+        Some(d) => d,
+        None => default_depth,
+    };
+
+    let mut budget = Budget { max_work, work: 0 };
+    let target = Rat::inv_pow2(bits as usize);
+    let start_box = RectBox {
+        x0: bound_rat.neg(),
+        x1: bound_rat.clone(),
+        y0: bound_rat.neg(),
+        y1: bound_rat,
+    };
+    let whole = contour(&sf, &start_box, &mut budget, max_depth)?;
+    if whole.count != n as u64 {
+        return Err(SolverError::InternalError);
+    }
+
+    let cands = split_candidates(n);
+    let mut todo: Vec<ContourResult> = vec![whole];
+    let mut head: usize = 0;
+    let mut roots: Vec<RootCert> = Vec::new();
+
+    while head < todo.len() {
+        let item = match todo.get(head) {
+            Some(v) => v.clone(),
+            None => break,
+        };
+        head = match head.checked_add(1) {
+            Some(v) => v,
+            None => return Err(SolverError::InternalError),
+        };
+        if item.count == 0 {
+            continue;
+        }
+        let w = item.rbox.width();
+        let h = item.rbox.height();
+        let max_dim = Rat::max_of(&w, &h);
+        if item.count == 1 && max_dim.le(&target) {
+            let mut chosen: Option<(usize, u64, Vec<Vec<Rat>>)> = None;
+            let mut i: usize = 0;
+            while i < factors.len() {
+                let fc_entry = match factors.get(i) {
+                    Some(f) => f,
+                    None => break,
+                };
+                let fc = if fc_entry.poly == sf {
+                    item.clone()
+                } else {
+                    contour(&fc_entry.poly, &item.rbox, &mut budget, max_depth)?
+                };
+                if fc.count == 1 {
+                    if chosen.is_some() {
+                        return Err(SolverError::InternalError);
+                    }
+                    chosen = Some((i, fc_entry.multiplicity, fc.edges));
+                } else if fc.count != 0 {
+                    return Err(SolverError::InternalError);
+                }
+                i = match i.checked_add(1) {
+                    Some(v) => v,
+                    None => return Err(SolverError::InternalError),
+                };
+            }
+            match chosen {
+                Some((fac_idx, mult, fac_edges)) => {
+                    roots.push(RootCert {
+                        rbox: item.rbox,
+                        edges: item.edges,
+                        factor: fac_idx,
+                        factor_edges: fac_edges,
+                        multiplicity: mult,
+                    });
+                }
+                None => return Err(SolverError::InternalError),
+            }
+            continue;
+        }
+
+        let axis: u8 = if w.lt(&h) { 1 } else { 0 };
+        let mut found_children: Option<(ContourResult, ContourResult)> = None;
+        let mut ci: usize = 0;
+        while ci < cands.len() {
+            let t = match cands.get(ci) {
+                Some(v) => v,
+                None => break,
+            };
+            let (left_box, right_box) = split_box(&item.rbox, t, axis);
+            let r1 = contour(&sf, &left_box, &mut budget, max_depth);
+            let c1 = match r1 {
+                Ok(v) => v,
+                Err(SolverError::BoundaryUncertified) => {
+                    ci = match ci.checked_add(1) {
+                        Some(v) => v,
+                        None => break,
+                    };
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let r2 = contour(&sf, &right_box, &mut budget, max_depth);
+            let c2 = match r2 {
+                Ok(v) => v,
+                Err(SolverError::BoundaryUncertified) => {
+                    ci = match ci.checked_add(1) {
+                        Some(v) => v,
+                        None => break,
+                    };
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let sum_c = match c1.count.checked_add(c2.count) {
+                Some(v) => v,
+                None => return Err(SolverError::InternalError),
+            };
+            if sum_c != item.count {
+                return Err(SolverError::InternalError);
+            }
+            found_children = Some((c1, c2));
+            break;
+        }
+
+        match found_children {
+            Some((c1, c2)) => {
+                if c1.count > 0 {
+                    todo.push(c1);
+                }
+                if c2.count > 0 {
+                    todo.push(c2);
+                }
+            }
+            None => return Err(SolverError::BoundaryUncertified),
+        }
+    }
+
+    sort_roots(&mut roots);
+    let cert = Certificate {
+        schema: 1,
+        bits,
+        bound: b_nat,
+        factors,
+        roots,
+        work: budget.work,
+    };
+
+    if !verify(raw_coeffs, &cert) {
+        return Err(SolverError::InternalError);
+    }
+    Ok(cert)
+}
+
+// =========================================================================
+// Independent Certificate Verifier
+// Never calls `isolate`, `contour`, or `squarefree_factors`.
+// =========================================================================
+
+pub(crate) fn verify_contour(
+    p: &Poly,
+    rbox: &RectBox,
+    edges: &[Vec<Rat>],
+    max_segments: u64,
+) -> Option<u64> {
+    if edges.len() != 4 {
+        return None;
+    }
+    let cs = rbox.corners();
+    let mut ray_codes: Vec<u64> = Vec::new();
+    let mut excl_flags: Vec<u64> = Vec::new();
+    let mut total_segs: u64 = 0;
+
+    let mut side: usize = 0;
+    while side < 4 {
+        let a = cs.get(side)?;
+        let next_side = side.checked_add(1)?;
+        let b = cs.get(next_side)?;
+        let ts = edges.get(side)?;
+        if ts.len() < 2 {
+            return None;
+        }
+        let first = ts.get(0)?;
+        let last = ts.get(ts.len() - 1)?;
+        if !first.is_zero() || !last.is_one() {
+            return None;
+        }
+        let segs_this = (ts.len() - 1) as u64;
+        total_segs = total_segs.checked_add(segs_this)?;
+        if total_segs > max_segments {
+            return None;
+        }
+        let mut i: usize = 0;
+        let lim = ts.len() - 1;
+        while i < lim {
+            let t = ts.get(i)?;
+            let next_i = i.checked_add(1)?;
+            let u = ts.get(next_i)?;
+            if t.lt(&Rat::zero()) || !t.lt(u) || u.gt(&Rat::one()) {
+                return None;
+            }
+            let x = edge_point(a, b, t);
+            let y = edge_point(a, b, u);
+            let enc = enclosure(p, &x, &y)?;
+            let flag = enc.excludes_zero_flag();
+            if flag != 1 {
+                return None;
+            }
+            excl_flags.push(flag);
+            let za = p.eval_at(&x);
+            let zb = p.eval_at(&y);
+            let code = segment_ray_code(&za, &zb);
+            ray_codes.push(code);
+            i = next_i;
+        }
+        side = next_side;
+    }
+
+    if all_segments_exclude_zero(&excl_flags) != 1 {
+        return None;
+    }
+    let (up, down) = winding_counts_slice(&ray_codes);
+    if down > up {
+        return None;
+    }
+    Some(net_winding(up, down))
+}
+
+pub(crate) fn verify(raw_coeffs: &[Gaussian], cert: &Certificate) -> bool {
+    let p = Poly::trim(raw_coeffs.to_vec());
+    if p.is_zero() {
+        return false;
+    }
+    if cert.schema != 1 || cert.bits > 4096 || cert.bound.is_zero() {
+        return false;
+    }
+    let n = p.degree();
+    let n_u64 = n as u64;
+    if n_u64 >= 4294967296u64 {
+        return false;
+    }
+    if n == 0 {
+        return cert.factors.is_empty() && cert.roots.is_empty();
+    }
+    if cert.factors.is_empty() {
+        return false;
+    }
+
+    let mut mseen: Vec<u64> = Vec::new();
+    let mut product = Poly::one();
+    let mut sf = Poly::one();
+    let mut degree_acc: u64 = 0;
+
+    let mut fi: usize = 0;
+    while fi < cert.factors.len() {
+        let fc = match cert.factors.get(fi) {
+            Some(v) => v,
+            None => return false,
+        };
+        let m = fc.multiplicity;
+        if m == 0 || m > n_u64 {
+            return false;
+        }
+        // Distinct multiplicities
+        let mut mi: usize = 0;
+        while mi < mseen.len() {
+            if let Some(prev_m) = mseen.get(mi) {
+                if *prev_m == m {
+                    return false;
+                }
+            }
+            mi = match mi.checked_add(1) {
+                Some(v) => v,
+                None => return false,
+            };
+        }
+        mseen.push(m);
+
+        // Monic and non-constant
+        if fc.poly.coeffs.len() < 2 {
+            return false;
+        }
+        let lead = match fc.poly.leading() {
+            Some(c) => c,
+            None => return false,
+        };
+        if !lead.is_one() {
+            return false;
+        }
+
+        // Square-free: gcd(a, a') == 1
+        let g_sqf = match Poly::gcd(fc.poly.clone(), fc.poly.deriv()) {
+            Some(g) => g,
+            None => return false,
+        };
+        if !g_sqf.is_one() {
+            return false;
+        }
+
+        // Pairwise coprime against earlier factors
+        let mut pj: usize = 0;
+        while pj < fi {
+            if let Some(prev_fc) = cert.factors.get(pj) {
+                let g_pair = match Poly::gcd(fc.poly.clone(), prev_fc.poly.clone()) {
+                    Some(g) => g,
+                    None => return false,
+                };
+                if !g_pair.is_one() {
+                    return false;
+                }
+            }
+            pj = match pj.checked_add(1) {
+                Some(v) => v,
+                None => return false,
+            };
+        }
+
+        let f_deg = fc.poly.degree() as u64;
+        if f_deg > n_u64 || degree_acc > n_u64 {
+            return false;
+        }
+        degree_acc = cert_degree_step(degree_acc, f_deg, m, n_u64);
+        if degree_acc > n_u64 {
+            return false;
+        }
+        product = product.mul(&fc.poly.pow_u64(m));
+        sf = sf.mul(&fc.poly);
+
+        fi = match fi.checked_add(1) {
+            Some(v) => v,
+            None => return false,
+        };
+    }
+
+    if degree_acc != n_u64 {
+        return false;
+    }
+    let p_monic = match p.monic() {
+        Some(pm) => pm,
+        None => return false,
+    };
+    if product != p_monic {
+        return false;
+    }
+
+    // Strict Cauchy bound check on square-free part
+    match sf.strict_bound_check(&cert.bound) {
+        Some(true) => {}
+        _ => return false,
+    }
+
+    let ns = sf.degree();
+    if cert.roots.len() != ns {
+        return false;
+    }
+
+    let bound_rat = Rat::from_nat(cert.bound.clone());
+    let neg_bound = bound_rat.neg();
+    let max_width = Rat::inv_pow2(cert.bits as usize);
+
+    let mut fac_counts: Vec<usize> = Vec::new();
+    let mut k: usize = 0;
+    while k < cert.factors.len() {
+        fac_counts.push(0usize);
+        k = match k.checked_add(1) {
+            Some(v) => v,
+            None => return false,
+        };
+    }
+
+    let mut total_mult: u64 = 0;
+    let mut ri: usize = 0;
+    while ri < cert.roots.len() {
+        let root = match cert.roots.get(ri) {
+            Some(r) => r,
+            None => return false,
+        };
+        let fac_idx = root.factor;
+        let fc = match cert.factors.get(fac_idx) {
+            Some(f) => f,
+            None => return false,
+        };
+        if root.multiplicity != fc.multiplicity {
+            return false;
+        }
+        let b = &root.rbox;
+        if b.x0.lt(&neg_bound) || !b.x0.lt(&b.x1) || b.x1.gt(&bound_rat) {
+            return false;
+        }
+        if b.y0.lt(&neg_bound) || !b.y0.lt(&b.y1) || b.y1.gt(&bound_rat) {
+            return false;
+        }
+        if b.width().gt(&max_width) || b.height().gt(&max_width) {
+            return false;
+        }
+
+        // Pairwise disjointness via proved `rect_disjoint_flags`
+        let mut rj: usize = 0;
+        while rj < ri {
+            if let Some(prev_r) = cert.roots.get(rj) {
+                if !rect_disjoint(b, &prev_r.rbox) {
+                    return false;
+                }
+            }
+            rj = match rj.checked_add(1) {
+                Some(v) => v,
+                None => return false,
+            };
+        }
+
+        // Winding == 1 on square-free product AND on attributed factor
+        match verify_contour(&sf, b, &root.edges, 3_000_000u64) {
+            Some(1) => {}
+            _ => return false,
+        }
+        match verify_contour(&fc.poly, b, &root.factor_edges, 3_000_000u64) {
+            Some(1) => {}
+            _ => return false,
+        }
+
+        if let Some(slot) = fac_counts.get_mut(fac_idx) {
+            *slot = match (*slot).checked_add(1) {
+                Some(v) => v,
+                None => return false,
+            };
+        }
+        total_mult = match total_mult.checked_add(root.multiplicity) {
+            Some(v) => v,
+            None => return false,
+        };
+        ri = match ri.checked_add(1) {
+            Some(v) => v,
+            None => return false,
+        };
+    }
+
+    if total_mult != n_u64 {
+        return false;
+    }
+    let mut fk: usize = 0;
+    while fk < cert.factors.len() {
+        let fc = match cert.factors.get(fk) {
+            Some(f) => f,
+            None => return false,
+        };
+        let cnt = match fac_counts.get(fk) {
+            Some(c) => *c,
+            None => return false,
+        };
+        if cnt != fc.poly.degree() {
+            return false;
+        }
+        fk = match fk.checked_add(1) {
+            Some(v) => v,
+            None => return false,
+        };
+    }
+    true
+}
