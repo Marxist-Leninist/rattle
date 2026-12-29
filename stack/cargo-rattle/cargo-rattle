@@ -14241,7 +14241,7 @@ class Prove:
         if source_dialect(self.project.folder) == "rust":
             print(RUST_DIALECT_NOTE, file=sys.stderr)
         self.tests_not_run, self.tests_may_be_more = _tests_not_run(self.project)
-        if self.tests_not_run or self.tests_may_be_more:
+        if not getattr(self.args, "run_tests", False) and (self.tests_not_run or self.tests_may_be_more):
             has = "this package has %d `#[test]` function%s" % (self.tests_not_run,
                                                                "" if self.tests_not_run == 1 else "s")
             if self.tests_may_be_more:
@@ -15930,6 +15930,8 @@ def cmd_prove(args):
     if getattr(args, "check_kit", False):
         if step_limit is not None:
             die("--check-kit does not take --step-limit")
+        if getattr(args, "run_tests", False):
+            die("--check-kit does not take --run-tests")
         compiler = compiler_or_die(getattr(args, "compiler", None))
         kit = Kit.load(compiler, sealed=False)
         say("Checked", "the proof kit in %s (%d files)" % (kit.folder, len(kit.data["files"])), False)
@@ -15938,6 +15940,8 @@ def cmd_prove(args):
     wants_json = getattr(args, "message_format", "human") == "json"
     if getattr(args, "fill", False) and wants_json:
         die("--fill does not go with --message-format json")
+    if getattr(args, "run_tests", False) and wants_json:
+        die("--run-tests does not go with --message-format json")
     seconds = getattr(args, "fill_seconds", None)
     if seconds is not None and seconds <= 0:
         die("--fill-seconds must be a positive number")
@@ -15994,6 +15998,50 @@ def cmd_prove(args):
                     contract_lint_skipped=bool(job._no_lint_contracts),
                     unconfined=job.unconfined or None, without_contract=job.without_contract or None,
                     checked=job.checked_list)
+    if getattr(args, "run_tests", False):
+        _prove_run_tests(args, job.project)
+
+
+def _prove_run_tests(args, project):
+    """Build and run the package's `#[test]` functions and doc tests after `prove` passes."""
+    bin_name = getattr(args, "bin", None)
+    test_args = argparse.Namespace(
+        manifest_path=getattr(args, "manifest_path", None) or str(project.folder / MANIFEST),
+        target_dir=getattr(args, "target_dir", None),
+        compiler=getattr(args, "compiler", None),
+        release=bool(getattr(args, "release", False)),
+        unchecked=bool(getattr(args, "unchecked", False)),
+        features=list(getattr(args, "features", []) or []),
+        all_features=bool(getattr(args, "all_features", False)),
+        no_default_features=bool(getattr(args, "no_default_features", False)),
+        locked=bool(getattr(args, "locked", False)),
+        offline=bool(getattr(args, "offline", False)),
+        quiet=bool(getattr(args, "quiet", False)),
+        verbose=bool(getattr(args, "verbose", False)),
+        jobs=getattr(args, "jobs", None),
+        lib=bool(getattr(args, "lib", False)),
+        bin=[bin_name] if bin_name else [],
+        bins=False,
+        test=[],
+        tests=False,
+        doc=False,
+        no_doc=False,
+        no_run=False,
+        no_fail_fast=False,
+        json=False,
+        filter=None,
+        rest=[],
+        target=[],
+        workspace=False,
+        exclude=[],
+        package=[],
+        example=None,
+        examples=False,
+        bench=None,
+        benches=False,
+        all_targets=False,
+    )
+    run_package_tests(test_args)
 
 
 def exit_text(code):
@@ -24219,6 +24267,9 @@ def main():
                    "are never changed. It costs several runs of the prover")
     p.add_argument("--fill-seconds", type=int, metavar="SECONDS",
                    help="how long --fill may search before it gives up (default: 300)")
+    p.add_argument("--run-tests", action="store_true",
+                   help="after the proof passes, also build and run the package's `#[test]` functions "
+                        "and doc tests (as `cargo rattle test` does)")
     p.add_argument("--warnings", choices=("allow", "warn", "deny"), default="warn",
                    help="warn: show contract warnings (default); allow: turn them off; deny: fail on them")
     p.add_argument("--lint-contracts-more", action="store_true",
