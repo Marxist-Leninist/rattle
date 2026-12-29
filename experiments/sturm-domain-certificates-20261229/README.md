@@ -1,0 +1,3 @@
+# Exact real-root domain certificates (host reference)
+
+`node verify.js` reproduces the fixture results. The implementation reconstructs a rational Sturm chain from the square-free polynomial and certifies disjoint intervals of requested width, one distinct real root each, and no roots omitted. It uses BigInt rationals and exact arithmetic; multiplicities and symbolic factorization are not reported. This is a host reference to guide a future Rattle proof/implementation; no Rattle theorem/MIR/native verdict or physical GPU qualification is claimed. Malformed inputs and precision/budget exhaustion are rejected rather than returning incomplete certificates. The certificate relies on Sturm's theorem and exact arithmetic, not general closed-form solvability.
