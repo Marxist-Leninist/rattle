@@ -1,0 +1,492 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure-Rattle `-O3 --no-fallback` Verified Runtime Contract & Scheduler for AGILLM-3 700M
+// CPU Inference (Exact FP32, F16C FP16, Saturation-Free AVX2 Q8_0 INT8, ReLU Zero-Skip,
+// Fused QKV, Pre-Allocated KV Cache, Lock-Free Row Sharding, Proof-Guided Self-Opt).
+// ZERO `--unproved`, ZERO `--fallback`, ZERO global axioms.
+
+// Proved GEMV shape, alignment, thread-count, and quantization mode admission gate.
+// mode: 0 = FP32, 1 = F16C FP16, 2 = Saturation-Free AVX2 Q8_0 INT8
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_verify_gemv_shape(
+    rows: i64, cols: i64, n_threads: i64, mode: i64
+) -> i64
+    ensures exact_gemv_shape {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 1 ≤ℤ rows × rows ≤ℤ pos 131072
+            × pos 32 ≤ℤ cols × cols ≤ℤ pos 4096
+            × pos 1 ≤ℤ n_threads × n_threads ≤ℤ pos 32
+            × pos 0 ≤ℤ mode × mode ≤ℤ pos 2
+        ))
+    }
+{
+    if rows < 1 || rows > 131072 { return 0; }
+    if cols < 32 || cols > 4096 || (cols % 32) != 0 { return 0; }
+    if n_threads < 1 || n_threads > 32 { return 0; }
+    if mode < 0 || mode > 2 { return 0; }
+    1
+}
+
+// Proved Saturation-Free & Overflow-Free AVX2 Q8_0 Gate:
+// Enforces K <= 4096, K % 32 == 0, |w| <= 127, |x| <= 127 so that:
+//   2 * (|w| * |x|) <= 32,258 < 32,768 (zero vpmaddubsw i16 saturation)
+//   K * (|w| * |x|) <= 66,056,192 < 2^31 (zero vpmaddwd i32 overflow)
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_verify_q8_bounds(
+    cols: i64, max_abs_w: i64, max_abs_x: i64
+) -> i64
+    ensures exact_q8_bounds {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 32 ≤ℤ cols × cols ≤ℤ pos 4096
+            × pos 0 ≤ℤ max_abs_w × max_abs_w ≤ℤ pos 127
+            × pos 0 ≤ℤ max_abs_x × max_abs_x ≤ℤ pos 127
+        ))
+    }
+{
+    if cols < 32 || cols > 4096 || (cols % 32) != 0 { return 0; }
+    if max_abs_w < 0 || max_abs_w > 127 { return 0; }
+    if max_abs_x < 0 || max_abs_x > 127 { return 0; }
+    1
+}
+
+// Proved Lock-Free Multi-Thread Row-Shard Calculator:
+// Writes [start, end) into out_bounds[0..2] with 0 <= start <= end <= rows.
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_thread_slice(
+    rows: i64, n_threads: i64, tid: i64, out_bounds: &mut [i64; 2]
+) -> i64
+    ensures valid_slice {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 1 ≤ℤ rows × rows ≤ℤ pos 131072
+            × pos 1 ≤ℤ n_threads × n_threads ≤ℤ pos 32
+            × pos 0 ≤ℤ tid × tid <ℤ n_threads
+        ))
+    }
+{
+    if rows < 1 || rows > 131072 { return 0; }
+    if n_threads < 1 || n_threads > 32 { return 0; }
+    if tid < 0 || tid >= n_threads { return 0; }
+    let start: i64 = (tid * rows) / n_threads;
+    let end: i64 = ((tid + 1) * rows) / n_threads;
+    out_bounds[0] = start;
+    out_bounds[1] = end;
+    1
+}
+
+// Proved Pre-Allocated KV-Cache Write Safety Gate:
+// Guarantees 0 <= layer < max_layers <= 28 and 0 <= kv_pos + n_new <= max_seq <= 512.
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_verify_kv_write(
+    layer: i64, kv_pos: i64, n_new: i64, max_seq: i64, max_layers: i64
+) -> i64
+    ensures exact_kv_write {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 1 ≤ℤ max_layers × max_layers ≤ℤ pos 28
+            × pos 0 ≤ℤ layer × layer <ℤ max_layers
+            × pos 1 ≤ℤ max_seq × max_seq ≤ℤ pos 512
+            × pos 0 ≤ℤ kv_pos × pos 1 ≤ℤ n_new
+            × kv_pos +ℤ n_new ≤ℤ max_seq
+        ))
+    }
+{
+    if max_layers < 1 || max_layers > 28 { return 0; }
+    if layer < 0 || layer >= max_layers { return 0; }
+    if max_seq < 1 || max_seq > 512 { return 0; }
+    if kv_pos < 0 || n_new < 1 || n_new > max_seq { return 0; }
+    if kv_pos > max_seq - n_new { return 0; }
+    1
+}
+
+// Proved Buffer Non-Aliasing Gate (output y strictly disjoint from inputs W and x)
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_verify_disjoint(
+    w_ptr: i64, w_bytes: i64,
+    x_ptr: i64, x_bytes: i64,
+    y_ptr: i64, y_bytes: i64
+) -> i64
+    ensures exact_disjoint {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 1 ≤ℤ w_ptr × w_ptr ≤ℤ pos 4611686018427387904
+            × pos 1 ≤ℤ x_ptr × x_ptr ≤ℤ pos 4611686018427387904
+            × pos 1 ≤ℤ y_ptr × y_ptr ≤ℤ pos 4611686018427387904
+            × pos 1 ≤ℤ w_bytes × w_bytes ≤ℤ pos 1073741824
+            × pos 1 ≤ℤ x_bytes × x_bytes ≤ℤ pos 1073741824
+            × pos 1 ≤ℤ y_bytes × y_bytes ≤ℤ pos 1073741824
+            × ((y_ptr +ℤ y_bytes ≤ℤ w_ptr) ⊎ (w_ptr +ℤ w_bytes ≤ℤ y_ptr))
+            × ((y_ptr +ℤ y_bytes ≤ℤ x_ptr) ⊎ (x_ptr +ℤ x_bytes ≤ℤ y_ptr))
+        ))
+    }
+{
+    if w_ptr < 1 || w_ptr > 4611686018427387904 { return 0; }
+    if x_ptr < 1 || x_ptr > 4611686018427387904 { return 0; }
+    if y_ptr < 1 || y_ptr > 4611686018427387904 { return 0; }
+    if w_bytes < 1 || w_bytes > 1073741824 { return 0; }
+    if x_bytes < 1 || x_bytes > 1073741824 { return 0; }
+    if y_bytes < 1 || y_bytes > 1073741824 { return 0; }
+    let w_end: i64 = w_ptr + w_bytes;
+    let x_end: i64 = x_ptr + x_bytes;
+    let y_end: i64 = y_ptr + y_bytes;
+    if !(y_end <= w_ptr || w_end <= y_ptr) { return 0; }
+    if !(y_end <= x_ptr || x_end <= y_ptr) { return 0; }
+    1
+}
+
+// Proved Self-Optimization Backend Selector (rejects any candidate with gate_ok != 1)
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_selfopt_select(
+    n_cands: i64, gate_ok: &[i64; 16], median_ns: &[i64; 16]
+) -> i64
+    ensures valid_choice {
+        (pos 0 ≤ℤ result) × (result ≤ℤ pos 16)
+    }
+{
+    if n_cands < 1 || n_cands > 16 { return 16; }
+    let lim: usize = n_cands as usize;
+    let mut best_idx: i64 = 16;
+    let mut best_ns: i64 = 0;
+    let mut i: usize = 0;
+    'loop_sel: while i < lim {
+        let ok: i64 = gate_ok[i];
+        let ns: i64 = median_ns[i];
+        if ok == 1 && ns > 0 {
+            if best_idx == 16 || ns < best_ns {
+                best_idx = i as i64;
+                best_ns = ns;
+            }
+        }
+        i = i + 1;
+    }
+    best_idx
+}
+
+// Proved Self-Opt Winner Admission Gate (must pass parity + safety gate AND beat baseline_ns)
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_selfopt_admit_winner(
+    winner_idx: i64, winner_gate_ok: i64, winner_ns: i64, baseline_ns: i64
+) -> i64
+    ensures exact_admit {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 0 ≤ℤ winner_idx × winner_idx ≤ℤ pos 15
+            × winner_gate_ok ≡ pos 1
+            × pos 1 ≤ℤ winner_ns
+            × winner_ns <ℤ baseline_ns
+        ))
+        × ((
+            pos 0 ≤ℤ winner_idx × winner_idx ≤ℤ pos 15
+            × winner_gate_ok ≡ pos 1
+            × pos 1 ≤ℤ winner_ns
+            × winner_ns <ℤ baseline_ns
+        ) → result ≡ pos 1)
+    }
+{
+    if winner_idx < 0 || winner_idx > 15 { return 0; }
+    if winner_gate_ok != 1 { return 0; }
+    if winner_ns < 1 { return 0; }
+    if !(winner_ns < baseline_ns) { return 0; }
+    1
+}
+
+// Proved Verified-Prefix Speculative Block Width Gate:
+// Guarantees 0 <= result <= 3, result <= avail (when avail >= 0), and result < left (when left >= 1).
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_spec_width(avail: i64, left: i64) -> i64
+    ensures exact_spec_width {
+        (pos 0 ≤ℤ result) × (result ≤ℤ pos 3)
+        × ((pos 0 ≤ℤ avail × pos 1 ≤ℤ left) → (result ≤ℤ avail × result <ℤ left))
+    }
+{
+    if avail <= 0 || left <= 1 { return 0; }
+    let mut w: i64 = avail;
+    if w > 3 { w = 3; }
+    let max_left: i64 = left - 1;
+    if w > max_left { w = max_left; }
+    w
+}
+
+// Proved Verified-Prefix Speculative Acceptance Gate:
+// Returns first mismatch position + 1 in [1..4]; NEVER accepts any mismatched draft token.
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_spec_accept(
+    p0: i64, p1: i64, p2: i64, d0: i64, d1: i64, d2: i64
+) -> i64
+    ensures exact_spec_accept {
+        (pos 1 ≤ℤ result) × (result ≤ℤ pos 4)
+        × (result ≡ pos 2 → p0 ≡ d0)
+        × (result ≡ pos 3 → (p0 ≡ d0 × p1 ≡ d1))
+        × (result ≡ pos 4 → (p0 ≡ d0 × p1 ≡ d1 × p2 ≡ d2))
+        × ((p0 ≡ d0 × p1 ≡ d1 × p2 ≡ d2) → result ≡ pos 4)
+    }
+{
+    if p0 != d0 { return 1; }
+    if p1 != d1 { return 2; }
+    if p2 != d2 { return 3; }
+    4
+}
+
+// Proved Verified-Prefix Speculative KV-Keep Calculator:
+// Returns prior + take when valid, or -1 if any speculative bound is violated.
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_spec_keep(
+    prior: i64, take: i64, width: i64, max_seq: i64
+) -> i64
+    ensures exact_spec_keep {
+        ((result <ℤ pos 0) ⊎ (prior <ℤ result × result ≤ℤ max_seq))
+        × (pos 0 ≤ℤ result → (
+            pos 0 ≤ℤ prior × pos 0 ≤ℤ width × width ≤ℤ pos 3
+            × pos 1 ≤ℤ take × take ≤ℤ width +ℤ pos 1
+            × pos 1 ≤ℤ max_seq × max_seq ≤ℤ pos 512
+            × result ≡ prior +ℤ take
+        ))
+    }
+{
+    if max_seq < 1 || max_seq > 512 { return -1; }
+    if prior < 0 || width < 0 || width > 3 { return -1; }
+    if take < 1 || take > width + 1 { return -1; }
+    if prior > max_seq - (width + 1) { return -1; }
+    prior + take
+}
+
+// Proved O(1) KV-Cache Rollback Safety Gate:
+// Guarantees 0 <= keep_len <= cur_len <= max_seq <= 512 before rewinding kv_len.
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_verify_kv_rollback(
+    cur_len: i64, keep_len: i64, max_seq: i64
+) -> i64
+    ensures exact_kv_rollback {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 1 ≤ℤ max_seq × max_seq ≤ℤ pos 512
+            × pos 0 ≤ℤ keep_len × keep_len ≤ℤ cur_len × cur_len ≤ℤ max_seq
+        ))
+    }
+{
+    if max_seq < 1 || max_seq > 512 { return 0; }
+    if keep_len < 0 || cur_len < keep_len || cur_len > max_seq { return 0; }
+    1
+}
+
+// Proved Layer-23 Sparse AlphaEdit Low-Rank Overlay Bounds Gate:
+// Guarantees 1 <= rank <= 128 and exact AGILLM-3 FFN geometry (d_ff=4096, d_model=1024).
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_verify_ff2_overlay(
+    rank: i64, d_ff: i64, d_model: i64
+) -> i64
+    ensures exact_ff2_overlay {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 1 ≤ℤ rank × rank ≤ℤ pos 128
+            × d_ff ≡ pos 4096 × d_model ≡ pos 1024
+        ))
+    }
+{
+    if rank < 1 || rank > 128 { return 0; }
+    if d_ff != 4096 || d_model != 1024 { return 0; }
+    1
+}
+
+// Proved Incremental Multi-Turn KV-Cache Prefix Reuse Gate:
+// Guarantees 0 <= lcp_len <= cached_len <= max_seq <= 512 AND lcp_len < new_prompt_len <= max_seq
+// so at least 1 fresh token is always evaluated to produce next-token logits (512-tok safe).
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_verify_prefix_reuse(
+    cached_len: i64, lcp_len: i64, new_prompt_len: i64, max_seq: i64
+) -> i64
+    ensures exact_prefix_reuse {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 1 ≤ℤ max_seq × max_seq ≤ℤ pos 512
+            × pos 0 ≤ℤ lcp_len × lcp_len ≤ℤ cached_len × cached_len ≤ℤ max_seq
+            × lcp_len <ℤ new_prompt_len × new_prompt_len ≤ℤ max_seq
+        ))
+    }
+{
+    if max_seq < 1 || max_seq > 512 { return 0; }
+    if lcp_len < 0 || cached_len < lcp_len || cached_len > max_seq { return 0; }
+    if lcp_len >= new_prompt_len || new_prompt_len > max_seq { return 0; }
+    1
+}
+
+// Proved Chat <think> / </think> Masking Bounds Gate:
+// Guarantees 0 <= think_start <= think_end < vocab before suppressing special tokens in C.
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_verify_chat_mask(
+    think_start: i64, think_end: i64, vocab: i64
+) -> i64
+    ensures exact_chat_mask {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 0 ≤ℤ think_start × think_start ≤ℤ think_end × think_end <ℤ vocab
+        ))
+    }
+{
+    if think_start < 0 || think_end < think_start || think_end >= vocab { return 0; }
+    1
+}
+
+// =============================================================================
+// v5 Extensions: Two-Layer L22+L23 AlphaEdit, Native Mix25 Simplex Refiner,
+// SAT-Fixed/SAT-Variable Block Progress, and Fused Batch-GEMM Admission Gate
+// =============================================================================
+
+// Proved Two-Layer AlphaEdit Overlay Gate (L22 + L23 sparse ff.2 edits):
+// Guarantees 0 <= layer < n_layers <= 24, 1 <= rank <= 128, d_ff == 4096, d_model == 1024,
+// and valid profile (0 = base/reasoning, 1 = chat single-layer, 2 = chat multi-layer v5).
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_verify_multilayer_edit(
+    layer: i64, n_layers: i64, rank: i64, d_ff: i64, d_model: i64, profile: i64
+) -> i64
+    ensures exact_multilayer_edit {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 1 ≤ℤ n_layers × n_layers ≤ℤ pos 24
+            × pos 0 ≤ℤ layer × layer <ℤ n_layers
+            × pos 1 ≤ℤ rank × rank ≤ℤ pos 128
+            × d_ff ≡ pos 4096 × d_model ≡ pos 1024
+            × pos 0 ≤ℤ profile × profile ≤ℤ pos 2
+        ))
+    }
+{
+    if n_layers < 1 || n_layers > 24 { return 0; }
+    if layer < 0 || layer >= n_layers { return 0; }
+    if rank < 1 || rank > 128 { return 0; }
+    if d_ff != 4096 || d_model != 1024 { return 0; }
+    if profile < 0 || profile > 2 { return 0; }
+    1
+}
+
+// Proved Native Mix25 Simplex Refiner Step Gate:
+// Guarantees 1 <= n_passes <= 4, 1 <= max_seq <= 512, 0 <= ref_pos, 1 <= n_new,
+// and ref_pos + n_new <= max_seq (zero Refiner KV overflow across all passes).
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_verify_refiner_step(
+    ref_pos: i64, n_new: i64, max_seq: i64, n_passes: i64
+) -> i64
+    ensures exact_refiner_step {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 1 ≤ℤ n_passes × n_passes ≤ℤ pos 4
+            × pos 1 ≤ℤ max_seq × max_seq ≤ℤ pos 512
+            × pos 0 ≤ℤ ref_pos × pos 1 ≤ℤ n_new
+            × ref_pos +ℤ n_new ≤ℤ max_seq
+        ))
+    }
+{
+    if n_passes < 1 || n_passes > 4 { return 0; }
+    if max_seq < 1 || max_seq > 512 { return 0; }
+    if ref_pos < 0 || n_new < 1 { return 0; }
+    if ref_pos > max_seq - n_new { return 0; }
+    1
+}
+
+// Proved SAT-Fixed & SAT-Variable Block Decode Gate:
+// Guarantees 1 <= block_size <= 8, 1 <= n_keep <= block_size (strict forward progress >= 1),
+// 1 <= max_seq <= 512, 0 <= kv_pos, and kv_pos + block_size <= max_seq (zero KV OOB).
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_verify_sat_block(
+    kv_pos: i64, block_size: i64, n_keep: i64, max_seq: i64
+) -> i64
+    ensures exact_sat_block {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 1 ≤ℤ block_size × block_size ≤ℤ pos 8
+            × pos 1 ≤ℤ n_keep × n_keep ≤ℤ block_size
+            × pos 1 ≤ℤ max_seq × max_seq ≤ℤ pos 512
+            × pos 0 ≤ℤ kv_pos
+            × kv_pos +ℤ block_size ≤ℤ max_seq
+            × kv_pos <ℤ kv_pos +ℤ n_keep
+            × kv_pos +ℤ n_keep ≤ℤ max_seq
+        ))
+    }
+{
+    if block_size < 1 || block_size > 8 { return 0; }
+    if n_keep < 1 || n_keep > block_size { return 0; }
+    if max_seq < 1 || max_seq > 512 { return 0; }
+    if kv_pos < 0 || kv_pos > max_seq - block_size { return 0; }
+    1
+}
+
+// Proved Batch-GEMM Admission Gate (prefill, speculative verify B=2..4, SAT block-2):
+// Guarantees valid rows, 32-aligned cols, 1 <= batch <= 512, 1 <= n_threads <= 32, 0 <= mode <= 2.
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[total]
+pub extern "C" fn rattle_700m_verify_batch_gemm(
+    rows: i64, cols: i64, batch: i64, n_threads: i64, mode: i64
+) -> i64
+    ensures exact_batch_gemm {
+        ((result ≡ pos 0) ⊎ (result ≡ pos 1))
+        × (result ≡ pos 1 → (
+            pos 1 ≤ℤ rows × rows ≤ℤ pos 131072
+            × pos 32 ≤ℤ cols × cols ≤ℤ pos 4096
+            × pos 1 ≤ℤ batch × batch ≤ℤ pos 512
+            × pos 1 ≤ℤ n_threads × n_threads ≤ℤ pos 32
+            × pos 0 ≤ℤ mode × mode ≤ℤ pos 2
+        ))
+    }
+{
+    if rows < 1 || rows > 131072 { return 0; }
+    if cols < 32 || cols > 4096 || (cols % 32) != 0 { return 0; }
+    if batch < 1 || batch > 512 { return 0; }
+    if n_threads < 1 || n_threads > 32 { return 0; }
+    if mode < 0 || mode > 2 { return 0; }
+    1
+}
+
+#[total]
+pub fn main() {
+    let _g = rattle_700m_verify_gemv_shape(128815, 1024, 8, 2);
+    let _q = rattle_700m_verify_q8_bounds(4096, 127, 127);
+    let _k = rattle_700m_verify_kv_write(24, 32, 1, 288, 28);
+    let _d = rattle_700m_verify_disjoint(4096, 1024, 8192, 1024, 12288, 1024);
+    let _w = rattle_700m_selfopt_admit_winner(2, 1, 1000, 5000);
+    let _sw = rattle_700m_spec_width(3, 10);
+    let _sa = rattle_700m_spec_accept(1, 2, 3, 1, 2, 3);
+    let _sk = rattle_700m_spec_keep(30, 2, 3, 512);
+    let _rb = rattle_700m_verify_kv_rollback(34, 32, 512);
+    let _ov = rattle_700m_verify_ff2_overlay(64, 4096, 1024);
+    let _pr = rattle_700m_verify_prefix_reuse(120, 100, 118, 512);
+    let _cm = rattle_700m_verify_chat_mask(128798, 128799, 128815);
+    let _ml = rattle_700m_verify_multilayer_edit(22, 24, 48, 4096, 1024, 2);
+    let _rf = rattle_700m_verify_refiner_step(32, 4, 512, 4);
+    let _sb = rattle_700m_verify_sat_block(32, 2, 2, 512);
+    let _bg = rattle_700m_verify_batch_gemm(3072, 1024, 4, 8, 1);
+}
