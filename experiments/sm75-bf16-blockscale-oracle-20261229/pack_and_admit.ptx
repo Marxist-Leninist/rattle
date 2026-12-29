@@ -1,0 +1,177 @@
+// Experimental fused packing + row admission for existing normal-half SM75 path.
+// Preconditions: grid=(M,1,1); block=(256,1,1); 0 <= K <= 2147483391;
+// allocated disjoint X[M,K], Y[M,K], row_exp[M], row_flag[M].
+// Valid row: flag=0, exact normal-half or signed zero; invalid row: no Y writes.
+// Flags: 1 nonfinite, 2 nonzero BF16 subnormal, 4 gap>18, 8 empty row.
+// No GPU runtime/ABI/proof qualification from assembly alone.
+.version 8.0
+.target sm_75
+.address_size 64
+.visible .entry rattle_sm75_pack_and_admit(
+ .param .u64 X,
+ .param .u64 Y,
+ .param .u64 EXP,
+ .param .u64 FLAG,
+ .param .u32 K
+){
+ .reg .pred %p<16>;
+ .reg .b16 %h<4>;
+ .reg .b32 %r<40>;
+ .reg .b64 %rd<20>;
+ .shared .align 4 .b8 sm[96];
+ ld.param.u64 %rd1,[X];
+ ld.param.u64 %rd2,[Y];
+ ld.param.u64 %rd3,[EXP];
+ ld.param.u64 %rd4,[FLAG];
+ ld.param.u32 %r1,[K];
+ mov.u32 %r2,%ctaid.x;
+ mov.u32 %r3,%tid.x;
+ mov.u32 %r4,%ntid.x;
+ setp.ne.u32 %p0,%r4,256;
+ @%p0 ret;
+ mul.wide.u32 %rd5,%r2,%r1;
+ shl.b64 %rd5,%rd5,1;
+ add.u64 %rd6,%rd1,%rd5;
+ add.u64 %rd7,%rd2,%rd5;
+ mov.u32 %r5,0;      // max normal exponent
+ mov.u32 %r6,255;    // min normal exponent sentinel
+ mov.u32 %r7,0;      // flag
+ mov.u32 %r8,%r3;
+ L_SCAN:
+ setp.ge.u32 %p1,%r8,%r1;
+ @%p1 bra L_REDUCE;
+ mul.wide.u32 %rd8,%r8,2;
+ add.u64 %rd9,%rd6,%rd8;
+ ld.global.u16 %h1,[%rd9];
+ cvt.u32.u16 %r9,%h1;
+ shr.b32 %r10,%r9,7;
+ and.b32 %r10,%r10,255;
+ and.b32 %r11,%r9,127;
+ setp.eq.u32 %p2,%r10,255;
+ @%p2 or.b32 %r7,%r7,1;
+ @%p2 bra L_NEXT;
+ setp.eq.u32 %p3,%r10,0;
+ @!%p3 bra L_NORMAL;
+ setp.ne.u32 %p4,%r11,0;
+ @%p4 or.b32 %r7,%r7,2;
+ bra L_NEXT;
+ L_NORMAL:
+ max.u32 %r5,%r5,%r10;
+ min.u32 %r6,%r6,%r10;
+ L_NEXT:
+ add.u32 %r8,%r8,256;
+ bra L_SCAN;
+ L_REDUCE:
+ mov.u32 %r12,0xffffffff;
+ shfl.sync.bfly.b32 %r13,%r5,16,31,%r12;
+ max.u32 %r5,%r5,%r13;
+ shfl.sync.bfly.b32 %r13,%r6,16,31,%r12;
+ min.u32 %r6,%r6,%r13;
+ shfl.sync.bfly.b32 %r13,%r7,16,31,%r12;
+ or.b32 %r7,%r7,%r13;
+ shfl.sync.bfly.b32 %r13,%r5,8,31,%r12;
+ max.u32 %r5,%r5,%r13;
+ shfl.sync.bfly.b32 %r13,%r6,8,31,%r12;
+ min.u32 %r6,%r6,%r13;
+ shfl.sync.bfly.b32 %r13,%r7,8,31,%r12;
+ or.b32 %r7,%r7,%r13;
+ shfl.sync.bfly.b32 %r13,%r5,4,31,%r12;
+ max.u32 %r5,%r5,%r13;
+ shfl.sync.bfly.b32 %r13,%r6,4,31,%r12;
+ min.u32 %r6,%r6,%r13;
+ shfl.sync.bfly.b32 %r13,%r7,4,31,%r12;
+ or.b32 %r7,%r7,%r13;
+ shfl.sync.bfly.b32 %r13,%r5,2,31,%r12;
+ max.u32 %r5,%r5,%r13;
+ shfl.sync.bfly.b32 %r13,%r6,2,31,%r12;
+ min.u32 %r6,%r6,%r13;
+ shfl.sync.bfly.b32 %r13,%r7,2,31,%r12;
+ or.b32 %r7,%r7,%r13;
+ shfl.sync.bfly.b32 %r13,%r5,1,31,%r12;
+ max.u32 %r5,%r5,%r13;
+ shfl.sync.bfly.b32 %r13,%r6,1,31,%r12;
+ min.u32 %r6,%r6,%r13;
+ shfl.sync.bfly.b32 %r13,%r7,1,31,%r12;
+ or.b32 %r7,%r7,%r13;
+ and.b32 %r14,%r3,31;
+ shr.b32 %r15,%r3,5;
+ mov.u32 %r16,sm;
+ setp.ne.u32 %p5,%r14,0;
+ @%p5 bra L_SYNC1;
+ shl.b32 %r17,%r15,2;
+ add.u32 %r18,%r16,%r17;
+ st.shared.u32 [%r18],%r5;
+ st.shared.u32 [%r18+32],%r6;
+ st.shared.u32 [%r18+64],%r7;
+ L_SYNC1:
+ bar.sync 0;
+ setp.ne.u32 %p6,%r3,0;
+ @%p6 bra L_SYNC2;
+ mov.u32 %r19,0;
+ mov.u32 %r20,255;
+ mov.u32 %r21,0;
+ mov.u32 %r22,0;
+ L_WARPS:
+ shl.b32 %r23,%r22,2;
+ add.u32 %r24,%r16,%r23;
+ ld.shared.u32 %r25,[%r24];
+ max.u32 %r19,%r19,%r25;
+ ld.shared.u32 %r25,[%r24+32];
+ min.u32 %r20,%r20,%r25;
+ ld.shared.u32 %r25,[%r24+64];
+ or.b32 %r21,%r21,%r25;
+ add.u32 %r22,%r22,1;
+ setp.lt.u32 %p7,%r22,8;
+ @%p7 bra L_WARPS;
+ setp.eq.u32 %p8,%r19,0;
+ @%p8 bra L_EMPTY;
+ sub.u32 %r26,%r19,%r20;
+ setp.gt.u32 %p9,%r26,18;
+ @%p9 or.b32 %r21,%r21,4;
+ L_EMPTY:
+ setp.eq.u32 %p10,%r1,0;
+ @%p10 or.b32 %r21,%r21,8;
+ sub.s32 %r27,%r19,131;
+ selp.s32 %r27,0,%r27,%p8;
+ mul.wide.u32 %rd10,%r2,4;
+ add.u64 %rd11,%rd3,%rd10;
+ add.u64 %rd12,%rd4,%rd10;
+ st.global.s32 [%rd11],%r27;
+ st.global.u32 [%rd12],%r21;
+ st.shared.u32 [%r16],%r19;
+ st.shared.u32 [%r16+64],%r21;
+ L_SYNC2:
+ bar.sync 0;
+ ld.shared.u32 %r19,[%r16];
+ ld.shared.u32 %r21,[%r16+64];
+ setp.ne.u32 %p11,%r21,0;
+ @%p11 ret;
+ mov.u32 %r8,%r3;
+ L_PACK:
+ setp.ge.u32 %p12,%r8,%r1;
+ @%p12 bra L_DONE;
+ mul.wide.u32 %rd8,%r8,2;
+ add.u64 %rd9,%rd6,%rd8;
+ add.u64 %rd13,%rd7,%rd8;
+ ld.global.u16 %h1,[%rd9];
+ cvt.u32.u16 %r9,%h1;
+ shr.b32 %r10,%r9,7;
+ and.b32 %r10,%r10,255;
+ and.b32 %r11,%r9,127;
+ and.b32 %r28,%r9,32768;
+ setp.eq.u32 %p13,%r10,0;
+ @%p13 bra L_STORE;
+ sub.u32 %r29,%r19,%r10;
+ sub.u32 %r30,19,%r29;
+ shl.b32 %r30,%r30,10;
+ shl.b32 %r31,%r11,3;
+ or.b32 %r28,%r28,%r30;
+ or.b32 %r28,%r28,%r31;
+ L_STORE:
+ cvt.u16.u32 %h2,%r28;
+ st.global.u16 [%rd13],%h2;
+ add.u32 %r8,%r8,256;
+ bra L_PACK;
+ L_DONE:
+ ret;
+}
