@@ -4,13 +4,22 @@
 #
 # Download and SHA-256-verify prebuilt Rattle Linux x86-64 binaries from GitHub Releases.
 # Usage:
-#   bash tools/fetch-prebuilt.sh [DEST_DIR] [REPO] [TAG]
+#   bash tools/fetch-prebuilt.sh [DEST_DIR] [REPO] [TAG_OR_CHANNEL]
+#
+# Channels / tags:
+#   latest     Default main release (v2026.12.28-win-linux, openrattleorg@fca8adbed2)
+#   rattle-f   LatentHorizonAI/rattle-f@4a0e471720 release (rattle-f-2026.12.29-win-linux)
+#   <tag>      Any explicit GitHub Release tag
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 dest=${1:-"$repo_root/prebuilt/linux-x86_64"}
 repo=${2:-"Marxist-Leninist/rattle"}
 tag=${3:-"latest"}
+
+case "$tag" in
+  rattle-f) tag="rattle-f-2026.12.29-win-linux" ;;
+esac
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

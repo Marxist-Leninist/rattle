@@ -5,9 +5,12 @@
     Fetches rattle-windows-x86_64.zip + SHA256SUMS from Marxist-Leninist/rattle (or public mirror
     Marxist-Leninist/rattle), verifies SHA-256 hashes, unpacks rattle.exe, rattle_host.dll, std\, lib\,
     VERSION.txt, SHA256SUMS, rattle-win.ps1, and install.ps1 together, and checks rattle.exe --help.
+    Pass -Tag rattle-f to fetch the LatentHorizonAI/rattle-f@4a0e471720 MSVC -O3 bundle
+    (rattle-f-2026.12.29-win-linux, with .bodies/.optimized std + Wine 11.23 verification).
 .EXAMPLE
     .\tools\fetch-prebuilt.ps1
     .\tools\fetch-prebuilt.ps1 -Repo Marxist-Leninist/rattle -Tag latest -Dest D:\SG\rattle-windows
+    .\tools\fetch-prebuilt.ps1 -Repo Marxist-Leninist/rattle -Tag rattle-f -Dest D:\SG\rattle-f-windows
 #>
 param(
     [string]$Repo = 'Marxist-Leninist/rattle',
@@ -16,6 +19,10 @@ param(
     [switch]$AddToPath
 )
 $ErrorActionPreference = 'Stop'
+
+if ($Tag -eq 'rattle-f') {
+    $Tag = 'rattle-f-2026.12.29-win-linux'
+}
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $Dest) { $Dest = Join-Path $repoRoot 'prebuilt\windows-x86_64' }

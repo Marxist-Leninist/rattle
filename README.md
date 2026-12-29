@@ -42,11 +42,29 @@ Prebuilt binaries (so you never have to recompile from scratch) are published on
   # Download & SHA-256-verify prebuilt Linux rattle compiler
   bash tools/fetch-prebuilt.sh
 
-  # Or build BOTH Linux and Windows release bundles from one Linux host (MinGW-w64 cross-host DLL)
+  # Or build BOTH Linux and Windows release bundles from one Linux host
+  # (supports HOST_BACKEND=gnu [MinGW-w64] or HOST_BACKEND=msvc-xwin [rust-lld + xwin], plus VERIFY_WINE=1)
   bash rattle/bootstrap/build-windows-linux.sh
+
+  # Headless Linux runtime verification of a Windows bundle via portable Wine 11.23 (amd64-wow64)
+  bash rattle/bootstrap/image/windows/test-wine.sh rattle/build/dist/rattle-windows-x86_64
   ```
 
 > Keep `rattle.exe`, `rattle_host.dll`, `std/`, `lib/`, `VERSION.txt`, and `SHA256SUMS` together in one directory on Windows.
+
+#### Optional `rattle-f` prebuilt channel (`LatentHorizonAI/rattle-f@4a0e471720`, `-O3` + MSVC `xwin` + Wine 11.23 verified)
+
+In addition to the default `main` (`openrattleorg@fca8adbed2`) release (`v2026.12.28-win-linux`, used by `windows-native.ps1` self-build), an additive prebuilt channel **`rattle-f-2026.12.29-win-linux`** (indexed in [`prebuilt/rattle-f-MANIFEST.json`](prebuilt/rattle-f-MANIFEST.json)) ships a Stage 4==5 verified Linux compiler alongside a `-O3`-profiled Windows `rattle.exe` (`42 MiB`), a `55 MiB` MSVC static-CRT `rattle_host.dll` (cross-built on Linux via `HOST_BACKEND=msvc-xwin` with `xwin 0.10.0` + `rust-lld`; Windows `--unproved` verified under portable Wine 11.23 `amd64-wow64`, while AnTT cross-process proof-cache `/Brepro` build-id sharing still requires native Microsoft `link.exe`), and the full 36-file `std/` + 35-file `lib/` (`.rti`, `.rtc`, `.rto`, `.rtb`, `.rts`) enabling fast Windows `-O3 --whole-program` compilation:
+
+```powershell
+# Windows: fetch & verify the rattle-f -O3 MSVC bundle, then compile/run with -Optimize
+.\tools\fetch-prebuilt.ps1 -Repo Marxist-Leninist/rattle -Tag rattle-f -Dest D:\SG\rattle-f-windows
+D:\SG\rattle-f-windows\rattle-win.ps1 run rattle\tests\windows\src\hello.rt -Optimize
+```
+```bash
+# Linux: fetch & verify the matching rattle-f Linux compiler
+bash tools/fetch-prebuilt.sh prebuilt/rattle-f-linux-x86_64 Marxist-Leninist/rattle rattle-f
+```
 ## Latest experiment updates (27–28 December 2026)
 
 - [Native Windows + Linux Support, Zero-WSL Self-Build & Prebuilt Releases](experiments/rattle-windows-linux-zero-wsl-20261228/): End-to-end verification of `openrattleorg/rattle@fca8adbed2` merged into this fork (`64,022` tracked paths, `0` Windows-bad paths), Linux Stage 0->5 `-O3` byte-identical fixed point + full formal proof + false-theorem rejection, prebuilt GitHub Releases (`v2026.12.28-win-linux`), live Windows 11 `rattle_host.dll` AnTT FFI (`141` exports), and **full 213-crate zero-WSL native Windows self-build reproducing `rattle.exe` bit-for-bit** (`323e2ce0... == 323e2ce0...` in `2083.6s`). Explicit `--unproved` preview boundary documented for `x86_64-windows`.

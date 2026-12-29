@@ -5,6 +5,7 @@
     .\rattle-win.ps1 version
     .\rattle-win.ps1 check-hashes
     .\rattle-win.ps1 build hello.rt -Out hello.exe
+    .\rattle-win.ps1 build hello.rt -Out hello.exe -Optimize
     .\rattle-win.ps1 run hello.rt
 #>
 param(
@@ -31,12 +32,28 @@ $sumFile   = Join-Path $root 'SHA256SUMS'
 
 function Ensure-LibDir {
     $names = @('core', 'os', 'access', 'heap', 'global', 'alloc', 'std')
-    if (-not (Test-Path (Join-Path $libDir 'std.rti'))) {
+    $needBase = -not (Test-Path (Join-Path $libDir 'std.rti'))
+    $hasBodies = Test-Path (Join-Path $stdDir 'std.bodies')
+    $needBodies = $hasBodies -and (-not (Test-Path (Join-Path $libDir 'std.rtb')))
+    $hasOpt = Test-Path (Join-Path $stdDir 'std.optimized')
+    $needOpt = $hasOpt -and (-not (Test-Path (Join-Path $libDir 'std.rts')))
+
+    if ($needBase -or $needBodies -or $needOpt) {
         New-Item -ItemType Directory -Force $libDir | Out-Null
         foreach ($n in $names) {
-            Copy-Item -Force (Join-Path $stdDir "$n.interface")         (Join-Path $libDir "$n.rti")
-            Copy-Item -Force (Join-Path $stdDir "$n.codegen-interface") (Join-Path $libDir "$n.rtc")
-            Copy-Item -Force (Join-Path $stdDir "$n.object")            (Join-Path $libDir "$n.rto")
+            if ($needBase) {
+                Copy-Item -Force (Join-Path $stdDir "$n.interface")         (Join-Path $libDir "$n.rti")
+                Copy-Item -Force (Join-Path $stdDir "$n.codegen-interface") (Join-Path $libDir "$n.rtc")
+                Copy-Item -Force (Join-Path $stdDir "$n.object")            (Join-Path $libDir "$n.rto")
+            }
+            $bodiesSrc = Join-Path $stdDir "$n.bodies"
+            if ($needBodies -and (Test-Path $bodiesSrc)) {
+                Copy-Item -Force $bodiesSrc (Join-Path $libDir "$n.rtb")
+            }
+            $optSrc = Join-Path $stdDir "$n.optimized"
+            if ($needOpt -and (Test-Path $optSrc)) {
+                Copy-Item -Force $optSrc (Join-Path $libDir "$n.rts")
+            }
         }
     }
     return $names
@@ -45,10 +62,10 @@ function Ensure-LibDir {
 switch ($Command) {
     'help' {
         Write-Host "ScAGI / Rattle Windows CLI Wrapper (pure Windows native, zero WSL)"
-        Write-Host "  .\rattle-win.ps1 version                          Show build commit, target, and proof status"
-        Write-Host "  .\rattle-win.ps1 check-hashes                     Verify SHA256SUMS of .exe, DLL, std, and lib"
-        Write-Host "  .\rattle-win.ps1 build FILE.rt [-Out app.exe]     Compile a Windows x86-64 executable (--unproved)"
-        Write-Host "  .\rattle-win.ps1 run FILE.rt                      Compile to temp .exe and run immediately"
+        Write-Host "  .\rattle-win.ps1 version                                  Show build commit, target, and proof status"
+        Write-Host "  .\rattle-win.ps1 check-hashes                             Verify SHA256SUMS of .exe, DLL, std, and lib"
+        Write-Host "  .\rattle-win.ps1 build FILE.rt [-Out app.exe] [-Optimize] Compile a Windows x86-64 executable (--unproved)"
+        Write-Host "  .\rattle-win.ps1 run FILE.rt [-Optimize]                  Compile to temp .exe and run immediately"
         Write-Host ""
         Write-Host "Raw compiler help:"
         & $rattleExe --help | Select-Object -First 20
@@ -58,6 +75,16 @@ switch ($Command) {
             Get-Content $verFile
         } else {
             Write-Host "VERSION.txt not found beside rattle.exe"
+        }
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $verOut = & $rattleExe --version 2>$null
+            if ($LASTEXITCODE -eq 0 -and $verOut) {
+                Write-Host "compiler_version=$verOut"
+            }
+        } finally {
+            $ErrorActionPreference = $prevEap
         }
     }
     'check-hashes' {
@@ -92,8 +119,17 @@ switch ($Command) {
         $names   = Ensure-LibDir
         $libsCsv = $names -join ','
         $built   = @($names | ForEach-Object { "$_=$(Join-Path $libDir "$_.rti")" })
-        $level   = if ($Optimize) { '-O3' } else { '--baseline' }
-        $argList = @('build', '--unproved', $level, '--target', 'x86_64-windows',
+        if ($Optimize) {
+            if (-not (Test-Path (Join-Path $libDir 'std.rtb'))) {
+                throw "-Optimize requires .rtb/.bodies files in std/lib (available in the rattle-f prebuilt bundle: .\tools\fetch-prebuilt.ps1 -Tag rattle-f)."
+            }
+            $optFlags = @('-O3', '--whole-program')
+            $modeNote = '-O3 --whole-program'
+        } else {
+            $optFlags = @('--baseline')
+            $modeNote = '--baseline'
+        }
+        $argList = @('build', '--unproved') + $optFlags + @('--target', 'x86_64-windows',
             '--library-crates', $libsCsv, '--crate-name', $CrateName, '--output', $outExe) + $built + @("$CrateName=$srcFull,$libsCsv")
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
@@ -110,7 +146,7 @@ switch ($Command) {
             $ErrorActionPreference = $prevEap
         }
         if ($rc -ne 0) { exit $rc }
-        Write-Host "Built $outExe (x86_64-windows, --unproved preview)"
+        Write-Host "Built $outExe (x86_64-windows, $modeNote, --unproved preview)"
     }
     'run' {
         if (-not $Source) { throw "Specify a .rt or .rs source file: .\rattle-win.ps1 run hello.rt" }
