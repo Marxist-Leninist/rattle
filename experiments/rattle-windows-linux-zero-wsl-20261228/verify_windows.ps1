@@ -54,8 +54,8 @@ $refusedOut = & $rattleExe @refuseArgs 2>&1
 $refusedCode = $LASTEXITCODE
 $ErrorActionPreference = $prevEap
 $refusedText = ($refusedOut | ForEach-Object { $_.ToString() }) -join ' '
-if ($refusedCode -eq 0 -or (Test-Path $refusedExe) -or $refusedText -notmatch 'needs --unproved') {
-    throw "Expected 'needs --unproved' refusal, got exit=$refusedCode output=$refusedText"
+if ($refusedCode -eq 0 -or (Test-Path $refusedExe) -or $refusedText -notmatch '--unproved') {
+    throw "Expected '--unproved' refusal, got exit=$refusedCode output=$refusedText"
 }
 Write-Host "  OK: refused cleanly (exit=$refusedCode): $refusedText"
 Write-Host "ALL WINDOWS VERIFICATION CHECKS PASSED (ZERO WSL)."

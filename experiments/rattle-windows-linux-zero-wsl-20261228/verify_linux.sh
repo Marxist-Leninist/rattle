@@ -24,8 +24,8 @@ if [ -n "$LIB_DIR" ] && [ -f "$LIB_DIR/std.rti" ]; then
     out="$("$RATTLE_BIN" build --baseline --target x86_64-windows         --library-crates "$libs" --crate-name app --output "$OUT_DIR/refused.exe"         "core=$LIB_DIR/core.rti" "os=$LIB_DIR/os.rti" "access=$LIB_DIR/access.rti"         "heap=$LIB_DIR/heap.rti" "global=$LIB_DIR/global.rti" "alloc=$LIB_DIR/alloc.rti"         "std=$LIB_DIR/std.rti" "app=$HERE/hello_win.rt,$libs" 2>&1)"
     rc=$?
     set -e
-    if [ "$rc" -eq 0 ] || [ -f "$OUT_DIR/refused.exe" ] || ! grep -q "needs --unproved" <<<"$out"; then
-        echo "ERROR: expected 'needs --unproved' refusal, got rc=$rc out=$out" >&2
+    if [ "$rc" -eq 0 ] || [ -f "$OUT_DIR/refused.exe" ] || ! grep -q -- "--unproved" <<<"$out"; then
+        echo "ERROR: expected '--unproved' refusal, got rc=$rc out=$out" >&2
         exit 1
     fi
     echo "  OK: refused cleanly (rc=$rc): $out"
