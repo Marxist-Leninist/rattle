@@ -1,0 +1,467 @@
+// Verification suite for Rattle Transformer v2 (11 checks):
+//   1. Causal mask upper-triangle zeros & row sums
+//   2. Causal future-token perturbation isolation
+//   3. Causal prefix-truncation exact invariance
+//   4. Causal backward no-future-leakage
+//   5. 100% exhaustive central FD gradient check (full-sequence CE, every param of compact RattleV2)
+//   6. 100% exhaustive central FD gradient check (query-only CE, every param of compact RattleV2)
+//   7. Sampled central FD gradient check across all tensors of full 4,592-param RattleV2
+//   8. Steepest-descent Taylor first-order check (SGD ratio ~ 1.0)
+//   9. KV-Cache incremental decoding exact numerical equivalence vs full-prefix forward
+//  10. Binary checkpoint save & load bit-exact round-trip
+//  11. Associative-recall Train / Held-Out ID Val / Length-OOD zero-leakage check
+
+use crate::dataset::{build_recall_splits, build_toy_dataset, count_overlap, SequenceExample};
+use crate::model_v2::{KvCache, RattleV2, RattleV2Config, RattleV2Grads};
+use crate::optim::apply_sgd_step_v2;
+use crate::rng::Rng;
+
+#[derive(Drop)]
+pub struct TestSummary {
+    pub passed: usize,
+    pub failed: usize,
+}
+
+fn check(summary: &mut TestSummary, name: &str, ok: bool, detail: &str) {
+    if ok {
+        summary.passed += 1;
+        println!("  [PASS] {} — {}", name, detail);
+    } else {
+        summary.failed += 1;
+        println!("  [FAIL] {} — {}", name, detail);
+    }
+}
+
+pub fn check_v2_causal_mask_weights() -> (bool, String) {
+    let cfg = RattleV2Config::toy_v2();
+    let model = RattleV2::new(cfg, 0x1111_2222_u64);
+    let data = build_toy_dataset();
+    let cache = model.forward(&data[0].inputs);
+    let t_len = cache.seq_len;
+    let mut max_upper = 0.0;
+    let mut max_row_err = 0.0;
+    for l in 0..model.cfg.n_layers {
+        for h in 0..model.cfg.n_heads {
+            for t in 0..t_len {
+                let row = (h * t_len + t) * t_len;
+                let mut row_sum = 0.0;
+                for j in 0..t_len {
+                    let w = cache.blocks[l].attn_probs[row + j];
+                    if j > t {
+                        if w.abs() > max_upper {
+                            max_upper = w.abs();
+                        }
+                    } else {
+                        row_sum += w;
+                    }
+                }
+                let err = (row_sum - 1.0).abs();
+                if err > max_row_err {
+                    max_row_err = err;
+                }
+            }
+        }
+    }
+    let ok = max_upper == 0.0 && max_row_err < 1.0e-14;
+    (
+        ok,
+        format!("max_upper={:.3e}, max_row_sum_err={:.3e}", max_upper, max_row_err),
+    )
+}
+
+pub fn check_v2_causal_future_perturbation() -> (bool, String) {
+    let cfg = RattleV2Config::toy_v2();
+    let model = RattleV2::new(cfg, 0x2222_3333_u64);
+    let base_seq = vec![0usize, 4, 5, 0, 6, 4, 1];
+    let mut mod_seq = base_seq.clone();
+    mod_seq[4] = 2;
+    mod_seq[5] = 3;
+    mod_seq[6] = 7;
+
+    let c1 = model.forward(&base_seq);
+    let c2 = model.forward(&mod_seq);
+    let v_sz = model.cfg.vocab_size;
+
+    let mut max_past_logit_diff = 0.0;
+    for t in 0..4 {
+        for c in 0..v_sz {
+            let d = (c1.logits[t * v_sz + c] - c2.logits[t * v_sz + c]).abs();
+            if d > max_past_logit_diff {
+                max_past_logit_diff = d;
+            }
+        }
+    }
+    let mut max_future_change = 0.0;
+    for t in 4..7 {
+        for c in 0..v_sz {
+            let d = (c1.logits[t * v_sz + c] - c2.logits[t * v_sz + c]).abs();
+            if d > max_future_change {
+                max_future_change = d;
+            }
+        }
+    }
+    let ok = max_past_logit_diff == 0.0 && max_future_change > 0.05;
+    (
+        ok,
+        format!(
+            "max_past_logit_diff={:.3e}, max_future_change={:.3e}",
+            max_past_logit_diff, max_future_change
+        ),
+    )
+}
+
+pub fn check_v2_causal_prefix_truncation() -> (bool, String) {
+    let cfg = RattleV2Config::toy_v2();
+    let model = RattleV2::new(cfg, 0x3333_4444_u64);
+    let full = vec![1usize, 4, 5, 1, 6, 4, 2];
+    let c_full = model.forward(&full);
+    let v_sz = model.cfg.vocab_size;
+    let mut max_diff = 0.0;
+    for plen in 1..(full.len() + 1) {
+        let c_pre = model.forward(&full[0..plen]);
+        for t in 0..plen {
+            for c in 0..v_sz {
+                let d = (c_full.logits[t * v_sz + c] - c_pre.logits[t * v_sz + c]).abs();
+                if d > max_diff {
+                    max_diff = d;
+                }
+            }
+        }
+    }
+    let ok = max_diff == 0.0;
+    (ok, format!("max_logit_diff={:.3e}", max_diff))
+}
+
+pub fn check_v2_causal_backward_no_leak() -> (bool, String) {
+    // Sequence of unique tokens [0,1,2,3,4,5]: if loss only depends on t=1,
+    // embeddings of future tokens (2,3,4,5) must receive ZERO gradient from input path!
+    // Wait: because embeddings are weight-tied, logits at t=1 ALSO depend on tok_emb[2..6]
+    // via the output head! So to test strictly causal backward flow without output-head coupling,
+    // check `dlogits[t=1, c=0] = 1.0` (only class 0 at t=1) -> tok_emb[2..6] MUST have EXACT 0.0 grad!
+    let cfg = RattleV2Config::toy_v2();
+    let model = RattleV2::new(cfg.clone_cfg(), 0x4444_5555_u64);
+    let tokens = vec![0usize, 1, 2, 3, 4, 5];
+    let cache = model.forward(&tokens);
+    let mut dlogits = vec![0.0; tokens.len() * cfg.vocab_size];
+    dlogits[1 * cfg.vocab_size + 0] = 1.0; // Only position t=1, class 0!
+    let mut grads = RattleV2Grads::zeros(&cfg);
+    model.backward_from_dlogits(&cache, &dlogits, &mut grads);
+
+    let d = cfg.d_model;
+    let mut max_future_tok_grad = 0.0;
+    for tok in 2..6 {
+        for i in 0..d {
+            let g = grads.tok_emb[tok * d + i].abs();
+            if g > max_future_tok_grad {
+                max_future_tok_grad = g;
+            }
+        }
+    }
+    let mut max_past_tok_grad = 0.0;
+    for tok in 0..2 {
+        for i in 0..d {
+            let g = grads.tok_emb[tok * d + i].abs();
+            if g > max_past_tok_grad {
+                max_past_tok_grad = g;
+            }
+        }
+    }
+    let ok = max_future_tok_grad == 0.0 && max_past_tok_grad > 1.0e-3;
+    (
+        ok,
+        format!(
+            "max_future_tok_grad={:.3e}, max_past_tok_grad={:.3e}",
+            max_future_tok_grad, max_past_tok_grad
+        ),
+    )
+}
+
+fn exhaustive_fd_check(query_only: bool, seed: u64) -> (bool, String) {
+    let cfg = RattleV2Config::tiny_grad_check();
+    let n_params = cfg.param_count();
+    let mut model = RattleV2::new(cfg.clone_cfg(), seed);
+    let data = vec![
+        SequenceExample {
+            inputs: vec![0, 1, 2, 3, 4],
+            targets: vec![1, 2, 3, 4, 2],
+        },
+        SequenceExample {
+            inputs: vec![4, 2, 0, 1, 3],
+            targets: vec![2, 0, 1, 3, 0],
+        },
+    ];
+    let mut grads = RattleV2Grads::zeros(&cfg);
+    let mut scratch = RattleV2Grads::zeros(&cfg);
+    let _ = model.dataset_loss_and_grads(&data, query_only, &mut grads);
+
+    let h = 1.0e-6;
+    let mut max_abs = 0.0;
+    let mut max_rel = 0.0;
+    let mut ok = true;
+    for idx in 0..n_params {
+        let orig = model.get_param_flat(idx);
+        model.set_param_flat(idx, orig + h);
+        let lp = model.dataset_loss_and_grads(&data, query_only, &mut scratch);
+        model.set_param_flat(idx, orig - h);
+        let lm = model.dataset_loss_and_grads(&data, query_only, &mut scratch);
+        model.set_param_flat(idx, orig);
+
+        let num = (lp - lm) / (2.0 * h);
+        let ana = grads.get_flat(idx);
+        let abs_e = (num - ana).abs();
+        let mag = num.abs().max(ana.abs());
+        if abs_e > 1.0e-8 + 1.0e-5 * mag {
+            ok = false;
+        }
+        let rel_e = abs_e / mag.max(1.0e-4);
+        if abs_e > max_abs {
+            max_abs = abs_e;
+        }
+        if rel_e > max_rel {
+            max_rel = rel_e;
+        }
+    }
+    (
+        ok,
+        format!(
+            "{}/{} params checked, max_abs={:.3e}, max_rel={:.3e}",
+            n_params, n_params, max_abs, max_rel
+        ),
+    )
+}
+
+pub fn check_v2_grad_full_samples() -> (bool, String) {
+    let cfg = RattleV2Config::toy_v2();
+    let n_params = cfg.param_count();
+    let mut model = RattleV2::new(cfg.clone_cfg(), 0x7777_8888_u64);
+    let data = build_toy_dataset();
+    let mut grads = RattleV2Grads::zeros(&cfg);
+    let mut scratch = RattleV2Grads::zeros(&cfg);
+    let _ = model.dataset_loss_and_grads(&data, false, &mut grads);
+
+    let mut rng = Rng::new(0x9999_AAAA_u64);
+    let h = 1.0e-6;
+    let n_samples: usize = 160;
+    let mut max_abs = 0.0;
+    let mut max_rel = 0.0;
+    let mut ok = true;
+    for _ in 0..n_samples {
+        let idx = rng.next_usize(n_params);
+        let orig = model.get_param_flat(idx);
+        model.set_param_flat(idx, orig + h);
+        let lp = model.dataset_loss_and_grads(&data, false, &mut scratch);
+        model.set_param_flat(idx, orig - h);
+        let lm = model.dataset_loss_and_grads(&data, false, &mut scratch);
+        model.set_param_flat(idx, orig);
+
+        let num = (lp - lm) / (2.0 * h);
+        let ana = grads.get_flat(idx);
+        let abs_e = (num - ana).abs();
+        let mag = num.abs().max(ana.abs());
+        if abs_e > 1.0e-8 + 1.0e-5 * mag {
+            ok = false;
+        }
+        let rel_e = abs_e / mag.max(1.0e-4);
+        if abs_e > max_abs {
+            max_abs = abs_e;
+        }
+        if rel_e > max_rel {
+            max_rel = rel_e;
+        }
+    }
+    (
+        ok,
+        format!(
+            "{} samples of {} params, max_abs={:.3e}, max_rel={:.3e}",
+            n_samples, n_params, max_abs, max_rel
+        ),
+    )
+}
+
+pub fn check_v2_steepest_descent_taylor() -> (bool, String) {
+    let cfg = RattleV2Config::toy_v2();
+    let mut model = RattleV2::new(cfg.clone_cfg(), 0x5555_6666_u64);
+    let data = build_toy_dataset();
+    let mut grads = RattleV2Grads::zeros(&cfg);
+    let l0 = model.dataset_loss_and_grads(&data, false, &mut grads);
+    let g_norm = grads.l2_norm();
+    let alpha = 1.0e-4;
+    apply_sgd_step_v2(&mut model, &grads, alpha);
+    let l1 = model.eval_metrics(&data, false).loss;
+    let dl_actual = l1 - l0;
+    let dl_pred = -alpha * g_norm * g_norm;
+    let ratio = dl_actual / dl_pred;
+    let ok = (ratio - 1.0).abs() < 0.01;
+    (
+        ok,
+        format!(
+            "dL_actual={:.6e}, dL_pred={:.6e}, ratio={:.6}",
+            dl_actual, dl_pred, ratio
+        ),
+    )
+}
+
+pub fn check_v2_kv_cache_equivalence() -> (bool, String) {
+    let cfg = RattleV2Config::recall_v2();
+    let model = RattleV2::new(cfg.clone_cfg(), 0xABCD_1234_u64);
+    let seq = vec![3usize, 10, 5, 14, 1, 9, 16, 5, 14, 2]; // T=10 sequence
+    let full_cache = model.forward(&seq);
+    let v_sz = cfg.vocab_size;
+
+    let mut kv = KvCache::new(&cfg);
+    let mut max_diff = 0.0;
+    for pos in 0..seq.len() {
+        let step_logits = model.forward_step_cached(seq[pos], pos, &mut kv);
+        for c in 0..v_sz {
+            let d = (step_logits[c] - full_cache.logits[pos * v_sz + c]).abs();
+            if d > max_diff {
+                max_diff = d;
+            }
+        }
+    }
+
+    let g_uncached = model.generate_greedy_uncached(&seq[0..3], 8);
+    let g_cached = model.generate_greedy_cached(&seq[0..3], 8);
+    let rollout_same = g_uncached == g_cached;
+    let ok = max_diff < 1.0e-12 && rollout_same;
+    (
+        ok,
+        format!("max_logit_diff={:.3e}, rollout_exact={}", max_diff, rollout_same),
+    )
+}
+
+pub fn check_v2_checkpoint_roundtrip() -> (bool, String) {
+    let cfg = RattleV2Config::toy_v2();
+    let model = RattleV2::new(cfg, 0xCAFE_BABE_u64);
+    let tmp_path = "_rattle_v2_test_ckpt.bin";
+    if let Err(e) = model.save_checkpoint(tmp_path) {
+        return (false, format!("save error: {}", e));
+    }
+    let loaded = match RattleV2::load_checkpoint(tmp_path) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp_path);
+            return (false, format!("load error: {}", e));
+        }
+    };
+    let _ = std::fs::remove_file(tmp_path);
+
+    let p1 = model.flatten_params();
+    let p2 = loaded.flatten_params();
+    let mut max_p_diff = 0.0;
+    for i in 0..p1.len() {
+        let d = (p1[i] - p2[i]).abs();
+        if d > max_p_diff {
+            max_p_diff = d;
+        }
+    }
+    let data = build_toy_dataset();
+    let l1 = model.forward(&data[0].inputs).logits;
+    let l2 = loaded.forward(&data[0].inputs).logits;
+    let mut max_l_diff = 0.0;
+    for i in 0..l1.len() {
+        let d = (l1[i] - l2[i]).abs();
+        if d > max_l_diff {
+            max_l_diff = d;
+        }
+    }
+    let ok = p1.len() == p2.len() && max_p_diff == 0.0 && max_l_diff == 0.0;
+    (
+        ok,
+        format!(
+            "params={}, max_param_diff={:.3e}, max_logit_diff={:.3e}",
+            p1.len(),
+            max_p_diff,
+            max_l_diff
+        ),
+    )
+}
+
+pub fn check_recall_zero_leakage() -> (bool, String) {
+    let splits = build_recall_splits(2048, 256, 256, 0x2026_1229_0001_u64);
+    let ov_tv = count_overlap(&splits.train, &splits.val_id);
+    let ov_to = count_overlap(&splits.train, &splits.val_ood_len4);
+    let ov_vo = count_overlap(&splits.val_id, &splits.val_ood_len4);
+    let ok = ov_tv == 0 && ov_to == 0 && ov_vo == 0
+        && splits.train.len() == 2048
+        && splits.val_id.len() == 256
+        && splits.val_ood_len4.len() == 256;
+    (
+        ok,
+        format!(
+            "train={}, val_id={}, val_ood={}, overlaps=({},{},{})",
+            splits.train.len(),
+            splits.val_id.len(),
+            splits.val_ood_len4.len(),
+            ov_tv,
+            ov_to,
+            ov_vo
+        ),
+    )
+}
+
+pub fn run_all_tests() -> TestSummary {
+    println!("=== Rattle Transformer v2 Verification Suite (11 Checks) ===");
+    let mut summary = TestSummary {
+        passed: 0,
+        failed: 0,
+    };
+    let (ok, d) = check_v2_causal_mask_weights();
+    check(&mut summary, "v2_causal_mask_weights", ok, &d);
+    let (ok, d) = check_v2_causal_future_perturbation();
+    check(&mut summary, "v2_causal_future_perturbation", ok, &d);
+    let (ok, d) = check_v2_causal_prefix_truncation();
+    check(&mut summary, "v2_causal_prefix_truncation", ok, &d);
+    let (ok, d) = check_v2_causal_backward_no_leak();
+    check(&mut summary, "v2_causal_backward_no_leak", ok, &d);
+    let (ok, d) = exhaustive_fd_check(false, 0xAAAA_0001_u64);
+    check(&mut summary, "v2_grad_check_exhaustive_all_seq", ok, &d);
+    let (ok, d) = exhaustive_fd_check(true, 0xAAAA_0002_u64);
+    check(&mut summary, "v2_grad_check_exhaustive_query_only", ok, &d);
+    let (ok, d) = check_v2_grad_full_samples();
+    check(&mut summary, "v2_grad_check_full_model_samples", ok, &d);
+    let (ok, d) = check_v2_steepest_descent_taylor();
+    check(&mut summary, "v2_steepest_descent_taylor", ok, &d);
+    let (ok, d) = check_v2_kv_cache_equivalence();
+    check(&mut summary, "v2_kv_cache_exact_equivalence", ok, &d);
+    let (ok, d) = check_v2_checkpoint_roundtrip();
+    check(&mut summary, "v2_checkpoint_bit_exact_roundtrip", ok, &d);
+    let (ok, d) = check_recall_zero_leakage();
+    check(&mut summary, "recall_dataset_zero_leakage", ok, &d);
+
+    println!(
+        "Verification Summary: {}/{} passed, {} failed.",
+        summary.passed,
+        summary.passed + summary.failed,
+        summary.failed
+    );
+    summary
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn test_causal_mask_and_isolation() {
+        assert!(check_v2_causal_mask_weights().0);
+        assert!(check_v2_causal_future_perturbation().0);
+        assert!(check_v2_causal_prefix_truncation().0);
+        assert!(check_v2_causal_backward_no_leak().0);
+    }
+
+    #[test]
+    fn test_exhaustive_gradients() {
+        assert!(exhaustive_fd_check(false, 0xAAAA_0001_u64).0);
+        assert!(exhaustive_fd_check(true, 0xAAAA_0002_u64).0);
+        assert!(check_v2_grad_full_samples().0);
+        assert!(check_v2_steepest_descent_taylor().0);
+    }
+
+    #[test]
+    fn test_kv_cache_checkpoint_and_splits() {
+        assert!(check_v2_kv_cache_equivalence().0);
+        assert!(check_v2_checkpoint_roundtrip().0);
+        assert!(check_recall_zero_leakage().0);
+    }
+}

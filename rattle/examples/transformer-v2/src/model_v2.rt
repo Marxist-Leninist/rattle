@@ -1,0 +1,1429 @@
+// Rattle v2 — Modernized Pure-Rattle Causal Transformer Neural Network (f64, zero FFI).
+//
+// Architectural upgrades over Rattle v1:
+//   1. Pre-RMSNorm (zero mean-shift overhead, no redundant bias vectors, eps = 1e-6)
+//   2. Per-head QK-RMSNorm (stabilizes attention logit scale across training)
+//   3. Rotary Position Embeddings (RoPE) on Q and K (0 positional params, length extrapolation)
+//   4. SwiGLU Residual FFN (down(silu(gate(x)) * up(x)), bias-free)
+//   5. Weight Tying between input token embeddings and output LM head (tok_emb == lm_head)
+//   6. Incremental KV-Cache autoregressive decoding (bit-exact vs full-prefix forward)
+//   7. Exact analytical backpropagation through every component + binary checkpointing
+//   8. Calibration & norm diagnostics (Brier score, 10-bin ECE, max|logit|, ||theta||_2)
+
+use crate::dataset::SequenceExample;
+use crate::rng::Rng;
+
+pub const RMS_EPS: f64 = 1.0e-6;
+
+#[derive(Drop)]
+pub struct RattleV2Config {
+    pub vocab_size: usize,
+    pub n_layers: usize,
+    pub d_model: usize,
+    pub n_heads: usize,
+    pub d_ff: usize,
+    pub rope_theta: f64,
+}
+
+impl RattleV2Config {
+    // Direct apples-to-apples v1 comparison config on V=8 toy task:
+    //   v1 had 4,728 params (D=16, L=2, H=2, D_FF=32, learned pos_emb, untied head).
+    //   v2 has 4,592 params (D=16, L=2, H=2, D_FF=24 SwiGLU, RoPE, QK-Norm, tied head) — 136 FEWER params!
+    pub fn toy_v2() -> RattleV2Config {
+        RattleV2Config {
+            vocab_size: 8,
+            n_layers: 2,
+            d_model: 16,
+            n_heads: 2,
+            d_ff: 24,
+            rope_theta: 100.0,
+        }
+    }
+
+    // Compact model for 100% exhaustive central finite-difference gradient verification.
+    pub fn tiny_grad_check() -> RattleV2Config {
+        RattleV2Config {
+            vocab_size: 5,
+            n_layers: 2,
+            d_model: 4,
+            n_heads: 2,
+            d_ff: 6,
+            rope_theta: 100.0,
+        }
+    }
+
+    // Associative-recall generalization config (V=17, D=24, L=2, H=4, d_head=6, D_FF=32 SwiGLU -> 9,768 params).
+    pub fn recall_v2() -> RattleV2Config {
+        RattleV2Config {
+            vocab_size: 17,
+            n_layers: 2,
+            d_model: 24,
+            n_heads: 4,
+            d_ff: 32,
+            rope_theta: 100.0,
+        }
+    }
+
+    pub fn clone_cfg(&self) -> RattleV2Config {
+        RattleV2Config {
+            vocab_size: self.vocab_size,
+            n_layers: self.n_layers,
+            d_model: self.d_model,
+            n_heads: self.n_heads,
+            d_ff: self.d_ff,
+            rope_theta: self.rope_theta,
+        }
+    }
+
+    pub fn d_head(&self) -> usize {
+        self.d_model / self.n_heads
+    }
+
+    pub fn param_count(&self) -> usize {
+        let d = self.d_model;
+        let dh = self.d_head();
+        let ff = self.d_ff;
+        let per_block =
+            d              // rms1
+            + 4 * d * d    // wq, wk, wv, wo
+            + 2 * dh       // q_norm, k_norm
+            + d            // rms2
+            + 3 * d * ff;  // w_gate, w_up, w_down
+        self.vocab_size * d + self.n_layers * per_block + d
+    }
+}
+
+#[derive(Drop)]
+pub struct BlockV2Params {
+    pub rms1: Vec<f64>,   // [D]
+    pub wq: Vec<f64>,     // [D, D]
+    pub wk: Vec<f64>,     // [D, D]
+    pub wv: Vec<f64>,     // [D, D]
+    pub wo: Vec<f64>,     // [D, D]
+    pub q_norm: Vec<f64>, // [d_head]
+    pub k_norm: Vec<f64>, // [d_head]
+    pub rms2: Vec<f64>,   // [D]
+    pub w_gate: Vec<f64>, // [D, D_FF]
+    pub w_up: Vec<f64>,   // [D, D_FF]
+    pub w_down: Vec<f64>, // [D_FF, D]
+}
+
+#[derive(Drop)]
+pub struct BlockV2Grads {
+    pub rms1: Vec<f64>,
+    pub wq: Vec<f64>,
+    pub wk: Vec<f64>,
+    pub wv: Vec<f64>,
+    pub wo: Vec<f64>,
+    pub q_norm: Vec<f64>,
+    pub k_norm: Vec<f64>,
+    pub rms2: Vec<f64>,
+    pub w_gate: Vec<f64>,
+    pub w_up: Vec<f64>,
+    pub w_down: Vec<f64>,
+}
+
+#[derive(Drop)]
+pub struct RattleV2 {
+    pub cfg: RattleV2Config,
+    pub tok_emb: Vec<f64>, // [V, D] — weight-tied with LM output head
+    pub blocks: Vec<BlockV2Params>,
+    pub rms_f: Vec<f64>,   // [D]
+}
+
+#[derive(Drop)]
+pub struct RattleV2Grads {
+    pub tok_emb: Vec<f64>,
+    pub blocks: Vec<BlockV2Grads>,
+    pub rms_f: Vec<f64>,
+}
+
+#[derive(Drop)]
+pub struct BlockV2Cache {
+    pub h_in: Vec<f64>,       // [T, D]
+    pub rms1_inv: Vec<f64>,   // [T]
+    pub z1: Vec<f64>,         // [T, D]
+    pub q_raw: Vec<f64>,      // [T, D]
+    pub k_raw: Vec<f64>,      // [T, D]
+    pub q_rms_inv: Vec<f64>,  // [T, H]
+    pub k_rms_inv: Vec<f64>,  // [T, H]
+    pub q_normed: Vec<f64>,   // [T, D]
+    pub k_normed: Vec<f64>,   // [T, D]
+    pub q_rot: Vec<f64>,      // [T, D]
+    pub k_rot: Vec<f64>,      // [T, D]
+    pub v: Vec<f64>,          // [T, D]
+    pub attn_probs: Vec<f64>, // [H, T, T]
+    pub ctx: Vec<f64>,        // [T, D]
+    pub h_mid: Vec<f64>,      // [T, D]
+    pub rms2_inv: Vec<f64>,   // [T]
+    pub z2: Vec<f64>,         // [T, D]
+    pub gate_pre: Vec<f64>,   // [T, D_FF]
+    pub gate_act: Vec<f64>,   // [T, D_FF]
+    pub up_val: Vec<f64>,     // [T, D_FF]
+    pub swiglu: Vec<f64>,     // [T, D_FF]
+}
+
+#[derive(Drop)]
+pub struct ForwardV2Cache {
+    pub tokens: Vec<usize>,
+    pub seq_len: usize,
+    pub blocks: Vec<BlockV2Cache>,
+    pub h_final: Vec<f64>,   // [T, D]
+    pub rms_f_inv: Vec<f64>, // [T]
+    pub z_final: Vec<f64>,   // [T, D]
+    pub logits: Vec<f64>,    // [T, V]
+}
+
+#[derive(Drop)]
+pub struct KvCache {
+    pub n_layers: usize,
+    pub d_model: usize,
+    pub seq_len: usize,
+    pub k: Vec<Vec<f64>>, // [layer][pos * D + d]
+    pub v: Vec<Vec<f64>>, // [layer][pos * D + d]
+}
+
+impl KvCache {
+    pub fn new(cfg: &RattleV2Config) -> KvCache {
+        let mut k = Vec::with_capacity(cfg.n_layers);
+        let mut v = Vec::with_capacity(cfg.n_layers);
+        for _ in 0..cfg.n_layers {
+            k.push(Vec::new());
+            v.push(Vec::new());
+        }
+        KvCache {
+            n_layers: cfg.n_layers,
+            d_model: cfg.d_model,
+            seq_len: 0,
+            k,
+            v,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct EvalMetrics {
+    pub loss: f64,
+    pub perplexity: f64,
+    pub correct: usize,
+    pub total: usize,
+    pub accuracy_pct: f64,
+    pub brier: f64,
+    pub ece_10: f64,
+    pub max_abs_logit: f64,
+    pub mean_target_prob: f64,
+}
+
+fn rand_matrix(rng: &mut Rng, len: usize, scale: f64) -> Vec<f64> {
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        out.push(rng.uniform(scale));
+    }
+    out
+}
+
+fn zero_slice(s: &mut [f64]) {
+    for i in 0..s.len() {
+        s[i] = 0.0;
+    }
+}
+
+fn sum_sq(s: &[f64]) -> f64 {
+    let mut acc = 0.0;
+    for i in 0..s.len() {
+        acc += s[i] * s[i];
+    }
+    acc
+}
+
+fn sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        let z = (-x).exp();
+        1.0 / (1.0 + z)
+    } else {
+        let z = x.exp();
+        z / (1.0 + z)
+    }
+}
+
+fn silu_and_deriv(x: f64) -> (f64, f64) {
+    let s = sigmoid(x);
+    let y = x * s;
+    let dy = s * (1.0 + x * (1.0 - s));
+    (y, dy)
+}
+
+fn rope_cos_sin(pos: usize, pair_idx: usize, d_head: usize, theta: f64) -> (f64, f64) {
+    let exp = -2.0 * (pair_idx as f64) / (d_head as f64);
+    let inv_freq = theta.powf(exp);
+    let angle = (pos as f64) * inv_freq;
+    (angle.cos(), angle.sin())
+}
+
+// Forward RMSNorm on a single vector x[0..dim]: y[i] = x[i] * inv_rms * gamma[i].
+fn rmsnorm_vec_fwd(x: &[f64], gamma: &[f64], y: &mut [f64]) -> f64 {
+    let dim = x.len();
+    let mut ms = 0.0;
+    for i in 0..dim {
+        ms += x[i] * x[i];
+    }
+    ms /= dim as f64;
+    let inv = 1.0 / (ms + RMS_EPS).sqrt();
+    for i in 0..dim {
+        y[i] = x[i] * inv * gamma[i];
+    }
+    inv
+}
+
+// Backward RMSNorm on a single vector x[0..dim], accumulating into dx and dgamma.
+fn rmsnorm_vec_bwd(
+    x: &[f64],
+    gamma: &[f64],
+    inv: f64,
+    dy: &[f64],
+    dx: &mut [f64],
+    dgamma: &mut [f64],
+) {
+    let dim = x.len();
+    let mut dot = 0.0;
+    for i in 0..dim {
+        let dy_g = dy[i] * gamma[i];
+        dgamma[i] += dy[i] * x[i] * inv;
+        dot += dy_g * x[i];
+    }
+    let scale = (inv * inv) * (dot / (dim as f64));
+    for i in 0..dim {
+        dx[i] += inv * (dy[i] * gamma[i] - scale * x[i]);
+    }
+}
+
+// Linear forward without bias: Y[T, out_d] = X[T, in_d] @ W[in_d, out_d].
+fn linear_nb_fwd(x: &[f64], w: &[f64], t_len: usize, in_d: usize, out_d: usize) -> Vec<f64> {
+    let mut y = vec![0.0; t_len * out_d];
+    for t in 0..t_len {
+        let x_row = t * in_d;
+        let y_row = t * out_d;
+        for i in 0..in_d {
+            let xv = x[x_row + i];
+            let w_row = i * out_d;
+            for o in 0..out_d {
+                y[y_row + o] += xv * w[w_row + o];
+            }
+        }
+    }
+    y
+}
+
+// Linear backward without bias: accumulates dX and dW.
+fn linear_nb_bwd(
+    x: &[f64],
+    w: &[f64],
+    dy: &[f64],
+    dx: &mut [f64],
+    dw: &mut [f64],
+    t_len: usize,
+    in_d: usize,
+    out_d: usize,
+) {
+    for t in 0..t_len {
+        let x_row = t * in_d;
+        let y_row = t * out_d;
+        for i in 0..in_d {
+            let xv = x[x_row + i];
+            let w_row = i * out_d;
+            let mut acc = 0.0;
+            for o in 0..out_d {
+                let dyo = dy[y_row + o];
+                acc += dyo * w[w_row + o];
+                dw[w_row + o] += xv * dyo;
+            }
+            dx[x_row + i] += acc;
+        }
+    }
+}
+
+fn matvec_nb(x: &[f64], w: &[f64], in_d: usize, out_d: usize) -> Vec<f64> {
+    let mut y = vec![0.0; out_d];
+    for i in 0..in_d {
+        let xv = x[i];
+        let w_row = i * out_d;
+        for o in 0..out_d {
+            y[o] += xv * w[w_row + o];
+        }
+    }
+    y
+}
+
+impl RattleV2Grads {
+    pub fn zeros(cfg: &RattleV2Config) -> RattleV2Grads {
+        let d = cfg.d_model;
+        let dh = cfg.d_head();
+        let ff = cfg.d_ff;
+        let mut blocks = Vec::with_capacity(cfg.n_layers);
+        for _ in 0..cfg.n_layers {
+            blocks.push(BlockV2Grads {
+                rms1: vec![0.0; d],
+                wq: vec![0.0; d * d],
+                wk: vec![0.0; d * d],
+                wv: vec![0.0; d * d],
+                wo: vec![0.0; d * d],
+                q_norm: vec![0.0; dh],
+                k_norm: vec![0.0; dh],
+                rms2: vec![0.0; d],
+                w_gate: vec![0.0; d * ff],
+                w_up: vec![0.0; d * ff],
+                w_down: vec![0.0; ff * d],
+            });
+        }
+        RattleV2Grads {
+            tok_emb: vec![0.0; cfg.vocab_size * d],
+            blocks,
+            rms_f: vec![0.0; d],
+        }
+    }
+
+    pub fn zero_out(&mut self) {
+        zero_slice(&mut self.tok_emb);
+        for l in 0..self.blocks.len() {
+            let b = &mut self.blocks[l];
+            zero_slice(&mut b.rms1);
+            zero_slice(&mut b.wq);
+            zero_slice(&mut b.wk);
+            zero_slice(&mut b.wv);
+            zero_slice(&mut b.wo);
+            zero_slice(&mut b.q_norm);
+            zero_slice(&mut b.k_norm);
+            zero_slice(&mut b.rms2);
+            zero_slice(&mut b.w_gate);
+            zero_slice(&mut b.w_up);
+            zero_slice(&mut b.w_down);
+        }
+        zero_slice(&mut self.rms_f);
+    }
+
+    pub fn scale(&mut self, s: f64) {
+        let sc = |v: &mut [f64]| {
+            for i in 0..v.len() {
+                v[i] *= s;
+            }
+        };
+        sc(&mut self.tok_emb);
+        for l in 0..self.blocks.len() {
+            let b = &mut self.blocks[l];
+            sc(&mut b.rms1);
+            sc(&mut b.wq);
+            sc(&mut b.wk);
+            sc(&mut b.wv);
+            sc(&mut b.wo);
+            sc(&mut b.q_norm);
+            sc(&mut b.k_norm);
+            sc(&mut b.rms2);
+            sc(&mut b.w_gate);
+            sc(&mut b.w_up);
+            sc(&mut b.w_down);
+        }
+        sc(&mut self.rms_f);
+    }
+
+    pub fn l2_norm(&self) -> f64 {
+        let mut acc = sum_sq(&self.tok_emb) + sum_sq(&self.rms_f);
+        for l in 0..self.blocks.len() {
+            let b = &self.blocks[l];
+            acc += sum_sq(&b.rms1)
+                + sum_sq(&b.wq)
+                + sum_sq(&b.wk)
+                + sum_sq(&b.wv)
+                + sum_sq(&b.wo)
+                + sum_sq(&b.q_norm)
+                + sum_sq(&b.k_norm)
+                + sum_sq(&b.rms2)
+                + sum_sq(&b.w_gate)
+                + sum_sq(&b.w_up)
+                + sum_sq(&b.w_down);
+        }
+        acc.sqrt()
+    }
+
+    pub fn get_flat(&self, idx: usize) -> f64 {
+        let mut rem = idx;
+        if rem < self.tok_emb.len() {
+            return self.tok_emb[rem];
+        }
+        rem -= self.tok_emb.len();
+        for l in 0..self.blocks.len() {
+            let b = &self.blocks[l];
+            let slices: [&[f64]; 11] = [
+                &b.rms1, &b.wq, &b.wk, &b.wv, &b.wo, &b.q_norm, &b.k_norm, &b.rms2, &b.w_gate,
+                &b.w_up, &b.w_down,
+            ];
+            for s in 0..slices.len() {
+                if rem < slices[s].len() {
+                    return slices[s][rem];
+                }
+                rem -= slices[s].len();
+            }
+        }
+        self.rms_f[rem]
+    }
+}
+
+impl RattleV2 {
+    pub fn new(cfg: RattleV2Config, seed: u64) -> RattleV2 {
+        assert!(cfg.d_model % cfg.n_heads == 0, "d_model must divide n_heads");
+        let dh = cfg.d_head();
+        assert!(dh % 2 == 0, "d_head must be even for RoPE");
+        let mut rng = Rng::new(seed);
+        let d = cfg.d_model;
+        let ff = cfg.d_ff;
+
+        // Xavier/He-scaled initialization with residual output scaling 1/sqrt(2*L).
+        // Weight-tied tok_emb uses smaller scale (0.15) so initial tied logits z_f @ tok_emb^T start near 0 (entropy ~ ln V).
+        let emb_scale = 0.15;
+        let proj_scale = (3.0 / (d as f64)).sqrt() * 0.5;
+        let res_scale = proj_scale / ((2 * cfg.n_layers) as f64).sqrt();
+        let down_scale = (3.0 / (ff as f64)).sqrt() * 0.5 / ((2 * cfg.n_layers) as f64).sqrt();
+
+        let tok_emb = rand_matrix(&mut rng, cfg.vocab_size * d, emb_scale);
+        let mut blocks = Vec::with_capacity(cfg.n_layers);
+        for _ in 0..cfg.n_layers {
+            blocks.push(BlockV2Params {
+                rms1: vec![1.0; d],
+                wq: rand_matrix(&mut rng, d * d, proj_scale),
+                wk: rand_matrix(&mut rng, d * d, proj_scale),
+                wv: rand_matrix(&mut rng, d * d, proj_scale),
+                wo: rand_matrix(&mut rng, d * d, res_scale),
+                q_norm: vec![1.0; dh],
+                k_norm: vec![1.0; dh],
+                rms2: vec![1.0; d],
+                w_gate: rand_matrix(&mut rng, d * ff, proj_scale),
+                w_up: rand_matrix(&mut rng, d * ff, proj_scale),
+                w_down: rand_matrix(&mut rng, ff * d, down_scale),
+            });
+        }
+        let rms_f = vec![1.0; d];
+        RattleV2 {
+            cfg,
+            tok_emb,
+            blocks,
+            rms_f,
+        }
+    }
+
+    pub fn weight_l2_norm(&self) -> f64 {
+        let mut acc = sum_sq(&self.tok_emb) + sum_sq(&self.rms_f);
+        for l in 0..self.blocks.len() {
+            let b = &self.blocks[l];
+            acc += sum_sq(&b.rms1)
+                + sum_sq(&b.wq)
+                + sum_sq(&b.wk)
+                + sum_sq(&b.wv)
+                + sum_sq(&b.wo)
+                + sum_sq(&b.q_norm)
+                + sum_sq(&b.k_norm)
+                + sum_sq(&b.rms2)
+                + sum_sq(&b.w_gate)
+                + sum_sq(&b.w_up)
+                + sum_sq(&b.w_down);
+        }
+        acc.sqrt()
+    }
+
+    pub fn flatten_params(&self) -> Vec<f64> {
+        let mut out = Vec::with_capacity(self.cfg.param_count());
+        for i in 0..self.tok_emb.len() {
+            out.push(self.tok_emb[i]);
+        }
+        for l in 0..self.blocks.len() {
+            let b = &self.blocks[l];
+            let slices: [&[f64]; 11] = [
+                &b.rms1, &b.wq, &b.wk, &b.wv, &b.wo, &b.q_norm, &b.k_norm, &b.rms2, &b.w_gate,
+                &b.w_up, &b.w_down,
+            ];
+            for s in 0..slices.len() {
+                for i in 0..slices[s].len() {
+                    out.push(slices[s][i]);
+                }
+            }
+        }
+        for i in 0..self.rms_f.len() {
+            out.push(self.rms_f[i]);
+        }
+        out
+    }
+
+    pub fn get_param_flat(&self, idx: usize) -> f64 {
+        let mut rem = idx;
+        if rem < self.tok_emb.len() {
+            return self.tok_emb[rem];
+        }
+        rem -= self.tok_emb.len();
+        for l in 0..self.blocks.len() {
+            let b = &self.blocks[l];
+            let slices: [&[f64]; 11] = [
+                &b.rms1, &b.wq, &b.wk, &b.wv, &b.wo, &b.q_norm, &b.k_norm, &b.rms2, &b.w_gate,
+                &b.w_up, &b.w_down,
+            ];
+            for s in 0..slices.len() {
+                if rem < slices[s].len() {
+                    return slices[s][rem];
+                }
+                rem -= slices[s].len();
+            }
+        }
+        self.rms_f[rem]
+    }
+
+    pub fn set_param_flat(&mut self, idx: usize, val: f64) {
+        let mut rem = idx;
+        if rem < self.tok_emb.len() {
+            self.tok_emb[rem] = val;
+            return;
+        }
+        rem -= self.tok_emb.len();
+        for l in 0..self.blocks.len() {
+            let b = &mut self.blocks[l];
+            if rem < b.rms1.len() { b.rms1[rem] = val; return; } rem -= b.rms1.len();
+            if rem < b.wq.len() { b.wq[rem] = val; return; } rem -= b.wq.len();
+            if rem < b.wk.len() { b.wk[rem] = val; return; } rem -= b.wk.len();
+            if rem < b.wv.len() { b.wv[rem] = val; return; } rem -= b.wv.len();
+            if rem < b.wo.len() { b.wo[rem] = val; return; } rem -= b.wo.len();
+            if rem < b.q_norm.len() { b.q_norm[rem] = val; return; } rem -= b.q_norm.len();
+            if rem < b.k_norm.len() { b.k_norm[rem] = val; return; } rem -= b.k_norm.len();
+            if rem < b.rms2.len() { b.rms2[rem] = val; return; } rem -= b.rms2.len();
+            if rem < b.w_gate.len() { b.w_gate[rem] = val; return; } rem -= b.w_gate.len();
+            if rem < b.w_up.len() { b.w_up[rem] = val; return; } rem -= b.w_up.len();
+            if rem < b.w_down.len() { b.w_down[rem] = val; return; } rem -= b.w_down.len();
+        }
+        self.rms_f[rem] = val;
+    }
+
+    pub fn forward(&self, tokens: &[usize]) -> ForwardV2Cache {
+        let t_len = tokens.len();
+        let d = self.cfg.d_model;
+        let h_cnt = self.cfg.n_heads;
+        let dh = self.cfg.d_head();
+        let ff = self.cfg.d_ff;
+        let v_sz = self.cfg.vocab_size;
+        let inv_sqrt_dh = 1.0 / (dh as f64).sqrt();
+        let theta = self.cfg.rope_theta;
+
+        // Input token embeddings (RoPE encodes position, so no pos_emb addition).
+        let mut h = vec![0.0; t_len * d];
+        for t in 0..t_len {
+            let tok = tokens[t];
+            let src = tok * d;
+            let dst = t * d;
+            for i in 0..d {
+                h[dst + i] = self.tok_emb[src + i];
+            }
+        }
+
+        let mut block_caches = Vec::with_capacity(self.cfg.n_layers);
+        for l in 0..self.cfg.n_layers {
+            let b = &self.blocks[l];
+            let h_in = h.clone();
+
+            // 1. Pre-RMSNorm 1
+            let mut rms1_inv = vec![0.0; t_len];
+            let mut z1 = vec![0.0; t_len * d];
+            for t in 0..t_len {
+                let off = t * d;
+                rms1_inv[t] = rmsnorm_vec_fwd(&h_in[off..(off + d)], &b.rms1, &mut z1[off..(off + d)]);
+            }
+
+            // 2. Q, K, V projections (bias-free)
+            let q_raw = linear_nb_fwd(&z1, &b.wq, t_len, d, d);
+            let k_raw = linear_nb_fwd(&z1, &b.wk, t_len, d, d);
+            let v = linear_nb_fwd(&z1, &b.wv, t_len, d, d);
+
+            // 3. Per-head QK-RMSNorm + RoPE
+            let mut q_rms_inv = vec![0.0; t_len * h_cnt];
+            let mut k_rms_inv = vec![0.0; t_len * h_cnt];
+            let mut q_normed = vec![0.0; t_len * d];
+            let mut k_normed = vec![0.0; t_len * d];
+            let mut q_rot = vec![0.0; t_len * d];
+            let mut k_rot = vec![0.0; t_len * d];
+
+            for t in 0..t_len {
+                for hd in 0..h_cnt {
+                    let base = t * d + hd * dh;
+                    q_rms_inv[t * h_cnt + hd] = rmsnorm_vec_fwd(
+                        &q_raw[base..(base + dh)],
+                        &b.q_norm,
+                        &mut q_normed[base..(base + dh)],
+                    );
+                    k_rms_inv[t * h_cnt + hd] = rmsnorm_vec_fwd(
+                        &k_raw[base..(base + dh)],
+                        &b.k_norm,
+                        &mut k_normed[base..(base + dh)],
+                    );
+                    for p in 0..(dh / 2) {
+                        let (c, s) = rope_cos_sin(t, p, dh, theta);
+                        let q0 = q_normed[base + 2 * p];
+                        let q1 = q_normed[base + 2 * p + 1];
+                        q_rot[base + 2 * p] = c * q0 - s * q1;
+                        q_rot[base + 2 * p + 1] = s * q0 + c * q1;
+
+                        let k0 = k_normed[base + 2 * p];
+                        let k1 = k_normed[base + 2 * p + 1];
+                        k_rot[base + 2 * p] = c * k0 - s * k1;
+                        k_rot[base + 2 * p + 1] = s * k0 + c * k1;
+                    }
+                }
+            }
+
+            // 4. Strictly causal multi-head attention
+            let mut attn_probs = vec![0.0; h_cnt * t_len * t_len];
+            let mut ctx = vec![0.0; t_len * d];
+            for hd in 0..h_cnt {
+                let h_off = hd * dh;
+                for t in 0..t_len {
+                    let q_base = t * d + h_off;
+                    let row_base = (hd * t_len + t) * t_len;
+                    let mut scores = vec![0.0; t + 1];
+                    let mut max_s = f64::NEG_INFINITY;
+                    for j in 0..(t + 1) {
+                        let k_base = j * d + h_off;
+                        let mut dot = 0.0;
+                        for k in 0..dh {
+                            dot += q_rot[q_base + k] * k_rot[k_base + k];
+                        }
+                        let sc = dot * inv_sqrt_dh;
+                        scores[j] = sc;
+                        if sc > max_s {
+                            max_s = sc;
+                        }
+                    }
+                    let mut denom = 0.0;
+                    for j in 0..(t + 1) {
+                        let e = (scores[j] - max_s).exp();
+                        attn_probs[row_base + j] = e;
+                        denom += e;
+                    }
+                    let inv_denom = 1.0 / denom;
+                    for j in 0..(t + 1) {
+                        attn_probs[row_base + j] *= inv_denom;
+                    }
+                    let ctx_base = t * d + h_off;
+                    for j in 0..(t + 1) {
+                        let p = attn_probs[row_base + j];
+                        let v_base = j * d + h_off;
+                        for k in 0..dh {
+                            ctx[ctx_base + k] += p * v[v_base + k];
+                        }
+                    }
+                }
+            }
+
+            // 5. Output projection + residual 1
+            let attn_out = linear_nb_fwd(&ctx, &b.wo, t_len, d, d);
+            let mut h_mid = vec![0.0; t_len * d];
+            for i in 0..(t_len * d) {
+                h_mid[i] = h_in[i] + attn_out[i];
+            }
+
+            // 6. Pre-RMSNorm 2 + SwiGLU FFN + residual 2
+            let mut rms2_inv = vec![0.0; t_len];
+            let mut z2 = vec![0.0; t_len * d];
+            for t in 0..t_len {
+                let off = t * d;
+                rms2_inv[t] = rmsnorm_vec_fwd(&h_mid[off..(off + d)], &b.rms2, &mut z2[off..(off + d)]);
+            }
+            let gate_pre = linear_nb_fwd(&z2, &b.w_gate, t_len, d, ff);
+            let up_val = linear_nb_fwd(&z2, &b.w_up, t_len, d, ff);
+            let mut gate_act = vec![0.0; t_len * ff];
+            let mut swiglu = vec![0.0; t_len * ff];
+            for i in 0..(t_len * ff) {
+                let (ga, _) = silu_and_deriv(gate_pre[i]);
+                gate_act[i] = ga;
+                swiglu[i] = ga * up_val[i];
+            }
+            let ff_out = linear_nb_fwd(&swiglu, &b.w_down, t_len, ff, d);
+            let mut h_next = vec![0.0; t_len * d];
+            for i in 0..(t_len * d) {
+                h_next[i] = h_mid[i] + ff_out[i];
+            }
+
+            block_caches.push(BlockV2Cache {
+                h_in,
+                rms1_inv,
+                z1,
+                q_raw,
+                k_raw,
+                q_rms_inv,
+                k_rms_inv,
+                q_normed,
+                k_normed,
+                q_rot,
+                k_rot,
+                v,
+                attn_probs,
+                ctx,
+                h_mid,
+                rms2_inv,
+                z2,
+                gate_pre,
+                gate_act,
+                up_val,
+                swiglu,
+            });
+            h = h_next;
+        }
+
+        // 7. Final RMSNorm + Weight-Tied LM Head (logits[t, c] = z_final[t, :] . tok_emb[c, :])
+        let h_final = h;
+        let mut rms_f_inv = vec![0.0; t_len];
+        let mut z_final = vec![0.0; t_len * d];
+        for t in 0..t_len {
+            let off = t * d;
+            rms_f_inv[t] = rmsnorm_vec_fwd(&h_final[off..(off + d)], &self.rms_f, &mut z_final[off..(off + d)]);
+        }
+        let mut logits = vec![0.0; t_len * v_sz];
+        for t in 0..t_len {
+            let z_row = t * d;
+            let l_row = t * v_sz;
+            for c in 0..v_sz {
+                let e_row = c * d;
+                let mut dot = 0.0;
+                for i in 0..d {
+                    dot += z_final[z_row + i] * self.tok_emb[e_row + i];
+                }
+                logits[l_row + c] = dot;
+            }
+        }
+
+        ForwardV2Cache {
+            tokens: tokens.to_vec(),
+            seq_len: t_len,
+            blocks: block_caches,
+            h_final,
+            rms_f_inv,
+            z_final,
+            logits,
+        }
+    }
+
+    // Incremental single-token forward pass using KV-cache (returns logits[0..V] for `pos`).
+    pub fn forward_step_cached(&self, token: usize, pos: usize, kv: &mut KvCache) -> Vec<f64> {
+        let d = self.cfg.d_model;
+        let h_cnt = self.cfg.n_heads;
+        let dh = self.cfg.d_head();
+        let ff = self.cfg.d_ff;
+        let v_sz = self.cfg.vocab_size;
+        let inv_sqrt_dh = 1.0 / (dh as f64).sqrt();
+        let theta = self.cfg.rope_theta;
+
+        let mut h = vec![0.0; d];
+        for i in 0..d {
+            h[i] = self.tok_emb[token * d + i];
+        }
+
+        for l in 0..self.cfg.n_layers {
+            let b = &self.blocks[l];
+            let mut z1 = vec![0.0; d];
+            let _ = rmsnorm_vec_fwd(&h, &b.rms1, &mut z1);
+
+            let q_raw = matvec_nb(&z1, &b.wq, d, d);
+            let k_raw = matvec_nb(&z1, &b.wk, d, d);
+            let v_vec = matvec_nb(&z1, &b.wv, d, d);
+
+            let mut q_rot = vec![0.0; d];
+            let mut k_rot = vec![0.0; d];
+            let mut q_n = vec![0.0; dh];
+            let mut k_n = vec![0.0; dh];
+            for hd in 0..h_cnt {
+                let base = hd * dh;
+                let _ = rmsnorm_vec_fwd(&q_raw[base..(base + dh)], &b.q_norm, &mut q_n);
+                let _ = rmsnorm_vec_fwd(&k_raw[base..(base + dh)], &b.k_norm, &mut k_n);
+                for p in 0..(dh / 2) {
+                    let (c, s) = rope_cos_sin(pos, p, dh, theta);
+                    q_rot[base + 2 * p] = c * q_n[2 * p] - s * q_n[2 * p + 1];
+                    q_rot[base + 2 * p + 1] = s * q_n[2 * p] + c * q_n[2 * p + 1];
+                    k_rot[base + 2 * p] = c * k_n[2 * p] - s * k_n[2 * p + 1];
+                    k_rot[base + 2 * p + 1] = s * k_n[2 * p] + c * k_n[2 * p + 1];
+                }
+            }
+
+            // Append current K, V to cache
+            for i in 0..d {
+                kv.k[l].push(k_rot[i]);
+                kv.v[l].push(v_vec[i]);
+            }
+
+            let cur_len = pos + 1;
+            let mut ctx = vec![0.0; d];
+            for hd in 0..h_cnt {
+                let h_off = hd * dh;
+                let mut scores = vec![0.0; cur_len];
+                let mut max_s = f64::NEG_INFINITY;
+                for j in 0..cur_len {
+                    let k_base = j * d + h_off;
+                    let mut dot = 0.0;
+                    for k in 0..dh {
+                        dot += q_rot[h_off + k] * kv.k[l][k_base + k];
+                    }
+                    let sc = dot * inv_sqrt_dh;
+                    scores[j] = sc;
+                    if sc > max_s {
+                        max_s = sc;
+                    }
+                }
+                let mut denom = 0.0;
+                let mut probs = vec![0.0; cur_len];
+                for j in 0..cur_len {
+                    let e = (scores[j] - max_s).exp();
+                    probs[j] = e;
+                    denom += e;
+                }
+                let inv_denom = 1.0 / denom;
+                for j in 0..cur_len {
+                    let p = probs[j] * inv_denom;
+                    let v_base = j * d + h_off;
+                    for k in 0..dh {
+                        ctx[h_off + k] += p * kv.v[l][v_base + k];
+                    }
+                }
+            }
+
+            let attn_out = matvec_nb(&ctx, &b.wo, d, d);
+            for i in 0..d {
+                h[i] += attn_out[i];
+            }
+
+            let mut z2 = vec![0.0; d];
+            let _ = rmsnorm_vec_fwd(&h, &b.rms2, &mut z2);
+            let gate_pre = matvec_nb(&z2, &b.w_gate, d, ff);
+            let up_val = matvec_nb(&z2, &b.w_up, d, ff);
+            let mut swiglu = vec![0.0; ff];
+            for i in 0..ff {
+                let (ga, _) = silu_and_deriv(gate_pre[i]);
+                swiglu[i] = ga * up_val[i];
+            }
+            let ff_out = matvec_nb(&swiglu, &b.w_down, ff, d);
+            for i in 0..d {
+                h[i] += ff_out[i];
+            }
+        }
+        kv.seq_len = pos + 1;
+
+        let mut z_final = vec![0.0; d];
+        let _ = rmsnorm_vec_fwd(&h, &self.rms_f, &mut z_final);
+        let mut logits = vec![0.0; v_sz];
+        for c in 0..v_sz {
+            let e_row = c * d;
+            let mut dot = 0.0;
+            for i in 0..d {
+                dot += z_final[i] * self.tok_emb[e_row + i];
+            }
+            logits[c] = dot;
+        }
+        logits
+    }
+
+    // Backpropagate given dlogits[T, V], accumulating exact gradients into `grads`.
+    pub fn backward_from_dlogits(
+        &self,
+        cache: &ForwardV2Cache,
+        dlogits: &[f64],
+        grads: &mut RattleV2Grads,
+    ) {
+        let t_len = cache.seq_len;
+        let d = self.cfg.d_model;
+        let h_cnt = self.cfg.n_heads;
+        let dh = self.cfg.d_head();
+        let ff = self.cfg.d_ff;
+        let v_sz = self.cfg.vocab_size;
+        let inv_sqrt_dh = 1.0 / (dh as f64).sqrt();
+        let theta = self.cfg.rope_theta;
+
+        // 1. Backward through Weight-Tied LM head: logits[t, c] = sum_i z_final[t, i] * tok_emb[c, i]
+        let mut dz_final = vec![0.0; t_len * d];
+        for t in 0..t_len {
+            let z_row = t * d;
+            let l_row = t * v_sz;
+            for c in 0..v_sz {
+                let dl = dlogits[l_row + c];
+                if dl == 0.0 {
+                    continue;
+                }
+                let e_row = c * d;
+                for i in 0..d {
+                    dz_final[z_row + i] += dl * self.tok_emb[e_row + i];
+                    grads.tok_emb[e_row + i] += dl * cache.z_final[z_row + i];
+                }
+            }
+        }
+
+        // 2. Backward through Final RMSNorm
+        let mut dh_cur = vec![0.0; t_len * d];
+        for t in 0..t_len {
+            let off = t * d;
+            rmsnorm_vec_bwd(
+                &cache.h_final[off..(off + d)],
+                &self.rms_f,
+                cache.rms_f_inv[t],
+                &dz_final[off..(off + d)],
+                &mut dh_cur[off..(off + d)],
+                &mut grads.rms_f,
+            );
+        }
+
+        // 3. Backward through Transformer blocks in reverse order
+        let mut l = self.cfg.n_layers;
+        while l > 0 {
+            l -= 1;
+            let b = &self.blocks[l];
+            let bc = &cache.blocks[l];
+            let bg = &mut grads.blocks[l];
+
+            // Residual 2: h_next = h_mid + ff_out
+            let mut dh_mid = dh_cur.clone();
+
+            // SwiGLU backward
+            let mut dswiglu = vec![0.0; t_len * ff];
+            linear_nb_bwd(&bc.swiglu, &b.w_down, &dh_cur, &mut dswiglu, &mut bg.w_down, t_len, ff, d);
+            let mut dgate_pre = vec![0.0; t_len * ff];
+            let mut dup_val = vec![0.0; t_len * ff];
+            for i in 0..(t_len * ff) {
+                let dm = dswiglu[i];
+                let (_, dsilu) = silu_and_deriv(bc.gate_pre[i]);
+                dup_val[i] = dm * bc.gate_act[i];
+                dgate_pre[i] = dm * bc.up_val[i] * dsilu;
+            }
+            let mut dz2 = vec![0.0; t_len * d];
+            linear_nb_bwd(&bc.z2, &b.w_gate, &dgate_pre, &mut dz2, &mut bg.w_gate, t_len, d, ff);
+            linear_nb_bwd(&bc.z2, &b.w_up, &dup_val, &mut dz2, &mut bg.w_up, t_len, d, ff);
+
+            // Pre-RMSNorm 2 backward
+            for t in 0..t_len {
+                let off = t * d;
+                rmsnorm_vec_bwd(
+                    &bc.h_mid[off..(off + d)],
+                    &b.rms2,
+                    bc.rms2_inv[t],
+                    &dz2[off..(off + d)],
+                    &mut dh_mid[off..(off + d)],
+                    &mut bg.rms2,
+                );
+            }
+
+            // Residual 1: h_mid = h_in + attn_out
+            let mut dh_in = dh_mid.clone();
+            let mut dctx = vec![0.0; t_len * d];
+            linear_nb_bwd(&bc.ctx, &b.wo, &dh_mid, &mut dctx, &mut bg.wo, t_len, d, d);
+
+            // Causal attention backward
+            let mut dq_rot = vec![0.0; t_len * d];
+            let mut dk_rot = vec![0.0; t_len * d];
+            let mut dv = vec![0.0; t_len * d];
+
+            for hd in 0..h_cnt {
+                let h_off = hd * dh;
+                for t in 0..t_len {
+                    let row_base = (hd * t_len + t) * t_len;
+                    let ctx_base = t * d + h_off;
+                    let q_base = t * d + h_off;
+
+                    let mut dp = vec![0.0; t + 1];
+                    let mut sum_p_dp = 0.0;
+                    for j in 0..(t + 1) {
+                        let p = bc.attn_probs[row_base + j];
+                        let v_base = j * d + h_off;
+                        let mut dot = 0.0;
+                        for k in 0..dh {
+                            let dcv = dctx[ctx_base + k];
+                            dot += dcv * bc.v[v_base + k];
+                            dv[v_base + k] += p * dcv;
+                        }
+                        dp[j] = dot;
+                        sum_p_dp += p * dot;
+                    }
+
+                    for j in 0..(t + 1) {
+                        let p = bc.attn_probs[row_base + j];
+                        let dscore = p * (dp[j] - sum_p_dp) * inv_sqrt_dh;
+                        let k_base = j * d + h_off;
+                        for k in 0..dh {
+                            dq_rot[q_base + k] += dscore * bc.k_rot[k_base + k];
+                            dk_rot[k_base + k] += dscore * bc.q_rot[q_base + k];
+                        }
+                    }
+                }
+            }
+
+            // Backward through RoPE (orthogonal transpose) + QK-RMSNorm
+            let mut dq_normed = vec![0.0; t_len * d];
+            let mut dk_normed = vec![0.0; t_len * d];
+            let mut dq_raw = vec![0.0; t_len * d];
+            let mut dk_raw = vec![0.0; t_len * d];
+
+            for t in 0..t_len {
+                for hd in 0..h_cnt {
+                    let base = t * d + hd * dh;
+                    for p in 0..(dh / 2) {
+                        let (c, s) = rope_cos_sin(t, p, dh, theta);
+                        let dq0 = dq_rot[base + 2 * p];
+                        let dq1 = dq_rot[base + 2 * p + 1];
+                        dq_normed[base + 2 * p] = c * dq0 + s * dq1;
+                        dq_normed[base + 2 * p + 1] = -s * dq0 + c * dq1;
+
+                        let dk0 = dk_rot[base + 2 * p];
+                        let dk1 = dk_rot[base + 2 * p + 1];
+                        dk_normed[base + 2 * p] = c * dk0 + s * dk1;
+                        dk_normed[base + 2 * p + 1] = -s * dk0 + c * dk1;
+                    }
+                    rmsnorm_vec_bwd(
+                        &bc.q_raw[base..(base + dh)],
+                        &b.q_norm,
+                        bc.q_rms_inv[t * h_cnt + hd],
+                        &dq_normed[base..(base + dh)],
+                        &mut dq_raw[base..(base + dh)],
+                        &mut bg.q_norm,
+                    );
+                    rmsnorm_vec_bwd(
+                        &bc.k_raw[base..(base + dh)],
+                        &b.k_norm,
+                        bc.k_rms_inv[t * h_cnt + hd],
+                        &dk_normed[base..(base + dh)],
+                        &mut dk_raw[base..(base + dh)],
+                        &mut bg.k_norm,
+                    );
+                }
+            }
+
+            // Q, K, V projections backward
+            let mut dz1 = vec![0.0; t_len * d];
+            linear_nb_bwd(&bc.z1, &b.wq, &dq_raw, &mut dz1, &mut bg.wq, t_len, d, d);
+            linear_nb_bwd(&bc.z1, &b.wk, &dk_raw, &mut dz1, &mut bg.wk, t_len, d, d);
+            linear_nb_bwd(&bc.z1, &b.wv, &dv, &mut dz1, &mut bg.wv, t_len, d, d);
+
+            // Pre-RMSNorm 1 backward
+            for t in 0..t_len {
+                let off = t * d;
+                rmsnorm_vec_bwd(
+                    &bc.h_in[off..(off + d)],
+                    &b.rms1,
+                    bc.rms1_inv[t],
+                    &dz1[off..(off + d)],
+                    &mut dh_in[off..(off + d)],
+                    &mut bg.rms1,
+                );
+            }
+
+            dh_cur = dh_in;
+        }
+
+        // 4. Backward into input tok_emb (accumulating onto tied LM-head gradient!)
+        for t in 0..t_len {
+            let tok = cache.tokens[t];
+            let emb_row = tok * d;
+            let src_row = t * d;
+            for i in 0..d {
+                grads.tok_emb[emb_row + i] += dh_cur[src_row + i];
+            }
+        }
+    }
+
+    // Compute cross-entropy loss & gradients for a slice of examples.
+    // If `query_only` is true, only the final position `t = seq_len - 1` contributes to loss/grads.
+    pub fn batch_loss_and_grads(
+        &self,
+        data: &[SequenceExample],
+        indices: &[usize],
+        query_only: bool,
+        grads: &mut RattleV2Grads,
+    ) -> f64 {
+        grads.zero_out();
+        let v_sz = self.cfg.vocab_size;
+        let mut total_loss = 0.0;
+        let mut total_targets: usize = 0;
+
+        for idx_i in 0..indices.len() {
+            let ex = &data[indices[idx_i]];
+            let t_len = ex.inputs.len();
+            total_targets += if query_only { 1 } else { t_len };
+        }
+        let inv_n = 1.0 / (total_targets as f64);
+
+        for idx_i in 0..indices.len() {
+            let ex = &data[indices[idx_i]];
+            let cache = self.forward(&ex.inputs);
+            let t_len = cache.seq_len;
+            let mut dlogits = vec![0.0; t_len * v_sz];
+            let t_start = if query_only { t_len - 1 } else { 0 };
+            for t in t_start..t_len {
+                let row = t * v_sz;
+                let tgt = ex.targets[t];
+                let mut max_l = f64::NEG_INFINITY;
+                for c in 0..v_sz {
+                    if cache.logits[row + c] > max_l {
+                        max_l = cache.logits[row + c];
+                    }
+                }
+                let mut sum_exp = 0.0;
+                for c in 0..v_sz {
+                    let e = (cache.logits[row + c] - max_l).exp();
+                    dlogits[row + c] = e;
+                    sum_exp += e;
+                }
+                let lse = max_l + sum_exp.ln();
+                total_loss += lse - cache.logits[row + tgt];
+                let inv_sum = 1.0 / sum_exp;
+                for c in 0..v_sz {
+                    let p = dlogits[row + c] * inv_sum;
+                    let target_ind = if c == tgt { 1.0 } else { 0.0 };
+                    dlogits[row + c] = (p - target_ind) * inv_n;
+                }
+            }
+            self.backward_from_dlogits(&cache, &dlogits, grads);
+        }
+
+        total_loss * inv_n
+    }
+
+    pub fn dataset_loss_and_grads(
+        &self,
+        data: &[SequenceExample],
+        query_only: bool,
+        grads: &mut RattleV2Grads,
+    ) -> f64 {
+        let mut all_idx = Vec::with_capacity(data.len());
+        for i in 0..data.len() {
+            all_idx.push(i);
+        }
+        self.batch_loss_and_grads(data, &all_idx, query_only, grads)
+    }
+
+    pub fn eval_metrics(&self, data: &[SequenceExample], query_only: bool) -> EvalMetrics {
+        let v_sz = self.cfg.vocab_size;
+        let mut total_loss = 0.0;
+        let mut total_brier = 0.0;
+        let mut total_tgt_prob = 0.0;
+        let mut correct: usize = 0;
+        let mut total: usize = 0;
+        let mut max_abs_logit = 0.0;
+
+        let mut bin_cnt = vec![0usize; 10];
+        let mut bin_conf = vec![0.0; 10];
+        let mut bin_acc = vec![0.0; 10];
+
+        for s in 0..data.len() {
+            let ex = &data[s];
+            let cache = self.forward(&ex.inputs);
+            let t_len = cache.seq_len;
+            let t_start = if query_only { t_len - 1 } else { 0 };
+            for t in t_start..t_len {
+                let row = t * v_sz;
+                let tgt = ex.targets[t];
+                let mut max_l = f64::NEG_INFINITY;
+                let mut best_c: usize = 0;
+                for c in 0..v_sz {
+                    let lv = cache.logits[row + c];
+                    let al = lv.abs();
+                    if al > max_abs_logit {
+                        max_abs_logit = al;
+                    }
+                    if lv > max_l {
+                        max_l = lv;
+                        best_c = c;
+                    }
+                }
+                let mut sum_exp = 0.0;
+                for c in 0..v_sz {
+                    sum_exp += (cache.logits[row + c] - max_l).exp();
+                }
+                let lse = max_l + sum_exp.ln();
+                total_loss += lse - cache.logits[row + tgt];
+
+                let mut brier_t = 0.0;
+                let mut best_p = 0.0;
+                for c in 0..v_sz {
+                    let p = (cache.logits[row + c] - lse).exp();
+                    let y = if c == tgt { 1.0 } else { 0.0 };
+                    let diff = p - y;
+                    brier_t += diff * diff;
+                    if c == tgt {
+                        total_tgt_prob += p;
+                    }
+                    if c == best_c {
+                        best_p = p;
+                    }
+                }
+                total_brier += brier_t;
+                let is_ok = best_c == tgt;
+                if is_ok {
+                    correct += 1;
+                }
+                total += 1;
+
+                let mut b = (best_p * 10.0) as usize;
+                if b >= 10 {
+                    b = 9;
+                }
+                bin_cnt[b] += 1;
+                bin_conf[b] += best_p;
+                if is_ok {
+                    bin_acc[b] += 1.0;
+                }
+            }
+        }
+
+        let mean_loss = total_loss / (total as f64);
+        let mut ece = 0.0;
+        for b in 0..10 {
+            if bin_cnt[b] > 0 {
+                let n_b = bin_cnt[b] as f64;
+                let avg_c = bin_conf[b] / n_b;
+                let avg_a = bin_acc[b] / n_b;
+                ece += (n_b / (total as f64)) * (avg_c - avg_a).abs();
+            }
+        }
+
+        EvalMetrics {
+            loss: mean_loss,
+            perplexity: mean_loss.exp(),
+            correct,
+            total,
+            accuracy_pct: 100.0 * (correct as f64) / (total as f64),
+            brier: total_brier / (total as f64),
+            ece_10: ece,
+            max_abs_logit,
+            mean_target_prob: total_tgt_prob / (total as f64),
+        }
+    }
+
+    pub fn argmax_next(&self, prefix: &[usize]) -> (usize, f64) {
+        let cache = self.forward(prefix);
+        let v_sz = self.cfg.vocab_size;
+        let row = (cache.seq_len - 1) * v_sz;
+        let mut best_c: usize = 0;
+        let mut max_l = f64::NEG_INFINITY;
+        for c in 0..v_sz {
+            if cache.logits[row + c] > max_l {
+                max_l = cache.logits[row + c];
+                best_c = c;
+            }
+        }
+        let mut sum_exp = 0.0;
+        for c in 0..v_sz {
+            sum_exp += (cache.logits[row + c] - max_l).exp();
+        }
+        (best_c, 1.0 / sum_exp)
+    }
+
+    pub fn generate_greedy_uncached(&self, prompt: &[usize], new_tokens: usize) -> Vec<usize> {
+        let mut seq = prompt.to_vec();
+        for _ in 0..new_tokens {
+            let (next_tok, _) = self.argmax_next(&seq);
+            seq.push(next_tok);
+        }
+        seq
+    }
+
+    pub fn generate_greedy_cached(&self, prompt: &[usize], new_tokens: usize) -> Vec<usize> {
+        let mut kv = KvCache::new(&self.cfg);
+        let mut seq = prompt.to_vec();
+        let mut last_logits = Vec::new();
+        for pos in 0..prompt.len() {
+            last_logits = self.forward_step_cached(prompt[pos], pos, &mut kv);
+        }
+        for _ in 0..new_tokens {
+            let mut best_c: usize = 0;
+            let mut best_l = f64::NEG_INFINITY;
+            for c in 0..self.cfg.vocab_size {
+                if last_logits[c] > best_l {
+                    best_l = last_logits[c];
+                    best_c = c;
+                }
+            }
+            let pos = seq.len();
+            seq.push(best_c);
+            if seq.len() < prompt.len() + new_tokens {
+                last_logits = self.forward_step_cached(best_c, pos, &mut kv);
+            }
+        }
+        seq
+    }
+
+    // Deterministic binary checkpoint serialization (magic + config + IEEE-754 f64 params).
+    pub fn save_checkpoint(&self, path: &str) -> Result<(), String> {
+        let params = self.flatten_params();
+        let mut buf: Vec<u8> = Vec::with_capacity(8 + 6 * 8 + params.len() * 8);
+        let magic = b"RTLV2CKP";
+        for i in 0..magic.len() {
+            buf.push(magic[i]);
+        }
+        let header_u64: [u64; 5] = [
+            self.cfg.vocab_size as u64,
+            self.cfg.n_layers as u64,
+            self.cfg.d_model as u64,
+            self.cfg.n_heads as u64,
+            self.cfg.d_ff as u64,
+        ];
+        for i in 0..header_u64.len() {
+            let bs = header_u64[i].to_le_bytes();
+            for k in 0..8 {
+                buf.push(bs[k]);
+            }
+        }
+        let tb = self.cfg.rope_theta.to_le_bytes();
+        for k in 0..8 {
+            buf.push(tb[k]);
+        }
+        for i in 0..params.len() {
+            let bs = params[i].to_le_bytes();
+            for k in 0..8 {
+                buf.push(bs[k]);
+            }
+        }
+        std::fs::write(path, &buf).map_err(|e| format!("write failed: {}", e))
+    }
+
+    pub fn load_checkpoint(path: &str) -> Result<RattleV2, String> {
+        let buf = std::fs::read(path).map_err(|e| format!("read failed: {}", e))?;
+        if buf.len() < 56 {
+            return Err("checkpoint too short".to_string());
+        }
+        let magic = b"RTLV2CKP";
+        for i in 0..8 {
+            if buf[i] != magic[i] {
+                return Err("bad checkpoint magic".to_string());
+            }
+        }
+        let read_u64 = |off: usize| -> u64 {
+            let arr: [u8; 8] = [
+                buf[off], buf[off + 1], buf[off + 2], buf[off + 3],
+                buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7],
+            ];
+            u64::from_le_bytes(arr)
+        };
+        let read_f64 = |off: usize| -> f64 {
+            let arr: [u8; 8] = [
+                buf[off], buf[off + 1], buf[off + 2], buf[off + 3],
+                buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7],
+            ];
+            f64::from_le_bytes(arr)
+        };
+        let cfg = RattleV2Config {
+            vocab_size: read_u64(8) as usize,
+            n_layers: read_u64(16) as usize,
+            d_model: read_u64(24) as usize,
+            n_heads: read_u64(32) as usize,
+            d_ff: read_u64(40) as usize,
+            rope_theta: read_f64(48),
+        };
+        let n_params = cfg.param_count();
+        if buf.len() != 56 + n_params * 8 {
+            return Err(format!(
+                "checkpoint size mismatch: got {}, want {}",
+                buf.len(),
+                56 + n_params * 8
+            ));
+        }
+        let mut model = RattleV2::new(cfg, 1);
+        for i in 0..n_params {
+            model.set_param_flat(i, read_f64(56 + i * 8));
+        }
+        Ok(model)
+    }
+}

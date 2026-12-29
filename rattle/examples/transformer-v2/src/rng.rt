@@ -1,0 +1,53 @@
+// Deterministic SplitMix64 PRNG in pure Rattle (zero FFI).
+// Uses wrapping arithmetic so plain Rattle runtime overflow checks never trip.
+
+#[derive(Drop)]
+pub struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng { state: seed }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15_u64);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9_u64);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB_u64);
+        z ^ (z >> 31)
+    }
+
+    // Uniform f64 in [0.0, 1.0) using the top 53 bits of precision.
+    pub fn next_f64(&mut self) -> f64 {
+        let bits = self.next_u64() >> 11;
+        (bits as f64) * (1.0 / 9007199254740992.0)
+    }
+
+    // Uniform f64 in [-bound, +bound).
+    pub fn uniform(&mut self, bound: f64) -> f64 {
+        (self.next_f64() * 2.0 - 1.0) * bound
+    }
+
+    // Uniform integer in [0, upper).
+    pub fn next_usize(&mut self, upper: usize) -> usize {
+        (self.next_u64() % (upper as u64)) as usize
+    }
+
+    // Fisher-Yates deterministic in-place shuffle.
+    pub fn shuffle_usize(&mut self, slice: &mut [usize]) {
+        let n = slice.len();
+        if n <= 1 {
+            return;
+        }
+        let mut i = n - 1;
+        while i > 0 {
+            let j = self.next_usize(i + 1);
+            let tmp = slice[i];
+            slice[i] = slice[j];
+            slice[j] = tmp;
+            i -= 1;
+        }
+    }
+}

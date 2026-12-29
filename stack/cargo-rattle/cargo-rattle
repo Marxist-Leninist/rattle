@@ -84,6 +84,7 @@ import builtins
 import copy as copy_module
 import contextlib
 import errno
+import functools
 import hashlib
 import io
 import json
@@ -11965,10 +11966,24 @@ def _default_threads():
 _TWO_STEPS_MEMORY = 7 * 1024**3
 
 
+def _windows_memory_left():
+    """[the free memory, what can still be committed] in bytes, or [] if Windows doesn't say."""
+    import ctypes
+
+    class Status(ctypes.Structure):  # MEMORYSTATUSEX
+        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32), ("total", ctypes.c_uint64), ("free", ctypes.c_uint64),
+                    ("most", ctypes.c_uint64), ("to_commit", ctypes.c_uint64), ("addresses", ctypes.c_uint64 * 3)]
+    status = Status(length=ctypes.sizeof(Status))
+    if not ctypes.WinDLL("kernel32").GlobalMemoryStatusEx(ctypes.byref(status)):
+        return []
+    return [status.free, status.to_commit]
+
+
 def _memory_left():
     """The bytes that can still be had: what Linux says is available, and no more than the control group (a
-    container) leaves. None where neither can be read."""
-    left = []
+    container) leaves. On Windows, where a program must commit what it may use, what is free and what can still
+    be committed. None where neither can be read."""
+    left = _windows_memory_left() if IS_WINDOWS else []
     try:
         with open("/proc/meminfo", "rb") as f:
             left += [int(line.split()[1]) * 1024 for line in f if line.startswith(b"MemAvailable:")]
@@ -12017,6 +12032,30 @@ def _die_with_parent():
     return set_in_child
 
 
+@functools.lru_cache(maxsize=None)  # one job for the whole life of this process
+def _children_end_with_us():
+    """What `_die_with_parent` does on Linux, for Windows: this process, and so all that it starts from here on, is in a job
+    that nobody else has open. Windows closes it when this process ends, however it ends, and stops what is left in it."""
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    class Limits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        _fields_ = [("times", ctypes.c_int64 * 2), ("flags", wintypes.DWORD), ("sizes", ctypes.c_size_t * 2),
+                    ("processes", wintypes.DWORD), ("affinity", ctypes.c_size_t), ("classes", wintypes.DWORD * 2),
+                    ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
+
+    extended_limits, kill_on_close = 9, 0x2000  # JobObjectExtendedLimitInformation, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    job, limits = wintypes.HANDLE(kernel.CreateJobObjectW(None, None)), Limits(flags=kill_on_close)
+    if not (job and kernel.SetInformationJobObject(job, extended_limits, ctypes.byref(limits), ctypes.sizeof(limits))
+            and kernel.AssignProcessToJobObject(job, wintypes.HANDLE(kernel.GetCurrentProcess()))):
+        die("the steps of a proof cannot be made to end with this command, and without that they could write into the files "
+            "of the next one: %s" % ctypes.FormatError(ctypes.get_last_error()))
+
+
 _WINDOWS_COMMAND = 32767  # what a command line may have on Windows, in units of UTF-16 and with the NUL at its end
 
 
@@ -12050,6 +12089,7 @@ def _prove_exec(command, cwd, env, what):
 
 def _prove_wait(command, cwd, env, what):
     """Run COMMAND to its end, for `_prove_exec`."""
+    _children_end_with_us()
     try:
         proc = subprocess.Popen(command, cwd=str(cwd), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
@@ -13353,7 +13393,7 @@ class Prove:
             src, dst = source / name, work / name
             if IS_WINDOWS or os.name == "nt":
                 if src.is_dir():
-                    shutil.copytree(src, dst)
+                    _copy_to_write(src, dst)
                 else:
                     shutil.copyfile(src, dst)
             else:
@@ -14959,6 +14999,7 @@ def _bb_exec(command, seconds):
     if os.name == "posix":
         kwargs["start_new_session"] = True
         kwargs["preexec_fn"] = _bb_limits(seconds)
+    _children_end_with_us()
     try:
         with tempfile.TemporaryFile() as out:
             proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **kwargs)
@@ -15669,6 +15710,7 @@ def _prove_fill(args, job):
                 if getattr(args, flag, False)]
     if getattr(args, "step_limit", None) is not None:
         options += ["--step-limit", str(args.step_limit)]
+    _children_end_with_us()  # and with them each trial
     try:
         module = types.ModuleType("fill")
         module.__file__ = str(source)
@@ -15751,10 +15793,43 @@ def _fill_record(folder, new):
         pass  # without the record the proof is the same, only a killed run is not told of
 
 
+def _copy_to_write(source, dest):
+    """Copies the folder SOURCE to DEST, where each file can be written and removed, also if it is read-only in SOURCE."""
+    def stop(error):  # else `walk` passes over a folder that it cannot read
+        raise error
+    for base, _, names in os.walk(source, onerror=stop, followlinks=True):
+        there = Path(dest) / os.path.relpath(base, source)
+        there.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            shutil.copyfile(os.path.join(base, name), there / name)
+
+
+def _process_runs(pid):
+    """Whether there is a process with this number."""
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+    if pid >= 1 << 32:
+        return False  # no process of Windows has such a number
+    import ctypes  # `os.kill` would end it, or send it a Ctrl+C
+    kernel = ctypes.windll.kernel32
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE: no more than to wait for its end
+    if not handle:
+        return ctypes.GetLastError() == 5  # ERROR_ACCESS_DENIED: it is there, and somebody else's
+    try:
+        return kernel.WaitForSingleObject(ctypes.c_void_p(handle), 0) != 0
+    finally:
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+
+
 def _fill_leftovers(folder):
     """Say which files of proofs/ are guesses that a killed `prove --fill` left there and nobody has changed."""
     record = Path(folder) / _FILL_PENDING
-    if not sys.platform.startswith("linux"):  # `prove` is for Linux, and elsewhere `os.kill` can't ask for a process
+    if not (sys.platform.startswith("linux") or os.name == "nt"):
         return
     try:
         if is_link(record.parent) or is_link(record) or not record.is_file():
@@ -15763,11 +15838,8 @@ def _fill_leftovers(folder):
             first, *rest = f.read(4096).decode("ascii").splitlines()
         pid, sums = int(first), {name: digest for digest, _, name in (line.partition(" ") for line in rest)}
         if pid > 0:
-            try:
-                os.kill(pid, 0)
-                return  # that run is still going
-            except ProcessLookupError:
-                pass
+            if _process_runs(pid):
+                return
         left = []
         for name in ("Invariants.antt", "Lib.antt"):
             path = Path(folder) / "proofs" / name

@@ -857,6 +857,9 @@ def package_windows_bundle(
         hp = win_img / helper
         if hp.is_file():
             shutil.copy2(hp, bundle_dir / helper)
+    win_prove = rattle_dir / "bootstrap" / "windows_prove.py"
+    if win_prove.is_file():
+        shutil.copy2(win_prove, bundle_dir / "windows_prove.py")
 
     repo_root = rattle_dir.parent
     commit = "unknown"
@@ -878,7 +881,7 @@ def package_windows_bundle(
         f"host_dll_backend={host_backend}\n"
         f"gpu_tools=emit_ptx.exe(sm_70,sm_75,sm_80,sm_90),gpu.exe(CUDA-driver+CUDA-graphs),cargo-rattle(--image+ptx+prove)\n"
         f"built_utc={datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}\n"
-        f"proof_status=unproved-preview (Windows executables use --unproved; Linux-target proof-kit replay supported via cargo-rattle prove)\n"
+        f"proof_status=windows-mir-verdict-supported (rattle verdict --target x86_64-windows proves MIR + stated foreign/0-axiom assumptions; Windows executables use --unproved; Linux-target proof-kit replay supported via cargo-rattle prove)\n"
     )
     (bundle_dir / "VERSION.txt").write_text(version_txt, encoding="utf-8")
 
@@ -886,7 +889,7 @@ def package_windows_bundle(
     top_names = [
         "rattle.exe", "rattle_host.dll", "emit_ptx.exe", "gpu.exe",
         "cargo-rattle.exe", "cargo-rattle", "cargo_rattle.py", "cargo-rattle.cmd",
-        "VERSION.txt", "rattle-win.ps1", "install.ps1",
+        "VERSION.txt", "rattle-win.ps1", "install.ps1", "windows_prove.py",
     ]
     files_to_hash: list[Path] = [bundle_dir / n for n in top_names if (bundle_dir / n).is_file()]
     for sub in ("std", "lib"):

@@ -183,11 +183,13 @@ options of link and verdict:
   --stack-size BYTES   the stack size to use when `ulimit -s` is too large (default: 8 MiB)
   --table-space BYTES  room for the tables that generic code builds (default: 256 MiB)
 
-option of the steps that read source and write no proof (interface, codegen-interface, shims,
-mir, bodies, expand, test-list, and object with --baseline or -O3), and of link:
+option of the steps that read source (interface, codegen-interface, shims, mir, bodies, expand,
+test-list, contracts, theorem, and object with --baseline or -O3), and of typing, verdict and link:
   --target NAME     x86_64-linux (default), or x86_64-windows, for which a file NAME.windows.rt
-                    takes the place of NAME.rt where both are there. A step that makes or checks
-                    a proof refuses it, since nothing models Windows yet. build takes it only in a
+                    takes the place of NAME.rt where both are there. A verdict for it is about
+                    the program's MIR alone. It assumes the contract of each Windows function that
+                    the program calls (if any), writes those and what is not proved to --output,
+                    and makes no executable. build takes it only in a
                     rattle that runs on Windows, with --unproved and either --baseline or -O3, and says
                     that no proof covers the program. `link` takes it only through the program
                     `link_windows` (compiler/cli/link_windows), which writes a PE executable with no
@@ -657,11 +659,11 @@ impl<'a> Arguments<'a> {
         }
     }
 
-    /// A step that makes or checks a proof takes only Linux, so that no other source stands behind a verdict. A
-    /// step that reads no source has nothing for the target to change, so it refuses the others too, except `link`,
-    /// which is parsed so that `link_windows` can take it (the other programs refuse it when they link), with or
-    /// without an `--image`, which for Windows is a DLL. For WebAssembly there are only the steps before machine code:
-    /// the program that writes a module (`compiler/backend/wasm`) reads what `bodies` wrote.
+    /// The steps that make or check a proof take Windows for a verdict about a program's MIR alone
+    /// (`check_windows_proof`). A step that reads no source has nothing for the target to change, so it refuses the
+    /// others too, except `link`, which is parsed so that `link_windows` can take it (the other programs refuse it
+    /// when they link), with or without an `--image`, which for Windows is a DLL. For WebAssembly there are only the
+    /// steps before machine code: the program that writes a module (`compiler/backend/wasm`) reads what `bodies` wrote.
     fn check_target(&self, links_windows: bool) -> Result<(), String> {
         let name = match self.platform {
             Platform::Linux => return Ok(()),
@@ -671,6 +673,17 @@ impl<'a> Arguments<'a> {
                 }
                 if matches!(self.step, Step::Link) {
                     return Ok(());
+                }
+                if matches!(
+                    self.step,
+                    Step::Contracts | Step::Theorem | Step::Typing | Step::Verdict
+                ) {
+                    return self.check_windows_proof();
+                }
+                if matches!(self.step, Step::Logic) {
+                    return Err(String::from(
+                        "error: the logic is the same for each target, so this step takes no `--target x86_64-windows`",
+                    ));
                 }
                 "x86_64-windows"
             }
@@ -706,6 +719,38 @@ impl<'a> Arguments<'a> {
                 format!("error: this step reads no source, so it takes no `--target {name}`"),
             ),
         }
+    }
+
+    /// No theorem reaches a Windows executable, so a verdict for Windows is about the MIR alone, and writes only its
+    /// text. It refuses whatever says how to make an executable, or that would tie the verdict to one.
+    fn check_windows_proof(&self) -> Result<(), String> {
+        if self.uses_avx512 {
+            return Err(String::from(
+                "error: a proof for `--target x86_64-windows` takes no `--processor` yet",
+            ));
+        }
+        if !matches!(self.step, Step::Verdict) {
+            return Ok(());
+        }
+        let refused = [
+            ("--image", self.image.is_some()),
+            ("--mir", self.writes_mir),
+            ("--bodies", !self.bodies.is_empty()),
+            ("--profile", self.profile.is_some()),
+            ("--fuel", self.fuel.is_some()),
+            ("-O3` or `--baseline", self.level.is_some()),
+            ("--no-fallback", self.refuses_fallback),
+            ("--stack-size", self.stack_size != limits::DEFAULT_STACK_BYTES),
+            ("--table-space", self.table_space != limits::DEFAULT_TABLE_SPACE_BYTES),
+        ];
+        for &(option, is_given) in &refused {
+            if is_given {
+                return Err(format!(
+                    "error: a verdict for `--target x86_64-windows` is about the program's MIR alone and makes no executable, so it takes no `{option}`"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// `build` makes a Windows program only with `--unproved` (which `check_unproved` has seen), in a `rattle` that
@@ -784,10 +829,11 @@ impl<'a> Arguments<'a> {
             return Err(String::from("error: only `link` and `verdict` take an `--image`"));
         }
         if !self.axioms.is_empty()
-            && (self.image.is_none() || !matches!(self.step, Step::Verdict))
+            && (self.image.is_none() && !self.platform.is_windows()
+                || !matches!(self.step, Step::Verdict))
         {
             return Err(String::from(
-                "error: only a verdict with an `--image` takes an `--axiom` for foreign code",
+                "error: only a verdict with an `--image`, or for Windows, takes an `--axiom` for foreign code",
             ));
         }
         Ok(())

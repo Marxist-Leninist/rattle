@@ -1,0 +1,846 @@
+// Rattle v1 baseline architecture (LayerNorm + learned pos_emb + SiLU FFN + untied head)
+// retained verbatim for exact apples-to-apples A/B benchmarking against Rattle v2.
+
+use crate::dataset::SequenceExample;
+use crate::model_v2::EvalMetrics;
+use crate::rng::Rng;
+
+const LN_EPS: f64 = 1.0e-5;
+
+#[derive(Drop)]
+pub struct RattleV1Config {
+    pub vocab_size: usize,
+    pub max_seq_len: usize,
+    pub d_model: usize,
+    pub n_heads: usize,
+    pub d_ff: usize,
+    pub n_layers: usize,
+}
+
+impl RattleV1Config {
+    pub fn toy_v1() -> RattleV1Config {
+        RattleV1Config {
+            vocab_size: 8,
+            max_seq_len: 7,
+            d_model: 16,
+            n_heads: 2,
+            d_ff: 32,
+            n_layers: 2,
+        }
+    }
+
+    // Matched-budget v1 config for Associative Recall (V=17, T=8, D=24, L=2, H=4, D_FF=48 -> 10,625 params).
+    pub fn recall_v1() -> RattleV1Config {
+        RattleV1Config {
+            vocab_size: 17,
+            max_seq_len: 8,
+            d_model: 24,
+            n_heads: 4,
+            d_ff: 48,
+            n_layers: 2,
+        }
+    }
+
+    pub fn clone_cfg(&self) -> RattleV1Config {
+        RattleV1Config {
+            vocab_size: self.vocab_size,
+            max_seq_len: self.max_seq_len,
+            d_model: self.d_model,
+            n_heads: self.n_heads,
+            d_ff: self.d_ff,
+            n_layers: self.n_layers,
+        }
+    }
+
+    pub fn d_head(&self) -> usize {
+        self.d_model / self.n_heads
+    }
+
+    pub fn param_count(&self) -> usize {
+        let d = self.d_model;
+        let ff = self.d_ff;
+        let v = self.vocab_size;
+        let t = self.max_seq_len;
+        let emb = v * d + t * d;
+        let per_block = d + d + 4 * (d * d) + d + d + (d * ff) + ff + (ff * d) + d;
+        let head = d + d + (d * v) + v;
+        emb + self.n_layers * per_block + head
+    }
+}
+
+#[derive(Drop)]
+pub struct BlockV1Params {
+    pub ln1_gamma: Vec<f64>,
+    pub ln1_beta: Vec<f64>,
+    pub wq: Vec<f64>,
+    pub wk: Vec<f64>,
+    pub wv: Vec<f64>,
+    pub wo: Vec<f64>,
+    pub ln2_gamma: Vec<f64>,
+    pub ln2_beta: Vec<f64>,
+    pub w1: Vec<f64>,
+    pub b1: Vec<f64>,
+    pub w2: Vec<f64>,
+    pub b2: Vec<f64>,
+}
+
+#[derive(Drop)]
+pub struct RattleV1 {
+    pub cfg: RattleV1Config,
+    pub tok_emb: Vec<f64>,
+    pub pos_emb: Vec<f64>,
+    pub blocks: Vec<BlockV1Params>,
+    pub ln_f_gamma: Vec<f64>,
+    pub ln_f_beta: Vec<f64>,
+    pub w_lm: Vec<f64>,
+    pub b_lm: Vec<f64>,
+}
+
+#[derive(Drop)]
+pub struct BlockV1Grads {
+    pub ln1_gamma: Vec<f64>,
+    pub ln1_beta: Vec<f64>,
+    pub wq: Vec<f64>,
+    pub wk: Vec<f64>,
+    pub wv: Vec<f64>,
+    pub wo: Vec<f64>,
+    pub ln2_gamma: Vec<f64>,
+    pub ln2_beta: Vec<f64>,
+    pub w1: Vec<f64>,
+    pub b1: Vec<f64>,
+    pub w2: Vec<f64>,
+    pub b2: Vec<f64>,
+}
+
+#[derive(Drop)]
+pub struct RattleV1Grads {
+    pub tok_emb: Vec<f64>,
+    pub pos_emb: Vec<f64>,
+    pub blocks: Vec<BlockV1Grads>,
+    pub ln_f_gamma: Vec<f64>,
+    pub ln_f_beta: Vec<f64>,
+    pub w_lm: Vec<f64>,
+    pub b_lm: Vec<f64>,
+}
+
+#[derive(Drop)]
+struct LnCache {
+    x_hat: Vec<f64>,
+    rstd: Vec<f64>,
+    out: Vec<f64>,
+}
+
+#[derive(Drop)]
+struct BlockV1Cache {
+    ln1: LnCache,
+    q: Vec<f64>,
+    k: Vec<f64>,
+    v: Vec<f64>,
+    attn_probs: Vec<f64>,
+    attn_ctx: Vec<f64>,
+    ln2: LnCache,
+    ffn_pre: Vec<f64>,
+    ffn_act: Vec<f64>,
+}
+
+#[derive(Drop)]
+pub struct ForwardV1Cache {
+    pub seq_len: usize,
+    pub tokens: Vec<usize>,
+    blocks: Vec<BlockV1Cache>,
+    ln_f: LnCache,
+    pub logits: Vec<f64>,
+}
+
+fn init_mat(rng: &mut Rng, rows: usize, cols: usize, scale: f64) -> Vec<f64> {
+    let n = rows * cols;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(rng.uniform(scale));
+    }
+    out
+}
+
+fn zero_slice(s: &mut [f64]) {
+    for i in 0..s.len() {
+        s[i] = 0.0;
+    }
+}
+
+fn sum_sq(s: &[f64]) -> f64 {
+    let mut acc = 0.0;
+    for i in 0..s.len() {
+        acc += s[i] * s[i];
+    }
+    acc
+}
+
+fn sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let ex = x.exp();
+        ex / (1.0 + ex)
+    }
+}
+
+fn ln_fwd(x: &[f64], gamma: &[f64], beta: &[f64], seq_len: usize, d_model: usize) -> LnCache {
+    let mut x_hat = vec![0.0; seq_len * d_model];
+    let mut rstd = vec![0.0; seq_len];
+    let mut out = vec![0.0; seq_len * d_model];
+    let inv_d = 1.0 / (d_model as f64);
+    for t in 0..seq_len {
+        let base = t * d_model;
+        let mut mean = 0.0;
+        for d in 0..d_model {
+            mean += x[base + d];
+        }
+        mean *= inv_d;
+        let mut var = 0.0;
+        for d in 0..d_model {
+            let diff = x[base + d] - mean;
+            var += diff * diff;
+        }
+        var *= inv_d;
+        let r = 1.0 / (var + LN_EPS).sqrt();
+        rstd[t] = r;
+        for d in 0..d_model {
+            let xh = (x[base + d] - mean) * r;
+            x_hat[base + d] = xh;
+            out[base + d] = gamma[d] * xh + beta[d];
+        }
+    }
+    LnCache { x_hat, rstd, out }
+}
+
+fn ln_bwd(
+    dy: &[f64],
+    cache: &LnCache,
+    gamma: &[f64],
+    seq_len: usize,
+    d_model: usize,
+    dx: &mut [f64],
+    dgamma: &mut [f64],
+    dbeta: &mut [f64],
+) {
+    let inv_d = 1.0 / (d_model as f64);
+    for t in 0..seq_len {
+        let base = t * d_model;
+        let r = cache.rstd[t];
+        let mut sum_dy_g = 0.0;
+        let mut sum_dy_g_xh = 0.0;
+        for d in 0..d_model {
+            let dyv = dy[base + d];
+            let xh = cache.x_hat[base + d];
+            dgamma[d] += dyv * xh;
+            dbeta[d] += dyv;
+            let dg = dyv * gamma[d];
+            sum_dy_g += dg;
+            sum_dy_g_xh += dg * xh;
+        }
+        for d in 0..d_model {
+            let xh = cache.x_hat[base + d];
+            let dg = dy[base + d] * gamma[d];
+            dx[base + d] += (r * inv_d) * ((d_model as f64) * dg - sum_dy_g - xh * sum_dy_g_xh);
+        }
+    }
+}
+
+fn lin_fwd(x: &[f64], w: &[f64], bias: Option<&[f64]>, t_len: usize, in_d: usize, out_d: usize) -> Vec<f64> {
+    let mut y = vec![0.0; t_len * out_d];
+    for t in 0..t_len {
+        let xr = t * in_d;
+        let yr = t * out_d;
+        if let Some(b) = bias {
+            for o in 0..out_d {
+                y[yr + o] = b[o];
+            }
+        }
+        for i in 0..in_d {
+            let xv = x[xr + i];
+            let wr = i * out_d;
+            for o in 0..out_d {
+                y[yr + o] += xv * w[wr + o];
+            }
+        }
+    }
+    y
+}
+
+fn lin_bwd(
+    x: &[f64],
+    w: &[f64],
+    dy: &[f64],
+    dx: &mut [f64],
+    dw: &mut [f64],
+    mut db: Option<&mut [f64]>,
+    t_len: usize,
+    in_d: usize,
+    out_d: usize,
+) {
+    for t in 0..t_len {
+        let xr = t * in_d;
+        let yr = t * out_d;
+        if let Some(ref mut b) = db {
+            for o in 0..out_d {
+                b[o] += dy[yr + o];
+            }
+        }
+        for i in 0..in_d {
+            let xv = x[xr + i];
+            let wr = i * out_d;
+            let mut acc = 0.0;
+            for o in 0..out_d {
+                let dyo = dy[yr + o];
+                acc += dyo * w[wr + o];
+                dw[wr + o] += xv * dyo;
+            }
+            dx[xr + i] += acc;
+        }
+    }
+}
+
+impl RattleV1Grads {
+    pub fn zeros(cfg: &RattleV1Config) -> RattleV1Grads {
+        let d = cfg.d_model;
+        let ff = cfg.d_ff;
+        let mut blocks = Vec::new();
+        for _ in 0..cfg.n_layers {
+            blocks.push(BlockV1Grads {
+                ln1_gamma: vec![0.0; d],
+                ln1_beta: vec![0.0; d],
+                wq: vec![0.0; d * d],
+                wk: vec![0.0; d * d],
+                wv: vec![0.0; d * d],
+                wo: vec![0.0; d * d],
+                ln2_gamma: vec![0.0; d],
+                ln2_beta: vec![0.0; d],
+                w1: vec![0.0; d * ff],
+                b1: vec![0.0; ff],
+                w2: vec![0.0; ff * d],
+                b2: vec![0.0; d],
+            });
+        }
+        RattleV1Grads {
+            tok_emb: vec![0.0; cfg.vocab_size * d],
+            pos_emb: vec![0.0; cfg.max_seq_len * d],
+            blocks,
+            ln_f_gamma: vec![0.0; d],
+            ln_f_beta: vec![0.0; d],
+            w_lm: vec![0.0; d * cfg.vocab_size],
+            b_lm: vec![0.0; cfg.vocab_size],
+        }
+    }
+
+    pub fn zero_out(&mut self) {
+        zero_slice(&mut self.tok_emb);
+        zero_slice(&mut self.pos_emb);
+        for l in 0..self.blocks.len() {
+            let b = &mut self.blocks[l];
+            zero_slice(&mut b.ln1_gamma);
+            zero_slice(&mut b.ln1_beta);
+            zero_slice(&mut b.wq);
+            zero_slice(&mut b.wk);
+            zero_slice(&mut b.wv);
+            zero_slice(&mut b.wo);
+            zero_slice(&mut b.ln2_gamma);
+            zero_slice(&mut b.ln2_beta);
+            zero_slice(&mut b.w1);
+            zero_slice(&mut b.b1);
+            zero_slice(&mut b.w2);
+            zero_slice(&mut b.b2);
+        }
+        zero_slice(&mut self.ln_f_gamma);
+        zero_slice(&mut self.ln_f_beta);
+        zero_slice(&mut self.w_lm);
+        zero_slice(&mut self.b_lm);
+    }
+
+    pub fn l2_norm(&self) -> f64 {
+        let mut acc = sum_sq(&self.tok_emb)
+            + sum_sq(&self.pos_emb)
+            + sum_sq(&self.ln_f_gamma)
+            + sum_sq(&self.ln_f_beta)
+            + sum_sq(&self.w_lm)
+            + sum_sq(&self.b_lm);
+        for l in 0..self.blocks.len() {
+            let b = &self.blocks[l];
+            acc += sum_sq(&b.ln1_gamma)
+                + sum_sq(&b.ln1_beta)
+                + sum_sq(&b.wq)
+                + sum_sq(&b.wk)
+                + sum_sq(&b.wv)
+                + sum_sq(&b.wo)
+                + sum_sq(&b.ln2_gamma)
+                + sum_sq(&b.ln2_beta)
+                + sum_sq(&b.w1)
+                + sum_sq(&b.b1)
+                + sum_sq(&b.w2)
+                + sum_sq(&b.b2);
+        }
+        acc.sqrt()
+    }
+}
+
+impl RattleV1 {
+    pub fn new(cfg: RattleV1Config, seed: u64) -> RattleV1 {
+        let mut rng = Rng::new(seed);
+        let d = cfg.d_model;
+        let ff = cfg.d_ff;
+        let emb_scale = 0.25;
+        let proj_scale = (1.0 / (d as f64)).sqrt();
+        let res_scale = proj_scale / ((2 * cfg.n_layers) as f64).sqrt();
+        let ff_out_scale = (1.0 / (ff as f64)).sqrt() / ((2 * cfg.n_layers) as f64).sqrt();
+
+        let tok_emb = init_mat(&mut rng, cfg.vocab_size, d, emb_scale);
+        let pos_emb = init_mat(&mut rng, cfg.max_seq_len, d, emb_scale);
+        let mut blocks = Vec::new();
+        for _ in 0..cfg.n_layers {
+            blocks.push(BlockV1Params {
+                ln1_gamma: vec![1.0; d],
+                ln1_beta: vec![0.0; d],
+                wq: init_mat(&mut rng, d, d, proj_scale),
+                wk: init_mat(&mut rng, d, d, proj_scale),
+                wv: init_mat(&mut rng, d, d, proj_scale),
+                wo: init_mat(&mut rng, d, d, res_scale),
+                ln2_gamma: vec![1.0; d],
+                ln2_beta: vec![0.0; d],
+                w1: init_mat(&mut rng, d, ff, proj_scale),
+                b1: vec![0.0; ff],
+                w2: init_mat(&mut rng, ff, d, ff_out_scale),
+                b2: vec![0.0; d],
+            });
+        }
+        let ln_f_gamma = vec![1.0; d];
+        let ln_f_beta = vec![0.0; d];
+        let w_lm = init_mat(&mut rng, d, cfg.vocab_size, proj_scale);
+        let b_lm = vec![0.0; cfg.vocab_size];
+
+        RattleV1 {
+            cfg,
+            tok_emb,
+            pos_emb,
+            blocks,
+            ln_f_gamma,
+            ln_f_beta,
+            w_lm,
+            b_lm,
+        }
+    }
+
+    pub fn weight_l2_norm(&self) -> f64 {
+        let mut acc = sum_sq(&self.tok_emb)
+            + sum_sq(&self.pos_emb)
+            + sum_sq(&self.ln_f_gamma)
+            + sum_sq(&self.ln_f_beta)
+            + sum_sq(&self.w_lm)
+            + sum_sq(&self.b_lm);
+        for l in 0..self.blocks.len() {
+            let b = &self.blocks[l];
+            acc += sum_sq(&b.ln1_gamma)
+                + sum_sq(&b.ln1_beta)
+                + sum_sq(&b.wq)
+                + sum_sq(&b.wk)
+                + sum_sq(&b.wv)
+                + sum_sq(&b.wo)
+                + sum_sq(&b.ln2_gamma)
+                + sum_sq(&b.ln2_beta)
+                + sum_sq(&b.w1)
+                + sum_sq(&b.b1)
+                + sum_sq(&b.w2)
+                + sum_sq(&b.b2);
+        }
+        acc.sqrt()
+    }
+
+    pub fn flatten_params(&self) -> Vec<f64> {
+        let mut out = Vec::with_capacity(self.cfg.param_count());
+        out.extend_from_slice(&self.tok_emb);
+        out.extend_from_slice(&self.pos_emb);
+        for l in 0..self.blocks.len() {
+            let b = &self.blocks[l];
+            out.extend_from_slice(&b.ln1_gamma);
+            out.extend_from_slice(&b.ln1_beta);
+            out.extend_from_slice(&b.wq);
+            out.extend_from_slice(&b.wk);
+            out.extend_from_slice(&b.wv);
+            out.extend_from_slice(&b.wo);
+            out.extend_from_slice(&b.ln2_gamma);
+            out.extend_from_slice(&b.ln2_beta);
+            out.extend_from_slice(&b.w1);
+            out.extend_from_slice(&b.b1);
+            out.extend_from_slice(&b.w2);
+            out.extend_from_slice(&b.b2);
+        }
+        out.extend_from_slice(&self.ln_f_gamma);
+        out.extend_from_slice(&self.ln_f_beta);
+        out.extend_from_slice(&self.w_lm);
+        out.extend_from_slice(&self.b_lm);
+        out
+    }
+
+    pub fn forward(&self, tokens: &[usize]) -> ForwardV1Cache {
+        let t_len = tokens.len();
+        let d = self.cfg.d_model;
+        let h_cnt = self.cfg.n_heads;
+        let dh = self.cfg.d_head();
+        let ff = self.cfg.d_ff;
+        let inv_sqrt_dh = 1.0 / (dh as f64).sqrt();
+
+        let mut h = vec![0.0; t_len * d];
+        for t in 0..t_len {
+            let tok = tokens[t];
+            for i in 0..d {
+                h[t * d + i] = self.tok_emb[tok * d + i] + self.pos_emb[t * d + i];
+            }
+        }
+
+        let mut block_caches = Vec::with_capacity(self.cfg.n_layers);
+        for l in 0..self.cfg.n_layers {
+            let b = &self.blocks[l];
+            let ln1 = ln_fwd(&h, &b.ln1_gamma, &b.ln1_beta, t_len, d);
+            let q = lin_fwd(&ln1.out, &b.wq, None, t_len, d, d);
+            let k = lin_fwd(&ln1.out, &b.wk, None, t_len, d, d);
+            let v = lin_fwd(&ln1.out, &b.wv, None, t_len, d, d);
+
+            let mut attn_probs = vec![0.0; h_cnt * t_len * t_len];
+            let mut attn_ctx = vec![0.0; t_len * d];
+            for hd in 0..h_cnt {
+                let h_off = hd * dh;
+                for t in 0..t_len {
+                    let qb = t * d + h_off;
+                    let rb = (hd * t_len + t) * t_len;
+                    let mut scores = vec![0.0; t + 1];
+                    let mut max_s = f64::NEG_INFINITY;
+                    for j in 0..(t + 1) {
+                        let kb = j * d + h_off;
+                        let mut dot = 0.0;
+                        for kk in 0..dh {
+                            dot += q[qb + kk] * k[kb + kk];
+                        }
+                        let sc = dot * inv_sqrt_dh;
+                        scores[j] = sc;
+                        if sc > max_s {
+                            max_s = sc;
+                        }
+                    }
+                    let mut denom = 0.0;
+                    for j in 0..(t + 1) {
+                        let e = (scores[j] - max_s).exp();
+                        attn_probs[rb + j] = e;
+                        denom += e;
+                    }
+                    let inv_denom = 1.0 / denom;
+                    for j in 0..(t + 1) {
+                        attn_probs[rb + j] *= inv_denom;
+                    }
+                    let cb = t * d + h_off;
+                    for j in 0..(t + 1) {
+                        let p = attn_probs[rb + j];
+                        let vb = j * d + h_off;
+                        for kk in 0..dh {
+                            attn_ctx[cb + kk] += p * v[vb + kk];
+                        }
+                    }
+                }
+            }
+
+            let attn_out = lin_fwd(&attn_ctx, &b.wo, None, t_len, d, d);
+            let mut h_mid = vec![0.0; t_len * d];
+            for i in 0..(t_len * d) {
+                h_mid[i] = h[i] + attn_out[i];
+            }
+
+            let ln2 = ln_fwd(&h_mid, &b.ln2_gamma, &b.ln2_beta, t_len, d);
+            let ffn_pre = lin_fwd(&ln2.out, &b.w1, Some(&b.b1), t_len, d, ff);
+            let mut ffn_act = vec![0.0; t_len * ff];
+            for i in 0..(t_len * ff) {
+                ffn_act[i] = ffn_pre[i] * sigmoid(ffn_pre[i]);
+            }
+            let ffn_out = lin_fwd(&ffn_act, &b.w2, Some(&b.b2), t_len, ff, d);
+            let mut h_next = vec![0.0; t_len * d];
+            for i in 0..(t_len * d) {
+                h_next[i] = h_mid[i] + ffn_out[i];
+            }
+            block_caches.push(BlockV1Cache {
+                ln1,
+                q,
+                k,
+                v,
+                attn_probs,
+                attn_ctx,
+                ln2,
+                ffn_pre,
+                ffn_act,
+            });
+            h = h_next;
+        }
+
+        let ln_f = ln_fwd(&h, &self.ln_f_gamma, &self.ln_f_beta, t_len, d);
+        let logits = lin_fwd(&ln_f.out, &self.w_lm, Some(&self.b_lm), t_len, d, self.cfg.vocab_size);
+        ForwardV1Cache {
+            seq_len: t_len,
+            tokens: tokens.to_vec(),
+            blocks: block_caches,
+            ln_f,
+            logits,
+        }
+    }
+
+    pub fn batch_loss_and_grads(
+        &self,
+        data: &[SequenceExample],
+        indices: &[usize],
+        query_only: bool,
+        grads: &mut RattleV1Grads,
+    ) -> f64 {
+        grads.zero_out();
+        let d = self.cfg.d_model;
+        let h_cnt = self.cfg.n_heads;
+        let dh = self.cfg.d_head();
+        let ff = self.cfg.d_ff;
+        let v_sz = self.cfg.vocab_size;
+        let inv_sqrt_dh = 1.0 / (dh as f64).sqrt();
+
+        let mut total_loss = 0.0;
+        let mut total_targets: usize = 0;
+        for ii in 0..indices.len() {
+            let ex = &data[indices[ii]];
+            total_targets += if query_only { 1 } else { ex.inputs.len() };
+        }
+        let inv_n = 1.0 / (total_targets as f64);
+
+        for ii in 0..indices.len() {
+            let ex = &data[indices[ii]];
+            let cache = self.forward(&ex.inputs);
+            let t_len = cache.seq_len;
+            let mut dlogits = vec![0.0; t_len * v_sz];
+            let t_start = if query_only { t_len - 1 } else { 0 };
+            for t in t_start..t_len {
+                let row = t * v_sz;
+                let tgt = ex.targets[t];
+                let mut max_l = f64::NEG_INFINITY;
+                for c in 0..v_sz {
+                    if cache.logits[row + c] > max_l {
+                        max_l = cache.logits[row + c];
+                    }
+                }
+                let mut sum_exp = 0.0;
+                for c in 0..v_sz {
+                    let e = (cache.logits[row + c] - max_l).exp();
+                    dlogits[row + c] = e;
+                    sum_exp += e;
+                }
+                let lse = max_l + sum_exp.ln();
+                total_loss += lse - cache.logits[row + tgt];
+                let inv_sum = 1.0 / sum_exp;
+                for c in 0..v_sz {
+                    let p = dlogits[row + c] * inv_sum;
+                    dlogits[row + c] = (p - if c == tgt { 1.0 } else { 0.0 }) * inv_n;
+                }
+            }
+
+            let mut dln_f_out = vec![0.0; t_len * d];
+            lin_bwd(
+                &cache.ln_f.out,
+                &self.w_lm,
+                &dlogits,
+                &mut dln_f_out,
+                &mut grads.w_lm,
+                Some(&mut grads.b_lm),
+                t_len,
+                d,
+                v_sz,
+            );
+            let mut dh_cur = vec![0.0; t_len * d];
+            ln_bwd(
+                &dln_f_out,
+                &cache.ln_f,
+                &self.ln_f_gamma,
+                t_len,
+                d,
+                &mut dh_cur,
+                &mut grads.ln_f_gamma,
+                &mut grads.ln_f_beta,
+            );
+
+            let mut l = self.cfg.n_layers;
+            while l > 0 {
+                l -= 1;
+                let b = &self.blocks[l];
+                let bc = &cache.blocks[l];
+                let bg = &mut grads.blocks[l];
+
+                let mut dh_mid = dh_cur.clone();
+                let mut dff_act = vec![0.0; t_len * ff];
+                lin_bwd(&bc.ffn_act, &b.w2, &dh_cur, &mut dff_act, &mut bg.w2, Some(&mut bg.b2), t_len, ff, d);
+                let mut dff_pre = vec![0.0; t_len * ff];
+                for i in 0..(t_len * ff) {
+                    let s = sigmoid(bc.ffn_pre[i]);
+                    dff_pre[i] = dff_act[i] * s * (1.0 + bc.ffn_pre[i] * (1.0 - s));
+                }
+                let mut dln2_out = vec![0.0; t_len * d];
+                lin_bwd(&bc.ln2.out, &b.w1, &dff_pre, &mut dln2_out, &mut bg.w1, Some(&mut bg.b1), t_len, d, ff);
+                ln_bwd(&dln2_out, &bc.ln2, &b.ln2_gamma, t_len, d, &mut dh_mid, &mut bg.ln2_gamma, &mut bg.ln2_beta);
+
+                let mut dh_in = dh_mid.clone();
+                let mut dctx = vec![0.0; t_len * d];
+                lin_bwd(&bc.attn_ctx, &b.wo, &dh_mid, &mut dctx, &mut bg.wo, None, t_len, d, d);
+
+                let mut dq = vec![0.0; t_len * d];
+                let mut dk = vec![0.0; t_len * d];
+                let mut dv = vec![0.0; t_len * d];
+                for hd in 0..h_cnt {
+                    let h_off = hd * dh;
+                    for t in 0..t_len {
+                        let rb = (hd * t_len + t) * t_len;
+                        let cb = t * d + h_off;
+                        let qb = t * d + h_off;
+                        let mut dp = vec![0.0; t + 1];
+                        let mut sum_p_dp = 0.0;
+                        for j in 0..(t + 1) {
+                            let p = bc.attn_probs[rb + j];
+                            let vb = j * d + h_off;
+                            let mut dot = 0.0;
+                            for kk in 0..dh {
+                                let dcv = dctx[cb + kk];
+                                dot += dcv * bc.v[vb + kk];
+                                dv[vb + kk] += p * dcv;
+                            }
+                            dp[j] = dot;
+                            sum_p_dp += p * dot;
+                        }
+                        for j in 0..(t + 1) {
+                            let p = bc.attn_probs[rb + j];
+                            let dscore = p * (dp[j] - sum_p_dp) * inv_sqrt_dh;
+                            let kb = j * d + h_off;
+                            for kk in 0..dh {
+                                dq[qb + kk] += dscore * bc.k[kb + kk];
+                                dk[kb + kk] += dscore * bc.q[qb + kk];
+                            }
+                        }
+                    }
+                }
+
+                let mut dln1_out = vec![0.0; t_len * d];
+                lin_bwd(&bc.ln1.out, &b.wq, &dq, &mut dln1_out, &mut bg.wq, None, t_len, d, d);
+                lin_bwd(&bc.ln1.out, &b.wk, &dk, &mut dln1_out, &mut bg.wk, None, t_len, d, d);
+                lin_bwd(&bc.ln1.out, &b.wv, &dv, &mut dln1_out, &mut bg.wv, None, t_len, d, d);
+                ln_bwd(&dln1_out, &bc.ln1, &b.ln1_gamma, t_len, d, &mut dh_in, &mut bg.ln1_gamma, &mut bg.ln1_beta);
+                dh_cur = dh_in;
+            }
+
+            for t in 0..t_len {
+                let tok = cache.tokens[t];
+                for i in 0..d {
+                    let g = dh_cur[t * d + i];
+                    grads.tok_emb[tok * d + i] += g;
+                    grads.pos_emb[t * d + i] += g;
+                }
+            }
+        }
+        total_loss * inv_n
+    }
+
+    pub fn dataset_loss_and_grads(
+        &self,
+        data: &[SequenceExample],
+        query_only: bool,
+        grads: &mut RattleV1Grads,
+    ) -> f64 {
+        let mut all_idx = Vec::with_capacity(data.len());
+        for i in 0..data.len() {
+            all_idx.push(i);
+        }
+        self.batch_loss_and_grads(data, &all_idx, query_only, grads)
+    }
+
+    pub fn eval_metrics(&self, data: &[SequenceExample], query_only: bool) -> EvalMetrics {
+        let v_sz = self.cfg.vocab_size;
+        let mut total_loss = 0.0;
+        let mut total_brier = 0.0;
+        let mut total_tgt_prob = 0.0;
+        let mut correct: usize = 0;
+        let mut total: usize = 0;
+        let mut max_abs_logit = 0.0;
+        let mut bin_cnt = vec![0usize; 10];
+        let mut bin_conf = vec![0.0; 10];
+        let mut bin_acc = vec![0.0; 10];
+
+        for s in 0..data.len() {
+            let ex = &data[s];
+            let cache = self.forward(&ex.inputs);
+            let t_len = cache.seq_len;
+            let t_start = if query_only { t_len - 1 } else { 0 };
+            for t in t_start..t_len {
+                let row = t * v_sz;
+                let tgt = ex.targets[t];
+                let mut max_l = f64::NEG_INFINITY;
+                let mut best_c: usize = 0;
+                for c in 0..v_sz {
+                    let lv = cache.logits[row + c];
+                    if lv.abs() > max_abs_logit {
+                        max_abs_logit = lv.abs();
+                    }
+                    if lv > max_l {
+                        max_l = lv;
+                        best_c = c;
+                    }
+                }
+                let mut sum_exp = 0.0;
+                for c in 0..v_sz {
+                    sum_exp += (cache.logits[row + c] - max_l).exp();
+                }
+                let lse = max_l + sum_exp.ln();
+                total_loss += lse - cache.logits[row + tgt];
+                let mut brier_t = 0.0;
+                let mut best_p = 0.0;
+                for c in 0..v_sz {
+                    let p = (cache.logits[row + c] - lse).exp();
+                    let y = if c == tgt { 1.0 } else { 0.0 };
+                    brier_t += (p - y) * (p - y);
+                    if c == tgt {
+                        total_tgt_prob += p;
+                    }
+                    if c == best_c {
+                        best_p = p;
+                    }
+                }
+                total_brier += brier_t;
+                let is_ok = best_c == tgt;
+                if is_ok {
+                    correct += 1;
+                }
+                total += 1;
+                let mut b = (best_p * 10.0) as usize;
+                if b >= 10 {
+                    b = 9;
+                }
+                bin_cnt[b] += 1;
+                bin_conf[b] += best_p;
+                if is_ok {
+                    bin_acc[b] += 1.0;
+                }
+            }
+        }
+        let mean_loss = total_loss / (total as f64);
+        let mut ece = 0.0;
+        for b in 0..10 {
+            if bin_cnt[b] > 0 {
+                let n_b = bin_cnt[b] as f64;
+                ece += (n_b / (total as f64)) * (bin_conf[b] / n_b - bin_acc[b] / n_b).abs();
+            }
+        }
+        EvalMetrics {
+            loss: mean_loss,
+            perplexity: mean_loss.exp(),
+            correct,
+            total,
+            accuracy_pct: 100.0 * (correct as f64) / (total as f64),
+            brier: total_brier / (total as f64),
+            ece_10: ece,
+            max_abs_logit,
+            mean_target_prob: total_tgt_prob / (total as f64),
+        }
+    }
+}

@@ -1,0 +1,239 @@
+// Datasets for Rattle Transformer v2:
+//   1) Exact v1 Toy 4-Sequence Task (V=8, T=7) for apples-to-apples v1 vs v2 A/B.
+//   2) In-Context Associative Recall (V=17) with strictly disjoint Train / Held-Out ID Val
+//      (3 key-value pairs, T=8) AND Held-Out Length-Extrapolation OOD (4 key-value pairs, T=10).
+//
+// In Task 2, memorizing training sequences cannot solve held-out validation sequences:
+// there are 8 * 7 * 6 * 8^3 * 3 = 516,096 distinct 3-pair sequences, and the model must
+// actually learn an in-context induction/associative-recall attention circuit.
+
+use crate::rng::Rng;
+
+// --- Task 1: Exact v1 Toy 4-Sequence Task ---
+pub const TOY_VOCAB_SIZE: usize = 8;
+pub const TOY_SEQ_LEN: usize = 7;
+
+// --- Task 2: In-Context Associative Recall ---
+// Tokens:
+//   0..8   : Keys K0..K7 ("A".."H")
+//   8..16  : Values V0..V7 ("0".."7")
+//   16     : Query delimiter ("?")
+pub const RECALL_NUM_KEYS: usize = 8;
+pub const RECALL_NUM_VALS: usize = 8;
+pub const RECALL_QUERY_TOK: usize = 16;
+pub const RECALL_VOCAB_SIZE: usize = 17;
+pub const RECALL_ID_SEQ_LEN: usize = 8;   // [k1, v1, k2, v2, k3, v3, ?, k_q] -> target v_q at t=7
+pub const RECALL_OOD_SEQ_LEN: usize = 10; // [k1, v1, k2, v2, k3, v3, k4, v4, ?, k_q] -> target v_q at t=9
+
+#[derive(Drop)]
+pub struct SequenceExample {
+    pub inputs: Vec<usize>,
+    pub targets: Vec<usize>,
+}
+
+pub fn toy_token_name(id: usize) -> &'static str {
+    match id {
+        0 => "A",
+        1 => "B",
+        2 => "C",
+        3 => "D",
+        4 => "X",
+        5 => "Y",
+        6 => "Z",
+        7 => ".",
+        _ => "?",
+    }
+}
+
+pub fn recall_token_name(id: usize) -> &'static str {
+    match id {
+        0 => "A",
+        1 => "B",
+        2 => "C",
+        3 => "D",
+        4 => "E",
+        5 => "F",
+        6 => "G",
+        7 => "H",
+        8 => "0",
+        9 => "1",
+        10 => "2",
+        11 => "3",
+        12 => "4",
+        13 => "5",
+        14 => "6",
+        15 => "7",
+        16 => "?",
+        _ => "!",
+    }
+}
+
+pub fn format_toy_tokens(tokens: &[usize]) -> String {
+    let mut out = String::new();
+    for i in 0..tokens.len() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(toy_token_name(tokens[i]));
+    }
+    out
+}
+
+pub fn format_recall_tokens(tokens: &[usize]) -> String {
+    let mut out = String::new();
+    for i in 0..tokens.len() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(recall_token_name(tokens[i]));
+    }
+    out
+}
+
+pub fn toy_full_sequences() -> Vec<Vec<usize>> {
+    vec![
+        vec![0, 4, 5, 0, 6, 4, 1, 7], // A X Y A Z X B .
+        vec![1, 4, 5, 1, 6, 4, 2, 7], // B X Y B Z X C .
+        vec![2, 4, 5, 2, 6, 4, 3, 7], // C X Y C Z X D .
+        vec![3, 4, 5, 3, 6, 4, 0, 7], // D X Y D Z X A .
+    ]
+}
+
+pub fn build_toy_dataset() -> Vec<SequenceExample> {
+    let raw = toy_full_sequences();
+    let mut examples = Vec::new();
+    for s in 0..raw.len() {
+        let seq = &raw[s];
+        let mut inputs = Vec::new();
+        let mut targets = Vec::new();
+        for t in 0..TOY_SEQ_LEN {
+            inputs.push(seq[t]);
+            targets.push(seq[t + 1]);
+        }
+        examples.push(SequenceExample { inputs, targets });
+    }
+    examples
+}
+
+// Unique 64-bit signature of a sequence example for exact deduplication & zero-leakage checks.
+pub fn example_signature(ex: &SequenceExample) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325_u64;
+    for i in 0..ex.inputs.len() {
+        h ^= (ex.inputs[i] as u64).wrapping_add(1);
+        h = h.wrapping_mul(0x0000_0100_0000_01B3_u64);
+    }
+    let last_tgt = ex.targets[ex.targets.len() - 1];
+    h ^= (last_tgt as u64).wrapping_add(257);
+    h.wrapping_mul(0x0000_0100_0000_01B3_u64)
+}
+
+fn contains_sig(sigs: &[u64], s: u64) -> bool {
+    for i in 0..sigs.len() {
+        if sigs[i] == s {
+            return true;
+        }
+    }
+    false
+}
+
+fn sample_recall_example(rng: &mut Rng, n_pairs: usize) -> SequenceExample {
+    let mut keys = Vec::with_capacity(n_pairs);
+    let mut vals = Vec::with_capacity(n_pairs);
+    while keys.len() < n_pairs {
+        let k = rng.next_usize(RECALL_NUM_KEYS);
+        let mut dup = false;
+        for i in 0..keys.len() {
+            if keys[i] == k {
+                dup = true;
+                break;
+            }
+        }
+        if !dup {
+            keys.push(k);
+            vals.push(RECALL_NUM_KEYS + rng.next_usize(RECALL_NUM_VALS));
+        }
+    }
+    let q_slot = rng.next_usize(n_pairs);
+    let q_key = keys[q_slot];
+    let q_val = vals[q_slot];
+
+    // Full sequence: k1 v1 ... kn vn ? k_q v_q (len = 2*n_pairs + 3)
+    let mut full = Vec::with_capacity(2 * n_pairs + 3);
+    for i in 0..n_pairs {
+        full.push(keys[i]);
+        full.push(vals[i]);
+    }
+    full.push(RECALL_QUERY_TOK);
+    full.push(q_key);
+    full.push(q_val);
+
+    let seq_len = full.len() - 1;
+    let mut inputs = Vec::with_capacity(seq_len);
+    let mut targets = Vec::with_capacity(seq_len);
+    for t in 0..seq_len {
+        inputs.push(full[t]);
+        targets.push(full[t + 1]);
+    }
+    SequenceExample { inputs, targets }
+}
+
+#[derive(Drop)]
+pub struct RecallSplits {
+    pub train: Vec<SequenceExample>,
+    pub val_id: Vec<SequenceExample>,
+    pub val_ood_len4: Vec<SequenceExample>,
+}
+
+// Build strictly disjoint Train (3-pair), Held-Out ID Val (3-pair), and Held-Out Length-OOD Val (4-pair).
+pub fn build_recall_splits(n_train: usize, n_val_id: usize, n_val_ood: usize, seed: u64) -> RecallSplits {
+    let mut rng = Rng::new(seed);
+    let mut seen_sigs: Vec<u64> = Vec::with_capacity(n_train + n_val_id + n_val_ood);
+
+    let mut train = Vec::with_capacity(n_train);
+    while train.len() < n_train {
+        let ex = sample_recall_example(&mut rng, 3);
+        let sig = example_signature(&ex);
+        if !contains_sig(&seen_sigs, sig) {
+            seen_sigs.push(sig);
+            train.push(ex);
+        }
+    }
+
+    let mut val_id = Vec::with_capacity(n_val_id);
+    while val_id.len() < n_val_id {
+        let ex = sample_recall_example(&mut rng, 3);
+        let sig = example_signature(&ex);
+        if !contains_sig(&seen_sigs, sig) {
+            seen_sigs.push(sig);
+            val_id.push(ex);
+        }
+    }
+
+    let mut val_ood_len4 = Vec::with_capacity(n_val_ood);
+    while val_ood_len4.len() < n_val_ood {
+        let ex = sample_recall_example(&mut rng, 4);
+        let sig = example_signature(&ex);
+        if !contains_sig(&seen_sigs, sig) {
+            seen_sigs.push(sig);
+            val_ood_len4.push(ex);
+        }
+    }
+
+    RecallSplits {
+        train,
+        val_id,
+        val_ood_len4,
+    }
+}
+
+pub fn count_overlap(a: &[SequenceExample], b: &[SequenceExample]) -> usize {
+    let mut overlap: usize = 0;
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            if a[i].inputs == b[j].inputs && a[i].targets == b[j].targets {
+                overlap += 1;
+            }
+        }
+    }
+    overlap
+}

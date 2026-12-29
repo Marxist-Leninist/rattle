@@ -1,0 +1,135 @@
+// Copyright 2026 ScAGI / Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Formally proved pure-Rattle core index, memory-bound, and parameter-count invariants
+//! for Rattle Transformer v2 (Pre-RMSNorm + QK-RMSNorm + RoPE + SwiGLU + KV-Cache).
+//!
+//! Zero foreign calls (`0` axioms): checked directly on Windows 11 with
+//! `rattle.exe verdict --target x86_64-windows` via `rattle/bootstrap/windows_prove.py`.
+
+#![targets("x86_64-linux", "x86_64-windows")]
+
+/// Causal attention weight buffer index `[(h * seq_len + t) * seq_len + j]`.
+/// Proves causal triangle admissibility (`j <= t`), exact layout formula,
+/// overflow-free arithmetic, and strict in-bounds indexing `< n_heads * seq_len * seq_len`.
+#[total]
+pub fn causal_attn_index(
+    h: usize,
+    t: usize,
+    j: usize,
+    seq_len: usize,
+    n_heads: usize,
+) -> usize
+    requires { (h < n_heads) × (j ≤ t) × (t < seq_len) × (n_heads ≤ 64) × (seq_len ≤ 1024) }
+    ensures { (result ≡ (h * seq_len + t) * seq_len + j) × (result < n_heads * seq_len * seq_len) }
+{
+    (h * seq_len + t) * seq_len + j
+}
+
+/// Rotary Position Embedding (RoPE) even-channel offset `base + 2 * p`.
+/// Proves both `even` and `even + 1` stay strictly inside `[base, base + d_head)` without overflow.
+#[total]
+pub fn rope_even_offset(base: usize, p: usize, d_head: usize) -> usize
+    requires { (2 * p + 1 < d_head) × (d_head ≤ 1024) × (base + d_head ≤ 1000000000) }
+    ensures { (result ≡ base + 2 * p) × (result + 1 < base + d_head) }
+{
+    base + 2 * p
+}
+
+/// Rotary Position Embedding (RoPE) odd-channel offset `base + 2 * p + 1`.
+/// Proves exact offset and strict in-bounds access `< base + d_head` without overflow.
+#[total]
+pub fn rope_odd_offset(base: usize, p: usize, d_head: usize) -> usize
+    requires { (2 * p + 1 < d_head) × (d_head ≤ 1024) × (base + d_head ≤ 1000000000) }
+    ensures { (result ≡ base + 2 * p + 1) × (result < base + d_head) }
+{
+    base + 2 * p + 1
+}
+
+/// Composable 2D row-major stride step `outer * inner_bound + inner`.
+/// Proves overflow-free arithmetic and strict in-bounds result `< outer_bound * inner_bound`.
+#[total]
+pub fn stride_step(outer: usize, inner: usize, outer_bound: usize, inner_bound: usize) -> usize
+    requires {
+        (outer < outer_bound) × (inner < inner_bound)
+        × (outer_bound ≤ 4194304) × (inner_bound ≤ 1024)
+    }
+    ensures { (result ≡ outer * inner_bound + inner) × (result < outer_bound * inner_bound) }
+{
+    outer * inner_bound + inner
+}
+
+/// Incremental KV-cache slot index `(((layer * max_seq + pos) * n_heads + h) * d_head + k)`.
+/// Composes `stride_step` to prove zero integer overflow and strict buffer-bound safety
+/// `< n_layers * max_seq * n_heads * d_head` across all 4 tensor axes.
+#[total]
+pub fn kv_cache_offset(
+    layer: usize,
+    pos: usize,
+    h: usize,
+    k: usize,
+    n_layers: usize,
+    max_seq: usize,
+    n_heads: usize,
+    d_head: usize,
+) -> usize
+    requires {
+        (layer < n_layers) × (pos < max_seq) × (h < n_heads) × (k < d_head)
+        × (n_layers ≤ 64) × (max_seq ≤ 1024) × (n_heads ≤ 64) × (d_head ≤ 256)
+    }
+    ensures { result < n_layers * max_seq * n_heads * d_head }
+{
+    let s1 = stride_step(layer, pos, n_layers, max_seq);
+    let b1 = n_layers * max_seq;
+    let s2 = stride_step(s1, h, b1, n_heads);
+    let b2 = b1 * n_heads;
+    stride_step(s2, k, b2, d_head)
+}
+
+/// Exact Rattle v2 parameter count (weight-tied tok_emb/lm_head, Pre-RMSNorm, QK-RMSNorm, SwiGLU, RoPE).
+/// Matches `RattleV2Config::param_count` in `../src/model_v2.rt` with overflow-free arithmetic:
+///   - toy_v2    (V=8,  L=2, D=16, d_head=8, D_FF=24) -> 4,592
+///   - recall_v2 (V=17, L=2, D=24, d_head=6, D_FF=32) -> 9,768
+#[total]
+pub fn rattle_v2_param_count(
+    vocab_size: usize,
+    n_layers: usize,
+    d_model: usize,
+    d_head: usize,
+    d_ff: usize,
+) -> usize
+    requires {
+        (vocab_size ≤ 100000) × (n_layers ≤ 64) × (d_model ≤ 4096) × (d_head ≤ 256) × (d_ff ≤ 16384)
+    }
+    ensures {
+        result ≡ vocab_size * d_model
+            + n_layers * (2 * d_model + 4 * d_model * d_model + 2 * d_head + 3 * d_model * d_ff)
+            + d_model
+    }
+{
+    let per_block =
+        d_model
+        + 4 * d_model * d_model
+        + 2 * d_head
+        + d_model
+        + 3 * d_model * d_ff;
+    vocab_size * d_model + n_layers * per_block + d_model
+}
+
+/// Verifies all Rattle v2 toy and associative-recall hyperparameter invariants.
+fn main() -> u8
+    ensures { result ≡ 0 }
+{
+    let a = causal_attn_index(1, 5, 3, 6, 2);
+    let e = rope_even_offset(64, 3, 8);
+    let o = rope_odd_offset(64, 3, 8);
+    let kv = kv_cache_offset(1, 9, 3, 5, 2, 10, 4, 6);
+    let p_toy = rattle_v2_param_count(8, 2, 16, 8, 24);
+    let p_recall = rattle_v2_param_count(17, 2, 24, 6, 32);
+
+    if a < 72 && e + 1 == o && o < 72 && kv < 480 && p_toy == 4592 && p_recall == 9768 {
+        0
+    } else {
+        1
+    }
+}

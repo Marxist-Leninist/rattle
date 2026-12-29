@@ -1,5 +1,12 @@
 # Rattle on Windows
 
+> **Fork status (`Marxist-Leninist/rattle`, release `v2026.12.29-win-mir-verdict-gpu`):**
+> - **Prebuilt Windows x86-64 bundle available** via `.\tools\fetch-prebuilt.ps1` (`-O3 --profile` `rattle.exe`, native MSVC `/Brepro` `rattle_host.dll`, `emit_ptx.exe`, `gpu.exe`, `cargo-rattle.exe`, `windows_prove.py`, `std/`, `lib/`).
+> - **Native Windows MIR Verdicts (`rattle verdict --target x86_64-windows`)**: Enabled natively on Windows 11 (zero WSL, zero Bazel) via `rattle/logic/windows/{calls,host}` (`RattleWindows`, `RattleWindowsHost`) and [`rattle/bootstrap/windows_prove.py`](../bootstrap/windows_prove.py). Supports both `extern "win64"` programs with explicit `--axiom` contracts (e.g. `tests/windows/proved/sum`, matching `sum.verdict.txt` byte-for-byte) and 0-axiom pure-Rattle programs (e.g. `examples/transformer-v2/proved_core`).
+> - **Honest proof boundary**: A Windows MIR verdict proves that the program's **MIR** keeps `main`'s contract under the listed foreign axioms (or 0 foreign functions). It explicitly does **not** prove the x86-64 Windows backend, PE linker, runtime, Windows OS, or the bytes of any `.exe` (which still compile with `--unproved`).
+>
+> The original upstream Windows bootstrap notes are preserved below for reference.
+
 This page says how to get the Rattle compiler onto a Windows machine today, how to build and run a first program with it, and what does not work yet. Every step comes from a script or test in this repository, and each one names it. Read [What is missing](#what-is-missing) before you start: **there is no download.**
 
 Short version:

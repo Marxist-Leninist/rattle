@@ -1,0 +1,454 @@
+#![dialect(Rust)]
+// Rattle Transformer v2 — Pure-Rattle CPU Improvement Pass (Zero FFI).
+//
+// Benchmarks:
+//   1. `toy`: Direct apples-to-apples A/B against Rattle v1 on the exact 4-sequence V=8, T=7 task
+//      (reproducing v1's 2.153422 -> 0.000705 alongside Rattle v2 sharp & regularized AdamW runs,
+//      KV-cache decode speedup, and binary checkpoint round-trip).
+//   2. `recall`: True Algorithmic Generalization — In-Context Associative Recall (V=17) with
+//      strictly disjoint Train (320) / Held-Out ID Val (128, T=8) / Held-Out Length-OOD Val (128, T=10),
+//      comparing matched-budget Rattle v1 (LayerNorm + learned pos_emb + plain Adam) against
+//      Rattle v2 (RMSNorm + RoPE + QK-Norm + SwiGLU + tied weights + AdamW + warmup/cosine + grad-clip).
+
+mod dataset;
+mod model_v1;
+mod model_v2;
+mod optim;
+mod rng;
+mod tests;
+
+use std::time::Instant;
+
+use dataset::{
+    build_recall_splits, build_toy_dataset, format_recall_tokens, format_toy_tokens,
+    recall_token_name, toy_full_sequences, toy_token_name, RECALL_NUM_VALS, TOY_SEQ_LEN,
+    TOY_VOCAB_SIZE,
+};
+use model_v1::{RattleV1, RattleV1Config, RattleV1Grads};
+use model_v2::{RattleV2, RattleV2Config, RattleV2Grads};
+use optim::{clip_grads_l2, cosine_warmup_lr, AdamV1, AdamW};
+use rng::Rng;
+
+const TOY_SEED: u64 = 0x5241_5454_4C45_0001_u64;
+const RECALL_DATA_SEED: u64 = 0x2026_1229_0001_u64;
+const RECALL_MODEL_SEED: u64 = 0x5241_5454_4C45_0002_u64;
+
+fn l2_delta(a: &[f64], b: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for i in 0..a.len() {
+        let d = a[i] - b[i];
+        sum += d * d;
+    }
+    sum.sqrt()
+}
+
+fn run_toy_ab_benchmark() -> bool {
+    let data = build_toy_dataset();
+    let seqs = toy_full_sequences();
+    let steps: usize = 250;
+
+    println!("");
+    println!("=============================================================================");
+    println!("BENCHMARK 1: Direct A/B on Exact v1 Toy 4-Sequence Task (V=8, T=7, 28 targets)");
+    println!("=============================================================================");
+
+    // --- Arm A: Exact Rattle v1 baseline (4,728 params, LayerNorm + learned pos_emb + SiLU + plain Adam) ---
+    let cfg_v1 = RattleV1Config::toy_v1();
+    let mut m_v1 = RattleV1::new(cfg_v1.clone_cfg(), TOY_SEED);
+    let init_v1 = m_v1.flatten_params();
+    let mut g_v1 = RattleV1Grads::zeros(&cfg_v1);
+    let mut opt_v1 = AdamV1::new(&cfg_v1, 0.01);
+
+    let l0_v1 = m_v1.dataset_loss_and_grads(&data, false, &mut g_v1);
+    let g0_v1 = g_v1.l2_norm();
+    let t0_v1 = Instant::now();
+    for _ in 0..steps {
+        let _ = m_v1.dataset_loss_and_grads(&data, false, &mut g_v1);
+        opt_v1.step_update(&mut m_v1, &g_v1);
+    }
+    let ms_v1 = t0_v1.elapsed().as_millis();
+    let lf_v1 = m_v1.dataset_loss_and_grads(&data, false, &mut g_v1);
+    let gf_v1 = g_v1.l2_norm();
+    let ev_v1 = m_v1.eval_metrics(&data, false);
+    let dtheta_v1 = l2_delta(&init_v1, &m_v1.flatten_params());
+
+    println!("[Arm A] Rattle v1 Baseline (LayerNorm + pos_emb + SiLU + untied + plain Adam lr=0.01, wd=0):");
+    println!(
+        "  params={} | loss: {:.6} (ln8={:.6}) -> {:.6} ({:.2}x lower) | grad_L2: {:.6} -> {:.6}",
+        cfg_v1.param_count(),
+        l0_v1,
+        (TOY_VOCAB_SIZE as f64).ln(),
+        lf_v1,
+        l0_v1 / lf_v1.max(1.0e-12),
+        g0_v1,
+        gf_v1
+    );
+    println!(
+        "  ||d_theta||_2={:.6} | ||theta||_2={:.4} | max|logit|={:.3} | acc={}/{} ({:.2}%) | brier={:.6} | time={} ms",
+        dtheta_v1,
+        m_v1.weight_l2_norm(),
+        ev_v1.max_abs_logit,
+        ev_v1.correct,
+        ev_v1.total,
+        ev_v1.accuracy_pct,
+        ev_v1.brier,
+        ms_v1
+    );
+
+    // --- Arm B: Rattle v2 Sharp Convergence (4,592 params, RMSNorm + RoPE + QK-Norm + SwiGLU + tied + AdamW wd=0, warmup+cosine, clip=1.0) ---
+    let cfg_v2 = RattleV2Config::toy_v2();
+    let mut m_v2s = RattleV2::new(cfg_v2.clone_cfg(), TOY_SEED);
+    let init_v2s = m_v2s.flatten_params();
+    let mut g_v2s = RattleV2Grads::zeros(&cfg_v2);
+    let mut opt_v2s = AdamW::new(&cfg_v2, 0.0);
+
+    let l0_v2s = m_v2s.dataset_loss_and_grads(&data, false, &mut g_v2s);
+    let g0_v2s = g_v2s.l2_norm();
+    let t0_v2s = Instant::now();
+    let mut first_100_step_v2s: usize = 0;
+    for step in 1..(steps + 1) {
+        let _ = m_v2s.dataset_loss_and_grads(&data, false, &mut g_v2s);
+        let _ = clip_grads_l2(&mut g_v2s, 1.0);
+        let lr = cosine_warmup_lr(step, steps, 15, 0.018, 0.002);
+        opt_v2s.step_update(&mut m_v2s, &g_v2s, lr);
+        if first_100_step_v2s == 0 && step % 5 == 0 {
+            let ev = m_v2s.eval_metrics(&data, false);
+            if ev.correct == ev.total {
+                first_100_step_v2s = step;
+            }
+        }
+    }
+    let ms_v2s = t0_v2s.elapsed().as_millis();
+    let lf_v2s = m_v2s.dataset_loss_and_grads(&data, false, &mut g_v2s);
+    let gf_v2s = g_v2s.l2_norm();
+    let ev_v2s = m_v2s.eval_metrics(&data, false);
+    let dtheta_v2s = l2_delta(&init_v2s, &m_v2s.flatten_params());
+
+    println!("[Arm B] Rattle v2 Sharp (RMSNorm + RoPE + QK-Norm + SwiGLU + tied + AdamW wd=0, warmup+cosine, clip=1.0):");
+    println!(
+        "  params={} (-{} vs v1) | loss: {:.6} -> {:.6} ({:.2}x lower) | grad_L2: {:.6} -> {:.6} | 100% acc by step<={}",
+        cfg_v2.param_count(),
+        cfg_v1.param_count() - cfg_v2.param_count(),
+        l0_v2s,
+        lf_v2s,
+        l0_v2s / lf_v2s.max(1.0e-12),
+        g0_v2s,
+        gf_v2s,
+        first_100_step_v2s
+    );
+    println!(
+        "  ||d_theta||_2={:.6} | ||theta||_2={:.4} | max|logit|={:.3} | acc={}/{} ({:.2}%) | brier={:.6} | time={} ms",
+        dtheta_v2s,
+        m_v2s.weight_l2_norm(),
+        ev_v2s.max_abs_logit,
+        ev_v2s.correct,
+        ev_v2s.total,
+        ev_v2s.accuracy_pct,
+        ev_v2s.brier,
+        ms_v2s
+    );
+
+    // --- Arm C: Rattle v2 Regularized (decoupled AdamW wd=0.12, warmup+cosine, compact weight norm & bounded logits) ---
+    let mut m_v2r = RattleV2::new(cfg_v2.clone_cfg(), TOY_SEED);
+    let init_v2r = m_v2r.flatten_params();
+    let mut g_v2r = RattleV2Grads::zeros(&cfg_v2);
+    let mut opt_v2r = AdamW::new(&cfg_v2, 0.12);
+
+    let l0_v2r = m_v2r.dataset_loss_and_grads(&data, false, &mut g_v2r);
+    let g0_v2r = g_v2r.l2_norm();
+    let t0_v2r = Instant::now();
+    for step in 1..(steps + 1) {
+        let _ = m_v2r.dataset_loss_and_grads(&data, false, &mut g_v2r);
+        let _ = clip_grads_l2(&mut g_v2r, 1.0);
+        let lr = cosine_warmup_lr(step, steps, 15, 0.012, 0.001);
+        opt_v2r.step_update(&mut m_v2r, &g_v2r, lr);
+    }
+    let ms_v2r = t0_v2r.elapsed().as_millis();
+    let lf_v2r = m_v2r.dataset_loss_and_grads(&data, false, &mut g_v2r);
+    let gf_v2r = g_v2r.l2_norm();
+    let ev_v2r = m_v2r.eval_metrics(&data, false);
+    let dtheta_v2r = l2_delta(&init_v2r, &m_v2r.flatten_params());
+
+    println!("[Arm C] Rattle v2 Regularized (same v2 arch + decoupled AdamW wd=0.12, warmup+cosine, clip=1.0):");
+    println!(
+        "  params={} | loss: {:.6} -> {:.6} ({:.2}x lower) | grad_L2: {:.6} -> {:.6}",
+        cfg_v2.param_count(),
+        l0_v2r,
+        lf_v2r,
+        l0_v2r / lf_v2r.max(1.0e-12),
+        g0_v2r,
+        gf_v2r
+    );
+    println!(
+        "  ||d_theta||_2={:.6} | ||theta||_2={:.4} | max|logit|={:.3} | acc={}/{} ({:.2}%) | brier={:.6} | time={} ms",
+        dtheta_v2r,
+        m_v2r.weight_l2_norm(),
+        ev_v2r.max_abs_logit,
+        ev_v2r.correct,
+        ev_v2r.total,
+        ev_v2r.accuracy_pct,
+        ev_v2r.brier,
+        ms_v2r
+    );
+
+    // Check autoregressive rollouts (both uncached and KV-cached) + benchmark KV-cache decode speedup
+    let mut ar_exact: usize = 0;
+    for s in 0..seqs.len() {
+        let g_un = m_v2r.generate_greedy_uncached(&seqs[s][0..1], TOY_SEQ_LEN);
+        let g_kv = m_v2r.generate_greedy_cached(&seqs[s][0..1], TOY_SEQ_LEN);
+        if g_un == seqs[s] && g_kv == seqs[s] {
+            ar_exact += 1;
+        }
+    }
+    let bench_reps: usize = 500;
+    let t_un = Instant::now();
+    for _ in 0..bench_reps {
+        let _ = m_v2r.generate_greedy_uncached(&seqs[0][0..1], 15);
+    }
+    let us_un = t_un.elapsed().as_micros();
+    let t_kv = Instant::now();
+    for _ in 0..bench_reps {
+        let _ = m_v2r.generate_greedy_cached(&seqs[0][0..1], 15);
+    }
+    let us_kv = t_kv.elapsed().as_micros();
+    println!(
+        "  Autoregressive rollouts (uncached == KV-cached): {}/{} exact | 16-tok decode ({}x): uncached={} ms vs KV-cached={} ms ({:.2}x faster)",
+        ar_exact,
+        seqs.len(),
+        bench_reps,
+        us_un / 1000,
+        us_kv / 1000,
+        (us_un as f64) / (us_kv.max(1) as f64)
+    );
+
+    // Save trained v2 toy checkpoint & verify bit-exact reload
+    let ckpt_path = "checkpoints/rattle_v2_toy.bin";
+    let _ = std::fs::create_dir_all("checkpoints");
+    let ckpt_ok = match m_v2r.save_checkpoint(ckpt_path) {
+        Ok(()) => match RattleV2::load_checkpoint(ckpt_path) {
+            Ok(reloaded) => {
+                let ev_re = reloaded.eval_metrics(&data, false);
+                let diff = (ev_re.loss - ev_v2r.loss).abs();
+                println!("  Checkpoint saved & reloaded ({}): loss_diff={:.3e}", ckpt_path, diff);
+                diff == 0.0
+            }
+            Err(e) => {
+                println!("  Checkpoint load error: {}", e);
+                false
+            }
+        },
+        Err(e) => {
+            println!("  Checkpoint save error: {}", e);
+            false
+        }
+    };
+
+    // Inspect learned RoPE attention on Seq 0
+    let c0 = m_v2r.forward(&data[0].inputs);
+    println!("  Learned Rattle v2 RoPE+QK-Norm attention on Seq 0 [{}] at t=2 (Y->A) & t=5 (X->B):", format_toy_tokens(&data[0].inputs));
+    let qpos = [2usize, 5usize];
+    for qi in 0..2 {
+        let t = qpos[qi];
+        for h in 0..cfg_v2.n_heads {
+            let row = (h * c0.seq_len + t) * c0.seq_len;
+            let mut s = format!("    t={}({}) L0 H{}:", t, toy_token_name(data[0].inputs[t]), h);
+            for j in 0..(t + 1) {
+                s.push_str(&format!(" t{}({}):{:.3}", j, toy_token_name(data[0].inputs[j]), c0.blocks[0].attn_probs[row + j]));
+            }
+            println!("{}", s);
+        }
+    }
+
+    ev_v1.correct == ev_v1.total
+        && ev_v2s.correct == ev_v2s.total
+        && ev_v2r.correct == ev_v2r.total
+        && ar_exact == seqs.len()
+        && ckpt_ok
+}
+
+fn run_recall_generalization_benchmark() -> bool {
+    println!("");
+    println!("=============================================================================");
+    println!("BENCHMARK 2: True Algorithmic Generalization — In-Context Associative Recall");
+    println!("=============================================================================");
+    println!("  Task   : k1 v1 k2 v2 k3 v3 ? k_q -> v_q (8 keys A..H, 8 values 0..7; 516,096 distinct seqs)");
+    println!("  Splits : 2,048 Train (0.40% of space, 3-pair, T=8) | 256 Held-Out ID Val (3-pair, T=8, 0 overlap)");
+    println!("           256 Held-Out Length-OOD Val (4-pair, T=10, unseen positions & distractor pair!)");
+    println!("  Chance : 1/8 = 12.50% accuracy, uniform value entropy ln(8) = {:.6}", (RECALL_NUM_VALS as f64).ln());
+
+    let splits = build_recall_splits(2048, 256, 256, RECALL_DATA_SEED);
+    let n_train = splits.train.len();
+    let batch_size: usize = 64;
+    let epochs: usize = 50;
+    let batches_per_epoch = n_train / batch_size;
+    let total_steps = epochs * batches_per_epoch; // 1,600 optimizer steps
+
+    // --- Arm 1: Matched-budget Rattle v1 (LayerNorm + learned pos_emb[8] + SiLU + untied + plain Adam lr=0.006) ---
+    let cfg_v1 = RattleV1Config::recall_v1();
+    let mut m_v1 = RattleV1::new(cfg_v1.clone_cfg(), RECALL_MODEL_SEED);
+    let init_v1 = m_v1.flatten_params();
+    let mut g_v1 = RattleV1Grads::zeros(&cfg_v1);
+    let mut opt_v1 = AdamV1::new(&cfg_v1, 0.006);
+    let mut perm = Vec::with_capacity(n_train);
+    for i in 0..n_train {
+        perm.push(i);
+    }
+
+    let ev0_v1_tr = m_v1.eval_metrics(&splits.train, true);
+    let ev0_v1_val = m_v1.eval_metrics(&splits.val_id, true);
+    let mut shuf_v1 = Rng::new(RECALL_DATA_SEED ^ 0x1111_u64);
+    let t0_v1 = Instant::now();
+    println!("");
+    println!(
+        "--- [Recall Arm 1] Rattle v1 Baseline (params={}, LayerNorm + learned pos_emb + SiLU + untied + plain Adam) ---",
+        cfg_v1.param_count()
+    );
+    println!(
+        "  epoch   0/{:3} | train loss={:.4} acc={:5.1}% | HELD-OUT VAL loss={:.4} acc={:5.1}% (ppl={:.2})",
+        epochs, ev0_v1_tr.loss, ev0_v1_tr.accuracy_pct, ev0_v1_val.loss, ev0_v1_val.accuracy_pct, ev0_v1_val.perplexity
+    );
+    for ep in 1..(epochs + 1) {
+        shuf_v1.shuffle_usize(&mut perm);
+        for b in 0..batches_per_epoch {
+            let start = b * batch_size;
+            let _ = m_v1.batch_loss_and_grads(&splits.train, &perm[start..(start + batch_size)], true, &mut g_v1);
+            opt_v1.step_update(&mut m_v1, &g_v1);
+        }
+        if ep == 5 || ep == 15 || ep == 30 || ep == epochs {
+            let tr = m_v1.eval_metrics(&splits.train, true);
+            let va = m_v1.eval_metrics(&splits.val_id, true);
+            println!(
+                "  epoch {:3}/{:3} | train loss={:.4} acc={:5.1}% | HELD-OUT VAL loss={:.4} acc={:5.1}% (ppl={:.2}) | max|logit|={:.2}",
+                ep, epochs, tr.loss, tr.accuracy_pct, va.loss, va.accuracy_pct, va.perplexity, va.max_abs_logit
+            );
+        }
+    }
+    let ms_v1 = t0_v1.elapsed().as_millis();
+    let tr_v1 = m_v1.eval_metrics(&splits.train, true);
+    let va_v1 = m_v1.eval_metrics(&splits.val_id, true);
+    let dtheta_v1 = l2_delta(&init_v1, &m_v1.flatten_params());
+    println!(
+        "  [v1 Final] time={} ms | train={:.2}% (loss {:.4}) | HELD-OUT ID VAL={:.2}% (loss {:.4}, brier {:.4}, ECE {:.4}) | LENGTH-OOD(T=10): UNSUPPORTED (pos_emb len=8) | ||d_theta||_2={:.3}",
+        ms_v1, tr_v1.accuracy_pct, tr_v1.loss, va_v1.accuracy_pct, va_v1.loss, va_v1.brier, va_v1.ece_10, dtheta_v1
+    );
+
+    // --- Arm 2: Rattle v2 (RMSNorm + RoPE + QK-Norm + SwiGLU + tied + AdamW wd=0.10 + warmup/cosine + grad-clip) ---
+    let cfg_v2 = RattleV2Config::recall_v2();
+    let mut m_v2 = RattleV2::new(cfg_v2.clone_cfg(), RECALL_MODEL_SEED);
+    let init_v2 = m_v2.flatten_params();
+    let mut g_v2 = RattleV2Grads::zeros(&cfg_v2);
+    let mut opt_v2 = AdamW::new(&cfg_v2, 0.10);
+    for i in 0..n_train {
+        perm[i] = i;
+    }
+
+    let ev0_v2_tr = m_v2.eval_metrics(&splits.train, true);
+    let ev0_v2_val = m_v2.eval_metrics(&splits.val_id, true);
+    let ev0_v2_ood = m_v2.eval_metrics(&splits.val_ood_len4, true);
+    let mut shuf_v2 = Rng::new(RECALL_DATA_SEED ^ 0x1111_u64);
+    let t0_v2 = Instant::now();
+    println!("");
+    println!(
+        "--- [Recall Arm 2] Rattle v2 (params={}, -{} vs v1, RMSNorm + RoPE + QK-Norm + SwiGLU + tied + AdamW wd=0.10 + warmup/cosine + clip) ---",
+        cfg_v2.param_count(),
+        cfg_v1.param_count() - cfg_v2.param_count()
+    );
+    println!(
+        "  epoch   0/{:3} | train loss={:.4} acc={:5.1}% | HELD-OUT ID loss={:.4} acc={:5.1}% | LEN-OOD(T=10) acc={:5.1}%",
+        epochs, ev0_v2_tr.loss, ev0_v2_tr.accuracy_pct, ev0_v2_val.loss, ev0_v2_val.accuracy_pct, ev0_v2_ood.accuracy_pct
+    );
+    let mut global_step: usize = 0;
+    for ep in 1..(epochs + 1) {
+        shuf_v2.shuffle_usize(&mut perm);
+        for b in 0..batches_per_epoch {
+            global_step += 1;
+            let start = b * batch_size;
+            let _ = m_v2.batch_loss_and_grads(&splits.train, &perm[start..(start + batch_size)], true, &mut g_v2);
+            let _ = clip_grads_l2(&mut g_v2, 1.0);
+            let lr = cosine_warmup_lr(global_step, total_steps, 80, 0.010, 0.0005);
+            opt_v2.step_update(&mut m_v2, &g_v2, lr);
+        }
+        if ep == 5 || ep == 15 || ep == 30 || ep == epochs {
+            let tr = m_v2.eval_metrics(&splits.train, true);
+            let va = m_v2.eval_metrics(&splits.val_id, true);
+            let oo = m_v2.eval_metrics(&splits.val_ood_len4, true);
+            println!(
+                "  epoch {:3}/{:3} | train loss={:.4} acc={:5.1}% | HELD-OUT ID loss={:.4} acc={:5.1}% (ppl={:.2}) | LEN-OOD(T=10) loss={:.4} acc={:5.1}% | max|logit|={:.2}",
+                ep, epochs, tr.loss, tr.accuracy_pct, va.loss, va.accuracy_pct, va.perplexity, oo.loss, oo.accuracy_pct, va.max_abs_logit
+            );
+        }
+    }
+    let ms_v2 = t0_v2.elapsed().as_millis();
+    let tr_v2 = m_v2.eval_metrics(&splits.train, true);
+    let va_v2 = m_v2.eval_metrics(&splits.val_id, true);
+    let oo_v2 = m_v2.eval_metrics(&splits.val_ood_len4, true);
+    let dtheta_v2 = l2_delta(&init_v2, &m_v2.flatten_params());
+    println!(
+        "  [v2 Final] time={} ms | train={:.2}% (loss {:.4}) | HELD-OUT ID VAL={:.2}% (loss {:.4}, brier {:.4}, ECE {:.4}) | LEN-OOD(T=10)={:.2}% (loss {:.4}) | ||d_theta||_2={:.3}",
+        ms_v2, tr_v2.accuracy_pct, tr_v2.loss, va_v2.accuracy_pct, va_v2.loss, va_v2.brier, va_v2.ece_10, oo_v2.accuracy_pct, oo_v2.loss, dtheta_v2
+    );
+
+    // Save trained recall v2 checkpoint
+    let _ = std::fs::create_dir_all("checkpoints");
+    let ckpt_recall = "checkpoints/rattle_v2_recall.bin";
+    let _ = m_v2.save_checkpoint(ckpt_recall);
+
+    // Show 4 concrete NEVER-SEEN held-out ID & 4-pair OOD predictions
+    println!("  Sample NEVER-SEEN Held-Out ID Val Predictions (T=8):");
+    for i in 0..4 {
+        let ex = &splits.val_id[i];
+        let (pred, prob) = m_v2.argmax_next(&ex.inputs);
+        let tgt = ex.targets[ex.targets.len() - 1];
+        println!(
+            "    [{}] -> pred={} (p={:.4}), truth={} [{}]",
+            format_recall_tokens(&ex.inputs),
+            recall_token_name(pred),
+            prob,
+            recall_token_name(tgt),
+            if pred == tgt { "OK" } else { "MISS" }
+        );
+    }
+    println!("  Sample NEVER-SEEN Held-Out Length-OOD Predictions (4 pairs, T=10):");
+    for i in 0..4 {
+        let ex = &splits.val_ood_len4[i];
+        let (pred, prob) = m_v2.argmax_next(&ex.inputs);
+        let tgt = ex.targets[ex.targets.len() - 1];
+        println!(
+            "    [{}] -> pred={} (p={:.4}), truth={} [{}]",
+            format_recall_tokens(&ex.inputs),
+            recall_token_name(pred),
+            prob,
+            recall_token_name(tgt),
+            if pred == tgt { "OK" } else { "MISS" }
+        );
+    }
+
+    va_v2.loss.is_finite() && va_v2.accuracy_pct >= 85.0
+}
+
+pub fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mode = if args.len() > 1 { args[1].as_str() } else { "all" };
+
+    let mut ok = true;
+    if mode == "test" {
+        ok = tests::run_all_tests().failed == 0;
+    } else if mode == "toy" {
+        ok = run_toy_ab_benchmark();
+    } else if mode == "recall" {
+        ok = run_recall_generalization_benchmark();
+    } else if mode == "all" {
+        let s = tests::run_all_tests();
+        let t_ok = run_toy_ab_benchmark();
+        let r_ok = run_recall_generalization_benchmark();
+        ok = s.failed == 0 && t_ok && r_ok;
+    } else {
+        eprintln!("Usage: rattle-transformer-v2 [all|test|toy|recall]");
+        std::process::exit(2);
+    }
+
+    if !ok {
+        eprintln!("ERROR: one or more checks or benchmarks failed.");
+        std::process::exit(1);
+    }
+}

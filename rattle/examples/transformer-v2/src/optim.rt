@@ -1,0 +1,308 @@
+// Optimizers & LR scheduling for Rattle Transformer v2 (pure Rattle f64, zero FFI):
+//   - AdamW (Loshchilov & Hutter, 2019): decoupled weight decay on 2D weights ONLY (never 1D norm scales)
+//   - Linear warmup + Cosine LR decay schedule
+//   - Global L2 gradient clipping
+//   - Plain AdamV1 (for apples-to-apples v1 baseline comparison) + SGD (for Taylor gradient check)
+
+use crate::model_v1::{RattleV1, RattleV1Config, RattleV1Grads};
+use crate::model_v2::{RattleV2, RattleV2Config, RattleV2Grads};
+
+const PI: f64 = 3.14159265358979323846;
+
+pub fn cosine_warmup_lr(step: usize, total_steps: usize, warmup_steps: usize, lr_max: f64, lr_min: f64) -> f64 {
+    if warmup_steps > 0 && step <= warmup_steps {
+        return lr_max * (step as f64) / (warmup_steps as f64);
+    }
+    if total_steps <= warmup_steps {
+        return lr_max;
+    }
+    let progress = ((step - warmup_steps) as f64) / ((total_steps - warmup_steps) as f64);
+    let clamped = if progress < 0.0 {
+        0.0
+    } else if progress > 1.0 {
+        1.0
+    } else {
+        progress
+    };
+    lr_min + 0.5 * (lr_max - lr_min) * (1.0 + (PI * clamped).cos())
+}
+
+// Clip gradients in place if global L2 norm exceeds max_norm; returns pre-clip L2 norm.
+pub fn clip_grads_l2(grads: &mut RattleV2Grads, max_norm: f64) -> f64 {
+    let norm = grads.l2_norm();
+    if max_norm > 0.0 && norm > max_norm {
+        grads.scale(max_norm / norm);
+    }
+    norm
+}
+
+#[derive(Drop)]
+struct BlockV2Moments {
+    rms1_m: Vec<f64>,   rms1_v: Vec<f64>,
+    wq_m: Vec<f64>,     wq_v: Vec<f64>,
+    wk_m: Vec<f64>,     wk_v: Vec<f64>,
+    wv_m: Vec<f64>,     wv_v: Vec<f64>,
+    wo_m: Vec<f64>,     wo_v: Vec<f64>,
+    q_norm_m: Vec<f64>, q_norm_v: Vec<f64>,
+    k_norm_m: Vec<f64>, k_norm_v: Vec<f64>,
+    rms2_m: Vec<f64>,   rms2_v: Vec<f64>,
+    w_gate_m: Vec<f64>, w_gate_v: Vec<f64>,
+    w_up_m: Vec<f64>,   w_up_v: Vec<f64>,
+    w_down_m: Vec<f64>, w_down_v: Vec<f64>,
+}
+
+#[derive(Drop)]
+pub struct AdamW {
+    pub beta1: f64,
+    pub beta2: f64,
+    pub eps: f64,
+    pub weight_decay: f64,
+    pub step: u64,
+    beta1_pow: f64,
+    beta2_pow: f64,
+    tok_emb_m: Vec<f64>, tok_emb_v: Vec<f64>,
+    blocks: Vec<BlockV2Moments>,
+    rms_f_m: Vec<f64>,   rms_f_v: Vec<f64>,
+}
+
+fn update_adamw_tensor(
+    p: &mut [f64],
+    g: &[f64],
+    m: &mut [f64],
+    v: &mut [f64],
+    lr: f64,
+    wd: f64,
+    beta1: f64,
+    beta2: f64,
+    inv_bc1: f64,
+    inv_bc2: f64,
+    eps: f64,
+) {
+    let one_m_b1 = 1.0 - beta1;
+    let one_m_b2 = 1.0 - beta2;
+    let decay = 1.0 - lr * wd;
+    for i in 0..p.len() {
+        let gi = g[i];
+        let mi = beta1 * m[i] + one_m_b1 * gi;
+        let vi = beta2 * v[i] + one_m_b2 * gi * gi;
+        m[i] = mi;
+        v[i] = vi;
+        let m_hat = mi * inv_bc1;
+        let v_hat = vi * inv_bc2;
+        p[i] = p[i] * decay - lr * m_hat / (v_hat.sqrt() + eps);
+    }
+}
+
+impl AdamW {
+    pub fn new(cfg: &RattleV2Config, weight_decay: f64) -> AdamW {
+        let d = cfg.d_model;
+        let dh = cfg.d_head();
+        let ff = cfg.d_ff;
+        let mut blocks = Vec::with_capacity(cfg.n_layers);
+        for _ in 0..cfg.n_layers {
+            blocks.push(BlockV2Moments {
+                rms1_m: vec![0.0; d],     rms1_v: vec![0.0; d],
+                wq_m: vec![0.0; d * d],   wq_v: vec![0.0; d * d],
+                wk_m: vec![0.0; d * d],   wk_v: vec![0.0; d * d],
+                wv_m: vec![0.0; d * d],   wv_v: vec![0.0; d * d],
+                wo_m: vec![0.0; d * d],   wo_v: vec![0.0; d * d],
+                q_norm_m: vec![0.0; dh],  q_norm_v: vec![0.0; dh],
+                k_norm_m: vec![0.0; dh],  k_norm_v: vec![0.0; dh],
+                rms2_m: vec![0.0; d],     rms2_v: vec![0.0; d],
+                w_gate_m: vec![0.0; d * ff], w_gate_v: vec![0.0; d * ff],
+                w_up_m: vec![0.0; d * ff],   w_up_v: vec![0.0; d * ff],
+                w_down_m: vec![0.0; ff * d], w_down_v: vec![0.0; ff * d],
+            });
+        }
+        AdamW {
+            beta1: 0.9,
+            beta2: 0.98,
+            eps: 1.0e-8,
+            weight_decay,
+            step: 0,
+            beta1_pow: 1.0,
+            beta2_pow: 1.0,
+            tok_emb_m: vec![0.0; cfg.vocab_size * d],
+            tok_emb_v: vec![0.0; cfg.vocab_size * d],
+            blocks,
+            rms_f_m: vec![0.0; d],
+            rms_f_v: vec![0.0; d],
+        }
+    }
+
+    pub fn step_update(&mut self, model: &mut RattleV2, grads: &RattleV2Grads, lr: f64) {
+        self.step += 1;
+        self.beta1_pow *= self.beta1;
+        self.beta2_pow *= self.beta2;
+        let inv_bc1 = 1.0 / (1.0 - self.beta1_pow);
+        let inv_bc2 = 1.0 / (1.0 - self.beta2_pow);
+        let wd = self.weight_decay;
+        let b1 = self.beta1;
+        let b2 = self.beta2;
+        let eps = self.eps;
+
+        // 2D embedding matrix gets decoupled weight decay; 1D RMSNorm/QK-Norm scales get wd = 0.0.
+        update_adamw_tensor(&mut model.tok_emb, &grads.tok_emb, &mut self.tok_emb_m, &mut self.tok_emb_v, lr, wd, b1, b2, inv_bc1, inv_bc2, eps);
+
+        for l in 0..model.blocks.len() {
+            let p = &mut model.blocks[l];
+            let g = &grads.blocks[l];
+            let m = &mut self.blocks[l];
+            update_adamw_tensor(&mut p.rms1, &g.rms1, &mut m.rms1_m, &mut m.rms1_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+            update_adamw_tensor(&mut p.wq, &g.wq, &mut m.wq_m, &mut m.wq_v, lr, wd, b1, b2, inv_bc1, inv_bc2, eps);
+            update_adamw_tensor(&mut p.wk, &g.wk, &mut m.wk_m, &mut m.wk_v, lr, wd, b1, b2, inv_bc1, inv_bc2, eps);
+            update_adamw_tensor(&mut p.wv, &g.wv, &mut m.wv_m, &mut m.wv_v, lr, wd, b1, b2, inv_bc1, inv_bc2, eps);
+            update_adamw_tensor(&mut p.wo, &g.wo, &mut m.wo_m, &mut m.wo_v, lr, wd, b1, b2, inv_bc1, inv_bc2, eps);
+            update_adamw_tensor(&mut p.q_norm, &g.q_norm, &mut m.q_norm_m, &mut m.q_norm_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+            update_adamw_tensor(&mut p.k_norm, &g.k_norm, &mut m.k_norm_m, &mut m.k_norm_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+            update_adamw_tensor(&mut p.rms2, &g.rms2, &mut m.rms2_m, &mut m.rms2_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+            update_adamw_tensor(&mut p.w_gate, &g.w_gate, &mut m.w_gate_m, &mut m.w_gate_v, lr, wd, b1, b2, inv_bc1, inv_bc2, eps);
+            update_adamw_tensor(&mut p.w_up, &g.w_up, &mut m.w_up_m, &mut m.w_up_v, lr, wd, b1, b2, inv_bc1, inv_bc2, eps);
+            update_adamw_tensor(&mut p.w_down, &g.w_down, &mut m.w_down_m, &mut m.w_down_v, lr, wd, b1, b2, inv_bc1, inv_bc2, eps);
+        }
+
+        update_adamw_tensor(&mut model.rms_f, &grads.rms_f, &mut self.rms_f_m, &mut self.rms_f_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+    }
+}
+
+pub fn apply_sgd_step_v2(model: &mut RattleV2, grads: &RattleV2Grads, lr: f64) {
+    let apply = |p: &mut [f64], g: &[f64]| {
+        for i in 0..p.len() {
+            p[i] -= lr * g[i];
+        }
+    };
+    apply(&mut model.tok_emb, &grads.tok_emb);
+    for l in 0..model.blocks.len() {
+        let p = &mut model.blocks[l];
+        let g = &grads.blocks[l];
+        apply(&mut p.rms1, &g.rms1);
+        apply(&mut p.wq, &g.wq);
+        apply(&mut p.wk, &g.wk);
+        apply(&mut p.wv, &g.wv);
+        apply(&mut p.wo, &g.wo);
+        apply(&mut p.q_norm, &g.q_norm);
+        apply(&mut p.k_norm, &g.k_norm);
+        apply(&mut p.rms2, &g.rms2);
+        apply(&mut p.w_gate, &g.w_gate);
+        apply(&mut p.w_up, &g.w_up);
+        apply(&mut p.w_down, &g.w_down);
+    }
+    apply(&mut model.rms_f, &grads.rms_f);
+}
+
+// --- Plain Adam for v1 baseline comparison ---
+#[derive(Drop)]
+struct BlockV1Moments {
+    ln1_gamma_m: Vec<f64>, ln1_gamma_v: Vec<f64>,
+    ln1_beta_m: Vec<f64>,  ln1_beta_v: Vec<f64>,
+    wq_m: Vec<f64>,        wq_v: Vec<f64>,
+    wk_m: Vec<f64>,        wk_v: Vec<f64>,
+    wv_m: Vec<f64>,        wv_v: Vec<f64>,
+    wo_m: Vec<f64>,        wo_v: Vec<f64>,
+    ln2_gamma_m: Vec<f64>, ln2_gamma_v: Vec<f64>,
+    ln2_beta_m: Vec<f64>,  ln2_beta_v: Vec<f64>,
+    w1_m: Vec<f64>,        w1_v: Vec<f64>,
+    b1_m: Vec<f64>,        b1_v: Vec<f64>,
+    w2_m: Vec<f64>,        w2_v: Vec<f64>,
+    b2_m: Vec<f64>,        b2_v: Vec<f64>,
+}
+
+#[derive(Drop)]
+pub struct AdamV1 {
+    pub lr: f64,
+    pub beta1: f64,
+    pub beta2: f64,
+    pub eps: f64,
+    pub step: u64,
+    beta1_pow: f64,
+    beta2_pow: f64,
+    tok_emb_m: Vec<f64>,    tok_emb_v: Vec<f64>,
+    pos_emb_m: Vec<f64>,    pos_emb_v: Vec<f64>,
+    blocks: Vec<BlockV1Moments>,
+    ln_f_gamma_m: Vec<f64>, ln_f_gamma_v: Vec<f64>,
+    ln_f_beta_m: Vec<f64>,  ln_f_beta_v: Vec<f64>,
+    w_lm_m: Vec<f64>,       w_lm_v: Vec<f64>,
+    b_lm_m: Vec<f64>,       b_lm_v: Vec<f64>,
+}
+
+impl AdamV1 {
+    pub fn new(cfg: &RattleV1Config, lr: f64) -> AdamV1 {
+        let d = cfg.d_model;
+        let ff = cfg.d_ff;
+        let mut blocks = Vec::new();
+        for _ in 0..cfg.n_layers {
+            blocks.push(BlockV1Moments {
+                ln1_gamma_m: vec![0.0; d], ln1_gamma_v: vec![0.0; d],
+                ln1_beta_m: vec![0.0; d],  ln1_beta_v: vec![0.0; d],
+                wq_m: vec![0.0; d * d],    wq_v: vec![0.0; d * d],
+                wk_m: vec![0.0; d * d],    wk_v: vec![0.0; d * d],
+                wv_m: vec![0.0; d * d],    wv_v: vec![0.0; d * d],
+                wo_m: vec![0.0; d * d],    wo_v: vec![0.0; d * d],
+                ln2_gamma_m: vec![0.0; d], ln2_gamma_v: vec![0.0; d],
+                ln2_beta_m: vec![0.0; d],  ln2_beta_v: vec![0.0; d],
+                w1_m: vec![0.0; d * ff],   w1_v: vec![0.0; d * ff],
+                b1_m: vec![0.0; ff],       b1_v: vec![0.0; ff],
+                w2_m: vec![0.0; ff * d],   w2_v: vec![0.0; ff * d],
+                b2_m: vec![0.0; d],        b2_v: vec![0.0; d],
+            });
+        }
+        AdamV1 {
+            lr,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1.0e-8,
+            step: 0,
+            beta1_pow: 1.0,
+            beta2_pow: 1.0,
+            tok_emb_m: vec![0.0; cfg.vocab_size * d],
+            tok_emb_v: vec![0.0; cfg.vocab_size * d],
+            pos_emb_m: vec![0.0; cfg.max_seq_len * d],
+            pos_emb_v: vec![0.0; cfg.max_seq_len * d],
+            blocks,
+            ln_f_gamma_m: vec![0.0; d],
+            ln_f_gamma_v: vec![0.0; d],
+            ln_f_beta_m: vec![0.0; d],
+            ln_f_beta_v: vec![0.0; d],
+            w_lm_m: vec![0.0; d * cfg.vocab_size],
+            w_lm_v: vec![0.0; d * cfg.vocab_size],
+            b_lm_m: vec![0.0; cfg.vocab_size],
+            b_lm_v: vec![0.0; cfg.vocab_size],
+        }
+    }
+
+    pub fn step_update(&mut self, model: &mut RattleV1, grads: &RattleV1Grads) {
+        self.step += 1;
+        self.beta1_pow *= self.beta1;
+        self.beta2_pow *= self.beta2;
+        let inv_bc1 = 1.0 / (1.0 - self.beta1_pow);
+        let inv_bc2 = 1.0 / (1.0 - self.beta2_pow);
+        let lr = self.lr;
+        let b1 = self.beta1;
+        let b2 = self.beta2;
+        let eps = self.eps;
+
+        update_adamw_tensor(&mut model.tok_emb, &grads.tok_emb, &mut self.tok_emb_m, &mut self.tok_emb_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+        update_adamw_tensor(&mut model.pos_emb, &grads.pos_emb, &mut self.pos_emb_m, &mut self.pos_emb_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+        for l in 0..model.blocks.len() {
+            let p = &mut model.blocks[l];
+            let g = &grads.blocks[l];
+            let m = &mut self.blocks[l];
+            update_adamw_tensor(&mut p.ln1_gamma, &g.ln1_gamma, &mut m.ln1_gamma_m, &mut m.ln1_gamma_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+            update_adamw_tensor(&mut p.ln1_beta, &g.ln1_beta, &mut m.ln1_beta_m, &mut m.ln1_beta_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+            update_adamw_tensor(&mut p.wq, &g.wq, &mut m.wq_m, &mut m.wq_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+            update_adamw_tensor(&mut p.wk, &g.wk, &mut m.wk_m, &mut m.wk_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+            update_adamw_tensor(&mut p.wv, &g.wv, &mut m.wv_m, &mut m.wv_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+            update_adamw_tensor(&mut p.wo, &g.wo, &mut m.wo_m, &mut m.wo_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+            update_adamw_tensor(&mut p.ln2_gamma, &g.ln2_gamma, &mut m.ln2_gamma_m, &mut m.ln2_gamma_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+            update_adamw_tensor(&mut p.ln2_beta, &g.ln2_beta, &mut m.ln2_beta_m, &mut m.ln2_beta_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+            update_adamw_tensor(&mut p.w1, &g.w1, &mut m.w1_m, &mut m.w1_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+            update_adamw_tensor(&mut p.b1, &g.b1, &mut m.b1_m, &mut m.b1_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+            update_adamw_tensor(&mut p.w2, &g.w2, &mut m.w2_m, &mut m.w2_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+            update_adamw_tensor(&mut p.b2, &g.b2, &mut m.b2_m, &mut m.b2_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+        }
+        update_adamw_tensor(&mut model.ln_f_gamma, &grads.ln_f_gamma, &mut self.ln_f_gamma_m, &mut self.ln_f_gamma_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+        update_adamw_tensor(&mut model.ln_f_beta, &grads.ln_f_beta, &mut self.ln_f_beta_m, &mut self.ln_f_beta_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+        update_adamw_tensor(&mut model.w_lm, &grads.w_lm, &mut self.w_lm_m, &mut self.w_lm_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+        update_adamw_tensor(&mut model.b_lm, &grads.b_lm, &mut self.b_lm_m, &mut self.b_lm_v, lr, 0.0, b1, b2, inv_bc1, inv_bc2, eps);
+    }
+}
