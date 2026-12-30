@@ -13,10 +13,26 @@ use mir::{
     AbortKind, Arm, Body, Entry, Function, FunctionRef, IntTy, List, Local, Operand, Place, Projection, Statement,
     Term, Ty,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// How much memory a kernel or a function may have for its variables. Every thread gets as much.
 pub const MOST_STORAGE: u64 = 1 << 16;
+
+/// The most bytes of an array or a struct that is held in registers. A larger one would only be spilled again.
+pub const MOST_IN_REGISTERS: u64 = 256;
+
+/// A read or a write of `values`, which is written out when all of them are known.
+#[derive(Drop)]
+struct Access {
+    /// Where in the text it goes.
+    at: usize,
+    offset: u64,
+    size: u64,
+    ty: &'static str,
+    /// The register that is read into, or what is written.
+    value: String,
+    is_read: bool,
+}
 
 /// An operand as PTX writes it: a register or a number.
 #[derive(Clone, Drop)]
@@ -32,6 +48,9 @@ pub fn kernel(symbol: &str, function: &Function<'_>, module: &mut Module<'_>) ->
         return Err(String::from("it returns a value; a kernel writes its results through a pointer"));
     }
     let parameters = writer.kernel_parameters(symbol, function.parameters.len())?;
+    if crate::REFUSE_PANICS {
+        writer.refuse_panics(function.body.clone())?;
+    }
     writer.body(function.body.clone())?;
     writer.jump("ret");
     Ok(writer.finish(&format!(".visible .entry {symbol}({parameters})")))
@@ -46,6 +65,9 @@ pub fn function(symbol: &str, function: &Function<'_>, module: &mut Module<'_>) 
         declared = format!("(.reg .{} result) ", class.passed().number_type());
     }
     let parameters = writer.function_parameters(function.parameters.len())?;
+    if crate::REFUSE_PANICS {
+        writer.refuse_panics(function.body.clone())?;
+    }
     writer.body(function.body.clone())?;
     // Control doesn't get here in a function that has a result.
     writer.jump(if result.is_some() { "trap" } else { "ret" });
@@ -75,8 +97,9 @@ pub struct Writer<'a, 'm, 'c> {
     labels: u32,
     /// Whether nothing reaches the next instruction, until there is a label.
     is_dead: bool,
-    /// A half operation needs at most three scratch registers. Its result reuses the first.
     pub uses_half: bool,
+    /// The packed conversion requires a .b32 destination even for a u32 result.
+    pub uses_pair: bool,
     pub layouts: Layouts<'c>,
     /// How many bytes of the thread's memory are in use, and the most that ever are.
     storage_size: u64,
@@ -86,6 +109,9 @@ pub struct Writer<'a, 'm, 'c> {
     pub slots: HashMap<Local, u64>,
     pub slots_size: u64,
     pub slots_align: u64,
+    accesses: Vec<Access>,
+    /// The parts of `values` that stay memory, as their starts and ends.
+    pub large: Vec<(u64, u64)>,
     text: String,
 }
 
@@ -110,6 +136,7 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
             labels: 0,
             is_dead: false,
             uses_half: false,
+            uses_pair: false,
             layouts,
             storage_size: 0,
             storage_most: 0,
@@ -117,12 +144,86 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
             slots: HashMap::new(),
             slots_size: 0,
             slots_align: 1,
+            accesses: Vec::new(),
+            large: Vec::new(),
             text: String::new(),
         })
     }
 
-    fn finish(self, head: &str) -> String {
+    /// Reads `values` into a register, or writes it from one.
+    pub fn access(&mut self, is_read: bool, ty: &'static str, offset: u64, size: u64, value: String) {
+        if !self.is_dead {
+            self.accesses.push(Access { at: self.text.len(), offset, size, ty, value, is_read });
+        }
+    }
+
+    /// The text with its accesses to `values` in place, and whether any of them is to memory.
+    ///
+    /// Only this thread sees `values`, and each access is at a place known here. So 4 or 8 bytes that are only ever
+    /// read and written as a whole are a register, which `ptxas` doesn't make of them itself.
+    fn accessed_text(&mut self) -> (String, bool) {
+        let mut extents = HashSet::new();
+        for access in &self.accesses {
+            extents.insert((access.offset, access.size));
+        }
+        let whole = |offset: u64, size: u64| {
+            let is_large = self.large.iter().any(|(start, end)| offset >= *start && offset < *end);
+            if is_large || !(size == 4 || size == 8) {
+                return false;
+            }
+            for start in offset.saturating_sub(7)..offset + size {
+                for width in [1u64, 2, 4, 8] {
+                    if start + width > offset && (start, width) != (offset, size) && extents.contains(&(start, width)) {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+        let mut cells: HashMap<u64, Register> = HashMap::new();
+        let mut text = String::new();
+        let mut written = 0;
+        let mut in_memory = false;
+        for access in &self.accesses {
+            text.push_str(&self.text[written..access.at]);
+            written = access.at;
+            let (offset, size, ty, value) = (access.offset, access.size, access.ty, &access.value);
+            let line = if whole(offset, size) {
+                let cell = match cells.get(&offset) {
+                    Some(cell) => *cell,
+                    None => {
+                        let ty = if size == 8 { IntTy::U64 } else { IntTy::U32 };
+                        let cell = self.registers.fresh(Class::Int(ty));
+                        cells.insert(offset, cell);
+                        cell
+                    }
+                };
+                let bits = size * 8;
+                if access.is_read {
+                    format!("    mov.b{bits} {value}, {cell};\n")
+                } else {
+                    format!("    mov.b{bits} {cell}, {value};\n")
+                }
+            } else {
+                in_memory = true;
+                if access.is_read {
+                    format!("    ld.local.{ty} {value}, [values+{offset}];\n")
+                } else {
+                    format!("    st.local.{ty} [values+{offset}], {value};\n")
+                }
+            };
+            text.push_str(&line);
+        }
+        text.push_str(&self.text[written..]);
+        (text, in_memory)
+    }
+
+    fn finish(mut self, head: &str) -> String {
+        let (text, in_memory) = self.accessed_text();
         let mut declarations = self.registers.declarations();
+        if self.uses_pair {
+            declarations.push_str("    .reg .b32 %pair;\n");
+        }
         if self.uses_half {
             declarations.push_str("    .reg .b16 %h<3>;\n");
         }
@@ -130,11 +231,11 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
             let (align, size) = (self.storage_align, self.storage_most);
             declarations = format!("    .local .align {align} .b8 storage[{size}];\n{declarations}");
         }
-        if self.slots_size > 0 {
+        if in_memory {
             let (align, size) = (self.slots_align, self.slots_size);
             declarations = format!("    .local .align {align} .b8 values[{size}];\n{declarations}");
         }
-        format!("{head}\n{{\n{declarations}\n{}}}\n", self.text)
+        format!("{head}\n{{\n{declarations}\n{text}}}\n")
     }
 
     pub fn instruction(&mut self, text: &str) {
@@ -260,10 +361,14 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
     fn kernel_parameters(&mut self, symbol: &str, count: usize) -> Result<String, String> {
         let mut lines = Vec::new();
         for index in 0..count {
+            let name = format!("{symbol}_param_{index}");
+            if self.pointer_parameter(index as Local, &name)? {
+                lines.push(format!("\n    .param .u64 {name}"));
+                continue;
+            }
             let Some((register, class)) = self.register(index as Local)? else {
                 return Err(String::from("it takes a `()`"));
             };
-            let name = format!("{symbol}_param_{index}");
             lines.push(format!("\n    .param .{} {name}", class.memory_type()));
             self.load(".param", class, &format!("{register}"), &name);
         }
@@ -304,22 +409,41 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
         byte
     }
 
-    /// Loads a value. `space` is empty for a generic address.
-    pub fn load(&mut self, space: &str, class: Class, to: &str, address: &str) {
+    /// Formats a PTX memory operand `[base+offset]` when `offset` fits a signed 32-bit immediate,
+    /// or materializes `add.u64` otherwise.
+    pub fn mem_operand(&mut self, base: &str, offset: i64) -> String {
+        if offset == 0 {
+            return format!("[{base}]");
+        }
+        if base.starts_with('%') && offset >= i32::MIN as i64 && offset <= i32::MAX as i64 {
+            return format!("[{base}+{offset}]");
+        }
+        let address = self.sum(base, &crate::constant(Class::Pointer, offset as u64));
+        format!("[{address}]")
+    }
+
+    /// Loads a value from a formatted memory operand `[...]`. `space` is empty for a generic address.
+    pub fn load_mem(&mut self, space: &str, class: Class, to: &str, operand: &str) {
         let ty = class.memory_type();
         match class {
             Class::Bool => {
                 let byte = self.fresh(Class::Int(IntTy::U8));
-                self.instruction(&format!("ld{space}.{ty} {byte}, [{address}]"));
+                self.instruction(&format!("ld{space}.{ty} {byte}, {operand}"));
                 self.instruction(&format!("setp.ne.u32 {to}, {byte}, 0"));
             }
-            _ => self.instruction(&format!("ld{space}.{ty} {to}, [{address}]")),
+            _ => self.instruction(&format!("ld{space}.{ty} {to}, {operand}")),
         }
     }
 
+    /// Loads a value. `space` is empty for a generic address.
+    pub fn load(&mut self, space: &str, class: Class, to: &str, address: &str) {
+        self.load_mem(space, class, to, &format!("[{address}]"));
+    }
+
     pub fn load_place(&mut self, to: Register, class: Class, place: Place<'_>) -> Result<(), String> {
-        let (address, _) = self.accessed(place)?;
-        self.load("", class, &format!("{to}"), &address);
+        let (base, offset, _) = self.accessed(place)?;
+        let mem = self.mem_operand(&base, offset);
+        self.load_mem("", class, &format!("{to}"), &mem);
         Ok(())
     }
 
@@ -327,16 +451,17 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
         if !self.is_something(value)? {
             return Ok(());
         }
-        let (address, class) = self.accessed(place)?;
+        let (base, offset, class) = self.accessed(place)?;
         let value = self.value(value)?;
         let value = self.passed(value);
-        self.instruction(&format!("st.{} [{address}], {value}", class.memory_type()));
+        let mem = self.mem_operand(&base, offset);
+        self.instruction(&format!("st.{} {mem}, {value}", class.memory_type()));
         Ok(())
     }
 
-    /// The address and class of a place that a kernel reads or writes.
-    fn accessed(&mut self, place: Place<'_>) -> Result<(String, Class), String> {
-        let (address, shape, may_be_unaligned) = self.address(place)?;
+    /// The base address, constant byte offset, and class of a place that a kernel reads or writes.
+    fn accessed(&mut self, place: Place<'_>) -> Result<(String, i64, Class), String> {
+        let (base, offset, shape, may_be_unaligned) = self.address_with_offset(place)?;
         let Kind::Scalar(ty) = self.layouts.kind(shape) else {
             return Err(String::from("it reads or writes a whole struct or array at once"));
         };
@@ -344,49 +469,80 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
         if may_be_unaligned && class.size() > 1 {
             return Err(String::from("it reads or writes through a pointer that may be unaligned"));
         }
-        Ok((address, class))
+        Ok((base, offset, class))
     }
 
-    /// Where a place is, what is there, and whether its address may be of a lower alignment.
-    pub fn address(&mut self, place: Place<'_>) -> Result<(String, ShapeId, bool), String> {
+    /// Where a place is as `(base, constant_offset)`, what is there, and whether its address may have lower alignment.
+    pub fn address_with_offset(&mut self, place: Place<'_>) -> Result<(String, i64, ShapeId, bool), String> {
         let unknown = || String::from("it has a type of unknown size");
         let mut shape = self.layouts.shape(place.ty).ok_or_else(unknown)?;
-        let mut address = self.value(place.pointer)?.text;
+        let mut base = self.value(place.pointer)?.text;
+        let mut offset: i64 = 0;
         let mut may_be_unaligned = false;
         for projection in place.projections {
-            let bytes = match projection {
+            match projection {
                 Projection::Further(count) => {
                     let size = self.layouts.layout(shape).size();
-                    self.times(count, size)?
+                    if let Operand::Constant(_, value) = count {
+                        offset = offset.wrapping_add(value.wrapping_mul(size) as i64);
+                    } else {
+                        let bytes = self.times(count, size)?;
+                        base = self.sum(&base, &bytes);
+                    }
                 }
                 Projection::Element(index) => {
                     shape = self.layouts.element(shape).ok_or_else(unknown)?;
                     let size = self.layouts.layout(shape).size();
-                    self.times(index, size)?
+                    if let Operand::Constant(_, value) = index {
+                        offset = offset.wrapping_add(value.wrapping_mul(size) as i64);
+                    } else {
+                        let bytes = self.times(index, size)?;
+                        base = self.sum(&base, &bytes);
+                    }
                 }
                 Projection::Field(variant, index) => {
                     let of_struct = self.layouts.find_shape(shape).ok_or_else(unknown)?;
-                    let offset = of_struct.offset(variant, index as u64).ok_or_else(unknown)?;
+                    let field_offset = of_struct.offset(variant, index as u64).ok_or_else(unknown)?;
                     shape = self.layouts.field(shape, variant, index as u64).ok_or_else(unknown)?;
-                    crate::constant(Class::Pointer, offset)
+                    offset = offset.wrapping_add(field_offset as i64);
                 }
                 Projection::Unaligned => {
                     may_be_unaligned = true;
-                    continue;
                 }
-            };
-            address = self.sum(&address, &bytes);
+            }
         }
+        Ok((base, offset, shape, may_be_unaligned))
+    }
+
+    /// Where a place is as a single address value, what is there, and whether its address may be of a lower alignment.
+    pub fn address(&mut self, place: Place<'_>) -> Result<(String, ShapeId, bool), String> {
+        let (base, offset, shape, may_be_unaligned) = self.address_with_offset(place)?;
+        let address = if offset == 0 {
+            base
+        } else {
+            self.sum(&base, &crate::constant(Class::Pointer, offset as u64))
+        };
         Ok((address, shape, may_be_unaligned))
     }
 
     /// So many times this size.
     fn times(&mut self, count: Operand, size: u64) -> Result<String, String> {
+        if size == 0 {
+            return Ok(String::from("0"));
+        }
         if let Operand::Constant(_, count) = count {
             return Ok(crate::constant(Class::Pointer, count.wrapping_mul(size)));
         }
-        let (count, bytes) = (self.value(count)?, self.fresh(Class::Pointer));
-        self.instruction(&format!("mul.lo.u64 {bytes}, {}, {size}", count.text));
+        let count = self.value(count)?;
+        if size == 1 {
+            return Ok(count.text);
+        }
+        let bytes = self.fresh(Class::Pointer);
+        if size.is_power_of_two() {
+            self.instruction(&format!("shl.b64 {bytes}, {}, {}", count.text, size.trailing_zeros()));
+        } else {
+            self.instruction(&format!("mul.lo.u64 {bytes}, {}, {size}", count.text));
+        }
         Ok(format!("{bytes}"))
     }
 
@@ -439,6 +595,37 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
         Ok(())
     }
 
+    /// A GPU can't unwind or print, so a body mustn't end the program, or call a panic of `core`, which does that
+    /// after its message. This is asked before the body is written, since the message is a static, which would be
+    /// refused first. The MIR is optimized, so it has no branch that the optimizer found to be never taken.
+    fn refuse_panics(&self, body: Body<'a>) -> Result<(), String> {
+        for statement in body {
+            match statement {
+                Statement::Abort(AbortKind::UserAbort) => return Err(String::from("it may panic")),
+                Statement::Call(_, FunctionRef::Function(id, _), _) => {
+                    if self.module.names.of(id).starts_with("core::panicking::") {
+                        return Err(String::from("it may panic"));
+                    }
+                }
+                Statement::Block(inner) | Statement::Loop(inner) | Statement::WithStorage(_, _, inner) => {
+                    self.refuse_panics(inner)?;
+                }
+                Statement::Cond(_, on_true, on_false) => {
+                    self.refuse_panics(on_true)?;
+                    self.refuse_panics(on_false)?;
+                }
+                Statement::Switch(_, arms, otherwise) => {
+                    for Arm { body, .. } in arms {
+                        self.refuse_panics(body)?;
+                    }
+                    self.refuse_panics(otherwise)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn statement(&mut self, statement: Statement<'a>) -> Result<(), String> {
         match statement {
             Statement::Assign(local, value) => match self.aggregate_of(local)? {
@@ -481,8 +668,12 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
                 self.jump(&format!("bra L{target}"));
             }
             Statement::Return(value) => self.return_value(value)?,
-            // The driver reports a trap to the host, so the program learns that the kernel didn't finish.
-            Statement::Abort(AbortKind::UserAbort) | Statement::Unreachable => self.jump("trap"),
+            Statement::Abort(AbortKind::UserAbort) if crate::REFUSE_PANICS => {
+                return Err(String::from("it may panic"));
+            }
+            Statement::Abort(AbortKind::UserAbort) => self.jump("trap"),
+            // Control doesn't get here. If it did, the driver would report the trap to the host.
+            Statement::Unreachable => self.jump("trap"),
             Statement::Abort(_) => return Err(String::from("it may run out of memory for a type or a table")),
             Statement::WithStorage(local, ty, body) => self.storage(local, ty, body)?,
             Statement::Vector(..) => return Err(String::from("it uses a vector")),

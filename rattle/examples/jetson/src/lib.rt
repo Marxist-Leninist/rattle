@@ -1,0 +1,57 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pair two values in one BF16 store. One lane per FP32 parameter in memory order.
+//! The caller validates all sizes and computes one scale for each attention head.
+
+#![targets("x86_64-linux", "x86_64-windows")]
+
+unsafe extern "C" {
+    safe fn rattle_gpu_thread_index_x() -> u32;
+    safe fn rattle_gpu_block_index_x() -> u32;
+    safe fn rattle_gpu_block_dim_x() -> u32;
+    safe fn rattle_gpu_pack_bf16x2_f32(low: f32, high: f32) -> u32;
+}
+
+#[inline]
+fn index() -> usize {
+    let start = rattle_gpu_block_index_x().wrapping_mul(rattle_gpu_block_dim_x());
+    start.wrapping_add(rattle_gpu_thread_index_x()) as usize
+}
+
+/// # Safety
+///
+/// Use a one-dimensional launch of at most 2^32 threads. The first pairs threads read
+/// two FP32 values each. Each writes a separate aligned u32 in a disjoint output array.
+#[kernel]
+pub unsafe fn scale_to_bf16(input: *const f32, packed: *mut u32, scale: f32, pairs: u32) {
+    let i = index();
+    if i < pairs as usize {
+        unsafe {
+            let a = *input.add(2 * i) * scale;
+            let b = *input.add(2 * i + 1) * scale;
+            *packed.add(i) = rattle_gpu_pack_bf16x2_f32(a, b);
+        }
+    }
+}
+
+/// # Safety
+///
+/// Use a one-dimensional launch of at most 2^32 threads. Each head occupies 64 by 1024
+/// adjacent FP32 elements of a query OR key projection. The caller passes 32768 pairs
+/// per head, at most 16 heads, one finite scale in (0, 1] per head and disjoint buffers.
+/// Each thread owns two entries in master and one aligned u32 in packed.
+#[kernel]
+pub unsafe fn scale_qk_64x1024(master: *mut f32, packed: *mut u32, scales: *const f32, pairs: u32) {
+    let i = index();
+    if i < pairs as usize && i < 524288 {
+        unsafe {
+            let scale = *scales.add(i >> 15);
+            let a = *master.add(2 * i) * scale;
+            let b = *master.add(2 * i + 1) * scale;
+            *master.add(2 * i) = a;
+            *master.add(2 * i + 1) = b;
+            *packed.add(i) = rattle_gpu_pack_bf16x2_f32(a, b);
+        }
+    }
+}

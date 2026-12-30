@@ -3,14 +3,57 @@
 
 //! The arrays and structs that no pass split into numbers, such as an array that is indexed by a number that only the
 //! launch knows. Each local of such a type has a place of its own in the thread's memory, `values`, and is copied from
-//! there as a run of words. Enums aren't done.
+//! there as a run of words. Enums aren't done. Where the words are read and written as wholes, they are registers
+//! instead: see `Writer::accessed_text`.
 
-use crate::kernel::{Writer, MOST_STORAGE};
+use crate::kernel::{Writer, MOST_IN_REGISTERS, MOST_STORAGE};
 use crate::registers::Class;
 use layout::{Kind, ShapeId};
 use mir::{IntTy, Intrinsic, Local, Operand, Place, Rvalue, Ty};
 
+/// Where an array or a struct, or a part of one, is.
+#[derive(Clone, Drop)]
+enum At {
+    /// So many bytes into `values`.
+    Slot(u64),
+    /// At a generic address plus a constant byte offset.
+    Address(String, i64),
+}
+
 impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
+    fn after(&mut self, at: &At, bytes: u64) -> At {
+        match at {
+            At::Slot(offset) => At::Slot(*offset + bytes),
+            At::Address(address, offset) => At::Address(address.clone(), offset.wrapping_add(bytes as i64)),
+        }
+    }
+
+    /// Whether any scalar inside this aggregate is 8 bytes wide, so its register-promoted slots are 8-byte words.
+    fn has_64bit_scalar(&self, shape: ShapeId) -> bool {
+        match self.layouts.kind(shape) {
+            Kind::Scalar(ty) => self.class(ty).ok().flatten().is_some_and(|class| class.size() == 8),
+            Kind::Array(_) => self.layouts.element(shape).is_some_and(|element| self.has_64bit_scalar(element)),
+            Kind::Instance => {
+                let Some(found) = self.layouts.find_shape(shape) else {
+                    return false;
+                };
+                if found.variant_count() != 1 {
+                    return false;
+                }
+                let Some(count) = found.field_count(0) else {
+                    return false;
+                };
+                for index in 0..count {
+                    if self.layouts.field(shape, 0, index).is_some_and(|field| self.has_64bit_scalar(field)) {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// The layout of a type that is an array or a struct.
     fn aggregate_shape(&self, ty: Ty) -> Option<ShapeId> {
         if !matches!(ty, Ty::Term(_)) || self.class(ty).is_ok() {
@@ -24,6 +67,29 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
         }
     }
 
+    /// Reads the parameter `name` into a local that is a struct of one pointer, such as `gpu::DevicePtr`: a launch
+    /// passes it as the pointer, as C does. `false`, with nothing written, for a local of any other type.
+    pub fn pointer_parameter(&mut self, local: Local, name: &str) -> Result<bool, String> {
+        let Some(shape) = self.aggregate_of(local)? else {
+            return Ok(false);
+        };
+        let is_one = matches!(self.layouts.kind(shape), Kind::Instance)
+            && self.layouts.find_shape(shape).and_then(|found| found.field_count(0)) == Some(1)
+            && self
+                .layouts
+                .field(shape, 0, 0)
+                .is_some_and(|field| matches!(self.layouts.kind(field), Kind::Scalar(Ty::RawPointer)));
+        if !is_one {
+            return Ok(false);
+        }
+        let pointer = self.fresh(Class::Pointer);
+        self.load(".param", Class::Pointer, &format!("{pointer}"), name);
+        if let At::Slot(offset) = self.slot(local, shape)? {
+            self.access(false, "u64", offset, 8, format!("{pointer}"));
+        }
+        Ok(true)
+    }
+
     pub fn aggregate_of(&self, local: Local) -> Result<Option<ShapeId>, String> {
         Ok(self.aggregate_shape(self.type_of(local)?))
     }
@@ -35,8 +101,8 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
         Ok(self.aggregate_of(local)?.map(|shape| (local, shape)))
     }
 
-    /// The address of the local's own place, which it gets when it is first named.
-    fn slot(&mut self, local: Local, shape: ShapeId) -> Result<String, String> {
+    /// The local's own place, which it gets when it is first named.
+    fn slot(&mut self, local: Local, shape: ShapeId) -> Result<At, String> {
         let offset = match self.slots.get(&local) {
             Some(offset) => *offset,
             None => {
@@ -50,44 +116,96 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
                 if end > MOST_STORAGE {
                     return Err(format!("its variables take {end} bytes of memory, and a thread has {MOST_STORAGE}"));
                 }
+                if layout.size() > MOST_IN_REGISTERS {
+                    self.large.push((offset, end));
+                }
                 self.slots_size = end;
                 self.slots_align = self.slots_align.max(align);
                 self.slots.insert(local, offset);
                 offset
             }
         };
-        let all = self.fresh(Class::Pointer);
-        self.instruction(&format!("mov.u64 {all}, values"));
-        self.instruction(&format!("cvta.local.u64 {all}, {all}"));
-        Ok(self.sum(&format!("{all}"), &format!("{offset}")))
+        Ok(At::Slot(offset))
     }
 
     /// Copies an array or a struct of this shape from one address to another.
-    fn copy_memory(&mut self, to: &str, from: &str, shape: ShapeId) {
+    ///
+    /// Uses 128-bit (`v4.u32` / `v2.u64`) and 64-bit (`v2.u32`) vector loads and stores when the type's alignment
+    /// permits them, while keeping each slot access at the width of its scalar fields so `accessed_text` can still
+    /// promote every field to a register.
+    fn copy_memory(&mut self, to: &At, from: &At, shape: ShapeId) {
         let layout = self.layouts.layout(shape);
-        let word = match layout.align() {
-            0 | 1 => IntTy::U8,
-            2 => IntTy::U16,
-            4 => IntTy::U32,
-            _ => IntTy::U64,
+        let align = layout.align();
+        let size = layout.size();
+        let wide_scalars = self.has_64bit_scalar(shape);
+        let touches_memory = matches!(from, At::Address(..)) || matches!(to, At::Address(..));
+
+        let (word, lanes): (IntTy, u64) = if touches_memory && align >= 16 && size % 16 == 0 {
+            if wide_scalars { (IntTy::U64, 2) } else { (IntTy::U32, 4) }
+        } else if touches_memory && align >= 8 && size % 8 == 0 && !wide_scalars {
+            (IntTy::U32, 2)
+        } else {
+            let scalar = match align {
+                0 | 1 => IntTy::U8,
+                2 => IntTy::U16,
+                4 => IntTy::U32,
+                _ if wide_scalars => IntTy::U64,
+                _ => IntTy::U32,
+            };
+            (scalar, 1)
         };
+
         let class = Class::Int(word);
-        let step = class.size();
+        let elem_size = class.size();
+        let step = elem_size * lanes;
+        let ty = class.memory_type();
         let mut at = 0;
-        while at < layout.size() {
-            let part = self.fresh(class);
-            let ty = class.memory_type();
-            self.instruction(&format!("ld.{ty} {part}, [{from}+{at}]"));
-            self.instruction(&format!("st.{ty} [{to}+{at}], {part}"));
+        while at < size {
+            let mut parts = Vec::new();
+            for _ in 0..lanes {
+                parts.push(self.fresh(class));
+            }
+            match from {
+                At::Slot(offset) => {
+                    for (lane, part) in parts.iter().enumerate() {
+                        self.access(true, ty, *offset + at + lane as u64 * elem_size, elem_size, format!("{part}"));
+                    }
+                }
+                At::Address(base, base_offset) => {
+                    let mem = self.mem_operand(base, base_offset.wrapping_add(at as i64));
+                    if lanes == 1 {
+                        self.instruction(&format!("ld.{ty} {}, {mem}", parts[0]));
+                    } else {
+                        let regs: Vec<String> = parts.iter().map(|part| format!("{part}")).collect();
+                        self.instruction(&format!("ld.v{lanes}.{ty} {{{}}}, {mem}", regs.join(", ")));
+                    }
+                }
+            }
+            match to {
+                At::Slot(offset) => {
+                    for (lane, part) in parts.iter().enumerate() {
+                        self.access(false, ty, *offset + at + lane as u64 * elem_size, elem_size, format!("{part}"));
+                    }
+                }
+                At::Address(base, base_offset) => {
+                    let mem = self.mem_operand(base, base_offset.wrapping_add(at as i64));
+                    if lanes == 1 {
+                        self.instruction(&format!("st.{ty} {mem}, {}", parts[0]));
+                    } else {
+                        let regs: Vec<String> = parts.iter().map(|part| format!("{part}")).collect();
+                        self.instruction(&format!("st.v{lanes}.{ty} {mem}, {{{}}}", regs.join(", ")));
+                    }
+                }
+            }
             at += step;
         }
     }
 
-    /// Writes an operand of this shape at an address.
-    fn put(&mut self, address: &str, shape: ShapeId, operand: Operand) -> Result<(), String> {
+    /// Writes an operand of this shape at a place.
+    fn put(&mut self, to: &At, shape: ShapeId, operand: Operand) -> Result<(), String> {
         if let Some((local, shape)) = self.aggregate_operand(operand)? {
             let from = self.slot(local, shape)?;
-            self.copy_memory(address, &from, shape);
+            self.copy_memory(to, &from, shape);
             return Ok(());
         }
         if !self.is_something(operand)? {
@@ -99,17 +217,24 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
         let class = self.some_class(ty)?;
         let value = self.value(operand)?;
         let value = self.passed(value);
-        self.instruction(&format!("st.{} [{address}], {value}", class.memory_type()));
+        let ty = class.memory_type();
+        match to {
+            At::Slot(offset) => self.access(false, ty, *offset, class.size(), value),
+            At::Address(base, base_offset) => {
+                let mem = self.mem_operand(base, *base_offset);
+                self.instruction(&format!("st.{ty} {mem}, {value}"));
+            }
+        }
         Ok(())
     }
 
     /// Where a field of a struct of this shape is, and what is there.
-    fn field_of(&mut self, address: &str, shape: ShapeId, field: u64) -> Result<(String, ShapeId), String> {
+    fn field_of(&mut self, whole: &At, shape: ShapeId, field: u64) -> Result<(At, ShapeId), String> {
         let unknown = || String::from("it has a type of unknown size");
         let of_struct = self.layouts.find_shape(shape).ok_or_else(unknown)?;
         let offset = of_struct.offset(0, field).ok_or_else(unknown)?;
         let shape = self.layouts.field(shape, 0, field).ok_or_else(unknown)?;
-        Ok((self.sum(address, &format!("{offset}")), shape))
+        Ok((self.after(whole, offset), shape))
     }
 
     /// Writes what a local of this shape is assigned.
@@ -124,7 +249,7 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
                         Kind::Array(_) => {
                             let element = self.layouts.element(shape).ok_or_else(unknown)?;
                             let offset = index as u64 * self.layouts.layout(element).size();
-                            (self.sum(&to, &format!("{offset}")), element)
+                            (self.after(&to, offset), element)
                         }
                         _ => self.field_of(&to, shape, index as u64)?,
                     };
@@ -143,17 +268,17 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
                     return Err(String::from("its MIR repeats nothing"));
                 };
                 for index in 0..length {
-                    let at = self.sum(&to, &format!("{}", index * size));
+                    let at = self.after(&to, index * size);
                     self.put(&at, element, operand)?;
                 }
                 Ok(())
             }
             Rvalue::Load(place) => {
-                let (from, _, may_be_unaligned) = self.address(place)?;
+                let (base, offset, _, may_be_unaligned) = self.address_with_offset(place)?;
                 if may_be_unaligned {
                     return Err(String::from("it reads or writes through a pointer that may be unaligned"));
                 }
-                self.copy_memory(&to, &from, shape);
+                self.copy_memory(&to, &At::Address(base, offset), shape);
                 Ok(())
             }
             Rvalue::Extract(Operand::Copy(whole), 0, field) => {
@@ -176,18 +301,31 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
         };
         let from = self.slot(local, shape)?;
         let (from, _) = self.field_of(&from, shape, field as u64)?;
-        self.load("", class, to, &from);
+        match from {
+            At::Slot(offset) => match class {
+                Class::Bool => {
+                    let byte = self.fresh(Class::Int(IntTy::U8));
+                    self.access(true, class.memory_type(), offset, 1, format!("{byte}"));
+                    self.instruction(&format!("setp.ne.u32 {to}, {byte}, 0"));
+                }
+                _ => self.access(true, class.memory_type(), offset, class.size(), String::from(to)),
+            },
+            At::Address(base, base_offset) => {
+                let mem = self.mem_operand(&base, base_offset);
+                self.load_mem("", class, to, &mem);
+            }
+        }
         Ok(())
     }
 
     /// Writes a whole array or struct through a pointer.
     pub fn store_aggregate(&mut self, place: Place<'_>, local: Local, shape: ShapeId) -> Result<(), String> {
-        let (to, _, may_be_unaligned) = self.address(place)?;
+        let (base, offset, _, may_be_unaligned) = self.address_with_offset(place)?;
         if may_be_unaligned {
             return Err(String::from("it reads or writes through a pointer that may be unaligned"));
         }
         let from = self.slot(local, shape)?;
-        self.copy_memory(&to, &from, shape);
+        self.copy_memory(&At::Address(base, offset), &from, shape);
         Ok(())
     }
 }

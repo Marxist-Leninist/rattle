@@ -34,6 +34,8 @@ pub enum Builtin {
     Register(&'static str),
     /// `rattle_gpu_sync_threads()`.
     SyncThreads,
+    /// Two FP32 values rounded to BF16, low half first.
+    PackBf16x2,
     /// A 16-bit float crosses the call as a `u16` holding its bits.
     Narrow(&'static str),
     Widen(&'static str),
@@ -78,6 +80,7 @@ impl Builtin {
             }
         }
         match symbol {
+            "rattle_gpu_pack_bf16x2_f32" => Some(Builtin::PackBf16x2),
             "rattle_gpu_sync_threads" => Some(Builtin::SyncThreads),
             "rattle_gpu_f32_to_f16" => Some(Builtin::Narrow("f16")),
             "rattle_gpu_f16_to_f32" | "rattle_gpu_cvt_f16_to_f32" => Some(Builtin::Widen("f16")),
@@ -201,6 +204,19 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
             self.uses_half = true;
         }
         match (builtin, result) {
+            (Builtin::PackBf16x2, Some((to, Class::Int(IntTy::U32))))
+                if given.len() == 2
+                    && given[0] == Class::Float(Format::Binary32)
+                    && given[1] == Class::Float(Format::Binary32) =>
+            {
+                if matches!(self.module.target, Target::Sm70 | Target::Sm75) {
+                    return Err(String::from("packed BF16 requires sm_80 or newer"));
+                }
+                // PTX takes the high half first. The Rattle call follows memory order.
+                self.uses_pair = true;
+                self.instruction(&format!("cvt.rn.bf16x2.f32 %pair, {}, {}", values[1].text, values[0].text));
+                self.instruction(&format!("mov.b32 {to}, %pair"));
+            }
             (Builtin::Register(register), Some((to, Class::Int(IntTy::U32)))) if given.is_empty() => {
                 self.instruction(&format!("mov.u32 {to}, {register}"));
             }

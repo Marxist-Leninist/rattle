@@ -142,6 +142,8 @@ The atomic operations are PTX's defaults: relaxed, and seen by all blocks. So th
 
 Additional low-level PTX builtins for Ampere/Jetson (`sm_80`/`sm_87`) and Turing+ kernels include `rattle_gpu_fma_rn_f32`, `rattle_gpu_div_rn_f32`, `rattle_gpu_prmt_b32`, `rattle_gpu_f32_from_bits`, `rattle_gpu_f32_to_bits`, and read-only texture-cache loads `rattle_gpu_ld_global_nc_{u8,u16,u32,u64,f32}` (see `tests/ptx/kernels/jetson_sm87.rt` and `tests/ptx/jetson_sm87.py`).
 
+On sm_80 and newer, `rattle_gpu_pack_bf16x2_f32(low: f32, high: f32) -> u32` rounds each value to BF16 using round-to-nearest-even. The low value occupies bits 0 through 15. See [the Orin kernels and tests](../examples/jetson/README.md) for a complete example, the shared `ptx::compile_for` interface and the offline check.
+
 A kernel may call functions of any crate, and use structs, enums and arrays. An array that is indexed by a number that only the launch knows lies in the thread's own memory, as do the structs in it: each function may have at most 64 KiB of these, and 64 KiB more of variables that have an address. `emit_ptx` refuses a kernel that needs more. It also refuses, and says why: an enum that would have to lie there, recursion, a `dyn` or a function pointer, the heap, a static, the atomics of `core`, a vector, a 128-bit integer, saturating arithmetic, a signed division that wraps, the remainder of two floats, `round`, `minimum` and `maximum`. A panic stops the launch with an error. Threads that write what others use race, and nothing checks that.
 
 An operation gives the same bits as on the CPU, except for which NaN comes out where that is left open. `tests/ptx/run.py` compares the two on a GPU, which no CI job has.

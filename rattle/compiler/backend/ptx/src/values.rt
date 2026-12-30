@@ -247,6 +247,34 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
         if a.class != b.class {
             return Err(String::from("its MIR has an operator of two types"));
         }
+        if let Class::Int(ty) = a.class
+            && ty.width() >= 32
+            && matches!(op, BinaryOp::Mul(Mode::Strict | Mode::Wrapping))
+        {
+            let shift_of = |operand: Operand| -> Option<u32> {
+                let Operand::Constant(_, bits) = operand else {
+                    return None;
+                };
+                let value = if ty.width() == 32 { (bits as u32) as u64 } else { bits };
+                value.is_power_of_two().then(|| value.trailing_zeros())
+            };
+            if let Some(shift) = shift_of(right) {
+                if shift == 0 {
+                    self.copy(to, a.class, &a.text);
+                } else {
+                    self.instruction(&format!("shl.{} {to}, {}, {shift}", a.class.bits_type(), a.text));
+                }
+                return Ok(());
+            }
+            if let Some(shift) = shift_of(left) {
+                if shift == 0 {
+                    self.copy(to, a.class, &b.text);
+                } else {
+                    self.instruction(&format!("shl.{} {to}, {}, {shift}", a.class.bits_type(), b.text));
+                }
+                return Ok(());
+            }
+        }
         match a.class {
             Class::Bool => self.bool_binary(to, op, &a.text, &b.text),
             Class::Float(_) => self.float_binary(to, op, a.class, &a.text, &b.text),
@@ -509,7 +537,11 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
             ) => self.copy(to, class, &a.text),
             (Intrinsic::WithAddr, [_, address]) => self.copy(to, class, &address.text),
             (Intrinsic::Offset, [pointer, bytes]) => {
-                self.instruction(&format!("add.u64 {to}, {}, {}", pointer.text, bytes.text));
+                if bytes.text == "0" {
+                    self.copy(to, class, &pointer.text);
+                } else {
+                    self.instruction(&format!("add.u64 {to}, {}, {}", pointer.text, bytes.text));
+                }
             }
             (Intrinsic::Distance, [end, start]) => {
                 self.instruction(&format!("sub.s64 {to}, {}, {}", end.text, start.text));

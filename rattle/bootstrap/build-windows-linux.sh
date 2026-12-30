@@ -123,7 +123,7 @@ product=$product_label
 platform=linux-x86_64
 commit=$commit
 branch=$branch
-gpu_tools=emit_ptx(sm_70,sm_75,sm_80,sm_90),gpu(CUDA-driver+CUDA-graphs),cargo-rattle(--image+ptx+prove)
+gpu_tools=emit_ptx(sm_70,sm_75,sm_80,sm_87,sm_90),gpu(CUDA-driver+CUDA-graphs),cargo-rattle(--image+ptx+prove)
 built_utc=$built_utc
 proof_status=linux-x86_64-supported (theorem -> typing -> verdict supported for x86_64-linux; compiler binary itself built with --unproved self-host stages 4==5)
 EOF

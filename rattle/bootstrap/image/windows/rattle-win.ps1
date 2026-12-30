@@ -21,7 +21,7 @@ param(
     [string]$Out = '',
     [string]$CrateName = 'app',
     [string]$Image = '',
-    [ValidateSet('sm_70', 'sm_75', 'sm_80', 'sm_90')]
+    [ValidateSet('sm_70', 'sm_75', 'sm_80', 'sm_87', 'sm_90')]
     [string]$Target = 'sm_75',
     [switch]$Optimize
 )

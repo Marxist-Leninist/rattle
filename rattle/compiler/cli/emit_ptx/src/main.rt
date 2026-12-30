@@ -44,11 +44,14 @@ fn run(words: &[String]) -> Result<(), String> {
     if words.len() == 1 && matches!(words[0].as_str(), "--version" | "-V") {
         let version = option_env!("RATTLE_VERSION").unwrap_or("unknown version");
         let commit = option_env!("RATTLE_COMMIT").unwrap_or("unknown");
-        println!("emit_ptx {version} (commit {commit}, targets sm_70,sm_75,sm_80,sm_87,sm_90)");
+        let names: Vec<&str> = Target::ALL.into_iter().map(|t| t.name()).collect();
+        println!("emit_ptx {version} (commit {commit}, targets {})", names.join(","));
         return Ok(());
     }
     if words.len() == 2 && words[0].as_str() == "--print" && words[1].as_str() == "target-list" {
-        println!("sm_70\nsm_75\nsm_80\nsm_87\nsm_90");
+        for target in Target::ALL {
+            println!("{}", target.name());
+        }
         return Ok(());
     }
     let (mut name, mut output, mut paths) = (None, None, Vec::new());
@@ -69,15 +72,9 @@ fn run(words: &[String]) -> Result<(), String> {
         return Err(String::from(USAGE));
     };
     disk::remove_old_output(output)?;
-    let target = match target {
-        Some("sm_70") => Target::Sm70,
-        Some("sm_75") => Target::Sm75,
-        Some("sm_80") => Target::Sm80,
-        Some("sm_87") => Target::Sm87,
-        Some("sm_90") => Target::Sm90,
-        Some(other) => return Err(format!("error: unsupported PTX target `{other}`\n{USAGE}")),
-        None => return Err(String::from(USAGE)),
-    };
+    let name_of_target = target.ok_or_else(|| String::from(USAGE))?;
+    let target = Target::from_name(name_of_target)
+        .ok_or_else(|| format!("error: unsupported PTX target `{name_of_target}`\n{USAGE}"))?;
 
     let limits = CompilationConfig::default();
     let mut crates = Vec::new();
@@ -85,6 +82,6 @@ fn run(words: &[String]) -> Result<(), String> {
         let (_, bodies) = disk::read_with_limits::<Bodies>(path, Kind::Bodies, limits)?;
         crates.push(bodies);
     }
-    let text = ptx::compile(name, crates, limits, &Pool::new(1), target).map_err(|error| format!("error: {error}"))?;
+    let text = ptx::compile_for(name, crates, limits, &Pool::new(1), target).map_err(|error| format!("error: {error}"))?;
     disk::write(output, text.as_bytes())
 }

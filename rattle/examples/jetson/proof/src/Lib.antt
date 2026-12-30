@@ -1,0 +1,74 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Index and policy model. No theorem here assumes a particular floating point implementation.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from std.Path use refl, ◌≡◌
+from std.Bool use Bool, true, false, ◌&&◌
+from native.Bool use eqb, ltb
+
+-- A packed word owns two consecutive FP32 inputs and one aligned four-byte output.
+pub pair_inside : (i n : ℕ) → i < n → 2 * i + 1 < 2 * n
+pair_inside i n h = omega
+
+pub unique_lane : (i j x y : ℕ) → x < 2 → y < 2 → 2 * i + x ≡ 2 * j + y →
+  (i ≡ j) × (x ≡ y)
+unique_lane i j x y hx hy h = (omega, omega)
+
+pub head_width : 2 * 32768 ≡ 64 * 1024
+head_width = refl
+
+pub head_inside : (i head rem : ℕ) → i < 524288 → rem < 32768 →
+  i ≡ 32768 * head + rem → (head < 16) × (2 * i + 1 < 1048576)
+head_inside i head rem hi hr decomp = (omega, omega)
+
+pub head_unique : (h g x y : ℕ) → x < 32768 → y < 32768 →
+  32768 * h + x ≡ 32768 * g + y → h ≡ g
+head_unique h g x y hx hy same = omega
+
+-- In a 16 by 16 window, destination j reads source batch i, row (i + j) modulo 16.
+-- The two cases below characterize exactly the wrap used by the integer implementation.
+pub no_wrap : (i j : ℕ) → i + j < 16 → i + j + 16 * 0 ≡ i + j
+no_wrap i j h = omega
+
+pub wrap : (i j : ℕ) → i < 16 → j < 16 → 16 ≤ i + j →
+  (i + j - 16 < 16) × ((i + j - 16) + 16 * 1 ≡ i + j)
+wrap i j a b h = (omega, omega)
+
+pub window_unique : (i j k r s a b : ℕ) → j < 16 → k < 16 → r < 16 → s < 16 →
+  i + j ≡ r + 16 * a → i + k ≡ s + 16 * b → r ≡ s → j ≡ k
+window_unique i j k r s a b hj hk hr hs e f same = omega
+
+pub covers_later : (i r : ℕ) → i < 16 → r < 16 → i ≤ r →
+  (r - i < 16) × (i + (r - i) ≡ r)
+covers_later i r hi hr order = (omega, omega)
+
+pub covers_earlier : (i r : ℕ) → i < 16 → r < 16 → r < i →
+  (r + 16 - i < 16) × (i + (r + 16 - i) ≡ r + 16)
+covers_earlier i r hi hr order = (omega, omega)
+
+-- Score and threshold use the same positive integer unit. The updater also checks finiteness.
+pub clip : Bool → ℕ → ℕ → Bool
+clip valid peak limit = valid && ltb limit peak
+
+pub over_limit : (valid : Bool) (peak limit : ℕ) →
+  clip valid peak limit ≡ true → (valid ≡ true) × (limit < peak)
+unfolding clip
+over_limit valid peak limit h = grind
+
+pub at_limit : clip true 100 100 ≡ false
+unfolding clip
+at_limit = refl
+
+pub above_limit : clip true 101 100 ≡ true
+unfolding clip
+above_limit = refl
+
+-- Activate a row-order change only at a completed optimizer boundary and a full window.
+pub admit : ℕ → ℕ → ℕ → ℕ → Bool → Bool
+admit old new micro offset approved = ltb old new && eqb micro 0 && eqb offset 0 && approved
+
+pub boundary : (old new micro offset : ℕ) (approved : Bool) →
+  admit old new micro offset approved ≡ true →
+  (old < new) × (micro ≡ 0) × (offset ≡ 0) × (approved ≡ true)
+unfolding admit
+boundary old new micro offset approved h = grind
