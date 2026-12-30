@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Rattle Foundation contributors
+
+const MAX_COORD_ABS: i64 = 4611686018427387903i64;
+const MAX_HORNER_ABS: i64 = 1073741824i64;
+
+pub const STATUS_OK: u32 = 1u32;
+pub const STATUS_FALLBACK_CPU: u32 = 2u32;
+pub const STATUS_ZERO_NOT_EXCLUDED: u32 = 3u32;
+pub const STATUS_INVALID: u32 = 4u32;
+
+#[total]
+pub fn i64_in_coord_domain(v: i64) -> u32
+    ensures exact { result ≡ specs.spec_in_coord_domain v }
+{
+    if v >= -MAX_COORD_ABS && v <= MAX_COORD_ABS {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+#[total]
+pub fn i64_in_horner_domain(v: i64) -> u32
+    ensures exact { result ≡ specs.spec_in_horner_domain v }
+{
+    if v >= -MAX_HORNER_ABS && v <= MAX_HORNER_ABS {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+#[total]
+pub fn i64_sign_code(v: i64) -> u32
+    ensures exact { result ≡ specs.spec_z_sign v }
+{
+    if v < 0i64 {
+        0u32
+    } else if v > 0i64 {
+        2u32
+    } else {
+        1u32
+    }
+}
+
+#[total]
+pub fn i64_abs_u64(v: i64) -> u64
+    requires bounded { specs.spec_in_coord_domain v ≡ 1 }
+    ensures exact { result ≡ specs.spec_abs_nat v }
+{
+    if v < 0i64 {
+        (0i64 - v) as u64
+    } else {
+        v as u64
+    }
+}
+
+// Exact 64x64 -> 128-bit unsigned multiplication using 32-bit limbs (pure u64).
+#[total]
+pub fn mul_u64_wide(a: u64, b: u64) -> (u64, u64)
+    ensures exact_u128 { result.0 * specs.TWO64 + result.1 ≡ a * b }
+{
+    let rad: u64 = 4294967296u64;
+    let a_lo: u64 = a % rad;
+    let a_hi: u64 = a / rad;
+    let b_lo: u64 = b % rad;
+    let b_hi: u64 = b / rad;
+
+    let p0: u64 = a_lo * b_lo;
+    let p1: u64 = a_lo * b_hi;
+    let p2: u64 = a_hi * b_lo;
+    let p3: u64 = a_hi * b_hi;
+
+    let mid1: u64 = (p0 / rad) + (p1 % rad) + (p2 % rad);
+    let carry_hi: u64 = (mid1 / rad) + (p1 / rad) + (p2 / rad);
+    let hi: u64 = p3 + carry_hi;
+    let lo: u64 = (p0 % rad) + (mid1 % rad) * rad;
+    (hi, lo)
+}
+
+#[total]
+pub fn cmp_u128_code(ahi: u64, alo: u64, bhi: u64, blo: u64) -> u32
+    ensures exact { result ≡ specs.spec_cmp_u128 ahi alo bhi blo }
+{
+    if ahi < bhi {
+        0u32
+    } else if ahi > bhi {
+        2u32
+    } else if alo < blo {
+        0u32
+    } else if alo > blo {
+        2u32
+    } else {
+        1u32
+    }
+}
+
+#[total]
+pub fn prod_sign_i64(a: i64, b: i64) -> u32
+    ensures exact { result ≡ specs.spec_prod_sign a b }
+{
+    if a == 0i64 || b == 0i64 {
+        1u32
+    } else if (a < 0i64) == (b < 0i64) {
+        2u32
+    } else {
+        0u32
+    }
+}
+
+#[total]
+pub fn det_sign_i64_exact(x0: i64, y0: i64, x1: i64, y1: i64) -> u32
+    requires bounded {
+    specs.spec_in_coord_domain x0 ≡ 1 × specs.spec_in_coord_domain y0 ≡ 1
+    × specs.spec_in_coord_domain x1 ≡ 1 × specs.spec_in_coord_domain y1 ≡ 1
+}
+    ensures exact { result ≡ specs.spec_det_sign_z x0 y0 x1 y1 }
+{
+    let s1 = prod_sign_i64(x0, y1);
+    let s2 = prod_sign_i64(y0, x1);
+    if s1 != s2 {
+        if s1 > s2 { 2u32 } else { 0u32 }
+    } else if s1 == 1u32 {
+        1u32
+    } else {
+        let ax0 = i64_abs_u64(x0);
+        let ay1 = i64_abs_u64(y1);
+        let ay0 = i64_abs_u64(y0);
+        let ax1 = i64_abs_u64(x1);
+        let (p1_hi, p1_lo) = mul_u64_wide(ax0, ay1);
+        let (p2_hi, p2_lo) = mul_u64_wide(ay0, ax1);
+        let mag_cmp = cmp_u128_code(p1_hi, p1_lo, p2_hi, p2_lo);
+        if s1 == 2u32 {
+            mag_cmp
+        } else if mag_cmp == 2u32 {
+            0u32
+        } else if mag_cmp == 0u32 {
+            2u32
+        } else {
+            1u32
+        }
+    }
+}
+
+#[total]
+pub fn box_excludes_zero_signs(s_xlo: u32, s_xhi: u32, s_ylo: u32, s_yhi: u32) -> u32
+    ensures exact { result ≡ specs.spec_box_excludes_zero s_xlo s_xhi s_ylo s_yhi }
+{
+    if (s_xlo == 2u32 && s_xhi == 2u32)
+        || (s_xlo == 0u32 && s_xhi == 0u32)
+        || (s_ylo == 2u32 && s_yhi == 2u32)
+        || (s_ylo == 0u32 && s_yhi == 0u32)
+    {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+#[total]
+pub fn ray_crossing_code(sx0: u32, sy0: u32, sx1: u32, sy1: u32, det_s: u32) -> u32
+    ensures exact { result ≡ specs.spec_ray_crossing sx0 sy0 sx1 sy1 det_s }
+{
+    if sy0 == 1u32 && sy1 == 2u32 && sx0 == 2u32 {
+        1u32
+    } else if sy0 == 2u32 && sy1 == 1u32 && sx1 == 2u32 {
+        2u32
+    } else if sy0 == 0u32 && sy1 == 2u32 && det_s == 2u32 {
+        1u32
+    } else if sy0 == 2u32 && sy1 == 0u32 && det_s == 0u32 {
+        2u32
+    } else {
+        0u32
+    }
+}
+
+#[total]
+pub fn eval_edge_checked(
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    s_xlo: u32,
+    s_xhi: u32,
+    s_ylo: u32,
+    s_yhi: u32,
+    host_domain_ok: u32,
+) -> (u32, u32, u32)
+    ensures exact_code { result.0 ≡ specs.spec_eval_edge_code x0 y0 x1 y1 s_xlo s_xhi s_ylo s_yhi host_domain_ok }
+    ensures exact_det { result.1 ≡ specs.spec_eval_edge_det x0 y0 x1 y1 s_xlo s_xhi s_ylo s_yhi host_domain_ok }
+    ensures exact_status { result.2 ≡ specs.spec_eval_edge_status x0 y0 x1 y1 s_xlo s_xhi s_ylo s_yhi host_domain_ok }
+{
+    if host_domain_ok == 0u32
+        || i64_in_coord_domain(x0) == 0u32
+        || i64_in_coord_domain(y0) == 0u32
+        || i64_in_coord_domain(x1) == 0u32
+        || i64_in_coord_domain(y1) == 0u32
+    {
+        return (0u32, 1u32, STATUS_FALLBACK_CPU);
+    }
+    if s_xlo > 2u32
+        || s_xhi > 2u32
+        || s_ylo > 2u32
+        || s_yhi > 2u32
+        || s_xlo > s_xhi
+        || s_ylo > s_yhi
+    {
+        return (0u32, 1u32, STATUS_INVALID);
+    }
+    let excl = box_excludes_zero_signs(s_xlo, s_xhi, s_ylo, s_yhi);
+    if excl == 0u32 || (x0 == 0i64 && y0 == 0i64) || (x1 == 0i64 && y1 == 0i64) {
+        return (0u32, 1u32, STATUS_ZERO_NOT_EXCLUDED);
+    }
+    let sx0 = i64_sign_code(x0);
+    let sy0 = i64_sign_code(y0);
+    let sx1 = i64_sign_code(x1);
+    let sy1 = i64_sign_code(y1);
+    let det_s = det_sign_i64_exact(x0, y0, x1, y1);
+    let code = ray_crossing_code(sx0, sy0, sx1, sy1, det_s);
+    (code, det_s, STATUS_OK)
+}
+
+#[total]
+pub fn pow2_bounded_i64(s: u32) -> i64
+    requires bounded { s ≤ 30 }
+    ensures exact { result ≡ pos (specs.spec_pow2 s) }
+    ensures range { pos 1 ≤ℤ result × result ≤ℤ pos 1073741824 }
+{
+    match s {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        3 => 8,
+        4 => 16,
+        5 => 32,
+        6 => 64,
+        7 => 128,
+        8 => 256,
+        9 => 512,
+        10 => 1024,
+        11 => 2048,
+        12 => 4096,
+        13 => 8192,
+        14 => 16384,
+        15 => 32768,
+        16 => 65536,
+        17 => 131072,
+        18 => 262144,
+        19 => 524288,
+        20 => 1048576,
+        21 => 2097152,
+        22 => 4194304,
+        23 => 8388608,
+        24 => 16777216,
+        25 => 33554432,
+        26 => 67108864,
+        27 => 134217728,
+        28 => 268435456,
+        29 => 536870912,
+        _ => 1073741824,
+    }
+}
+
+#[total]
+pub fn mul_bounded_i64(a: i64, b: i64) -> i64
+    requires bounded { specs.spec_in_horner_domain a ≡ 1 × specs.spec_in_horner_domain b ≡ 1 }
+    ensures exact { result ≡ a *ℤ b }
+    ensures range { (pos 0 -ℤ pos 1152921504606846976) ≤ℤ result × result ≤ℤ pos 1152921504606846976 }
+{
+    a * b
+}
+
+#[total]
+pub fn horner_step_checked(
+    acc_re: i64,
+    acc_im: i64,
+    zx: i64,
+    zy: i64,
+    ck_re: i64,
+    ck_im: i64,
+    total_shift: u32,
+) -> (i64, i64, u32)
+    ensures exact_re { result.0 ≡ specs.spec_horner_out_re acc_re acc_im zx zy ck_re ck_im total_shift }
+    ensures exact_im { result.1 ≡ specs.spec_horner_out_im acc_re acc_im zx zy ck_re ck_im total_shift }
+    ensures exact_status { result.2 ≡ specs.spec_horner_out_status acc_re acc_im zx zy ck_re ck_im total_shift }
+{
+    if total_shift > 30u32
+        || i64_in_horner_domain(acc_re) == 0u32
+        || i64_in_horner_domain(acc_im) == 0u32
+        || i64_in_horner_domain(zx) == 0u32
+        || i64_in_horner_domain(zy) == 0u32
+        || i64_in_horner_domain(ck_re) == 0u32
+        || i64_in_horner_domain(ck_im) == 0u32
+    {
+        return (0i64, 0i64, STATUS_FALLBACK_CPU);
+    }
+    let scale = pow2_bounded_i64(total_shift);
+    let t_rr = mul_bounded_i64(acc_re, zx);
+    let t_ii = mul_bounded_i64(acc_im, zy);
+    let t_cr = mul_bounded_i64(ck_re, scale);
+    let t_ri = mul_bounded_i64(acc_re, zy);
+    let t_ir = mul_bounded_i64(acc_im, zx);
+    let t_ci = mul_bounded_i64(ck_im, scale);
+    let next_re: i64 = (t_rr - t_ii) + t_cr;
+    let next_im: i64 = (t_ri + t_ir) + t_ci;
+    (next_re, next_im, STATUS_OK)
+}
+
+#[test]
+fn test_proved_gpu_core_extreme_124bit() {
+    let base: i64 = 2305843009213693952i64;
+    let d = det_sign_i64_exact(base + 1, base, base + 2, base + 1);
+    assert_eq!(d, 2u32);
+    let d_neg = det_sign_i64_exact(base + 2, base + 1, base + 1, base);
+    assert_eq!(d_neg, 0u32);
+    let (_, _, st_fb) = eval_edge_checked(MAX_COORD_ABS + 1, 1, 1, 1, 2, 2, 2, 2, 1);
+    assert_eq!(st_fb, STATUS_FALLBACK_CPU);
+    let (_, _, st_z) = eval_edge_checked(1, 1, -1, -1, 0, 2, 0, 2, 1);
+    assert_eq!(st_z, STATUS_ZERO_NOT_EXCLUDED);
+    let (re, im, st_h) = horner_step_checked(3, -2, 5, 7, 11, -13, 2);
+    assert_eq!(st_h, STATUS_OK);
+    assert_eq!(re, 73i64);
+    assert_eq!(im, -41i64);
+    let (_, _, st_h_fb) = horner_step_checked(MAX_HORNER_ABS + 1, 0, 1, 0, 0, 0, 0);
+    assert_eq!(st_h_fb, STATUS_FALLBACK_CPU);
+}

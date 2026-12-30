@@ -1,0 +1,154 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Formal specifications for bounded exact 64-bit/128-bit GPU contour-winding,
+-- zero-exclusion, fail-closed domain guards, and Gaussian integer Horner steps
+-- using Rattle's exact Prelude integer type `RattleIntegers.Integer.ℤ`.
+
+from Prim.Native.Nat use suc, zero
+from RattleIntegers.Integer use negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, leb, ltb, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌&&◌, ◌||◌
+
+abbrev pub TWO64 : ℕ
+TWO64 = 18446744073709551616
+
+abbrev pub MAX_COORD_NAT : ℕ
+MAX_COORD_NAT = 4611686018427387903
+
+abbrev pub MAX_HORNER_NAT : ℕ
+MAX_HORNER_NAT = 1073741824
+
+abbrev pub spec_in_coord_domain : ℤ → ℕ
+spec_in_coord_domain (pos n) = cond (leb n MAX_COORD_NAT) 1 0
+spec_in_coord_domain (negsuc k) = cond (leb (suc k) MAX_COORD_NAT) 1 0
+
+abbrev pub spec_in_horner_domain : ℤ → ℕ
+spec_in_horner_domain (pos n) = cond (leb n MAX_HORNER_NAT) 1 0
+spec_in_horner_domain (negsuc k) = cond (leb (suc k) MAX_HORNER_NAT) 1 0
+
+abbrev pub spec_abs_nat : ℤ → ℕ
+spec_abs_nat (pos n) = n
+spec_abs_nat (negsuc k) = suc k
+
+abbrev pub spec_z_sign : ℤ → ℕ
+spec_z_sign (pos zero) = 1
+spec_z_sign (pos (suc _)) = 2
+spec_z_sign (negsuc _) = 0
+
+abbrev pub spec_prod_sign : ℤ → ℤ → ℕ
+spec_prod_sign a b = spec_z_sign (a *ℤ b)
+
+abbrev pub spec_cmp_nat : ℕ → ℕ → ℕ
+spec_cmp_nat a b = cond (ltb a b) 0 (cond (ltb b a) 2 1)
+
+abbrev pub spec_cmp_u128 : ℕ → ℕ → ℕ → ℕ → ℕ
+spec_cmp_u128 ahi alo bhi blo = spec_cmp_nat (ahi * TWO64 + alo) (bhi * TWO64 + blo)
+
+abbrev pub spec_det_sign_z : ℤ → ℤ → ℤ → ℤ → ℕ
+spec_det_sign_z x0 y0 x1 y1 = spec_z_sign ((x0 *ℤ y1) -ℤ (y0 *ℤ x1))
+
+abbrev pub spec_box_excludes_zero : ℕ → ℕ → ℕ → ℕ → ℕ
+spec_box_excludes_zero s_xlo s_xhi s_ylo s_yhi =
+    cond (eqb s_xlo 2) (cond (eqb s_xhi 2) 1 (cond (eqb s_ylo 2) (cond (eqb s_yhi 2) 1 (cond (eqb s_ylo 0) (cond (eqb s_yhi 0) 1 0) 0)) (cond (eqb s_ylo 0) (cond (eqb s_yhi 0) 1 0) 0)))
+      (cond (eqb s_xlo 0) (cond (eqb s_xhi 0) 1 (cond (eqb s_ylo 2) (cond (eqb s_yhi 2) 1 (cond (eqb s_ylo 0) (cond (eqb s_yhi 0) 1 0) 0)) (cond (eqb s_ylo 0) (cond (eqb s_yhi 0) 1 0) 0)))
+        (cond (eqb s_ylo 2) (cond (eqb s_yhi 2) 1 0)
+          (cond (eqb s_ylo 0) (cond (eqb s_yhi 0) 1 0) 0)))
+
+abbrev pub spec_ray_crossing : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+spec_ray_crossing sx0 sy0 sx1 sy1 det_s =
+    cond (eqb sy0 1)
+      (cond (eqb sy1 2) (cond (eqb sx0 2) 1 0) 0)
+      (cond (eqb sy0 2)
+        (cond (eqb sy1 1) (cond (eqb sx1 2) 2 0)
+          (cond (eqb sy1 0) (cond (eqb det_s 0) 2 0) 0))
+        (cond (eqb sy0 0)
+          (cond (eqb sy1 2) (cond (eqb det_s 2) 1 0) 0)
+          0))
+
+abbrev pub spec_edge_domain_ok : ℤ → ℤ → ℤ → ℤ → ℕ → Bool
+spec_edge_domain_ok x0 y0 x1 y1 host_ok =
+    (eqb host_ok 0)
+    || (eqb (spec_in_coord_domain x0) 0)
+    || (eqb (spec_in_coord_domain y0) 0)
+    || (eqb (spec_in_coord_domain x1) 0)
+    || (eqb (spec_in_coord_domain y1) 0)
+
+abbrev pub spec_edge_signs_bad : ℕ → ℕ → ℕ → ℕ → Bool
+spec_edge_signs_bad s_xlo s_xhi s_ylo s_yhi =
+    (ltb 2 s_xlo) || (ltb 2 s_xhi) || (ltb 2 s_ylo) || (ltb 2 s_yhi)
+    || (ltb s_xhi s_xlo) || (ltb s_yhi s_ylo)
+
+abbrev pub spec_edge_zero_fail : ℤ → ℤ → ℤ → ℤ → ℕ → ℕ → ℕ → ℕ → Bool
+spec_edge_zero_fail x0 y0 x1 y1 s_xlo s_xhi s_ylo s_yhi =
+    (eqb (spec_box_excludes_zero s_xlo s_xhi s_ylo s_yhi) 0)
+    || ((eqb (spec_z_sign x0) 1) && (eqb (spec_z_sign y0) 1))
+    || ((eqb (spec_z_sign x1) 1) && (eqb (spec_z_sign y1) 1))
+
+abbrev pub spec_eval_edge_status : ℤ → ℤ → ℤ → ℤ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+spec_eval_edge_status x0 y0 x1 y1 s_xlo s_xhi s_ylo s_yhi host_ok =
+    cond (spec_edge_domain_ok x0 y0 x1 y1 host_ok) 2
+      (cond (spec_edge_signs_bad s_xlo s_xhi s_ylo s_yhi) 4
+        (cond (spec_edge_zero_fail x0 y0 x1 y1 s_xlo s_xhi s_ylo s_yhi) 3 1))
+
+abbrev pub spec_eval_edge_det : ℤ → ℤ → ℤ → ℤ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+spec_eval_edge_det x0 y0 x1 y1 s_xlo s_xhi s_ylo s_yhi host_ok =
+    cond (eqb (spec_eval_edge_status x0 y0 x1 y1 s_xlo s_xhi s_ylo s_yhi host_ok) 1)
+      (spec_det_sign_z x0 y0 x1 y1)
+      1
+
+abbrev pub spec_eval_edge_code : ℤ → ℤ → ℤ → ℤ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+spec_eval_edge_code x0 y0 x1 y1 s_xlo s_xhi s_ylo s_yhi host_ok =
+    cond (eqb (spec_eval_edge_status x0 y0 x1 y1 s_xlo s_xhi s_ylo s_yhi host_ok) 1)
+      (spec_ray_crossing (spec_z_sign x0) (spec_z_sign y0) (spec_z_sign x1) (spec_z_sign y1) (spec_det_sign_z x0 y0 x1 y1))
+      0
+
+abbrev pub spec_pow2 : ℕ → ℕ
+spec_pow2 zero = 1
+spec_pow2 (suc k) = 2 * spec_pow2 k
+
+abbrev pub spec_horner_bad : ℤ → ℤ → ℤ → ℤ → ℤ → ℤ → ℕ → Bool
+spec_horner_bad acc_re acc_im zx zy ck_re ck_im total_shift =
+    (ltb 30 total_shift)
+    || (eqb (spec_in_horner_domain acc_re) 0)
+    || (eqb (spec_in_horner_domain acc_im) 0)
+    || (eqb (spec_in_horner_domain zx) 0)
+    || (eqb (spec_in_horner_domain zy) 0)
+    || (eqb (spec_in_horner_domain ck_re) 0)
+    || (eqb (spec_in_horner_domain ck_im) 0)
+
+abbrev pub spec_horner_next_re : ℤ → ℤ → ℤ → ℤ → ℤ → ℕ → ℤ
+spec_horner_next_re acc_re acc_im zx zy ck_re total_shift =
+    ((acc_re *ℤ zx) -ℤ (acc_im *ℤ zy)) +ℤ (ck_re *ℤ pos (spec_pow2 total_shift))
+
+abbrev pub spec_horner_next_im : ℤ → ℤ → ℤ → ℤ → ℤ → ℕ → ℤ
+spec_horner_next_im acc_re acc_im zx zy ck_im total_shift =
+    ((acc_re *ℤ zy) +ℤ (acc_im *ℤ zx)) +ℤ (ck_im *ℤ pos (spec_pow2 total_shift))
+
+abbrev pub spec_horner_out_re : ℤ → ℤ → ℤ → ℤ → ℤ → ℤ → ℕ → ℤ
+spec_horner_out_re acc_re acc_im zx zy ck_re ck_im total_shift =
+    cond (spec_horner_bad acc_re acc_im zx zy ck_re ck_im total_shift)
+      (pos 0)
+      (spec_horner_next_re acc_re acc_im zx zy ck_re total_shift)
+
+abbrev pub spec_horner_out_im : ℤ → ℤ → ℤ → ℤ → ℤ → ℤ → ℕ → ℤ
+spec_horner_out_im acc_re acc_im zx zy ck_re ck_im total_shift =
+    cond (spec_horner_bad acc_re acc_im zx zy ck_re ck_im total_shift)
+      (pos 0)
+      (spec_horner_next_im acc_re acc_im zx zy ck_im total_shift)
+
+abbrev pub spec_horner_out_status : ℤ → ℤ → ℤ → ℤ → ℤ → ℤ → ℕ → ℕ
+spec_horner_out_status acc_re acc_im zx zy ck_re ck_im total_shift =
+    cond (spec_horner_bad acc_re acc_im zx zy ck_re ck_im total_shift) 2 1
+
+abbrev pub STATUS_OK : ℕ
+STATUS_OK = 1
+
+abbrev pub STATUS_FALLBACK_CPU : ℕ
+STATUS_FALLBACK_CPU = 2
+
+abbrev pub STATUS_ZERO_NOT_EXCLUDED : ℕ
+STATUS_ZERO_NOT_EXCLUDED = 3
+
+abbrev pub STATUS_INVALID : ℕ
+STATUS_INVALID = 4
