@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rattle GPU Kernel Module (v2): AGILLM-3 700M Looped DiffusionBlocks + Boundary Replay
+// Compiled by rattle-ptx (SM87 Ampere backend) + verified by PTXModel v2 in AnTT.
+
+#[target(sm_87)]
+#[vec(8, bf16)]
+gpu fn rattle_sm87_dblock_latent_mix_v4_bf16(
+    out: *mut bf16,
+    h_pre: *const bf16,
+    h_rec: *const bf16,
+    eps: *const bf16,
+    cond: *const bf16,
+    alpha: f32,
+    one_minus_alpha: f32,
+    sigma: f32,
+    d: u32,
+    n: u32,
+)
+requires { (d > 0) && (d % 8 == 0) && (n % 8 == 0) && aligned16(out, h_pre, h_rec, eps, cond) }
+ensures  { forall i < n: out[i] == bf16_rn((one_minus_alpha * h_pre[i] + cond[i % d]) + alpha * h_rec[i] + sigma * eps[i]) }
+{
+    fused_dblock_mix_bf16x8(out, h_pre, h_rec, eps, cond, alpha, one_minus_alpha, sigma, d, n);
+}
+
+#[target(sm_87)]
+#[vec(4, f32)]
+gpu fn rattle_sm87_dblock_latent_mix_v4_f32(
+    out: *mut f32,
+    h_pre: *const f32,
+    h_rec: *const f32,
+    eps: *const f32,
+    cond: *const f32,
+    alpha: f32,
+    one_minus_alpha: f32,
+    sigma: f32,
+    d: u32,
+    n: u32,
+)
+requires { (d > 0) && (d % 4 == 0) && (n % 4 == 0) && aligned16(out, h_pre, h_rec, eps, cond) }
+ensures  { forall i < n: out[i] == fma(sigma, eps[i], fma(alpha, h_rec[i], fma(one_minus_alpha, h_pre[i], cond[i % d]))) }
+{
+    fused_dblock_mix_f32x4(out, h_pre, h_rec, eps, cond, alpha, one_minus_alpha, sigma, d, n);
+}
+
+#[target(sm_87)]
+#[vec(8, bf16)]
+gpu fn rattle_sm87_dblock_bwd_v4_bf16(
+    g_pre: *mut bf16,
+    g_rec: *mut bf16,
+    grad_out: *const bf16,
+    one_minus_alpha: f32,
+    alpha: f32,
+    n: u32,
+)
+requires { (n % 8 == 0) && aligned16(g_pre, g_rec, grad_out) }
+ensures  { forall i < n: (g_pre[i] == bf16_rn(one_minus_alpha * grad_out[i])) && (g_rec[i] == bf16_rn(alpha * grad_out[i])) }
+{
+    fused_dblock_bwd_bf16x8(g_pre, g_rec, grad_out, one_minus_alpha, alpha, n);
+}
+
+#[target(sm_87)]
+#[vec(8, bf16)]
+gpu fn rattle_sm87_gated_residual_v4_bf16(
+    out: *mut bf16,
+    h_prev: *const bf16,
+    h_new: *const bf16,
+    gamma: f32,
+    n: u32,
+)
+requires { (n % 8 == 0) && aligned16(out, h_prev, h_new) }
+ensures  { forall i < n: out[i] == bf16_rn(h_prev[i] + gamma * (h_new[i] - h_prev[i])) }
+{
+    fused_gated_res_bf16x8(out, h_prev, h_new, gamma, n);
+}
+
+#[target(sm_87)]
+#[vec(4, f32)]
+gpu fn rattle_sm87_gated_residual_v4_f32(
+    out: *mut f32,
+    h_prev: *const f32,
+    h_new: *const f32,
+    gamma: f32,
+    n: u32,
+)
+requires { (n % 4 == 0) && aligned16(out, h_prev, h_new) }
+ensures  { forall i < n: out[i] == fma(gamma, sub(h_new[i], h_prev[i]), h_prev[i]) }
+{
+    fused_gated_res_f32x4(out, h_prev, h_new, gamma, n);
+}
+
+#[target(sm_87)]
+#[vec(8, bf16)]
+gpu fn rattle_sm87_fused_loop_mix_bias_v4_bf16(
+    out: *mut bf16,
+    h_pre: *const bf16,
+    h_rec: *const bf16,
+    cond: *const bf16,
+    beta: f32,
+    one_minus_beta: f32,
+    d: u32,
+    n: u32,
+)
+requires { (d > 0) && (d % 8 == 0) && (n % 8 == 0) && aligned16(out, h_pre, h_rec, cond) }
+ensures  { forall i < n: out[i] == bf16_rn((one_minus_beta * h_pre[i] + cond[i % d]) + beta * h_rec[i]) }
+{
+    fused_loop_mix_bf16x8(out, h_pre, h_rec, cond, beta, one_minus_beta, d, n);
+}
+
+#[target(sm_87)]
+#[vec(4, f32)]
+gpu fn rattle_sm87_fused_loop_mix_bias_v4_f32(
+    out: *mut f32,
+    h_pre: *const f32,
+    h_rec: *const f32,
+    cond: *const f32,
+    beta: f32,
+    one_minus_beta: f32,
+    d: u32,
+    n: u32,
+)
+requires { (d > 0) && (d % 4 == 0) && (n % 4 == 0) && aligned16(out, h_pre, h_rec, cond) }
+ensures  { forall i < n: out[i] == fma(beta, h_rec[i], fma(one_minus_beta, h_pre[i], cond[i % d])) }
+{
+    fused_loop_mix_f32x4(out, h_pre, h_rec, cond, beta, one_minus_beta, d, n);
+}
+
+#[target(sm_87)]
+#[vec(4, f32)]
+gpu fn rattle_sm87_euler_lerp_v4_f32(
+    out: *mut f32,
+    a: *const f32,
+    b: *const f32,
+    r: f32,
+    one_minus_r: f32,
+    n: u32,
+)
+requires { (n % 4 == 0) && aligned16(out, a, b) }
+ensures  { forall i < n: out[i] == fma(r, a[i], mul(one_minus_r, b[i])) }
+{
+    fused_euler_lerp_f32x4(out, a, b, r, one_minus_r, n);
+}
+
+// --- Rattle v3 Training Kernels (Verified by PTXModelV3 Theorems 7 & 8) ---
+
+#[target(sm_87)]
+#[vec(8, bf16)]
+gpu fn rattle_sm87_bf16_g2_row_mean_v4(
+    vr: *mut f32,
+    grad: *const bf16,
+    b2: f32,
+    one_minus_b2_inv_c: f32,
+    rows: u32,
+    cols: u32,
+)
+requires { (cols > 0) && (cols % 8 == 0) && aligned16(grad) }
+ensures  { forall r < rows: vr[r] == b2 * vr[r] + one_minus_b2_inv_c * sum_c(grad[r,c]^2) }
+{
+    fused_bf16_g2_row_mean_v4(vr, grad, b2, one_minus_b2_inv_c, rows, cols);
+}
+
+#[target(sm_87)]
+#[vec(8, bf16)]
+gpu fn rattle_sm87_bf16_g2_col_mean_v4(
+    vc: *mut f32,
+    grad: *const bf16,
+    b2: f32,
+    one_minus_b2_inv_r: f32,
+    rows: u32,
+    cols: u32,
+)
+requires { (rows > 0) && (cols > 0) && (cols % 64 == 0) && aligned16(grad) }
+ensures  { forall c < cols: vc[c] == b2 * vc[c] + one_minus_b2_inv_r * sum_r(grad[r,c]^2) }
+{
+    fused_bf16_g2_col_mean_v4(vc, grad, b2, one_minus_b2_inv_r, rows, cols);
+}
+
+#[target(sm_87)]
+#[vec(4, f32)]
+gpu fn rattle_sm87_factored_adamw_v4_bf16(
+    master: *mut f32,
+    m: *mut f32,
+    param: *mut bf16,
+    grad: *const bf16,
+    vr_scaled: *const f32,
+    vc_scaled: *const f32,
+    b1: f32,
+    one_minus_b1: f32,
+    wd_mul: f32,
+    step_size: f32,
+    eps: f32,
+    cols: u32,
+    n: u32,
+)
+requires { (cols > 0) && (cols % 4 == 0) && (n % 4 == 0) && (eps > 0) && aligned16(master, m, vc_scaled) }
+ensures  { forall i < n: master[i] == master[i]*wd_mul - step_size * m_new[i] / (sqrt(vr_scaled[i/cols]*vc_scaled[i%cols]) + eps) }
+{
+    fused_factored_adamw_v4_bf16(master, m, param, grad, vr_scaled, vc_scaled, b1, one_minus_b1, wd_mul, step_size, eps, cols, n);
+}
+
+#[target(sm_87)]
+#[vec(4, f32)]
+gpu fn rattle_sm87_adamw_1d_v4_bf16(
+    master: *mut f32,
+    m: *mut f32,
+    v: *mut f32,
+    param: *mut bf16,
+    grad: *const bf16,
+    b1: f32,
+    one_minus_b1: f32,
+    b2: f32,
+    one_minus_b2: f32,
+    inv_bc2: f32,
+    wd_mul: f32,
+    step_size: f32,
+    eps: f32,
+    n: u32,
+)
+requires { (n % 4 == 0) && (eps > 0) && aligned16(master, m, v) }
+ensures  { forall i < n: master[i] == master[i]*wd_mul - step_size * m_new[i] / (sqrt(v_new[i]*inv_bc2) + eps) }
+{
+    fused_adamw_1d_v4_bf16(master, m, v, param, grad, b1, one_minus_b1, b2, one_minus_b2, inv_bc2, wd_mul, step_size, eps, n);
+}
+
+#[target(sm_87)]
+#[vec(4, f32)]
+gpu fn rattle_sm87_adamw_1d_v4_f32(
+    master: *mut f32,
+    m: *mut f32,
+    v: *mut f32,
+    param: *mut f32,
+    grad: *const f32,
+    b1: f32,
+    one_minus_b1: f32,
+    b2: f32,
+    one_minus_b2: f32,
+    inv_bc2: f32,
+    wd_mul: f32,
+    step_size: f32,
+    eps: f32,
+    n: u32,
+)
+requires { (n % 4 == 0) && (eps > 0) && aligned16(master, m, v, param, grad) }
+ensures  { forall i < n: master[i] == master[i]*wd_mul - step_size * m_new[i] / (sqrt(v_new[i]*inv_bc2) + eps) }
+{
+    fused_adamw_1d_v4_f32(master, m, v, param, grad, b1, one_minus_b1, b2, one_minus_b2, inv_bc2, wd_mul, step_size, eps, n);
+}
+
+#[target(sm_87)]
+#[vec(8, bf16)]
+gpu fn rattle_sm87_fused_ce_fwd_bwd_bf16(
+    logits_io: *mut bf16,
+    targets: *const i64,
+    losses_out: *mut f32,
+    scale: f32,
+    vocab: u32,
+    rows: u32,
+)
+requires { (vocab > 0) && (rows > 0) && aligned16(losses_out) }
+ensures  { forall r < rows: losses_out[r] == logsumexp(logits[r]) - logits[r, targets[r]] }
+{
+    fused_ce_online_bf16(logits_io, targets, losses_out, scale, vocab, rows);
+}
+
+// --- Rattle v3.1 Kimi MuonClip + QK-Clip Kernels (Verified by PTXModelV3 MuonClipV3 Theorems 11-14) ---
+
+#[target(sm_87)]
+#[vec(4, f32)]
+gpu fn rattle_sm87_muon_momentum_norm_v4(
+    m: *mut f32, grad: *const bf16, norm_sq: *mut f32, beta: f32, alpha: f32, n: u32,
+)
+requires { (n % 4 == 0) && aligned16(m) }
+ensures  { (forall i < n: m[i] == beta * m_old[i] + alpha * grad[i]) && (*norm_sq == sum_i(m[i]^2)) }
+{
+    fused_muon_momentum_norm_v4(m, grad, norm_sq, beta, alpha, n);
+}
+
+#[target(sm_87)]
+#[vec(4, f32)]
+gpu fn rattle_sm87_muon_update_rms_v4_bf16(
+    master: *mut f32, param: *mut bf16, ortho: *const bf16, wd_mul: f32, step_rms: f32, n: u32,
+)
+requires { (n % 4 == 0) && aligned16(master) }
+ensures  { forall i < n: master[i] == master_old[i]*wd_mul - step_rms*ortho[i] && param[i] == bf16_rn(master[i]) }
+{
+    fused_muon_update_rms_v4_bf16(master, param, ortho, wd_mul, step_rms, n);
+}
+
+#[target(sm_87)]
+#[vec(4, f32)]
+gpu fn rattle_sm87_qk_clip_head_v4_bf16(
+    master: *mut f32, param: *mut bf16, s_max: *const f32, tau: f32, head_elems: u32, n_heads: u32,
+)
+requires { (tau > 0) && (head_elems % 4 == 0) && aligned16(master) }
+ensures  { forall h < n_heads: (s_max[h] <= tau => master[h] == master_old[h]) && (s_max[h] > tau => master[h] == master_old[h] * sqrt(tau / s_max[h])) }
+{
+    fused_qk_clip_head_v4_bf16(master, param, s_max, tau, head_elems, n_heads);
+}

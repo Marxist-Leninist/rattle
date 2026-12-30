@@ -1,0 +1,169 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Machine-checked AnTT zero-axiom proofs for Rattle PTXModel v3.1 Kimi MuonClip & QK-Clip.
+unfoldable from PTXModelV3.Interp use InterpComputes
+from PTXModelV3.Memory use Memory
+unfoldable from PTXModelV3.Memory use MemoryComputes
+from PTXModelV3.Syntax use Instr, Regs
+unfoldable from PTXModelV3.Syntax use SyntaxComputes
+from PTXModelV3.Syntax.Instr use
+    addU32, braIf, divF32, fmaF32, ldGlobalF32, maxF32, mulF32, mulU32Imm,
+    ret, setpGeU32, sqrtF32, stGlobalF32, subF32
+from PTXModelV3.Syntax.Reg use
+    aAddr, aPtr, aValue, acc, bAddr, bPtr, bValue, cPtr, cValue, count,
+    denomReg, index, lrReg, offset, p, s0, s1, sum, wdReg
+from PTXModelV3.Syntax.Value use boolean, f32, u32
+from PTXModelV3.TrainingV3 use runThreads
+unfoldable from PTXModelV3.TrainingV3 use TrainV3Computes
+from Prim.Native.Nat use ℕ
+from native.Bool use leb, ltb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+pub muonMomRegs : ℕ → Regs
+muonMomRegs idx = [
+    (index, u32 idx), (count, u32 2),
+    (aPtr, u32 0), (bPtr, u32 8), (cPtr, u32 16),
+    (s0, f32 2), (p, boolean false)
+]
+
+pub muonMomFusedCode : List Instr
+muonMomFusedCode = [
+    setpGeU32 p index count, braIf p 12,
+    mulU32Imm offset index 4,
+    addU32 aAddr aPtr offset, ldGlobalF32 aValue aAddr,
+    addU32 bAddr bPtr offset, ldGlobalF32 bValue bAddr,
+    fmaF32 aValue s0 aValue bValue, stGlobalF32 aAddr aValue,
+    ldGlobalF32 sum cPtr, fmaF32 sum aValue aValue sum, stGlobalF32 cPtr sum,
+    ret
+]
+
+pub muonMomRefCode : List Instr
+muonMomRefCode = [
+    setpGeU32 p index count, braIf p 14,
+    mulU32Imm offset index 4,
+    addU32 aAddr aPtr offset, ldGlobalF32 aValue aAddr,
+    addU32 bAddr bPtr offset, ldGlobalF32 bValue bAddr,
+    mulF32 acc s0 aValue, fmaF32 aValue s0 aValue bValue, stGlobalF32 aAddr aValue,
+    mulF32 acc aValue aValue, ldGlobalF32 sum cPtr, fmaF32 sum aValue aValue sum, stGlobalF32 cPtr sum,
+    ret
+]
+
+pub muonMomInitMem : Memory
+muonMomInitMem = [ 10, 20,  4, 6,  0,  999 ]
+
+pub muonMomExpectedMem : Memory
+muonMomExpectedMem = [ 24, 46,  4, 6,  2692,  999 ]
+
+pub muonUpdRegs : ℕ → Regs
+muonUpdRegs idx = [
+    (index, u32 idx), (count, u32 2),
+    (aPtr, u32 0), (bPtr, u32 8),
+    (wdReg, f32 2), (lrReg, f32 4), (s0, f32 10), (p, boolean false)
+]
+
+pub muonUpdFusedCode : List Instr
+muonUpdFusedCode = [
+    setpGeU32 p index count, braIf p 12,
+    mulU32Imm offset index 4,
+    addU32 aAddr aPtr offset, ldGlobalF32 aValue aAddr,
+    addU32 bAddr bPtr offset, ldGlobalF32 bValue bAddr,
+    mulF32 aValue aValue wdReg, mulF32 acc lrReg s0, mulF32 acc acc bValue,
+    subF32 aValue aValue acc, stGlobalF32 aAddr aValue,
+    ret
+]
+
+pub muonUpdInitMem : Memory
+muonUpdInitMem = [ 100, 200,  3, 5,  999 ]
+
+pub muonUpdExpectedMem : Memory
+muonUpdExpectedMem = [ 80, 200,  3, 5,  999 ]
+
+pub qkClipRegs : ℕ → Regs
+qkClipRegs idx = [
+    (index, u32 idx), (count, u32 1),
+    (aPtr, u32 0), (bPtr, u32 4), (cPtr, u32 8),
+    (s0, f32 1000), (s1, f32 10), (p, boolean false)
+]
+
+pub qkClipCode : List Instr
+qkClipCode = [
+    setpGeU32 p index count, braIf p 14,
+    ldGlobalF32 cValue cPtr, maxF32 denomReg cValue s1,
+    divF32 acc s0 denomReg, sqrtF32 acc acc,
+    ldGlobalF32 aValue aPtr, mulF32 aValue aValue acc, divF32 aValue aValue s1, stGlobalF32 aPtr aValue,
+    ldGlobalF32 bValue bPtr, mulF32 bValue bValue acc, divF32 bValue bValue s1, stGlobalF32 bPtr bValue,
+    ret
+]
+
+pub qkClipHighMem : Memory
+qkClipHighMem = [ 100, 100,  40,  999 ]
+
+pub qkClipHighExpected : Memory
+qkClipHighExpected = [ 50, 50,  40,  999 ]
+
+pub qkClipSafeMem : Memory
+qkClipSafeMem = [ 100, 100,  6,  999 ]
+
+pub qkClipZeroMem : Memory
+qkClipZeroMem = [ 100, 100,  0,  999 ]
+
+pub muonHotloadAdmit : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+muonHotloadAdmit tau betaPct nsIters maxDocRun lrScaled prevGen nextGen =
+    leb 10 tau && leb tau 500 && leb 80 betaPct && leb betaPct 99
+    && leb 3 nsIters && leb nsIters 7 && leb 1 maxDocRun && leb maxDocRun 2
+    && leb 1 lrScaled && leb lrScaled 500 && ltb prevGen nextGen
+
+pub unfolding MuonV3Computes =
+    (muonMomRegs, muonMomFusedCode, muonMomRefCode, muonMomInitMem, muonMomExpectedMem,
+     muonUpdRegs, muonUpdFusedCode, muonUpdInitMem, muonUpdExpectedMem,
+     qkClipRegs, qkClipCode, qkClipHighMem, qkClipHighExpected, qkClipSafeMem, qkClipZeroMem,
+     muonHotloadAdmit)
+
+pub muonMomFusedCorrect :
+    runThreads muonMomFusedCode muonMomRegs [ 0, 1, 2 ] muonMomInitMem 32 ≡ some muonMomExpectedMem
+unfolding SyntaxComputes MemoryComputes InterpComputes TrainV3Computes MuonV3Computes
+muonMomFusedCorrect = refl
+
+pub muonMomFusedEqRef :
+    runThreads muonMomFusedCode muonMomRegs [ 0, 1, 2 ] muonMomInitMem 32
+    ≡ runThreads muonMomRefCode muonMomRegs [ 0, 1, 2 ] muonMomInitMem 32
+unfolding SyntaxComputes MemoryComputes InterpComputes TrainV3Computes MuonV3Computes
+muonMomFusedEqRef = refl
+
+pub muonUpdFusedCorrect :
+    runThreads muonUpdFusedCode muonUpdRegs [ 0, 1, 2 ] muonUpdInitMem 32 ≡ some muonUpdExpectedMem
+unfolding SyntaxComputes MemoryComputes InterpComputes TrainV3Computes MuonV3Computes
+muonUpdFusedCorrect = refl
+
+pub qkClipHighClampsExact :
+    runThreads qkClipCode qkClipRegs [ 0, 1 ] qkClipHighMem 32 ≡ some qkClipHighExpected
+unfolding SyntaxComputes MemoryComputes InterpComputes TrainV3Computes MuonV3Computes
+qkClipHighClampsExact = refl
+
+pub qkClipSafeIsIdentity :
+    runThreads qkClipCode qkClipRegs [ 0, 1 ] qkClipSafeMem 32 ≡ some qkClipSafeMem
+unfolding SyntaxComputes MemoryComputes InterpComputes TrainV3Computes MuonV3Computes
+qkClipSafeIsIdentity = refl
+
+pub qkClipZeroSafeNoDiv0 :
+    runThreads qkClipCode qkClipRegs [ 0 ] qkClipZeroMem 32 ≡ some qkClipZeroMem
+unfolding SyntaxComputes MemoryComputes InterpComputes TrainV3Computes MuonV3Computes
+qkClipZeroSafeNoDiv0 = refl
+
+pub muonHotloadValidAdmits : muonHotloadAdmit 100 95 5 2 60 1 2 ≡ true
+unfolding MuonV3Computes
+muonHotloadValidAdmits = refl
+
+pub muonHotloadRejectsBadTau : muonHotloadAdmit 5 95 5 2 60 1 2 ≡ false
+unfolding MuonV3Computes
+muonHotloadRejectsBadTau = refl
+
+pub muonHotloadRejectsBadNS : muonHotloadAdmit 100 95 2 2 60 1 2 ≡ false
+unfolding MuonV3Computes
+muonHotloadRejectsBadNS = refl
+
+pub muonHotloadRejectsLongDocRun : muonHotloadAdmit 100 95 5 8 60 1 2 ≡ false
+unfolding MuonV3Computes
+muonHotloadRejectsLongDocRun = refl

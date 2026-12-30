@@ -1,0 +1,235 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- PTXModel v3 Interpreter: v2 + divF32, sqrtF32, maxF32, divU32.
+from PTXModelV3.Memory use Memory, loadF32, loadV4F32, storeF32, storeV4F32
+from PTXModelV3.Syntax use
+    Instr, Reg, Regs, fadd, fdiv, ffma, fmax, fmul, fsqrt, fsub, getBool, getF32, getU32, setReg
+from PTXModelV3.Syntax.Instr use
+    addF32, addU32, braIf, divF32, divU32, fmaF32, ldGlobalF32, ldGlobalV4F32, maxF32,
+    mulF32, mulU32Imm, remU32, ret, setpGeU32, sqrtF32, stGlobalF32, stGlobalV4F32, subF32
+from PTXModelV3.Syntax.Value use boolean, f32, u32
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+pub record State : Type 0 where
+  pub regs : Regs
+  pub mem : Memory
+  pub pc : ℕ
+  pub halted : Bool
+
+instructionAt : ℕ → List Instr → Option Instr
+instructionAt zero (instr ∷ _) = some instr
+instructionAt (suc n) (_ ∷ rest) = instructionAt n rest
+instructionAt _ [] = none
+
+stepLd : State → Reg → Reg → Option State
+stepLd s dst addrReg = elim (getU32 s.regs addrReg) [
+  | none ↦ none
+  | some addr ↦ elim (loadF32 s.mem addr) [
+    | none ↦ none
+    | some value ↦ some (record s { regs = setReg dst (f32 value) s.regs; pc = s.pc + 1 })
+  ]
+]
+
+stepSt : State → Reg → Reg → Option State
+stepSt s addrReg src = elim (getU32 s.regs addrReg) [
+  | none ↦ none
+  | some addr ↦ elim (getF32 s.regs src) [
+    | none ↦ none
+    | some value ↦ elim (storeF32 s.mem addr value) [
+      | none ↦ none
+      | some next ↦ some (record s { mem = next; pc = s.pc + 1 })
+    ]
+  ]
+]
+
+stepLdV4 : State → Reg → Reg → Reg → Reg → Reg → Option State
+stepLdV4 s r0 r1 r2 r3 addrReg = elim (getU32 s.regs addrReg) [
+  | none ↦ none
+  | some addr ↦ elim (loadV4F32 s.mem addr) [
+    | none ↦ none
+    | some (x0, (x1, (x2, x3))) ↦
+        let rg1 = setReg r0 (f32 x0) s.regs in
+        let rg2 = setReg r1 (f32 x1) rg1 in
+        let rg3 = setReg r2 (f32 x2) rg2 in
+        let rg4 = setReg r3 (f32 x3) rg3 in
+        some (record s { regs = rg4; pc = s.pc + 1 })
+  ]
+]
+
+stepStV4 : State → Reg → Reg → Reg → Reg → Reg → Option State
+stepStV4 s addrReg r0 r1 r2 r3 = elim (getU32 s.regs addrReg) [
+  | none ↦ none
+  | some addr ↦ elim (getF32 s.regs r0) [
+    | none ↦ none
+    | some x0 ↦ elim (getF32 s.regs r1) [
+      | none ↦ none
+      | some x1 ↦ elim (getF32 s.regs r2) [
+        | none ↦ none
+        | some x2 ↦ elim (getF32 s.regs r3) [
+          | none ↦ none
+          | some x3 ↦ elim (storeV4F32 s.mem addr x0 x1 x2 x3) [
+            | none ↦ none
+            | some next ↦ some (record s { mem = next; pc = s.pc + 1 })
+          ]
+        ]
+      ]
+    ]
+  ]
+]
+
+stepAddF : State → Reg → Reg → Reg → Option State
+stepAddF s dst lhs rhs = elim (getF32 s.regs lhs) [
+  | none ↦ none
+  | some left ↦ elim (getF32 s.regs rhs) [
+    | none ↦ none
+    | some right ↦ some (record s { regs = setReg dst (f32 (fadd left right)) s.regs; pc = s.pc + 1 })
+  ]
+]
+
+stepSubF : State → Reg → Reg → Reg → Option State
+stepSubF s dst lhs rhs = elim (getF32 s.regs lhs) [
+  | none ↦ none
+  | some left ↦ elim (getF32 s.regs rhs) [
+    | none ↦ none
+    | some right ↦ some (record s { regs = setReg dst (f32 (fsub left right)) s.regs; pc = s.pc + 1 })
+  ]
+]
+
+stepMulF : State → Reg → Reg → Reg → Option State
+stepMulF s dst lhs rhs = elim (getF32 s.regs lhs) [
+  | none ↦ none
+  | some left ↦ elim (getF32 s.regs rhs) [
+    | none ↦ none
+    | some right ↦ some (record s { regs = setReg dst (f32 (fmul left right)) s.regs; pc = s.pc + 1 })
+  ]
+]
+
+stepDivF : State → Reg → Reg → Reg → Option State
+stepDivF s dst lhs rhs = elim (getF32 s.regs lhs) [
+  | none ↦ none
+  | some left ↦ elim (getF32 s.regs rhs) [
+    | none ↦ none
+    | some right ↦
+        cond (eqb right zero) none
+          (some (record s { regs = setReg dst (f32 (fdiv left right)) s.regs; pc = s.pc + 1 }))
+  ]
+]
+
+stepSqrtF : State → Reg → Reg → Option State
+stepSqrtF s dst src = elim (getF32 s.regs src) [
+  | none ↦ none
+  | some x ↦ some (record s { regs = setReg dst (f32 (fsqrt x)) s.regs; pc = s.pc + 1 })
+]
+
+stepMaxF : State → Reg → Reg → Reg → Option State
+stepMaxF s dst lhs rhs = elim (getF32 s.regs lhs) [
+  | none ↦ none
+  | some left ↦ elim (getF32 s.regs rhs) [
+    | none ↦ none
+    | some right ↦ some (record s { regs = setReg dst (f32 (fmax left right)) s.regs; pc = s.pc + 1 })
+  ]
+]
+
+stepFmaF : State → Reg → Reg → Reg → Reg → Option State
+stepFmaF s dst a b c = elim (getF32 s.regs a) [
+  | none ↦ none
+  | some va ↦ elim (getF32 s.regs b) [
+    | none ↦ none
+    | some vb ↦ elim (getF32 s.regs c) [
+      | none ↦ none
+      | some vc ↦ some (record s { regs = setReg dst (f32 (ffma va vb vc)) s.regs; pc = s.pc + 1 })
+    ]
+  ]
+]
+
+stepAddU : State → Reg → Reg → Reg → Option State
+stepAddU s dst lhs rhs = elim (getU32 s.regs lhs) [
+  | none ↦ none
+  | some left ↦ elim (getU32 s.regs rhs) [
+    | none ↦ none
+    | some right ↦ some (record s { regs = setReg dst (u32 (left + right)) s.regs; pc = s.pc + 1 })
+  ]
+]
+
+stepRemU : State → Reg → Reg → Reg → Option State
+stepRemU s dst lhs rhs = elim (getU32 s.regs lhs) [
+  | none ↦ none
+  | some left ↦ elim (getU32 s.regs rhs) [
+    | none ↦ none
+    | some right ↦
+        cond (eqb right zero) none
+          (some (record s { regs = setReg dst (u32 (left % right)) s.regs; pc = s.pc + 1 }))
+  ]
+]
+
+stepDivU : State → Reg → Reg → Reg → Option State
+stepDivU s dst lhs rhs = elim (getU32 s.regs lhs) [
+  | none ↦ none
+  | some left ↦ elim (getU32 s.regs rhs) [
+    | none ↦ none
+    | some right ↦
+        cond (eqb right zero) none
+          (some (record s { regs = setReg dst (u32 (left / right)) s.regs; pc = s.pc + 1 }))
+  ]
+]
+
+stepMul : State → Reg → Reg → ℕ → Option State
+stepMul s dst src imm = elim (getU32 s.regs src) [
+  | none ↦ none
+  | some value ↦ some (record s { regs = setReg dst (u32 (value * imm)) s.regs; pc = s.pc + 1 })
+]
+
+stepSetp : State → Reg → Reg → Reg → Option State
+stepSetp s dst lhs rhs = elim (getU32 s.regs lhs) [
+  | none ↦ none
+  | some left ↦ elim (getU32 s.regs rhs) [
+    | none ↦ none
+    | some right ↦ some (record s { regs = setReg dst (boolean (leb right left)) s.regs; pc = s.pc + 1 })
+  ]
+]
+
+stepBra : State → Reg → ℕ → Option State
+stepBra s condition target = elim (getBool s.regs condition) [
+  | none ↦ none
+  | some take ↦ cond take (some (record s { pc = target })) (some (record s { pc = s.pc + 1 }))
+]
+
+stepInstr : State → Instr → Option State
+stepInstr s instr = elim instr [
+  | ret ↦ some (record s { halted = true })
+  | ldGlobalF32 dst addr ↦ stepLd s dst addr
+  | stGlobalF32 addr src ↦ stepSt s addr src
+  | ldGlobalV4F32 r0 r1 r2 r3 addr ↦ stepLdV4 s r0 r1 r2 r3 addr
+  | stGlobalV4F32 addr r0 r1 r2 r3 ↦ stepStV4 s addr r0 r1 r2 r3
+  | addF32 dst lhs rhs ↦ stepAddF s dst lhs rhs
+  | subF32 dst lhs rhs ↦ stepSubF s dst lhs rhs
+  | mulF32 dst lhs rhs ↦ stepMulF s dst lhs rhs
+  | divF32 dst lhs rhs ↦ stepDivF s dst lhs rhs
+  | sqrtF32 dst src ↦ stepSqrtF s dst src
+  | maxF32 dst lhs rhs ↦ stepMaxF s dst lhs rhs
+  | fmaF32 dst a b c ↦ stepFmaF s dst a b c
+  | addU32 dst lhs rhs ↦ stepAddU s dst lhs rhs
+  | remU32 dst lhs rhs ↦ stepRemU s dst lhs rhs
+  | divU32 dst lhs rhs ↦ stepDivU s dst lhs rhs
+  | mulU32Imm dst src imm ↦ stepMul s dst src imm
+  | setpGeU32 dst lhs rhs ↦ stepSetp s dst lhs rhs
+  | braIf cond target ↦ stepBra s cond target
+]
+
+step : List Instr → State → Option State
+step code s = elim (instructionAt s.pc code) [ none ↦ none | some instr ↦ stepInstr s instr ]
+
+run : List Instr → State → ℕ → Option State
+run code s zero = none
+run code s (suc fuel) =
+    cond s.halted (some s) (elim (step code s) [ none ↦ none | some next ↦ run code next fuel ])
+
+pub runMemory : List Instr → State → ℕ → Option Memory
+runMemory code s fuel = elim (run code s fuel) [ none ↦ none | some state ↦ some state.mem ]
+
+pub unfolding InterpComputes = (instructionAt, stepLd, stepSt, stepLdV4, stepStV4,
+    stepAddF, stepSubF, stepMulF, stepDivF, stepSqrtF, stepMaxF, stepFmaF,
+    stepAddU, stepRemU, stepDivU, stepMul, stepSetp, stepBra, stepInstr, step, run, runMemory)
