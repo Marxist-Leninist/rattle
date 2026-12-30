@@ -576,6 +576,42 @@ class Windows(ForeignBase):
         self.assertEqual(seen[0][seen[0].index("--crate-name") + 1], "kernels")
         self.assertTrue((folder / "target/ptx/kernels.ptx").is_file())
 
+    def test_ptx_subcommand_emits_jetson_sm87_and_cubin(self):
+        self.fake.refusal = None
+        folder = self.project("kernels")
+        write(folder / "src/lib.rt", '#[kernel] pub unsafe fn vadd() {}\n')
+        os.unlink(folder / "src/main.rt")
+        emit_ptx = self.compiler / "emit_ptx.exe"
+        emit_ptx.write_bytes(b"MZ")
+        (self.compiler / "std/core.rtb").write_bytes(b"bodies")
+        fake_ptxas = self.compiler / ("ptxas.exe" if cargo_rattle.IS_WINDOWS else "ptxas")
+        fake_ptxas.write_bytes(b"#!/bin/sh\n")
+        fake_ptxas.chmod(0o755)
+        seen = []
+
+        def fake_with_ptx(command, cwd):
+            name = Path(command[0]).name
+            if name == "emit_ptx.exe":
+                seen.append(list(command))
+                Path(command[command.index("--output") + 1]).write_text(".version 8.0\n.target sm_87\n", encoding="utf-8")
+                return 0, "", ""
+            if name in ("ptxas", "ptxas.exe"):
+                seen.append(list(command))
+                Path(command[command.index("-o") + 1]).write_bytes(b"\x7fELFcubin")
+                return 0, "", ""
+            return self.fake(command, cwd)
+
+        with mock.patch.object(cargo_rattle, "run_compiler", fake_with_ptx), mock.patch.dict(
+            os.environ, {"PTXAS": str(fake_ptxas)}
+        ):
+            code, _, err = self.run_in(folder, "ptx", "--compiler", str(self.compiler), "--target", "sm_87", "--cubin")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0][seen[0].index("--target") + 1], "sm_87")
+        self.assertIn("--gpu-name=sm_87", seen[1])
+        self.assertTrue((folder / "target/ptx/kernels.ptx").is_file())
+        self.assertTrue((folder / "target/ptx/kernels.sm_87.cubin").is_file())
+
 
 REAL = os.environ.get("RATTLE_COMPILER")
 

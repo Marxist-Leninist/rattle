@@ -1,0 +1,123 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure-Rattle GPU test kernels exercising NVIDIA Jetson AGX Orin (`sm_87`) builtins:
+//! `fma.rn.f32`, `div.rn.f32`, `prmt.b32`, `mov.b32` bitcasts, `ld.global.nc.{u8,u16,u32,u64,f32}`,
+//! `shfl.sync.down.b32`, `rsqrt.approx.f32`, `ex2.approx.f32`, and Ampere BF16 FMA.
+
+#![targets("x86_64-linux", "x86_64-windows")]
+
+unsafe extern "C" {
+    safe fn rattle_gpu_thread_index_x() -> u32;
+    safe fn rattle_gpu_block_index_x() -> u32;
+    safe fn rattle_gpu_block_dim_x() -> u32;
+    safe fn rattle_gpu_fma_rn_f32(a: f32, b: f32, c: f32) -> f32;
+    safe fn rattle_gpu_div_rn_f32(a: f32, b: f32) -> f32;
+    safe fn rattle_gpu_prmt_b32(a: u32, b: u32, sel: u32) -> u32;
+    safe fn rattle_gpu_f32_from_bits(bits: u32) -> f32;
+    safe fn rattle_gpu_f32_to_bits(value: f32) -> u32;
+    unsafe fn rattle_gpu_ld_global_nc_u8(ptr: *const u8) -> u8;
+    unsafe fn rattle_gpu_ld_global_nc_u16(ptr: *const u16) -> u16;
+    unsafe fn rattle_gpu_ld_global_nc_u32(ptr: *const u32) -> u32;
+    unsafe fn rattle_gpu_ld_global_nc_u64(ptr: *const u64) -> u64;
+    unsafe fn rattle_gpu_ld_global_nc_f32(ptr: *const f32) -> f32;
+    safe fn rattle_gpu_bf16_to_f32(bits: u16) -> f32;
+    safe fn rattle_gpu_f32_to_bf16(value: f32) -> u16;
+    safe fn rattle_gpu_fma_bf16(a: u16, b: u16, c: u16) -> u16;
+    safe fn rattle_gpu_rsqrt_approx_f32(x: f32) -> f32;
+    safe fn rattle_gpu_ex2_approx_f32(x: f32) -> f32;
+}
+
+#[inline]
+fn index() -> usize {
+    let block = rattle_gpu_block_index_x().wrapping_mul(rattle_gpu_block_dim_x());
+    block.wrapping_add(rattle_gpu_thread_index_x()) as usize
+}
+
+/// # Safety
+///
+/// `a`, `b`, `c`, `out_fma`, and `out_div` each hold at least `n` `f32` elements.
+#[kernel]
+pub unsafe fn sm87_fma_div(
+    a: *const f32,
+    b: *const f32,
+    c: *const f32,
+    out_fma: *mut f32,
+    out_div: *mut f32,
+    n: u32,
+) {
+    let i = index();
+    if i >= n as usize {
+        return;
+    }
+    unsafe {
+        let va = rattle_gpu_ld_global_nc_f32(a.add(i));
+        let vb = rattle_gpu_ld_global_nc_f32(b.add(i));
+        let vc = rattle_gpu_ld_global_nc_f32(c.add(i));
+        let fma = rattle_gpu_fma_rn_f32(va, vb, vc);
+        let q = rattle_gpu_div_rn_f32(fma, vb);
+        *out_fma.add(i) = fma;
+        *out_div.add(i) = q;
+    }
+}
+
+/// # Safety
+///
+/// `u8s`, `u16s`, `u32s`, `u64s`, and `out` each hold at least `n` elements (`out` holds `4 * n` u32 words).
+#[kernel]
+pub unsafe fn sm87_nc_prmt_bits(
+    u8s: *const u8,
+    u16s: *const u16,
+    u32s: *const u32,
+    u64s: *const u64,
+    out: *mut u32,
+    n: u32,
+) {
+    let i = index();
+    if i >= n as usize {
+        return;
+    }
+    unsafe {
+        let b0 = rattle_gpu_ld_global_nc_u8(u8s.add(i)) as u32;
+        let h0 = rattle_gpu_ld_global_nc_u16(u16s.add(i)) as u32;
+        let w0 = rattle_gpu_ld_global_nc_u32(u32s.add(i));
+        let q0 = rattle_gpu_ld_global_nc_u64(u64s.add(i));
+        // Byte-swap `w0` using `prmt.b32` selector 0x0123.
+        let swapped = rattle_gpu_prmt_b32(w0, 0u32, 0x0123u32);
+        // Round-trip a float bit pattern via f32_from_bits / f32_to_bits.
+        let rt = rattle_gpu_f32_to_bits(rattle_gpu_f32_from_bits(w0));
+        let dst = out.add(4 * i);
+        *dst = b0.wrapping_add(h0.wrapping_shl(8));
+        *dst.add(1) = swapped;
+        *dst.add(2) = rt;
+        *dst.add(3) = (q0 ^ (q0 >> 32)) as u32;
+    }
+}
+
+/// # Safety
+///
+/// `x`, `y`, `z`, and `out_bf16` hold at least `n` `u16` BF16 values; `out_sfu` holds `2 * n` `f32` values.
+#[kernel]
+pub unsafe fn sm87_bf16_sfu(
+    x: *const u16,
+    y: *const u16,
+    z: *const u16,
+    out_bf16: *mut u16,
+    out_sfu: *mut f32,
+    n: u32,
+) {
+    let i = index();
+    if i >= n as usize {
+        return;
+    }
+    unsafe {
+        let bx = rattle_gpu_ld_global_nc_u16(x.add(i));
+        let by = rattle_gpu_ld_global_nc_u16(y.add(i));
+        let bz = rattle_gpu_ld_global_nc_u16(z.add(i));
+        let acc = rattle_gpu_fma_bf16(bx, by, bz);
+        let wide = rattle_gpu_bf16_to_f32(acc);
+        *out_bf16.add(i) = rattle_gpu_f32_to_bf16(wide);
+        *out_sfu.add(2 * i) = rattle_gpu_rsqrt_approx_f32(rattle_gpu_bf16_to_f32(bx));
+        *out_sfu.add(2 * i + 1) = rattle_gpu_ex2_approx_f32(rattle_gpu_bf16_to_f32(by));
+    }
+}

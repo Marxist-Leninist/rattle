@@ -125,6 +125,47 @@ impl<T: Element> Drop for Pinned<'_, T> {
     }
 }
 
+/// Numbers in CUDA Unified / Managed memory (`cuMemAllocManaged`, `CU_MEM_ATTACH_GLOBAL`).
+/// Zero-copy on integrated unified-RAM hardware such as NVIDIA Jetson AGX Orin.
+pub struct Managed<'g, T: Element> {
+    pub(crate) gpu: &'g Gpu,
+    address: Address,
+    length: usize,
+    element: PhantomData<T>,
+}
+
+impl<T: Element> Managed<'_, T> {
+    pub fn len(&self) -> usize { self.length }
+    pub fn is_empty(&self) -> bool { self.length == 0 }
+    pub fn arg(&self) -> Arg { Arg::U64(self.address) }
+}
+
+impl<T: Element> std::ops::Deref for Managed<'_, T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        if self.length == 0 { return &[]; }
+        // SAFETY: `cuMemAllocManaged` returned host-accessible unified memory for `self.length` elements.
+        unsafe { std::slice::from_raw_parts(self.address as *const T, self.length) }
+    }
+}
+
+impl<T: Element> std::ops::DerefMut for Managed<'_, T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        if self.length == 0 { return &mut []; }
+        // SAFETY: as above, with mutable borrow of `self`.
+        unsafe { std::slice::from_raw_parts_mut(self.address as *mut T, self.length) }
+    }
+}
+
+impl<T: Element> Drop for Managed<'_, T> {
+    fn drop(&mut self) {
+        if self.address != 0 && self.gpu.enter().is_ok() {
+            // SAFETY: freed once via `cuMemFree_v2`.
+            unsafe { (self.gpu.api.memory_free)(self.address) };
+        }
+    }
+}
+
 impl Gpu {
     /// So many numbers in the device's memory, all 0.
     pub fn buffer<T: Element>(&self, length: usize) -> Result<Buffer<'_, T>, Error> {
@@ -154,6 +195,28 @@ impl Gpu {
         let buffer = self.buffer(numbers.len())?;
         buffer.write(numbers)?;
         Ok(buffer)
+    }
+
+    /// Zero-initialized CUDA Unified / Managed memory (zero-copy on Jetson unified RAM).
+    pub fn managed<T: Element>(&self, length: usize) -> Result<Managed<'_, T>, Error> {
+        let size = bytes::<T>(length)?;
+        let api = self.managed_api()?;
+        self.enter()?;
+        let mut address = 0;
+        if size > 0 {
+            // SAFETY: `address` is a valid out-pointer; `CU_MEM_ATTACH_GLOBAL` = 1.
+            result("cuMemAllocManaged", unsafe { (api.memory_alloc_managed)(&mut address, size, 1) })?;
+            // SAFETY: managed memory is host-accessible immediately for `size` bytes.
+            unsafe { std::ptr::write_bytes(address as *mut u8, 0, size) };
+        }
+        Ok(Managed { gpu: self, address, length, element: PhantomData })
+    }
+
+    /// Unified / Managed memory initialized from `numbers` without a separate H2D copy.
+    pub fn managed_from<T: Element>(&self, numbers: &[T]) -> Result<Managed<'_, T>, Error> {
+        let mut buf = self.managed(numbers.len())?;
+        buf.copy_from_slice(numbers);
+        Ok(buf)
     }
 
     /// So many numbers in pinned memory of the host, all 0.

@@ -52,9 +52,22 @@ mod platform {
     const RTLD_NOW: c_int = 2;
 
     pub fn open() -> Option<*mut c_void> {
-        // SAFETY: the name ends in 0.
-        let library = unsafe { dlopen(c"libcuda.so.1".as_ptr(), RTLD_NOW) };
-        (!library.is_null()).then_some(library)
+        // Try standard SONAME first, then NVIDIA Jetson / L4T Tegra library paths.
+        const CANDIDATES: [&std::ffi::CStr; 5] = [
+            c"libcuda.so.1",
+            c"/usr/lib/aarch64-linux-gnu/libcuda.so.1",
+            c"/usr/lib/aarch64-linux-gnu/nvidia/libcuda.so.1",
+            c"/usr/lib/aarch64-linux-gnu/tegra/libcuda.so.1",
+            c"/opt/nvidia/l4t-gpu-libs/nvgpu/libcuda.so.1",
+        ];
+        for candidate in CANDIDATES {
+            // SAFETY: each candidate is a NUL-terminated C string.
+            let library = unsafe { dlopen(candidate.as_ptr(), RTLD_NOW) };
+            if !library.is_null() {
+                return Some(library);
+            }
+        }
+        None
     }
 
     /// # Safety
@@ -88,6 +101,7 @@ macro_rules! api {
         pub struct Api {
             $(pub $field: unsafe extern "system" fn($($argument),*) -> c_int,)*
             pub graphs: Result<GraphApi, &'static str>,
+            pub managed: Result<ManagedApi, &'static str>,
         }
 
         impl Api {
@@ -105,6 +119,7 @@ macro_rules! api {
                         unsafe { std::mem::transmute::<*mut c_void, unsafe extern "system" fn($($argument),*) -> c_int>(symbol) }
                     },)*
                     graphs: GraphApi::load(library),
+                    managed: ManagedApi::load(library),
                 })
             }
         }
@@ -146,10 +161,17 @@ optional_api! {
     }
 }
 
+optional_api! {
+    ManagedApi {
+        memory_alloc_managed = "cuMemAllocManaged"(*mut Address, usize, c_uint);
+    }
+}
+
 api! {
     init = "cuInit"(c_uint);
     device_get = "cuDeviceGet"(*mut c_int, c_int);
     device_get_name = "cuDeviceGetName"(*mut c_char, c_int, c_int);
+    device_get_attribute = "cuDeviceGetAttribute"(*mut c_int, c_int, c_int);
     context_retain = "cuDevicePrimaryCtxRetain"(*mut Handle, c_int);
     context_release = "cuDevicePrimaryCtxRelease_v2"(c_int);
     context_set_current = "cuCtxSetCurrent"(Handle);

@@ -41,3 +41,14 @@ The worker gives a request 60 seconds from accept through the last write. It exi
 ## Tests
 
 `bash stack/test.sh gpu-core gpu` exercises the split, gather and loopback exchange without a GPU. The launch tests skip when there is no driver or device. The host has been tested on Windows 11 with an RTX 5070 and on Linux with RTX 3090 and RTX 5090 GPUs. Multi-device and multi-machine runs were tested on Linux workers.
+
+## NVIDIA Jetson AGX Orin (`sm_87`) & Unified Memory
+
+`stack/gpu` automatically probes standard Linux and NVIDIA Jetson/L4T `libcuda.so.1` locations, reports the GPU's
+compute capability (`Gpu::compute_capability`, `Gpu::ptx_target` -> `"sm_87"` on Orin) and integrated unified-RAM
+status (`Gpu::is_integrated`, `Gpu::supports_managed_memory`), supports zero-copy CUDA Unified Memory via
+`Gpu::managed` / `Gpu::managed_from` (`Managed<T>`), and can load precompiled ELF CUBINs via `Gpu::load_cubin(cubin, ptx)`
+while preserving argument count and type verification against the matching PTX signatures.
+
+On `aarch64` Linux (Jetson AGX Orin), where no prebuilt Rattle compiler binary exists yet, `stack/gpu-core` and
+`stack/gpu` build and pass natively with `rustc --edition 2024` (and `emit_ptx --target sm_87` emits Orin PTX).

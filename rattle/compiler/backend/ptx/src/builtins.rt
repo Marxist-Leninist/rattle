@@ -56,6 +56,18 @@ pub enum Builtin {
     RsqrtApproxF32,
     /// `rattle_gpu_ex2_approx_f32(x: f32) -> f32`, fast approximate base-2 exponential (`ex2.approx.f32`).
     Ex2ApproxF32,
+    /// `rattle_gpu_fma_rn_f32(a: f32, b: f32, c: f32) -> f32`, IEEE-754 single-rounding `fma.rn.f32`.
+    FmaRnF32,
+    /// `rattle_gpu_div_rn_f32(a: f32, b: f32) -> f32`, IEEE-754 round-to-nearest-even `div.rn.f32`.
+    DivRnF32,
+    /// `rattle_gpu_prmt_b32(a: u32, b: u32, sel: u32) -> u32`, 32-bit byte permute (`prmt.b32`).
+    PrmtB32,
+    /// `rattle_gpu_f32_from_bits(bits: u32) -> f32`, raw 32-bit register reinterpretation (`mov.b32`).
+    F32FromBits,
+    /// `rattle_gpu_f32_to_bits(value: f32) -> u32`, raw 32-bit register reinterpretation (`mov.b32`).
+    F32ToBits,
+    /// `rattle_gpu_ld_global_nc_TYPE(ptr: *const TYPE) -> TYPE`, read-only texture-cache global load (`ld.global.nc.*`).
+    LdGlobalNc { suffix: &'static str, class: Class },
 }
 
 impl Builtin {
@@ -86,6 +98,16 @@ impl Builtin {
             "rattle_gpu_dp4a_u32_s32" => Some(Builtin::Dp4aU32S32),
             "rattle_gpu_rsqrt_approx_f32" => Some(Builtin::RsqrtApproxF32),
             "rattle_gpu_ex2_approx_f32" => Some(Builtin::Ex2ApproxF32),
+            "rattle_gpu_fma_rn_f32" => Some(Builtin::FmaRnF32),
+            "rattle_gpu_div_rn_f32" => Some(Builtin::DivRnF32),
+            "rattle_gpu_prmt_b32" => Some(Builtin::PrmtB32),
+            "rattle_gpu_f32_from_bits" => Some(Builtin::F32FromBits),
+            "rattle_gpu_f32_to_bits" => Some(Builtin::F32ToBits),
+            "rattle_gpu_ld_global_nc_u8" => Some(Builtin::LdGlobalNc { suffix: "u8", class: Class::Int(IntTy::U8) }),
+            "rattle_gpu_ld_global_nc_u16" => Some(Builtin::LdGlobalNc { suffix: "u16", class: Class::Int(IntTy::U16) }),
+            "rattle_gpu_ld_global_nc_u32" => Some(Builtin::LdGlobalNc { suffix: "u32", class: Class::Int(IntTy::U32) }),
+            "rattle_gpu_ld_global_nc_u64" => Some(Builtin::LdGlobalNc { suffix: "u64", class: Class::Int(IntTy::U64) }),
+            "rattle_gpu_ld_global_nc_f32" => Some(Builtin::LdGlobalNc { suffix: "f32", class: Class::Float(Format::Binary32) }),
             _ => atomic(symbol.strip_prefix("rattle_gpu_atomic_")?),
         }
     }
@@ -142,9 +164,9 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
     /// Multiplying by 1 or -1 is exact. Adding -0 preserves the sign of a zero product.
     fn half_arithmetic(&mut self, op: &str, ty: &str) {
         let expansion = match (self.module.target, ty, op) {
-            (Target::Sm80, "bf16", "add") => Some(("0x3f80", "%h0, %h2, %h1")),
-            (Target::Sm80, "bf16", "sub") => Some(("0xbf80", "%h1, %h2, %h0")),
-            (Target::Sm80, "bf16", "mul") => Some(("0x8000", "%h0, %h1, %h2")),
+            (Target::Sm80 | Target::Sm87, "bf16", "add") => Some(("0x3f80", "%h0, %h2, %h1")),
+            (Target::Sm80 | Target::Sm87, "bf16", "sub") => Some(("0xbf80", "%h1, %h2, %h0")),
+            (Target::Sm80 | Target::Sm87, "bf16", "mul") => Some(("0x8000", "%h0, %h1, %h2")),
             _ => None,
         };
         if let Some((constant, operands)) = expansion {
@@ -174,7 +196,7 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
 
         if let Builtin::Narrow(ty) | Builtin::Widen(ty) | Builtin::Half { ty, .. } = builtin {
             if ty == "bf16" && matches!(self.module.target, Target::Sm70 | Target::Sm75) {
-                return Err(String::from("BF16 requires sm_80 or newer. Use --target sm_80 for those GPUs."));
+                return Err(String::from("BF16 requires sm_80 or newer. Use --target sm_80, sm_87 (Jetson Orin), or sm_90 for those GPUs."));
             }
             self.uses_half = true;
         }
@@ -268,6 +290,50 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
                 if given.len() == 1 && given[0] == Class::Float(Format::Binary32) =>
             {
                 self.instruction(&format!("ex2.approx.f32 {to}, {}", values[0].text));
+            }
+            (Builtin::FmaRnF32, Some((to, Class::Float(Format::Binary32))))
+                if given.len() == 3
+                    && given[0] == Class::Float(Format::Binary32)
+                    && given[1] == Class::Float(Format::Binary32)
+                    && given[2] == Class::Float(Format::Binary32) =>
+            {
+                self.instruction(&format!(
+                    "fma.rn.f32 {to}, {}, {}, {}",
+                    values[0].text, values[1].text, values[2].text
+                ));
+            }
+            (Builtin::DivRnF32, Some((to, Class::Float(Format::Binary32))))
+                if given.len() == 2
+                    && given[0] == Class::Float(Format::Binary32)
+                    && given[1] == Class::Float(Format::Binary32) =>
+            {
+                self.instruction(&format!("div.rn.f32 {to}, {}, {}", values[0].text, values[1].text));
+            }
+            (Builtin::PrmtB32, Some((to, Class::Int(IntTy::U32))))
+                if given.len() == 3
+                    && given[0] == Class::Int(IntTy::U32)
+                    && given[1] == Class::Int(IntTy::U32)
+                    && given[2] == Class::Int(IntTy::U32) =>
+            {
+                self.instruction(&format!(
+                    "prmt.b32 {to}, {}, {}, {}",
+                    values[0].text, values[1].text, values[2].text
+                ));
+            }
+            (Builtin::F32FromBits, Some((to, Class::Float(Format::Binary32))))
+                if given.len() == 1 && given[0] == Class::Int(IntTy::U32) =>
+            {
+                self.instruction(&format!("mov.b32 {to}, {}", values[0].text));
+            }
+            (Builtin::F32ToBits, Some((to, Class::Int(IntTy::U32))))
+                if given.len() == 1 && given[0] == Class::Float(Format::Binary32) =>
+            {
+                self.instruction(&format!("mov.b32 {to}, {}", values[0].text));
+            }
+            (Builtin::LdGlobalNc { suffix, class }, Some((to, result)))
+                if result == class && given.len() == 1 && given[0] == Class::Pointer =>
+            {
+                self.instruction(&format!("ld.global.nc.{suffix} {to}, [{}]", values[0].text));
             }
             (Builtin::Atomic { instruction, class, values: count }, Some((to, result)))
                 if result == class

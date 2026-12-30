@@ -100,3 +100,19 @@ for module in narrow.ptx hopper.ptx; do
         exit 1
     fi
 done
+
+# NVIDIA Jetson AGX Orin (Ampere sm_87): BF16 expands via fma.rn.bf16 and SM87 builtins emit cleanly.
+"$emit_ptx" --target sm_87 --crate-name narrow --output orin.ptx narrow.bodies core.bodies
+grep -q '^\.target sm_87$' orin.ptx
+[[ $(grep -Fc 'fma.rn.bf16 ' orin.ptx) == 4 ]]
+if sed -n '/^\.visible \.entry native_/,/^}/p' orin.ptx | grep -F '.f32'; then
+    echo "native half arithmetic used f32 in orin.ptx"
+    exit 1
+fi
+
+"$rattle" bodies "${options[@]}" --crate-name jetson_sm87 --lossy-casts jetson_sm87 --output jetson_sm87.bodies "$here/kernels/jetson_sm87.rt"
+"$emit_ptx" --target sm_87 --crate-name jetson_sm87 --output jetson_sm87.ptx jetson_sm87.bodies core.bodies
+grep -q '^\.target sm_87$' jetson_sm87.ptx
+for insn in "fma.rn.f32 " "div.rn.f32 " "prmt.b32 " "ld.global.nc.u8 " "ld.global.nc.u16 " "ld.global.nc.u32 " "ld.global.nc.u64 " "ld.global.nc.f32 " "fma.rn.bf16 " "rsqrt.approx.f32 " "ex2.approx.f32 "; do
+    grep -Fq "$insn" jetson_sm87.ptx || { echo "missing $insn in jetson_sm87.ptx"; exit 1; }
+done

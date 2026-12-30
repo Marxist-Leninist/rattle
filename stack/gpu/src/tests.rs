@@ -292,3 +292,74 @@ fn a_failed_or_panicking_capture_leaves_the_stream_usable_and_cross_gpu_is_refus
     stream.scope(|scope| unsafe { scope.replay(&graph2) }).unwrap();
     assert_eq!(&host_out[..], &numbers(count, 10.0)[..]);
 }
+
+
+#[test]
+fn device_reports_compute_capability_and_ptx_target() {
+    let Some(gpu) = first() else { return };
+    let (major, minor) = gpu.compute_capability().unwrap();
+    assert!(major >= 5, "unexpected compute capability {major}.{minor}");
+    assert_eq!(gpu.ptx_target().unwrap(), format!("sm_{major}{minor}"));
+    let _integrated = gpu.is_integrated().unwrap();
+    let _managed = gpu.supports_managed_memory().unwrap();
+}
+
+#[test]
+fn managed_unified_memory_runs_zero_copy_kernel() {
+    let Some(gpu) = first() else { return };
+    if !gpu.supports_managed_memory().unwrap() {
+        return;
+    }
+    let module = gpu.load(ADD).unwrap();
+    let count = 4096usize;
+    let a = gpu.managed_from(&numbers(count, 2.0)).unwrap();
+    let b = gpu.managed_from(&numbers(count, 3.5)).unwrap();
+    let mut out = gpu.managed::<f32>(count + 17).unwrap();
+    for v in &mut out[count..] {
+        *v = -7.0;
+    }
+    let launch = Launch::over(count as u32, 256).unwrap();
+    let args = [a.arg(), b.arg(), out.arg(), Arg::U32(count as u32)];
+    // SAFETY: `a`, `b`, `out` hold >= `count` elements in unified memory.
+    unsafe { module.launch("vector_add", &launch, &args).unwrap() };
+    let mut expected = numbers(count, 5.5);
+    expected.resize(count + 17, -7.0);
+    assert_eq!(&out[..], &expected[..]);
+}
+
+#[test]
+fn precompiled_cubin_loads_matches_ptx_and_rejects_corrupt_header() {
+    let Some(gpu) = first() else { return };
+    assert!(matches!(gpu.load_cubin(b"not-elf", ADD), Err(Error::Module(_))));
+    let ptxas = ["/usr/local/cuda/bin/ptxas", "ptxas"]
+        .into_iter()
+        .find(|cand| std::process::Command::new(cand).arg("--version").output().is_ok());
+    let Some(ptxas) = ptxas else { return };
+    let target = gpu.ptx_target().unwrap();
+    let tmp = std::env::temp_dir();
+    let pid = std::process::id();
+    let ptx_path = tmp.join(format!("rattle_gpu_test_{pid}.ptx"));
+    let cubin_path = tmp.join(format!("rattle_gpu_test_{pid}.cubin"));
+    std::fs::write(&ptx_path, ADD).unwrap();
+    let status = std::process::Command::new(ptxas)
+        .args([format!("--gpu-name={target}"), String::from("-O3"), String::from("-o")])
+        .arg(&cubin_path)
+        .arg(&ptx_path)
+        .status()
+        .unwrap();
+    let _ = std::fs::remove_file(&ptx_path);
+    assert!(status.success(), "ptxas failed for {target}");
+    let cubin = std::fs::read(&cubin_path).unwrap();
+    let _ = std::fs::remove_file(&cubin_path);
+    let module = gpu.load_cubin(&cubin, ADD).unwrap();
+    let count = 1024usize;
+    let a = gpu.buffer_from(&numbers(count, 1.25)).unwrap();
+    let b = gpu.buffer_from(&numbers(count, 2.75)).unwrap();
+    let out = gpu.buffer::<f32>(count).unwrap();
+    let launch = Launch::over(count as u32, 256).unwrap();
+    // SAFETY: each buffer has `count` elements.
+    unsafe { module.launch("vector_add", &launch, &add_arguments(&a, &b, &out, count)).unwrap() };
+    let mut got = vec![0.0f32; count];
+    out.read(&mut got).unwrap();
+    assert_eq!(got, numbers(count, 4.0));
+}

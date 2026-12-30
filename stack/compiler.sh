@@ -16,7 +16,7 @@ if [ -z "$package" ]; then
     echo "compiler.sh: STACK_RATTLE names no Rattle compiler, and there is no $pin that says which one to fetch" >&2
     exit 1
   fi
-  at=${XDG_CACHE_HOME:-$HOME/.cache}/open-rattle/compiler-$(cksum < "$pin" | cut -d' ' -f1)
+  at=${XDG_CACHE_HOME:-${HOME:-/root}/.cache}/open-rattle/compiler-$(cksum < "$pin" | cut -d' ' -f1)
   if [ ! -d "$at" ]; then
     mkdir -p "${at%/*}"
     # In a folder of its own, and then in one step to its place: two runs at once never share half a compiler.

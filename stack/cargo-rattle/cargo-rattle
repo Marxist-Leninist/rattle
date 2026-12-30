@@ -11451,6 +11451,24 @@ def run_build(args, mode):
     return job, programs
 
 
+def locate_ptxas():
+    """Locate NVIDIA `ptxas`: $PTXAS, PATH, or standard CUDA / Jetson toolkit paths."""
+    env_ptxas = os.environ.get("PTXAS")
+    if env_ptxas:
+        p = Path(env_ptxas)
+        if os.path.isfile(p):
+            return p.resolve()
+        die("$PTXAS names %s, which does not exist" % env_ptxas)
+    name = "ptxas.exe" if IS_WINDOWS else "ptxas"
+    found = which_on_path(name)
+    if found is not None and (IS_WINDOWS or os.access(found, os.X_OK)):
+        return found
+    for cand in (Path("/usr/local/cuda/bin/ptxas"), Path("/usr/bin/ptxas")):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    die("could not find `ptxas` on PATH or in /usr/local/cuda/bin/ptxas: install CUDA toolkit or set $PTXAS")
+
+
 def locate_emit_ptx(compiler):
     """Locate `emit_ptx` / `emit_ptx.exe`: $RATTLE_EMIT_PTX, beside `compiler.exe`, or on absolute PATH."""
     env_ptx = os.environ.get("RATTLE_EMIT_PTX")
@@ -11515,6 +11533,17 @@ def cmd_ptx(args):
         job.fail(crate)
         sys.exit(FAILED)
     say("Finished", "PTX %s (%s, unproved)" % (job.path(out_ptx), args.target), job.quiet)
+    cubin_arg = getattr(args, "cubin", None)
+    if cubin_arg is not None:
+        ptxas = locate_ptxas()
+        out_cubin = Path(cubin_arg).resolve() if cubin_arg else out_ptx.with_suffix("." + args.target + ".cubin")
+        out_cubin.parent.mkdir(parents=True, exist_ok=True)
+        asm_cmd = [str(ptxas), "--gpu-name=" + args.target, "-O3", "-o", str(out_cubin), str(out_ptx)]
+        say("Assembling", "`%s` (%s) -> %s" % (crate.name, args.target, job.path(out_cubin)), job.quiet)
+        if not job.compile(asm_cmd):
+            job.fail(crate)
+            sys.exit(FAILED)
+        say("Finished", "CUBIN %s (%s, unproved)" % (job.path(out_cubin), args.target), job.quiet)
 
 
 def cmd_build(args):
@@ -23905,9 +23934,11 @@ def main():
                     "(unproved) using `rattle bodies` and `emit_ptx`.")
     build_flags(p, programs=False)
     p.add_argument("--crate", metavar="NAME", help="crate whose GPU kernels to emit (default: the package's library or single crate)")
-    p.add_argument("--target", choices=("sm_70", "sm_75", "sm_80", "sm_90"), default="sm_70",
-                   help="minimum NVIDIA SM target architecture (default: sm_70; use sm_75 for Turing / RTX 2060)")
+    p.add_argument("--target", choices=("sm_70", "sm_75", "sm_80", "sm_87", "sm_90"), default="sm_70",
+                   help="minimum NVIDIA SM target architecture (default: sm_70; sm_75 Turing, sm_87 Jetson Orin)")
     p.add_argument("-o", "--output", metavar="FILE", help="output .ptx path (default: target/ptx/CRATE.ptx)")
+    p.add_argument("--cubin", nargs="?", const="", metavar="FILE",
+                   help="also assemble .ptx to a native .cubin via ptxas --gpu-name=TARGET (optional path)")
     p.set_defaults(fn=cmd_ptx)
 
     p = sub.add_parser(

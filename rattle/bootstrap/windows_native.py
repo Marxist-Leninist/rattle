@@ -696,8 +696,8 @@ def build_emit_ptx_native(
         cwd=ptx_work, check=True,
     )
     probe = subprocess.run([str(out_exe), "--print", "target-list"], cwd=stage_dir, check=True, capture_output=True, text=True)
-    if "sm_75" not in probe.stdout:
-        raise RuntimeError(f"emit_ptx.exe --print target-list missing sm_75: {probe.stdout!r}")
+    if "sm_75" not in probe.stdout or "sm_87" not in probe.stdout:
+        raise RuntimeError(f"emit_ptx.exe --print target-list missing sm_75/sm_87: {probe.stdout!r}")
     shutil.rmtree(ptx_work, ignore_errors=True)
     print(f"windows_native: built and verified {out_exe} ({probe.stdout.strip().replace(chr(10), ',')})", flush=True)
     return out_exe
@@ -879,7 +879,7 @@ def package_windows_bundle(
         f"commit={commit}\n"
         f"branch={branch}\n"
         f"host_dll_backend={host_backend}\n"
-        f"gpu_tools=emit_ptx.exe(sm_70,sm_75,sm_80,sm_90),gpu.exe(CUDA-driver+CUDA-graphs),cargo-rattle(--image+ptx+prove)\n"
+        f"gpu_tools=emit_ptx.exe(sm_70,sm_75,sm_80,sm_87,sm_90),gpu.exe(CUDA-driver+CUDA-graphs),cargo-rattle(--image+ptx+prove)\n"
         f"built_utc={datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}\n"
         f"proof_status=windows-mir-verdict-supported (rattle verdict --target x86_64-windows proves MIR + stated foreign/0-axiom assumptions; Windows executables use --unproved; Linux-target proof-kit replay supported via cargo-rattle prove)\n"
     )

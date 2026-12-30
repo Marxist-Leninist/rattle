@@ -29,10 +29,10 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
-pub use memory::{Buffer, Element, Pinned};
+pub use memory::{Buffer, Element, Managed, Pinned};
 pub use stream::{Capture, Event, Graph, Scope, Stream};
 
-use driver::{Api, GraphApi, Handle};
+use driver::{Api, GraphApi, Handle, ManagedApi};
 use gpu_core::{Arg, ArgError, Launch, LaunchError};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 
@@ -139,6 +139,63 @@ impl Gpu {
 
     pub(crate) fn graphs(&self) -> Result<&GraphApi, Error> {
         self.api.graphs.as_ref().map_err(|&name| Error::OldDriver(name))
+    }
+
+    pub(crate) fn managed_api(&self) -> Result<&ManagedApi, Error> {
+        self.api.managed.as_ref().map_err(|&name| Error::OldDriver(name))
+    }
+
+    /// Reads one `CUdevice_attribute` integer for this GPU.
+    pub fn attribute(&self, attribute: c_int) -> Result<c_int, Error> {
+        let mut value: c_int = 0;
+        // SAFETY: `value` is a valid out-pointer for `cuDeviceGetAttribute`.
+        result("cuDeviceGetAttribute", unsafe { (self.api.device_get_attribute)(&mut value, attribute, self.device) })?;
+        Ok(value)
+    }
+
+    /// Compute capability `(major, minor)`, e.g. `(8, 7)` on NVIDIA Jetson AGX Orin (`sm_87`).
+    pub fn compute_capability(&self) -> Result<(u32, u32), Error> {
+        let major = self.attribute(75)?;
+        let minor = self.attribute(76)?;
+        Ok((major.max(0) as u32, minor.max(0) as u32))
+    }
+
+    /// PTX target string for this GPU, such as `"sm_87"` on Jetson AGX Orin.
+    pub fn ptx_target(&self) -> Result<String, Error> {
+        let (major, minor) = self.compute_capability()?;
+        Ok(format!("sm_{major}{minor}"))
+    }
+
+    /// `true` when the GPU shares unified physical RAM with the host CPU (e.g. NVIDIA Jetson SoCs).
+    pub fn is_integrated(&self) -> Result<bool, Error> {
+        Ok(self.attribute(18)? != 0)
+    }
+
+    /// `true` when the GPU supports CUDA Unified / Managed Memory (`cuMemAllocManaged`).
+    pub fn supports_managed_memory(&self) -> Result<bool, Error> {
+        Ok(self.attribute(83)? != 0)
+    }
+
+    /// Loads a precompiled CUBIN ELF image (e.g. `ptxas --gpu-name=sm_87`) while retaining matching PTX signatures.
+    pub fn load_cubin(&self, cubin: &[u8], ptx: &str) -> Result<Module<'_>, Error> {
+        if cubin.len() < 4 || &cubin[..4] != b"\x7fELF" {
+            return Err(Error::Module(String::from("the CUBIN image does not start with an ELF header")));
+        }
+        self.enter()?;
+        let mut log = [0u8; 8192];
+        let mut options: [c_int; 2] = [5, 6];
+        let mut values: [*mut c_void; 2] = [log.as_mut_ptr().cast(), log.len() as *mut c_void];
+        let mut module = std::ptr::null_mut();
+        // SAFETY: `cubin` is an ELF image valid for the call and options/values have length 2.
+        let code = unsafe {
+            (self.api.module_load)(&mut module, cubin.as_ptr().cast(), 2, options.as_mut_ptr(), values.as_mut_ptr())
+        };
+        if code != 0 {
+            let end = log.iter().position(|byte| *byte == 0).unwrap_or(log.len());
+            let said = String::from_utf8_lossy(&log[..end]);
+            return Err(Error::Module(format!("CUDA error {code}: {said}")));
+        }
+        Ok(Module { gpu: self, handle: module, ptx: String::from(ptx) })
     }
 
     /// Has the driver compile a module of PTX for this GPU.
