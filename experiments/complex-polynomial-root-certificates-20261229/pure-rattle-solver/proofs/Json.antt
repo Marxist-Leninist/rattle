@@ -1,0 +1,136 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Zero-axiom machine-checked theorems for RFC 8259 JSON lexical/escape/number
+-- contracts and helper lemmas for loop invariants in src/json.rt.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, drop, eqb, false, leb, length, ltb, true, ℕ,
+    ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, at_bound
+from Rattle.poly_roots.specs.Json use
+    spec_is_ws, spec_is_digit, spec_is_nonzero_digit, spec_all_digits,
+    spec_strict_nat_bytes, spec_strict_int_bytes, spec_pos_nat_bytes,
+    spec_hex_nibble, spec_decode_hex4, spec_is_high_surrogate, spec_is_low_surrogate,
+    spec_decode_surrogate_pair, spec_simple_escape, spec_needs_json_escape,
+    spec_ws_prefix_len, spec_bytes_eq
+
+-- Theorem 1: hex nibble decoder is bounded by 16.
+pub hex_nibble_bound : (b : ℕ) → spec_hex_nibble b ≤ 16
+hex_nibble_bound b = grind
+
+-- Theorem 2: 4-hex code-unit decoder is bounded by 65536 and strictly < 65536 on valid hex.
+pub decode_hex4_bound : (h0 h1 h2 h3 : ℕ) → spec_decode_hex4 h0 h1 h2 h3 ≤ 65536
+decode_hex4_bound h0 h1 h2 h3 = grind
+
+pub decode_hex4_valid_lt :
+    (h0 h1 h2 h3 : ℕ)
+    → spec_hex_nibble h0 < 16 → spec_hex_nibble h1 < 16
+    → spec_hex_nibble h2 < 16 → spec_hex_nibble h3 < 16
+    → spec_decode_hex4 h0 h1 h2 h3 < 65536
+decode_hex4_valid_lt h0 h1 h2 h3 p0 p1 p2 p3 = grind
+
+-- Theorem 3: 4-hex code-unit decoding is injective on valid nibble 4-tuples.
+pub decode_hex4_injective :
+    (a0 a1 a2 a3 b0 b1 b2 b3 : ℕ)
+    → a0 < 16 → a1 < 16 → a2 < 16 → a3 < 16
+    → b0 < 16 → b1 < 16 → b2 < 16 → b3 < 16
+    → a0 * 4096 + a1 * 256 + a2 * 16 + a3 ≡ b0 * 4096 + b1 * 256 + b2 * 16 + b3
+    → (a0 ≡ b0) × (a1 ≡ b1) × (a2 ≡ b2) × (a3 ≡ b3)
+decode_hex4_injective a0 a1 a2 a3 b0 b1 b2 b3 ha0 ha1 ha2 ha3 hb0 hb1 hb2 hb3 heq = grind
+
+-- Theorem 4: valid UTF-16 surrogate pair decodes into [0x10000, 0x10FFFF].
+pub surrogate_pair_range :
+    (hi lo : ℕ)
+    → spec_is_high_surrogate hi ≡ true
+    → spec_is_low_surrogate lo ≡ true
+    → (65536 ≤ spec_decode_surrogate_pair hi lo) × (spec_decode_surrogate_pair hi lo ≤ 1114111)
+surrogate_pair_range hi lo hhi hlo = grind
+
+-- Theorem 5: UTF-16 surrogate pair decoding is injective on valid pairs.
+pub surrogate_pair_injective :
+    (h1 l1 h2 l2 : ℕ)
+    → spec_is_high_surrogate h1 ≡ true → spec_is_low_surrogate l1 ≡ true
+    → spec_is_high_surrogate h2 ≡ true → spec_is_low_surrogate l2 ≡ true
+    → spec_decode_surrogate_pair h1 l1 ≡ spec_decode_surrogate_pair h2 l2
+    → (h1 ≡ h2) × (l1 ≡ l2)
+surrogate_pair_injective h1 l1 h2 l2 hh1 hl1 hh2 hl2 heq = grind
+
+-- Theorem 6: simple escape table is bounded by 256.
+pub simple_escape_bound : (b : ℕ) → spec_simple_escape b ≤ 256
+simple_escape_bound b = grind
+
+-- Theorem 7: RFC 8259 §6 strict integer grammar rejects ALL leading-zero multi-digit numbers.
+pub strict_nat_rejects_leading_zero :
+    (b : ℕ) → (bs : List ℕ) → spec_strict_nat_bytes (48 ∷ b ∷ bs) ≡ false
+strict_nat_rejects_leading_zero b bs = grind
+
+pub strict_int_rejects_leading_zero :
+    (b : ℕ) → (bs : List ℕ) → spec_strict_int_bytes (48 ∷ b ∷ bs) ≡ false
+strict_int_rejects_leading_zero b bs = grind
+
+pub strict_int_rejects_neg_leading_zero :
+    (b : ℕ) → (bs : List ℕ) → spec_strict_int_bytes (45 ∷ 48 ∷ b ∷ bs) ≡ false
+strict_int_rejects_neg_leading_zero b bs = grind
+
+pub strict_int_accepts_zero : spec_strict_int_bytes (48 ∷ []) ≡ true
+strict_int_accepts_zero = grind
+
+pub strict_int_accepts_neg_zero : spec_strict_int_bytes (45 ∷ 48 ∷ []) ≡ true
+strict_int_accepts_neg_zero = grind
+
+-- Theorem 8: positive canonical integer grammar rejects zero and all leading zeros.
+pub pos_nat_rejects_leading_zero :
+    (bs : List ℕ) → spec_pos_nat_bytes (48 ∷ bs) ≡ false
+pos_nat_rejects_leading_zero bs = grind
+
+-- Theorem 9: whitespace prefix length is bounded by slice length and skipping is idempotent.
+pub ws_prefix_len_bound : (bs : List ℕ) → spec_ws_prefix_len bs ≤ length bs
+ws_prefix_len_bound [] = grind
+ws_prefix_len_bound (b ∷ bs) = grind (ws_prefix_len_bound bs)
+
+pub ws_prefix_len_idempotent : (bs : List ℕ) → spec_ws_prefix_len (drop (spec_ws_prefix_len bs) bs) ≡ 0
+ws_prefix_len_idempotent [] = grind
+ws_prefix_len_idempotent (b ∷ bs) = grind (ws_prefix_len_idempotent bs)
+
+-- Theorem 10: byte-slice equality is reflexive, symmetric, and implies equal length.
+pub bytes_eq_refl : (xs : List ℕ) → spec_bytes_eq xs xs ≡ true
+bytes_eq_refl [] = grind
+bytes_eq_refl (x ∷ xs) = grind (bytes_eq_refl xs)
+
+pub bytes_eq_sym : (xs ys : List ℕ) → spec_bytes_eq xs ys ≡ spec_bytes_eq ys xs
+bytes_eq_sym [] [] = grind
+bytes_eq_sym [] (y ∷ ys) = grind
+bytes_eq_sym (x ∷ xs) [] = grind
+bytes_eq_sym (x ∷ xs) (y ∷ ys) = grind (bytes_eq_sym xs ys)
+
+pub bytes_eq_length : (xs ys : List ℕ) → spec_bytes_eq xs ys ≡ true → length xs ≡ length ys
+bytes_eq_length [] [] h = grind
+bytes_eq_length [] (y ∷ ys) h = grind
+bytes_eq_length (x ∷ xs) [] h = grind
+bytes_eq_length (x ∷ xs) (y ∷ ys) h = grind (bytes_eq_length xs ys)
+
+pub bytes_eq_diff_len : (xs ys : List ℕ) → length xs ≢ length ys → spec_bytes_eq xs ys ≡ false
+bytes_eq_diff_len [] [] h = grind
+bytes_eq_diff_len [] (y ∷ ys) h = grind
+bytes_eq_diff_len (x ∷ xs) [] h = grind
+bytes_eq_diff_len (x ∷ xs) (y ∷ ys) h = grind (bytes_eq_diff_len xs ys)
+
+-- Helper lemmas for slice drop invariants in src/json.rt.
+pub drop_zero_list : (xs : List ℕ) → drop 0 xs ≡ xs
+drop_zero_list [] = grind
+drop_zero_list (x ∷ xs) = grind
+
+pub drop_one_cons : (x : ℕ) → (xs : List ℕ) → drop 1 (x ∷ xs) ≡ xs
+drop_one_cons x xs = grind
+
+pub drop_all_nil_json : (xs : List ℕ) → drop (length xs) xs ≡ []
+drop_all_nil_json [] = grind
+drop_all_nil_json (x ∷ xs) = grind (drop_all_nil_json xs)
+
+pub drop_length_eq : (i : ℕ) → (xs : List ℕ) → i ≤ length xs → length (drop i xs) ≡ length xs - i
+drop_length_eq zero xs h = grind (drop_zero_list xs)
+drop_length_eq (suc i) [] h = grind
+drop_length_eq (suc i) (x ∷ xs) h = grind (drop_length_eq i xs)

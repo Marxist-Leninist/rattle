@@ -1,0 +1,574 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod NatOps ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Limbs use limb_weight, value_below
+from Rattle.poly_roots.crate.needs use
+    bigint-impl-Nat-mul-loop-k-preserved-goal,
+    bigint-impl-Nat-mul-loop-i-init-goal,
+    bigint-impl-Nat-mul-loop-j-init-goal,
+    bigint-impl-Nat-mul-loop-j-preserved-goal,
+    bigint-impl-Nat-mul-loop-i-preserved-goal,
+    bigint-impl-Nat-mul-returns-clause-exact-goal,
+    bigint-impl-Nat-mul_word-loop-i-init-goal,
+    bigint-impl-Nat-mul_word-loop-i-preserved-goal,
+    bigint-impl-Nat-mul_word-returns-clause-exact-goal,
+    bigint-impl-Nat-shl1-loop-i-init-goal,
+    bigint-impl-Nat-shl1-loop-i-preserved-goal,
+    bigint-impl-Nat-shl1-returns-clause-exact-goal,
+    bigint-impl-Nat-shr1-loop-k-preserved-goal,
+    bigint-impl-Nat-shr1-loop-i-init-goal,
+    bigint-impl-Nat-shr1-loop-i-preserved-goal,
+    bigint-impl-Nat-shr1-returns-clause-exact-goal,
+    bigint-impl-Nat-pow2-loop-i-preserved-goal,
+    bigint-impl-Nat-pow2-returns-clause-exact-goal,
+    bigint-impl-Nat-shift_add_bit-loop-i-init-goal,
+    bigint-impl-Nat-shift_add_bit-loop-i-preserved-goal,
+    bigint-impl-Nat-shift_add_bit-returns-clause-exact-goal,
+    bigint-impl-Nat-div_word-loop-k-preserved-goal,
+    bigint-impl-Nat-div_word-loop-i-init-goal,
+    bigint-impl-Nat-div_word-loop-i-preserved-goal,
+    bigint-impl-Nat-div_word-returns-clause-pos_exact-goal,
+    bigint-impl-Nat-div_rem-loop-k-preserved-goal,
+    bigint-impl-Nat-div_rem-loop-i-init-goal,
+    bigint-impl-Nat-div_rem-loop-bit-init-goal,
+    bigint-impl-Nat-div_rem-overflow_mul-q_word-goal,
+    bigint-impl-Nat-div_rem-loop-bit-preserved-goal,
+    bigint-impl-Nat-div_rem-loop-i-preserved-goal,
+    bigint-impl-Nat-div_rem-returns-clause-pos_exact-goal,
+    bigint-impl-Nat-pow_u64-loop-exp-preserved-goal,
+    bigint-impl-Nat-pow_u64-returns-clause-exact-goal
+from Rattle.poly_roots.crate.proofs.Arith use
+    found, limb_weight_bits, limb_weight_suc, limb_weight_zero, nat_div_unique,
+    nat_val_eq_number, nat_val_mul_step_i, nat_val_mul_step_j, nat_val_push_zero,
+    nat_val_set, nat_val_snoc, pow2_monotone, pow2_pos, pow2_split_bit, pow_step_even,
+    pow_step_odd, push_zero_all_zero, value_below_suc, value_below_zero
+from Rattle.poly_roots.specs.Arith use RADIX, nat_val
+from native.List use get_or, get_or-set-ne, length, length-append, length-set, set
+from native.Nat use add-mul, mod-one, mul_assoc, mul_comm, pow-add, pow-zero
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Nat::mul
+
+pub bigint-impl-Nat-mul-loop-k-preserved {𝓁} : bigint-impl-Nat-mul-loop-k-preserved-goal {𝓁}
+bigint-impl-Nat-mul-loop-k-preserved it =
+    let now = it.loop-k in
+    let inv = now.invariant in
+    (omega only (it.loop-k-test.is, it.k.is),
+     rw (it.push.ensures.value, length-append now.out (0 ∷ [])) (omega only (inv.1, it.k.is)),
+     rw it.push.ensures.value (nat_val_push_zero now.out inv.2),
+     λ m. rw it.push.ensures.value (push_zero_all_zero now.out inv.3 m))
+
+pub bigint-impl-Nat-mul-loop-i-init {𝓁} : bigint-impl-Nat-mul-loop-i-init-goal {𝓁}
+bigint-impl-Nat-mul-loop-i-init it =
+    let inv = it.loop-k.invariant in
+    (omega only,
+     omega only (inv.0, it.loop-k-test.is, inv.1),
+     rw (value_below_zero it.args.self.now.v) (omega only inv.2),
+     λ m _. inv.3 m)
+
+pub bigint-impl-Nat-mul-loop-j-init {𝓁} : bigint-impl-Nat-mul-loop-j-init-goal {𝓁}
+bigint-impl-Nat-mul-loop-j-init it =
+    let inv = it.loop-i.invariant in
+    (omega only,
+     inv.1,
+     rw (value_below_zero it.args.b.now.v) (omega only inv.2),
+     inv.3)
+
+pub bigint-impl-Nat-mul-loop-j-preserved {𝓁} : bigint-impl-Nat-mul-loop-j-preserved-goal {𝓁}
+bigint-impl-Nat-mul-loop-j-preserved it =
+    let now = it.loop-j in
+    let inv = now.invariant in
+    let i = it.loop-i.i in
+    let j = now.j in
+    let out_old : it.deref_mut.result.old ≡ now.out = it.deref_mut.ensures.before in
+    let out_new : it.borrow-deref_mut.new ≡ set now.out it.idx.result it.mul_add-lo.result.0 =
+      sym it.deref_mut.ensures.after ∙ it.end-value ∙ ap (λ xs. set xs it.idx.result it.mul_add-lo.result.0) out_old in
+    let inside : i + j < length now.out =
+      omega only (inv.1, it.total_len.is, it.loop-i-test.is, it.loop-j-test.is, it.loop-i.invariant.0) in
+    let cur_eq : it.element-value.value ≡ get_or now.out (i + j) 0 =
+      sym (rw (it.deref-cur.ensures.value, it.idx.is) at (found it.deref-cur.result.now it.idx.result it.element-value.is)) in
+    let ma_eq : it.mul_add-lo.result.0 + RADIX * it.mul_add-lo.result.1
+                ≡ it.limb-ai.result * get_or it.args.b.now.v j 0 + it.element-value.value + now.carry =
+      rw (← it.limb.ensures.value) (omega only it.mul_add-lo.ensures.exact) in
+    let step = nat_val_mul_step_j now.out it.args.self.now.v it.args.b.now.v i j
+                 it.limb-ai.result it.element-value.value now.carry
+                 it.mul_add-lo.result.0 it.mul_add-lo.result.1 inside cur_eq ma_eq inv.2 in
+    (omega only (it.loop-j-test.is, it.j.is),
+     rw (out_new, length-set now.out it.idx.result it.mul_add-lo.result.0) inv.1,
+     rw (out_new, it.idx.is, it.j.is) step,
+     λ m hm.
+       let ne_m : i + j ≢ m = λ e. omega only (e, hm, it.loop-j-test.is) in
+       rw (out_new, it.idx.is, get_or-set-ne now.out (i + j) m it.mul_add-lo.result.0 0 ne_m) (inv.3 m hm))
+
+pub bigint-impl-Nat-mul-loop-i-preserved {𝓁} : bigint-impl-Nat-mul-loop-i-preserved-goal {𝓁}
+bigint-impl-Nat-mul-loop-i-preserved it =
+    let now = it.loop-j in
+    let inv = now.invariant in
+    let i = it.loop-i.i in
+    let nb = it.len-nb.result in
+    let j_eq : now.j ≡ nb = omega only (inv.0, it.loop-j-test.is) in
+    let out_old : it.deref_mut-2.result.old ≡ now.out = it.deref_mut-2.ensures.before in
+    let out_new : it.borrow-deref_mut-2.new ≡ set now.out (i + nb) now.carry =
+      sym it.deref_mut-2.ensures.after ∙ it.end-value ∙ ap (λ xs. set xs (i + nb) now.carry) out_old in
+    let inside : i + nb < length now.out =
+      omega only (inv.1, it.total_len.is, it.loop-i-test.is) in
+    let vb_b : value_below it.args.b.now.v nb ≡ nat_val it.args.b.now.v =
+      rw it.len-nb.ensures.value (sym (nat_val_eq_number it.args.b.now.v)) in
+    let ih2 : nat_val now.out + now.carry * limb_weight (i + nb)
+              ≡ value_below it.args.self.now.v i * nat_val it.args.b.now.v
+                + it.limb-ai.result * nat_val it.args.b.now.v * limb_weight i =
+      rw (j_eq, vb_b) at inv.2 in
+    let step = nat_val_mul_step_i now.out it.args.self.now.v it.args.b.now.v i nb
+                 it.limb-ai.result now.carry inside (inv.3 (i + nb) (omega only))
+                 it.limb-ai.ensures.value ih2 in
+    (omega only (it.loop-i-test.is, it.i.is),
+     rw (out_new, length-set now.out (i + nb) now.carry) inv.1,
+     rw (out_new, it.i.is) step,
+     λ m hm.
+       let ne_m : i + nb ≢ m = λ e. omega only (e, hm, it.i.is) in
+       rw (out_new, get_or-set-ne now.out (i + nb) m now.carry 0 ne_m)
+         (inv.3 m (omega only (hm, it.i.is))))
+
+pub bigint-impl-Nat-mul-returns-clause-exact {𝓁} : bigint-impl-Nat-mul-returns-clause-exact-goal {𝓁}
+bigint-impl-Nat-mul-returns-clause-exact it =
+    let inv = it.loop-i.invariant in
+    let i_eq : it.loop-i.i ≡ length it.args.self.now.v =
+      omega only (inv.0, it.loop-i-test.is, it.len-na.ensures.value) in
+    let va : value_below it.args.self.now.v it.loop-i.i ≡ nat_val it.args.self.now.v =
+      rw i_eq (sym (nat_val_eq_number it.args.self.now.v)) in
+    it.normalized.ensures.exact ∙ inv.2 ∙ ap (λ t. t * nat_val it.args.b.now.v) va
+
+-- ---- Nat::mul_word
+
+pub bigint-impl-Nat-mul_word-loop-i-init {𝓁} : bigint-impl-Nat-mul_word-loop-i-init-goal {𝓁}
+bigint-impl-Nat-mul_word-loop-i-init it =
+    (omega only, rw it.new-out.ensures.value refl,
+     rw (it.new-out.ensures.value, value_below_zero it.args.self.now.v) (omega only))
+
+pub bigint-impl-Nat-mul_word-loop-i-preserved {𝓁} : bigint-impl-Nat-mul_word-loop-i-preserved-goal {𝓁}
+bigint-impl-Nat-mul_word-loop-i-preserved it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let ma : it.mul_add-lo.result.0 + RADIX * it.mul_add-lo.result.1
+             ≡ get_or it.args.self.now.v now.i 0 * it.args.b + now.carry =
+      rw (← it.limb.ensures.value) (omega only it.mul_add-lo.ensures.exact) in
+    let ma_w = ap (λ t. t * limb_weight now.i) ma in
+    (omega only (it.loop-i-test.is, it.i.is),
+     rw (it.push.ensures.value, length-append now.out (it.mul_add-lo.result.0 ∷ [])) (omega only (inv.1, it.i.is)),
+     rw (it.push.ensures.value, it.i.is, nat_val_snoc now.out it.mul_add-lo.result.0, inv.1,
+         limb_weight_suc now.i, value_below_suc it.args.self.now.v now.i)
+       (omega only (inv.2, ma_w)))
+
+pub bigint-impl-Nat-mul_word-returns-clause-exact {𝓁} : bigint-impl-Nat-mul_word-returns-clause-exact-goal {𝓁}
+bigint-impl-Nat-mul_word-returns-clause-exact it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let i_eq : now.i ≡ length it.args.self.now.v = omega only (inv.0, it.loop-i-test.is, it.len-n.ensures.value) in
+    let va : value_below it.args.self.now.v now.i ≡ nat_val it.args.self.now.v =
+      rw i_eq (sym (nat_val_eq_number it.args.self.now.v)) in
+    let out_eq : nat_val it.if-carry-gt0.out ≡ nat_val it.args.self.now.v * it.args.b =
+      elim it.if-carry-gt0.branch [
+      | inl way ↦
+          rw (way.out-is, way.push-then-carry-gt0.ensures.value, nat_val_snoc now.out now.carry, inv.1)
+            (omega only (rw va at inv.2))
+      | inr way ↦
+          let c0 : now.carry ≡ 0 = omega only way.if-carry-gt0.is in
+          rw way.out-is (omega only (rw (c0, va) at inv.2))
+      ] in
+    it.normalized.ensures.exact ∙ out_eq
+
+-- ---- Nat::shl1
+
+pub bigint-impl-Nat-shl1-loop-i-init {𝓁} : bigint-impl-Nat-shl1-loop-i-init-goal {𝓁}
+bigint-impl-Nat-shl1-loop-i-init it =
+    (omega only, omega only, rw it.new-out.ensures.value refl,
+     rw (it.new-out.ensures.value, value_below_zero it.args.self.now.v) (omega only))
+
+pub bigint-impl-Nat-shl1-loop-i-preserved {𝓁} : bigint-impl-Nat-shl1-loop-i-preserved-goal {𝓁}
+bigint-impl-Nat-shl1-loop-i-preserved it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let ac : it.add_carry-lo.result.0 + RADIX * it.add_carry-lo.result.1
+             ≡ 2 * get_or it.args.self.now.v now.i 0 + now.carry =
+      omega only (it.add_carry-lo.ensures.exact, it.limb-x.ensures.value) in
+    let ac_w = ap (λ t. t * limb_weight now.i) ac in
+    (omega only (it.loop-i-test.is, it.i.is),
+     it.add_carry-lo.ensures.carry,
+     rw (it.push.ensures.value, length-append now.out (it.add_carry-lo.result.0 ∷ [])) (omega only (inv.2, it.i.is)),
+     rw (it.push.ensures.value, it.i.is, nat_val_snoc now.out it.add_carry-lo.result.0, inv.2,
+         limb_weight_suc now.i, value_below_suc it.args.self.now.v now.i)
+       (omega only (inv.3, ac_w)))
+
+pub bigint-impl-Nat-shl1-returns-clause-exact {𝓁} : bigint-impl-Nat-shl1-returns-clause-exact-goal {𝓁}
+bigint-impl-Nat-shl1-returns-clause-exact it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let i_eq : now.i ≡ length it.args.self.now.v = omega only (inv.0, it.loop-i-test.is, it.len-n.ensures.value) in
+    let va : value_below it.args.self.now.v now.i ≡ nat_val it.args.self.now.v =
+      rw i_eq (sym (nat_val_eq_number it.args.self.now.v)) in
+    let out_eq : nat_val it.if-carry-gt0.out ≡ 2 * nat_val it.args.self.now.v =
+      elim it.if-carry-gt0.branch [
+      | inl way ↦
+          rw (way.out-is, way.push-then-carry-gt0.ensures.value, nat_val_snoc now.out now.carry, inv.2)
+            (omega only (inv.3, va))
+      | inr way ↦
+          let c0 : now.carry ≡ 0 = omega only way.if-carry-gt0.is in
+          rw way.out-is (omega only (rw c0 at inv.3, va))
+      ] in
+    it.normalized.ensures.exact ∙ out_eq
+
+-- ---- Nat::shr1
+
+pub bigint-impl-Nat-shr1-loop-k-preserved {𝓁} : bigint-impl-Nat-shr1-loop-k-preserved-goal {𝓁}
+bigint-impl-Nat-shr1-loop-k-preserved it =
+    let now = it.loop-k in
+    let inv = now.invariant in
+    (omega only (it.loop-k-test.is, it.k.is),
+     rw (it.push.ensures.value, length-append now.out (0 ∷ [])) (omega only (inv.1, it.k.is)),
+     rw it.push.ensures.value (nat_val_push_zero now.out inv.2),
+     λ m. rw it.push.ensures.value (push_zero_all_zero now.out inv.3 m))
+
+pub bigint-impl-Nat-shr1-loop-i-init {𝓁} : bigint-impl-Nat-shr1-loop-i-init-goal {𝓁}
+bigint-impl-Nat-shr1-loop-i-init it =
+    let inv = it.loop-k.invariant in
+    let va : value_below it.args.self.now.v it.len-n.result ≡ nat_val it.args.self.now.v =
+      rw it.len-n.ensures.value (sym (nat_val_eq_number it.args.self.now.v)) in
+    (omega only, omega only, omega only (inv.0, it.loop-k-test.is, inv.1),
+     rw (inv.2, va) (omega only),
+     λ m _. inv.3 m)
+
+pub bigint-impl-Nat-shr1-loop-i-preserved {𝓁} : bigint-impl-Nat-shr1-loop-i-preserved-goal {𝓁}
+bigint-impl-Nat-shr1-loop-i-preserved it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let i = it.i.result in
+    let i1 : now.i ≡ i + 1 = omega only (it.loop-i-test.is, it.i.is) in
+    let out_old : it.deref_mut.result.old ≡ now.out = it.deref_mut.ensures.before in
+    let out_new : it.borrow-deref_mut.new ≡ set now.out i it.shr1_limb-q.result.0 =
+      sym it.deref_mut.ensures.after ∙ it.end-value ∙ ap (λ xs. set xs i it.shr1_limb-q.result.0) out_old in
+    let inside : i < length now.out = omega only (inv.0, inv.2, it.loop-i-test.is, it.i.is) in
+    let z_i : get_or now.out i 0 ≡ 0 = inv.4 i (omega only i1) in
+    let set_eq : nat_val (set now.out i it.shr1_limb-q.result.0) ≡ nat_val now.out + it.shr1_limb-q.result.0 * limb_weight i =
+      omega only (rw z_i at (nat_val_set now.out i it.shr1_limb-q.result.0 inside)) in
+    let shr_eq : 2 * it.shr1_limb-q.result.0 + it.shr1_limb-q.result.1
+                 ≡ now.hi_bit * RADIX + get_or it.args.self.now.v i 0 =
+      omega only (it.shr1_limb-q.ensures.exact, it.limb.ensures.value) in
+    let shr_w = ap (λ t. t * limb_weight i) shr_eq in
+    let inv3_r = rw (i1, limb_weight_suc i, value_below_suc it.args.self.now.v i) at inv.3 in
+    (omega only (inv.0, it.i.is),
+     it.shr1_limb-q.ensures.bit,
+     rw (out_new, length-set now.out i it.shr1_limb-q.result.0) inv.2,
+     rw (out_new, set_eq) (omega only (inv3_r, shr_w)),
+     λ m hm.
+       let ne_m : i ≢ m = λ e. omega only (e, hm) in
+       rw (out_new, get_or-set-ne now.out i m it.shr1_limb-q.result.0 0 ne_m)
+         (inv.4 m (omega only (hm, i1))))
+
+pub bigint-impl-Nat-shr1-returns-clause-exact {𝓁} : bigint-impl-Nat-shr1-returns-clause-exact-goal {𝓁}
+bigint-impl-Nat-shr1-returns-clause-exact it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let i0 : now.i ≡ 0 = omega only it.loop-i-test.is in
+    let eq0 : 2 * nat_val now.out + now.hi_bit ≡ nat_val it.args.self.now.v =
+      omega only (rw (i0, limb_weight_zero, value_below_zero it.args.self.now.v) at inv.3) in
+    it.normalized.ensures.exact
+    ∙ nat_div_unique (nat_val it.args.self.now.v) 2 (nat_val now.out) now.hi_bit
+        (omega only) (omega only eq0) (omega only inv.1)
+
+-- ---- Nat::pow2
+
+pub bigint-impl-Nat-pow2-loop-i-preserved {𝓁} : bigint-impl-Nat-pow2-loop-i-preserved-goal {𝓁}
+bigint-impl-Nat-pow2-loop-i-preserved it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    (omega only (it.loop-i-test.is, it.i.is),
+     rw (it.push.ensures.value, length-append now.v (0 ∷ [])) (omega only (inv.1, it.i.is)),
+     rw it.push.ensures.value (nat_val_push_zero now.v inv.2))
+
+pub bigint-impl-Nat-pow2-returns-clause-exact {𝓁} : bigint-impl-Nat-pow2-returns-clause-exact-goal {𝓁}
+bigint-impl-Nat-pow2-returns-clause-exact it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let i_eq : now.i ≡ it.words.result = omega only (inv.0, it.loop-i-test.is) in
+    let len_eq : length now.v ≡ it.words.result = inv.1 ∙ i_eq in
+    let nv : nat_val it.borrow-push-2.new ≡ it.top.result * limb_weight it.words.result =
+      rw (it.push-2.ensures.value, nat_val_snoc now.v it.top.result, inv.2, len_eq) (omega only) in
+    let pm : 2 ^ it.rem_bits.result ≤ 2 ^ 63 = pow2_monotone it.rem_bits.result 63 (omega only it.rem_bits.is) in
+    let top_eq : it.top.result ≡ 2 ^ it.rem_bits.result =
+      omega only (it.top.is, pm) in
+    let bits_eq : 64 * it.words.result + it.rem_bits.result ≡ it.args.bits =
+      omega only (it.words.is, it.rem_bits.is) in
+    it.normalized.ensures.exact ∙ nv
+    ∙ rw (top_eq, limb_weight_bits it.words.result, ← bits_eq, pow-add 2 (64 * it.words.result) it.rem_bits.result)
+        (omega only)
+
+-- ---- Nat::shift_add_bit
+
+pub bigint-impl-Nat-shift_add_bit-loop-i-init {𝓁} : bigint-impl-Nat-shift_add_bit-loop-i-init-goal {𝓁}
+bigint-impl-Nat-shift_add_bit-loop-i-init it =
+    (omega only, it.requires, rw it.new-out.ensures.value refl,
+     rw (it.new-out.ensures.value, limb_weight_zero, value_below_zero it.args.self.old.v) (omega only))
+
+pub bigint-impl-Nat-shift_add_bit-loop-i-preserved {𝓁} : bigint-impl-Nat-shift_add_bit-loop-i-preserved-goal {𝓁}
+bigint-impl-Nat-shift_add_bit-loop-i-preserved it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let ac : it.add_carry-lo.result.0 + RADIX * it.add_carry-lo.result.1
+             ≡ 2 * get_or it.args.self.old.v now.i 0 + now.carry =
+      omega only (it.add_carry-lo.ensures.exact, it.limb-x.ensures.value) in
+    let ac_w = ap (λ t. t * limb_weight now.i) ac in
+    (omega only (it.loop-i-test.is, it.i.is),
+     it.add_carry-lo.ensures.carry,
+     rw (it.push.ensures.value, length-append now.out (it.add_carry-lo.result.0 ∷ [])) (omega only (inv.2, it.i.is)),
+     rw (it.push.ensures.value, it.i.is, nat_val_snoc now.out it.add_carry-lo.result.0, inv.2,
+         limb_weight_suc now.i, value_below_suc it.args.self.old.v now.i)
+       (omega only (inv.3, ac_w)))
+
+pub bigint-impl-Nat-shift_add_bit-returns-clause-exact {𝓁} : bigint-impl-Nat-shift_add_bit-returns-clause-exact-goal {𝓁}
+bigint-impl-Nat-shift_add_bit-returns-clause-exact it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let i_eq : now.i ≡ length it.args.self.old.v = omega only (inv.0, it.loop-i-test.is, it.len-n.ensures.value) in
+    let va : value_below it.args.self.old.v now.i ≡ nat_val it.args.self.old.v =
+      rw i_eq (sym (nat_val_eq_number it.args.self.old.v)) in
+    let out_eq : nat_val it.if-carry-gt0.out ≡ 2 * nat_val it.args.self.old.v + it.args.bit =
+      elim it.if-carry-gt0.branch [
+      | inl way ↦
+          rw (way.out-is, way.push-then-carry-gt0.ensures.value, nat_val_snoc now.out now.carry, inv.2)
+            (omega only (inv.3, va))
+      | inr way ↦
+          let c0 : now.carry ≡ 0 = omega only way.if-carry-gt0.is in
+          rw way.out-is (omega only (rw c0 at inv.3, va))
+      ] in
+    rw it.end-self (it.normalized-self.ensures.exact ∙ out_eq)
+
+-- ---- Nat::div_word
+
+pub bigint-impl-Nat-div_word-loop-k-preserved {𝓁} : bigint-impl-Nat-div_word-loop-k-preserved-goal {𝓁}
+bigint-impl-Nat-div_word-loop-k-preserved it =
+    let now = it.loop-k in
+    let inv = now.invariant in
+    (omega only (it.loop-k-test.is, it.k.is),
+     rw (it.push.ensures.value, length-append now.out (0 ∷ [])) (omega only (inv.1, it.k.is)),
+     rw it.push.ensures.value (nat_val_push_zero now.out inv.2),
+     λ m. rw it.push.ensures.value (push_zero_all_zero now.out inv.3 m))
+
+pub bigint-impl-Nat-div_word-loop-i-init {𝓁} : bigint-impl-Nat-div_word-loop-i-init-goal {𝓁}
+bigint-impl-Nat-div_word-loop-i-init it =
+    let inv = it.loop-k.invariant in
+    let va : value_below it.args.self.now.v it.len-n.result ≡ nat_val it.args.self.now.v =
+      rw it.len-n.ensures.value (sym (nat_val_eq_number it.args.self.now.v)) in
+    (omega only, omega only it.if-d-eq0.is, omega only (inv.0, it.loop-k-test.is, inv.1),
+     rw (inv.2, va) (omega only),
+     λ m _. inv.3 m)
+
+pub bigint-impl-Nat-div_word-loop-i-preserved {𝓁} : bigint-impl-Nat-div_word-loop-i-preserved-goal {𝓁}
+bigint-impl-Nat-div_word-loop-i-preserved it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let i = it.i.result in
+    let i1 : now.i ≡ i + 1 = omega only (it.loop-i-test.is, it.i.is) in
+    let out_old : it.deref_mut.result.old ≡ now.out = it.deref_mut.ensures.before in
+    let out_new : it.borrow-deref_mut.new ≡ set now.out i it.div_limb-q.result.0 =
+      sym it.deref_mut.ensures.after ∙ it.end-value ∙ ap (λ xs. set xs i it.div_limb-q.result.0) out_old in
+    let inside : i < length now.out = omega only (inv.0, inv.2, it.loop-i-test.is, it.i.is) in
+    let z_i : get_or now.out i 0 ≡ 0 = inv.4 i (omega only i1) in
+    let set_eq : nat_val (set now.out i it.div_limb-q.result.0) ≡ nat_val now.out + it.div_limb-q.result.0 * limb_weight i =
+      omega only (rw z_i at (nat_val_set now.out i it.div_limb-q.result.0 inside)) in
+    let dl_eq : it.div_limb-q.result.0 * it.args.d + it.div_limb-q.result.1
+                ≡ now.rem * RADIX + get_or it.args.self.now.v i 0 =
+      omega only (it.div_limb-q.ensures.exact, it.limb.ensures.value) in
+    let dl_w = ap (λ t. t * limb_weight i) dl_eq in
+    let inv3_r = rw (i1, limb_weight_suc i, value_below_suc it.args.self.now.v i) at inv.3 in
+    (omega only (inv.0, it.i.is),
+     it.div_limb-q.ensures.remainder.0,
+     rw (out_new, length-set now.out i it.div_limb-q.result.0) inv.2,
+     rw (out_new, set_eq) (omega only (inv3_r, dl_w)),
+     λ m hm.
+       let ne_m : i ≢ m = λ e. omega only (e, hm) in
+       rw (out_new, get_or-set-ne now.out i m it.div_limb-q.result.0 0 ne_m)
+         (inv.4 m (omega only (hm, i1))))
+
+pub bigint-impl-Nat-div_word-returns-clause-pos_exact {𝓁} : bigint-impl-Nat-div_word-returns-clause-pos_exact-goal {𝓁}
+bigint-impl-Nat-div_word-returns-clause-pos_exact it _ =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let i0 : now.i ≡ 0 = omega only it.loop-i-test.is in
+    let eq0 : nat_val now.out * it.args.d + now.rem ≡ nat_val it.args.self.now.v =
+      omega only (rw (i0, limb_weight_zero, value_below_zero it.args.self.now.v) at inv.3) in
+    (rw it.normalized.ensures.exact eq0, inv.1)
+
+-- ---- Nat::div_rem
+
+pub bigint-impl-Nat-div_rem-loop-k-preserved {𝓁} : bigint-impl-Nat-div_rem-loop-k-preserved-goal {𝓁}
+bigint-impl-Nat-div_rem-loop-k-preserved it =
+    let now = it.loop-k in
+    let inv = now.invariant in
+    (omega only (it.loop-k-test.is, it.k.is),
+     rw (it.push.ensures.value, length-append now.quotient (0 ∷ [])) (omega only (inv.1, it.k.is)),
+     rw it.push.ensures.value (nat_val_push_zero now.quotient inv.2),
+     λ m. rw it.push.ensures.value (push_zero_all_zero now.quotient inv.3 m))
+
+pub bigint-impl-Nat-div_rem-loop-i-init {𝓁} : bigint-impl-Nat-div_rem-loop-i-init-goal {𝓁}
+bigint-impl-Nat-div_rem-loop-i-init it =
+    let inv = it.loop-k.invariant in
+    let b_pos : 0 < nat_val it.args.b.now.v = grind only (it.is_zero.ensures.value, it.if-is_zero.is) in
+    let va : value_below it.args.self.now.v it.len-n.result ≡ nat_val it.args.self.now.v =
+      rw it.len-n.ensures.value (sym (nat_val_eq_number it.args.self.now.v)) in
+    (omega only,
+     rw it.zero-rem.ensures.value b_pos,
+     omega only (inv.0, it.loop-k-test.is, inv.1),
+     rw (inv.2, it.zero-rem.ensures.value, va) (omega only),
+     λ m _. inv.3 m)
+
+pub bigint-impl-Nat-div_rem-loop-bit-init {𝓁} : bigint-impl-Nat-div_rem-loop-bit-init-goal {𝓁}
+bigint-impl-Nat-div_rem-loop-bit-init it =
+    let inv = it.loop-i.invariant in
+    let i = it.i.result in
+    let i1 : it.loop-i.i ≡ i + 1 = omega only (it.loop-i-test.is, it.i.is) in
+    let inv3_r = rw (i1, limb_weight_suc i, value_below_suc it.args.self.now.v i) at inv.3 in
+    let wmod : it.limb-word_i.result % (2 ^ 64) ≡ get_or it.args.self.now.v i 0 =
+      omega only (it.limb-word_i.range, it.limb-word_i.ensures.value) in
+    (omega only, omega only, inv.1, rw wmod (omega only inv3_r))
+
+pub bigint-impl-Nat-div_rem-overflow_mul-q_word {𝓁} : bigint-impl-Nat-div_rem-overflow_mul-q_word-goal {𝓁}
+bigint-impl-Nat-div_rem-overflow_mul-q_word it =
+    let inv = it.loop-bit.invariant in
+    let le63 : 64 - it.loop-bit.bit ≤ 63 = omega only (inv.0, it.loop-bit-test.is) in
+    let pm : 2 ^ (64 - it.loop-bit.bit) ≤ 2 ^ 63 = pow2_monotone (64 - it.loop-bit.bit) 63 le63 in
+    omega only (inv.1, pm)
+
+pub bigint-impl-Nat-div_rem-loop-bit-preserved {𝓁} : bigint-impl-Nat-div_rem-loop-bit-preserved-goal {𝓁}
+bigint-impl-Nat-div_rem-loop-bit-preserved it =
+    let now = it.loop-bit in
+    let inv = now.invariant in
+    let i = it.i.result in
+    let b_val = nat_val it.args.b.now.v in
+    let bit1 : now.bit ≡ it.bit.result + 1 = omega only (it.loop-bit-test.is, it.bit.is) in
+    let p_step : 2 ^ now.bit ≡ 2 * (2 ^ it.bit.result) =
+      rw (bit1, pow-add 2 it.bit.result 1) (omega only) in
+    let p_q : 2 ^ (64 - it.bit.result) ≡ 2 * (2 ^ (64 - now.bit)) =
+      let e : 64 - it.bit.result ≡ (64 - now.bit) + 1 = omega only (inv.0, bit1) in
+      rw (e, pow-add 2 (64 - now.bit) 1) (omega only) in
+    let split_w : it.limb-word_i.result % (2 ^ now.bit)
+                  ≡ it.bval.result * (2 ^ it.bit.result) + it.limb-word_i.result % (2 ^ it.bit.result) =
+      rw (bit1, it.bval.is) (pow2_split_bit it.limb-word_i.result it.bit.result) in
+    let rem1 = nat_val it.borrow-shift_add_bit.new.v in
+    let rem1_eq : rem1 ≡ 2 * nat_val now.rem.v + it.bval.result = it.shift_add_bit.ensures.exact in
+    let bval_le : it.bval.result ≤ 1 = omega only it.bval.is in
+    let rem1_lt_2b : rem1 < 2 * b_val = omega only (rem1_eq, inv.2, bval_le) in
+    let base_eq : (nat_val it.loop-i.quotient + it.q_word.result * (2 ^ it.bit.result) * limb_weight i) * b_val
+                  + (rem1 * (2 ^ it.bit.result) + it.limb-word_i.result % (2 ^ it.bit.result)) * limb_weight i
+                  + value_below it.args.self.now.v i ≡ nat_val it.args.self.now.v =
+      let p = 2 ^ it.bit.result in
+      let q_eq : it.q_word.result * p ≡ now.q_word * (2 * p) =
+        rw it.q_word.is (mul_assoc now.q_word 2 p) in
+      let r_eq : rem1 * p ≡ nat_val now.rem.v * (2 * p) + it.bval.result * p =
+        rw rem1_eq (
+          add-mul (2 * nat_val now.rem.v) it.bval.result p
+          ∙ ap (λ t. t + it.bval.result * p) (
+              ap (λ u. u * p) (mul_comm 2 (nat_val now.rem.v)) ∙ mul_assoc (nat_val now.rem.v) 2 p
+            )
+        ) in
+      let inv3_r = rw (split_w, p_step) at inv.3 in
+      rw (q_eq, r_eq) (omega only inv3_r) in
+    elim it.if-cmp_code-ne1.branch [
+    | inl way ↦
+        let ge_b : b_val ≤ rem1 = grind only (it.cmp_code.ensures.exact, way.if-cmp_code-ne1.is) in
+        let d_eq : nat_val way.after-match-sub_checked.rem.v + b_val ≡ rem1 =
+          elim way.after-match-sub_checked.branch [
+          | inl some_w ↦
+              let sub_h = way.sub_checked.ensures.ge_some ge_b in
+              let sub_r : nat_val some_w.in-Some.field-0.v + b_val ≡ rem1 =
+                rw some_w.in-Some.is at sub_h in
+              rw some_w.rem-is sub_r
+          | inr none_w ↦
+              let bot : ⊥ = rw none_w.in-None.is at (way.sub_checked.ensures.ge_some ge_b) in
+              absurd bot
+          ] in
+        (omega only (inv.0, bit1),
+         rw (way.q_word-is, way.q_word-2.is, it.q_word.is, p_q) (omega only inv.1),
+         rw way.rem-is (omega only (d_eq, rem1_lt_2b)),
+         rw (way.rem-is, way.q_word-is, way.q_word-2.is) (omega only (rw (← d_eq) at base_eq)))
+    | inr way ↦
+        let lt_b : rem1 < b_val = grind only (it.cmp_code.ensures.exact, way.if-cmp_code-ne1.is) in
+        (omega only (inv.0, bit1),
+         rw (way.q_word-is, it.q_word.is, p_q) (omega only inv.1),
+         rw way.rem-is lt_b,
+         rw (way.rem-is, way.q_word-is) base_eq)
+    ]
+
+pub bigint-impl-Nat-div_rem-loop-i-preserved {𝓁} : bigint-impl-Nat-div_rem-loop-i-preserved-goal {𝓁}
+bigint-impl-Nat-div_rem-loop-i-preserved it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let binv = it.loop-bit.invariant in
+    let i = it.i.result in
+    let i1 : now.i ≡ i + 1 = omega only (it.loop-i-test.is, it.i.is) in
+    let b0 : it.loop-bit.bit ≡ 0 = omega only it.loop-bit-test.is in
+    let q_old : it.deref_mut.result.old ≡ now.quotient = it.deref_mut.ensures.before in
+    let q_new : it.borrow-deref_mut.new ≡ set now.quotient i it.loop-bit.q_word =
+      sym it.deref_mut.ensures.after ∙ it.end-value ∙ ap (λ xs. set xs i it.loop-bit.q_word) q_old in
+    let inside : i < length now.quotient = omega only (inv.0, inv.2, it.loop-i-test.is, it.i.is) in
+    let z_i : get_or now.quotient i 0 ≡ 0 = inv.4 i (omega only i1) in
+    let set_eq : nat_val (set now.quotient i it.loop-bit.q_word)
+                 ≡ nat_val now.quotient + it.loop-bit.q_word * limb_weight i =
+      omega only (rw z_i at (nat_val_set now.quotient i it.loop-bit.q_word inside)) in
+    let binv3_0 = rw (b0, pow-zero 2, mod-one it.limb-word_i.result) at binv.3 in
+    (omega only (inv.0, it.i.is),
+     binv.2,
+     rw (q_new, length-set now.quotient i it.loop-bit.q_word) inv.2,
+     rw (q_new, set_eq) (omega only binv3_0),
+     λ m hm.
+       let ne_m : i ≢ m = λ e. omega only (e, hm) in
+       rw (q_new, get_or-set-ne now.quotient i m it.loop-bit.q_word 0 ne_m)
+         (inv.4 m (omega only (hm, i1))))
+
+pub bigint-impl-Nat-div_rem-returns-clause-pos_exact {𝓁} : bigint-impl-Nat-div_rem-returns-clause-pos_exact-goal {𝓁}
+bigint-impl-Nat-div_rem-returns-clause-pos_exact it _ =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let i0 : now.i ≡ 0 = omega only it.loop-i-test.is in
+    let eq0 : nat_val now.quotient * nat_val it.args.b.now.v + nat_val now.rem.v ≡ nat_val it.args.self.now.v =
+      omega only (rw (i0, limb_weight_zero, value_below_zero it.args.self.now.v) at inv.3) in
+    (rw it.normalized.ensures.exact eq0, inv.1)
+
+-- ---- Nat::pow_u64
+
+pub bigint-impl-Nat-pow_u64-loop-exp-preserved {𝓁} : bigint-impl-Nat-pow_u64-loop-exp-preserved-goal {𝓁}
+bigint-impl-Nat-pow_u64-loop-exp-preserved it =
+    let now = it.loop-exp in
+    let r = nat_val now.res.v in
+    let x = nat_val now.base.v in
+    let e = now.exp in
+    let step1 : nat_val it.if-exp-eq1.res.v * ((x * x) ^ it.exp.result) ≡ r * (x ^ e) =
+      elim it.if-exp-eq1.branch [
+      | inl way ↦
+          rw (way.res-is, way.mul-res.ensures.exact, it.exp.is) (pow_step_odd r x e way.if-exp-eq1.is)
+      | inr way ↦
+          let hev : e % 2 ≡ 0 = omega only way.if-exp-eq1.is in
+          rw (way.res-is, it.exp.is) (pow_step_even r x e hev)
+      ] in
+    elim it.if-exp-gt0.branch [
+    | inl way ↦
+        rw (way.base-is, way.mul-base.ensures.exact) (step1 ∙ now.invariant)
+    | inr way ↦
+        let e0 : it.exp.result ≡ 0 = omega only way.if-exp-gt0.is in
+        rw (way.base-is, e0) (
+          let s0 : nat_val it.if-exp-eq1.res.v * 1 ≡ r * (x ^ e) = rw (e0, pow-zero (x * x)) at step1 in
+          omega only (s0, now.invariant)
+        )
+    ]
+
+pub bigint-impl-Nat-pow_u64-returns-clause-exact {𝓁} : bigint-impl-Nat-pow_u64-returns-clause-exact-goal {𝓁}
+bigint-impl-Nat-pow_u64-returns-clause-exact it =
+    let now = it.loop-exp in
+    let e0 : now.exp ≡ 0 = omega only it.loop-exp-test.is in
+    let h0 : nat_val now.res.v * 1 ≡ nat_val it.args.self.now.v ^ it.args.exp = omega only (rw e0 at now.invariant) in
+    omega only h0

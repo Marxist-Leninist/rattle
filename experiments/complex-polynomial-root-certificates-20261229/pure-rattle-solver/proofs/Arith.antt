@@ -1,0 +1,1010 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Zero-axiom AnTT lemmas for radix-2^64 multi-limb arithmetic (Nat -> ℕ),
+-- signed integers (Int -> native.Int.ℤ), exact rationals (Rat -> native.Rat.ℚ),
+-- Gaussian rationals Q(i), polynomials, and interval arithmetic.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∣◌, ◌≤◌
+from Rattle.core.specs.Numbers.Limbs use AreLimbs, limb_weight, number, value_below
+from Rattle.poly_roots.specs.Arith use
+    RADIX, nat_val, nat_canonical, nat_cmp,
+    IntZ, int_val_of, int_val_raw, int_canonical, int_sign, int_cmp,
+    ℚ, rat_of_parts, rat_val_raw, rat_of_int, rat_sign, rat_cmp,
+    Gauss, mk_gauss, gauss_zero, gauss_one, gauss_neg, gauss_add, gauss_sub, gauss_mul,
+    gauss_norm, gauss_div, gauss_l1, gauss_det,
+    poly_eval, interval_ordered, interval_contains, box_contains, box_excludes_zero_pred
+from native.Bool use eqb, leb, ltb
+from Rattle.alloc.specs.Vec use All
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+from native.Decide use le_ind
+use native.Int as Z
+from native.List use
+    get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-eq_default,
+    get_or-set-ne, get_or-set_same, get_or-take, length, length-set, length-take_of_le,
+    set, take
+from native.Nat use
+    add-mul, add-sub_of_le, div-add-mod, div-mul_cancel, dvd-add, dvd-mul_left,
+    dvd-mul_left_of_dvd, dvd-mul_right, dvd-mul_right_of_dvd, dvd-zero, dvd_of_mod-eq-zero,
+    dvd_refl, dvd_trans, mod-eq-zero_of_dvd, mul-add, mul-dvd-mul, mul-le-mul_right,
+    mul_assoc, mul_comm, ne_of_gt, one-dvd, pos_of_dvd_of_pos, pow-add, pow-zero
+from native.Numerals use add-one
+use native.Rat as Q
+from std.Bool use Bool, cond, false, true, not
+from std.HLevel use →_prop
+from std.List use List, [], ◌++◌, ◌∷◌, append-nil, append_assoc
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- =========================================================================
+-- 1. Core List & Radix-2^64 Positional Value Lemmas
+-- =========================================================================
+
+pub found : (xs : List ℕ) (i : ℕ) {x : ℕ} → get_elem? xs i ≡ some x → get_or xs i 0 ≡ x
+found xs i there = grind only (there, get_elem?-eq-get_or, get_elem?-eq-none)
+
+pub limb_weight_zero : limb_weight 0 ≡ 1
+unfolding limb_weight
+limb_weight_zero = refl
+
+pub limb_weight_suc : (i : ℕ) → limb_weight (i + 1) ≡ limb_weight i * RADIX
+unfolding limb_weight
+limb_weight_suc i = pow-add (2 ^ 64) i 1
+
+pub limb_weight_add : (i j : ℕ) → limb_weight (i + j) ≡ limb_weight i * limb_weight j
+unfolding limb_weight
+limb_weight_add i j = pow-add (2 ^ 64) i j
+
+pub limb_weight_bits : (i : ℕ) → limb_weight i ≡ 2 ^ (64 * i)
+unfolding limb_weight
+limb_weight_bits zero = refl
+limb_weight_bits (suc i) =
+    let bits : 64 * suc i ≡ 64 * i + 64 = omega only in
+    rw (bits, pow-add 2 (64 * i) 64, ← limb_weight_bits i) (omega only)
+
+pub limb_weight_pos : (i : ℕ) → 0 < limb_weight i
+unfolding limb_weight
+limb_weight_pos zero = omega only
+limb_weight_pos (suc i) = omega only (limb_weight_pos i)
+
+pub value_below_zero : (xs : List ℕ) → value_below xs 0 ≡ 0
+unfolding value_below
+value_below_zero _ = refl
+
+pub value_below_suc : (xs : List ℕ) (i : ℕ)
+    → value_below xs (i + 1) ≡ value_below xs i + get_or xs i 0 * limb_weight i
+unfolding value_below
+value_below_suc _ i = rw (add-one i)
+
+pub value_below_same : (xs ys : List ℕ) (n : ℕ)
+    → ((i : ℕ) → i < n → get_or xs i 0 ≡ get_or ys i 0)
+    → value_below xs n ≡ value_below ys n
+unfolding value_below
+value_below_same _ _ zero _ = refl
+value_below_same xs ys (suc n) agree =
+    rw (agree n (omega only), value_below_same xs ys n λ i inside. agree i (omega only inside))
+
+pub value_below_zeros : (xs : List ℕ) (n m : ℕ)
+    → ((i : ℕ) → n ≤ i → get_or xs i 0 ≡ 0)
+    → n ≤ m
+    → value_below xs m ≡ value_below xs n
+unfolding value_below
+value_below_zeros xs n m empty =
+    le_ind (λ i. value_below xs i ≡ value_below xs n) refl
+      (λ i past so_far. rw (empty i past) (omega only so_far)) m
+
+pub value_below_past_len : (xs : List ℕ) (m : ℕ) → length xs ≤ m → value_below xs m ≡ number xs
+value_below_past_len xs m h =
+    value_below_zeros xs (length xs) m (λ i past. get_or-eq_default xs 0 past) h
+
+pub value_below_cons : (x : ℕ) (xs : List ℕ) (n : ℕ)
+    → value_below (x ∷ xs) (suc n) ≡ x + RADIX * value_below xs n
+unfolding value_below limb_weight
+value_below_cons x xs zero = omega only
+value_below_cons x xs (suc n) =
+    let ih = value_below_cons x xs n in
+    let step : (2 ^ 64) ^ suc n ≡ RADIX * (2 ^ 64) ^ n = omega only in
+    rw (ih, step) (omega only)
+
+pub nat_val_eq_number : (xs : List ℕ) → nat_val xs ≡ number xs
+unfolding value_below
+nat_val_eq_number [] = refl
+nat_val_eq_number (x ∷ xs) =
+    rw (nat_val_eq_number xs, ← value_below_cons x xs (length xs)) refl
+
+pub nat_val_snoc : (xs : List ℕ) (y : ℕ)
+    → nat_val (xs ++ (y ∷ [])) ≡ nat_val xs + y * limb_weight (length xs)
+unfolding limb_weight
+nat_val_snoc [] y = omega only
+nat_val_snoc (x ∷ xs) y =
+    let ih = nat_val_snoc xs y in
+    rw ih (omega only)
+
+pub nat_val_append : (xs ys : List ℕ)
+    → nat_val (xs ++ ys) ≡ nat_val xs + nat_val ys * limb_weight (length xs)
+unfolding limb_weight
+nat_val_append [] ys = omega only
+nat_val_append (x ∷ xs) ys =
+    let ih = nat_val_append xs ys in
+    rw ih (omega only)
+
+pub nat_val_trim_zero : (xs : List ℕ) (n : ℕ)
+    → length xs ≡ n + 1
+    → get_or xs n 0 ≡ 0
+    → nat_val (take n xs) ≡ nat_val xs
+nat_val_trim_zero xs n size empty =
+    let cut = length-take_of_le n xs (omega only size) in
+    let same = value_below_same (take n xs) xs n λ k lower. get_or-take n xs k 0 lower in
+    rw (nat_val_eq_number (take n xs), nat_val_eq_number xs, cut, size, value_below_suc xs n, empty)
+      (omega only same)
+
+pub nat_val_set : (xs : List ℕ) (i limb : ℕ)
+    → i < length xs
+    → nat_val (set xs i limb) + get_or xs i 0 * limb_weight i ≡ nat_val xs + limb * limb_weight i
+nat_val_set xs i limb inside =
+    let untouched : value_below (set xs i limb) i ≡ value_below xs i =
+      value_below_same (set xs i limb) xs i λ k lower. get_or-set-ne xs i k limb 0 (ne_of_gt lower) in
+    let step_i : value_below (set xs i limb) (i + 1) ≡ value_below xs i + limb * limb_weight i =
+      rw (value_below_suc (set xs i limb) i, untouched, get_or-set_same xs i limb 0 inside) refl in
+    let up_to : (n : ℕ) → i + 1 ≤ n
+        → value_below (set xs i limb) n + get_or xs i 0 * limb_weight i
+          ≡ value_below xs n + limb * limb_weight i =
+      le_ind {n = i + 1}
+        (λ n. value_below (set xs i limb) n + get_or xs i 0 * limb_weight i
+              ≡ value_below xs n + limb * limb_weight i)
+        (omega only (step_i, value_below_suc xs i))
+        λ n past h.
+          unfold value_below in
+          rw (get_or-set-ne xs i n limb 0 λ e. omega only (e, past)) (omega only h) in
+    rw (nat_val_eq_number (set xs i limb), nat_val_eq_number xs, length-set xs i limb)
+      (up_to (length xs) (omega only inside))
+
+pub value_below_fits : (xs : List ℕ) (n : ℕ) → AreLimbs xs → value_below xs n < limb_weight n
+unfolding value_below limb_weight
+value_below_fits _ zero _ = omega only
+value_below_fits xs (suc n) fit =
+    omega only (value_below_fits xs n fit, mul-le-mul_right ((2 ^ 64) ^ n) (fit n))
+
+pub nat_val_fits : (xs : List ℕ) → AreLimbs xs → nat_val xs < limb_weight (length xs)
+nat_val_fits xs fit = rw (nat_val_eq_number xs) (value_below_fits xs (length xs) fit)
+
+pub nat_val_ge_top_weight : (xs : List ℕ) → nat_canonical xs → 0 < length xs
+    → limb_weight (length xs - 1) ≤ nat_val xs
+nat_val_ge_top_weight xs canon pos_len =
+    elim canon [
+    | inl z ↦ omega only (z, pos_len)
+    | inr top_pos ↦
+        let k = length xs - 1 in
+        let sz : length xs ≡ k + 1 = omega only pos_len in
+        let step : limb_weight k ≤ get_or xs k 0 * limb_weight k =
+          omega only (mul-le-mul_right (limb_weight k) top_pos) in
+        let eq_v : nat_val xs ≡ value_below xs k + get_or xs k 0 * limb_weight k =
+          nat_val_eq_number xs ∙ ap (value_below xs) sz ∙ value_below_suc xs k in
+        omega only (eq_v, step)
+    ]
+
+pub nat_val_pos_of_canonical : (xs : List ℕ) → nat_canonical xs → 0 < length xs → 0 < nat_val xs
+nat_val_pos_of_canonical xs canon pos_len =
+    omega only (nat_val_ge_top_weight xs canon pos_len, limb_weight_pos (length xs - 1))
+
+pub limb_weight_mono : (i j : ℕ) → i ≤ j → limb_weight i ≤ limb_weight j
+unfolding limb_weight
+limb_weight_mono i j =
+    le_ind {n = i} (λ k. (2 ^ 64) ^ i ≤ (2 ^ 64) ^ k) (omega only)
+      (λ k _ ih. omega only ih) j
+
+pub nat_val_lt_of_len_lt : (a b : List ℕ)
+    → AreLimbs a → nat_canonical b → length a < length b → nat_val a < nat_val b
+nat_val_lt_of_len_lt a b fit_a canon_b hlen =
+    let h1 : nat_val a < limb_weight (length a) = nat_val_fits a fit_a in
+    let h2 : limb_weight (length a) ≤ limb_weight (length b - 1) =
+      limb_weight_mono (length a) (length b - 1) (omega only hlen) in
+    let h3 : limb_weight (length b - 1) ≤ nat_val b =
+      nat_val_ge_top_weight b canon_b (omega only hlen) in
+    omega only (h1, h2, h3)
+
+pub value_below_lt_of_high_limb : (a b : List ℕ) (i n : ℕ)
+    → AreLimbs a
+    → i < n
+    → get_or a i 0 < get_or b i 0
+    → ((k : ℕ) → i < k → k < n → get_or a k 0 ≡ get_or b k 0)
+    → value_below a n < value_below b n
+value_below_lt_of_high_limb a b i n fit_a ilt lt_i agree =
+    let base : value_below a (i + 1) < value_below b (i + 1) =
+      let fa : value_below a i < limb_weight i = value_below_fits a i fit_a in
+      let step_mul : (get_or a i 0 + 1) * limb_weight i ≤ get_or b i 0 * limb_weight i =
+        mul-le-mul_right (limb_weight i) (omega only lt_i) in
+      rw (value_below_suc a i, value_below_suc b i) (omega only (fa, step_mul)) in
+    le_ind {n = i + 1} (λ m. m ≤ n → value_below a m < value_below b m)
+      (λ _. base)
+      (λ m past ih m_le.
+        let eq_m : get_or a m 0 ≡ get_or b m 0 = agree m (omega only past) (omega only m_le) in
+        unfold value_below in
+        rw eq_m (omega only (ih (omega only m_le))))
+      n (omega only ilt) (omega only)
+
+-- =========================================================================
+-- 2. Signed Integer Lemmas (native.Int.ℤ)
+-- =========================================================================
+
+pub int_val_of_zero : (neg : Bool) → int_val_of neg 0 ≡ Z.𝟘
+unfolding Z.computes
+int_val_of_zero false = refl
+int_val_of_zero true = refl
+
+pub int_val_of_neg : (neg : Bool) (m : ℕ) → int_val_of (not neg) m ≡ Z.neg (int_val_of neg m)
+int_val_of_neg false m = refl
+int_val_of_neg true m = sym (Z.neg-neg (Z.of_nat m))
+
+pub int_val_of_add_same : (neg : Bool) (a b : ℕ)
+    → int_val_of neg (a + b) ≡ Z.◌+◌ (int_val_of neg a) (int_val_of neg b)
+int_val_of_add_same false a b = Z.of_nat-add a b
+int_val_of_add_same true a b = ap Z.neg (Z.of_nat-add a b) ∙ Z.neg-add (Z.of_nat a) (Z.of_nat b)
+
+pub int_val_of_add_opp_ge : (neg : Bool) (a b d : ℕ) → d + b ≡ a
+    → int_val_of neg d ≡ Z.◌+◌ (int_val_of neg a) (int_val_of (not neg) b)
+int_val_of_add_opp_ge false a b d h =
+    let step : Z.◌+◌ (Z.of_nat d) (Z.of_nat b) ≡ Z.of_nat a = sym (Z.of_nat-add d b) ∙ ap Z.of_nat h in
+    sym (Z.add-sub_cancel (Z.of_nat d) (Z.of_nat b)) ∙ ap (λ x. Z.◌-◌ x (Z.of_nat b)) step
+int_val_of_add_opp_ge true a b d h =
+    let step : Z.◌+◌ (Z.of_nat d) (Z.of_nat b) ≡ Z.of_nat a = sym (Z.of_nat-add d b) ∙ ap Z.of_nat h in
+    let nstep : Z.◌+◌ (Z.neg (Z.of_nat d)) (Z.neg (Z.of_nat b)) ≡ Z.neg (Z.of_nat a) =
+      sym (Z.neg-add (Z.of_nat d) (Z.of_nat b)) ∙ ap Z.neg step in
+    let step2 : Z.◌+◌ (Z.neg (Z.of_nat d)) (Z.◌+◌ (Z.neg (Z.of_nat b)) (Z.of_nat b))
+                ≡ Z.◌+◌ (Z.neg (Z.of_nat a)) (Z.of_nat b) =
+      sym (Z.add_assoc _ _ _) ∙ ap (λ x. Z.◌+◌ x (Z.of_nat b)) nstep in
+    sym (Z.add-zero (Z.neg (Z.of_nat d)))
+    ∙ ap (Z.◌+◌ (Z.neg (Z.of_nat d))) (sym (Z.neg-add_cancel (Z.of_nat b)))
+    ∙ step2
+
+pub int_val_of_mul : (na nb : Bool) (a b : ℕ)
+    → int_val_of (cond na (not nb) nb) (a * b) ≡ Z.◌*◌ (int_val_of na a) (int_val_of nb b)
+int_val_of_mul false false a b = Z.of_nat-mul a b
+int_val_of_mul false true a b =
+    ap Z.neg (Z.of_nat-mul a b) ∙ sym (Z.mul-neg (Z.of_nat a) (Z.of_nat b))
+int_val_of_mul true false a b =
+    ap Z.neg (Z.of_nat-mul a b) ∙ sym (Z.neg-mul (Z.of_nat a) (Z.of_nat b))
+int_val_of_mul true true a b =
+    Z.of_nat-mul a b
+    ∙ sym (Z.neg-neg (Z.◌*◌ (Z.of_nat a) (Z.of_nat b)))
+    ∙ ap Z.neg (sym (Z.mul-neg (Z.of_nat a) (Z.of_nat b)))
+    ∙ sym (Z.neg-mul (Z.of_nat a) (Z.neg (Z.of_nat b)))
+
+-- =========================================================================
+-- 3. Exact Rational & Interval Soundness Lemmas (native.Rat.ℚ)
+-- =========================================================================
+
+pub q_neg_neg : (x : ℚ) → Q.neg (Q.neg x) ≡ x
+unfolding Q.computes
+q_neg_neg = Q.ind (λ _. Q.ℚ_set _ _) (λ _. Q.sound (omega only))
+
+pub q_neg_anti : (x y : ℚ) → Q.◌≤◌ x y → Q.◌≤◌ (Q.neg y) (Q.neg x)
+unfolding Q.computes
+q_neg_anti =
+    Q.ind₂ (λ x y. →_prop (Q.≤_prop (Q.neg y) (Q.neg x)))
+      (λ a b h. Q.≤_of_Below (Q.Frac.neg b) (Q.Frac.neg a) (omega only (Q.Below-of_≤ a b h)))
+
+pub q_add_mono₂ : (a b c d : ℚ) → Q.◌≤◌ a b → Q.◌≤◌ c d → Q.◌≤◌ (Q.◌+◌ a c) (Q.◌+◌ b d)
+q_add_mono₂ a b c d h1 h2 =
+    Q.≤_trans (Q.◌+◌ a c) (Q.◌+◌ b c) (Q.◌+◌ b d) (Q.add_mono a b c h1)
+      (rw (Q.add_comm b c, Q.add_comm b d) (Q.add_mono c d b h2))
+
+pub q_min_le_left : (a b : ℚ) → Q.◌≤◌ (Q.min a b) a
+q_min_le_left a b =
+    elim (Q.≤_dec a b) [
+    | inl h ↦ rw (Q.min-eq_left a b h) (Q.≤_refl a)
+    | inr h ↦
+        let ba : Q.◌≤◌ b a = Q.total a b h in
+        rw (Q.min-eq_right a b ba) ba
+    ]
+
+pub q_min_le_right : (a b : ℚ) → Q.◌≤◌ (Q.min a b) b
+q_min_le_right a b =
+    elim (Q.≤_dec a b) [
+    | inl h ↦ rw (Q.min-eq_left a b h) h
+    | inr h ↦
+        let ba : Q.◌≤◌ b a = Q.total a b h in
+        rw (Q.min-eq_right a b ba) (Q.≤_refl b)
+    ]
+
+pub q_le_max_left : (a b : ℚ) → Q.◌≤◌ a (Q.max a b)
+q_le_max_left a b =
+    elim (Q.≤_dec a b) [
+    | inl h ↦ rw (Q.max-eq_right a b h) h
+    | inr h ↦
+        let ba : Q.◌≤◌ b a = Q.total a b h in
+        rw (Q.max-eq_left a b ba) (Q.≤_refl a)
+    ]
+
+pub q_le_max_right : (a b : ℚ) → Q.◌≤◌ b (Q.max a b)
+q_le_max_right a b =
+    elim (Q.≤_dec a b) [
+    | inl h ↦ rw (Q.max-eq_right a b h) (Q.≤_refl b)
+    | inr h ↦
+        let ba : Q.◌≤◌ b a = Q.total a b h in
+        rw (Q.max-eq_left a b ba) ba
+    ]
+
+pub q_le_min : (x a b : ℚ) → Q.◌≤◌ x a → Q.◌≤◌ x b → Q.◌≤◌ x (Q.min a b)
+q_le_min x a b ha hb =
+    elim (Q.≤_dec a b) [
+    | inl h ↦ rw (Q.min-eq_left a b h) ha
+    | inr h ↦ rw (Q.min-eq_right a b (Q.total a b h)) hb
+    ]
+
+pub q_max_le : (a b x : ℚ) → Q.◌≤◌ a x → Q.◌≤◌ b x → Q.◌≤◌ (Q.max a b) x
+q_max_le a b x ha hb =
+    elim (Q.≤_dec a b) [
+    | inl h ↦ rw (Q.max-eq_right a b h) hb
+    | inr h ↦ rw (Q.max-eq_left a b (Q.total a b h)) ha
+    ]
+
+pub frac_scale_cancel : (g a b : ℕ) → 0 < g → 0 < b → Q.◌//◌ (g * a) (g * b) ≡ Q.◌//◌ a b
+unfolding Q.computes
+frac_scale_cancel zero a b hg _ = absurd (omega only hg)
+frac_scale_cancel (suc _) _ zero _ hb = absurd (omega only hb)
+frac_scale_cancel (suc g') a (suc b') _ _ =
+    let prod_pos : 0 < suc g' * suc b' = omega only in
+    let p_eq : suc g' * suc b' ≡ suc (suc g' * suc b' - 1) = omega only prod_pos in
+    rw p_eq (Q.sound (rw (← p_eq) (omega only)))
+
+pub rat_of_parts_zero : (neg : Bool) (d : ℕ) → rat_of_parts neg 0 d ≡ Q.𝟘
+unfolding Q.computes
+rat_of_parts_zero false zero = Q.sound (omega only)
+rat_of_parts_zero false (suc d) = Q.sound (omega only)
+rat_of_parts_zero true zero = Q.sound (omega only)
+rat_of_parts_zero true (suc d) = Q.sound (omega only)
+
+pub rat_of_parts_scale : (neg : Bool) (g a b : ℕ) → 0 < g → 0 < b
+    → rat_of_parts neg (g * a) (g * b) ≡ rat_of_parts neg a b
+rat_of_parts_scale false g a b hg hb = frac_scale_cancel g a b hg hb
+rat_of_parts_scale true g a b hg hb = ap Q.neg (frac_scale_cancel g a b hg hb)
+
+pub rat_of_parts_neg : (neg : Bool) (a b : ℕ)
+    → rat_of_parts (not neg) a b ≡ Q.neg (rat_of_parts neg a b)
+rat_of_parts_neg false a b = refl
+rat_of_parts_neg true a b = sym (q_neg_neg (Q.◌//◌ a b))
+
+pub rat_of_parts_eq_of_int : (neg : Bool) (a d : ℕ)
+    → rat_of_parts neg a d ≡ rat_of_int (int_val_of neg a) d
+unfolding Q.computes Z.computes
+rat_of_parts_eq_of_int false a zero = Q.sound (omega only)
+rat_of_parts_eq_of_int false a (suc d) = Q.sound (omega only)
+rat_of_parts_eq_of_int true zero zero = Q.sound (omega only)
+rat_of_parts_eq_of_int true zero (suc d) = Q.sound (omega only)
+rat_of_parts_eq_of_int true (suc a) zero = Q.sound (omega only)
+rat_of_parts_eq_of_int true (suc a) (suc d) = Q.sound (omega only)
+
+pub rat_of_parts_mul : (na nb : Bool) (a da b db : ℕ) → 0 < da → 0 < db
+    → rat_of_parts (cond na (not nb) nb) (a * b) (da * db)
+      ≡ Q.◌*◌ (rat_of_parts na a da) (rat_of_parts nb b db)
+unfolding Q.computes
+rat_of_parts_mul _ _ _ zero _ _ hda _ = absurd (omega only hda)
+rat_of_parts_mul _ _ _ (suc _) _ zero _ hdb = absurd (omega only hdb)
+rat_of_parts_mul false false a (suc da) b (suc db) _ _ =
+    let p_pos : 0 < suc da * suc db = omega only in
+    let p_eq : suc da * suc db ≡ suc (suc da * suc db - 1) = omega only p_pos in
+    rw p_eq (Q.sound (grind only p_eq))
+rat_of_parts_mul false true a (suc da) b (suc db) _ _ =
+    let p_pos : 0 < suc da * suc db = omega only in
+    let p_eq : suc da * suc db ≡ suc (suc da * suc db - 1) = omega only p_pos in
+    rw p_eq (Q.sound (grind only p_eq))
+rat_of_parts_mul true false a (suc da) b (suc db) _ _ =
+    let p_pos : 0 < suc da * suc db = omega only in
+    let p_eq : suc da * suc db ≡ suc (suc da * suc db - 1) = omega only p_pos in
+    rw p_eq (Q.sound (grind only p_eq))
+rat_of_parts_mul true true a (suc da) b (suc db) _ _ =
+    let p_pos : 0 < suc da * suc db = omega only in
+    let p_eq : suc da * suc db ≡ suc (suc da * suc db - 1) = omega only p_pos in
+    rw p_eq (Q.sound (grind only p_eq))
+
+pub interval_add_sound : (al ah bl bh x y : ℚ)
+    → interval_contains al ah x → interval_contains bl bh y
+    → interval_contains (Q.◌+◌ al bl) (Q.◌+◌ ah bh) (Q.◌+◌ x y)
+interval_add_sound al ah bl bh x y (h1, h2) (h3, h4) =
+    (q_add_mono₂ al x bl y h1 h3, q_add_mono₂ x ah y bh h2 h4)
+
+pub interval_sub_sound : (al ah bl bh x y : ℚ)
+    → interval_contains al ah x → interval_contains bl bh y
+    → interval_contains (Q.◌-◌ al bh) (Q.◌-◌ ah bl) (Q.◌-◌ x y)
+interval_sub_sound al ah bl bh x y (h1, h2) (h3, h4) =
+    (q_add_mono₂ al x (Q.neg bh) (Q.neg y) h1 (q_neg_anti y bh h4),
+     q_add_mono₂ x ah (Q.neg y) (Q.neg bl) h2 (q_neg_anti bl y h3))
+
+pub q_sub_nonneg : (a b : ℚ) → Q.◌≤◌ a b → Q.◌≤◌ Q.𝟘 (Q.◌-◌ b a)
+q_sub_nonneg a b hab =
+    rw (← Q.add-neg a) (Q.add_mono a b (Q.neg a) hab)
+
+pub q_le_of_sub_nonneg : (a b : ℚ) → Q.◌≤◌ Q.𝟘 (Q.◌-◌ b a) → Q.◌≤◌ a b
+q_le_of_sub_nonneg a b h =
+    let step : Q.◌≤◌ (Q.◌+◌ Q.𝟘 a) (Q.◌+◌ (Q.◌+◌ b (Q.neg a)) a) = Q.add_mono Q.𝟘 (Q.◌-◌ b a) a h in
+    let lhs : Q.◌+◌ Q.𝟘 a ≡ a = Q.add_comm Q.𝟘 a ∙ Q.add-zero a in
+    let rhs : Q.◌+◌ (Q.◌+◌ b (Q.neg a)) a ≡ b =
+      Q.add_assoc b (Q.neg a) a ∙ ap (Q.◌+◌ b) (Q.add_comm (Q.neg a) a ∙ Q.add-neg a) ∙ Q.add-zero b in
+    rw (lhs, rhs) at step
+
+pub q_mul_neg_left : (a b : ℚ) → Q.◌*◌ (Q.neg a) b ≡ Q.neg (Q.◌*◌ a b)
+unfolding Q.computes
+q_mul_neg_left = Q.ind₂ (λ _ _. Q.ℚ_set _ _) (λ a b. Q.sound (grind only))
+
+pub q_mul_neg_right : (a b : ℚ) → Q.◌*◌ a (Q.neg b) ≡ Q.neg (Q.◌*◌ a b)
+q_mul_neg_right a b = Q.mul_comm a (Q.neg b) ∙ q_mul_neg_left b a ∙ ap Q.neg (Q.mul_comm b a)
+
+pub q_sub_mul : (a b c : ℚ) → Q.◌*◌ (Q.◌-◌ b a) c ≡ Q.◌-◌ (Q.◌*◌ b c) (Q.◌*◌ a c)
+q_sub_mul a b c =
+    Q.mul_comm (Q.◌-◌ b a) c
+    ∙ Q.mul-add c b (Q.neg a)
+    ∙ ap (λ x. Q.◌+◌ x (Q.◌*◌ c (Q.neg a))) (Q.mul_comm c b)
+    ∙ ap (Q.◌+◌ (Q.◌*◌ b c)) (Q.mul_comm c (Q.neg a) ∙ q_mul_neg_left a c)
+
+pub q_mul_le_of_nonneg : (a b c : ℚ) → Q.◌≤◌ a b → Q.◌≤◌ Q.𝟘 c → Q.◌≤◌ (Q.◌*◌ a c) (Q.◌*◌ b c)
+q_mul_le_of_nonneg a b c hab hc =
+    let diff_pos : Q.◌≤◌ Q.𝟘 (Q.◌*◌ (Q.◌-◌ b a) c) = Q.mul_nonneg (Q.◌-◌ b a) c (q_sub_nonneg a b hab) hc in
+    q_le_of_sub_nonneg (Q.◌*◌ a c) (Q.◌*◌ b c) (rw (q_sub_mul a b c) at diff_pos)
+
+pub q_mul_le_of_nonpos : (a b c : ℚ) → Q.◌≤◌ a b → Q.◌≤◌ c Q.𝟘 → Q.◌≤◌ (Q.◌*◌ b c) (Q.◌*◌ a c)
+q_mul_le_of_nonpos a b c hab hc =
+    let nc : Q.◌≤◌ Q.𝟘 (Q.neg c) = rw (Q.add-neg c, Q.add_comm Q.𝟘 (Q.neg c), Q.add-zero (Q.neg c)) at (Q.add_mono c Q.𝟘 (Q.neg c) hc) in
+    let h : Q.◌≤◌ (Q.◌*◌ a (Q.neg c)) (Q.◌*◌ b (Q.neg c)) = q_mul_le_of_nonneg a b (Q.neg c) hab nc in
+    let h2 : Q.◌≤◌ (Q.neg (Q.◌*◌ a c)) (Q.neg (Q.◌*◌ b c)) =
+      rw (q_mul_neg_right a c, q_mul_neg_right b c) at h in
+    rw (q_neg_neg (Q.◌*◌ b c), q_neg_neg (Q.◌*◌ a c)) at (q_neg_anti _ _ h2)
+
+-- General bilinear interval multiplication soundness in ℚ:
+-- if al ≤ x ≤ ah and bl ≤ y ≤ bh, then min(al*bl, al*bh, ah*bl, ah*bh) ≤ x*y ≤ max(...).
+pub interval_mul_sound : (al ah bl bh x y : ℚ)
+    → interval_contains al ah x → interval_contains bl bh y
+    → interval_contains
+        (Q.min (Q.min (Q.◌*◌ al bl) (Q.◌*◌ al bh)) (Q.min (Q.◌*◌ ah bl) (Q.◌*◌ ah bh)))
+        (Q.max (Q.max (Q.◌*◌ al bl) (Q.◌*◌ al bh)) (Q.max (Q.◌*◌ ah bl) (Q.◌*◌ ah bh)))
+        (Q.◌*◌ x y)
+interval_mul_sound al ah bl bh x y (hx1, hx2) (hy1, hy2) =
+    let p1 = Q.◌*◌ al bl in
+    let p2 = Q.◌*◌ al bh in
+    let p3 = Q.◌*◌ ah bl in
+    let p4 = Q.◌*◌ ah bh in
+    let lo = Q.min (Q.min p1 p2) (Q.min p3 p4) in
+    let hi = Q.max (Q.max p1 p2) (Q.max p3 p4) in
+    let lo_p1 : Q.◌≤◌ lo p1 = Q.≤_trans lo (Q.min p1 p2) p1 (q_min_le_left _ _) (q_min_le_left _ _) in
+    let lo_p2 : Q.◌≤◌ lo p2 = Q.≤_trans lo (Q.min p1 p2) p2 (q_min_le_left _ _) (q_min_le_right _ _) in
+    let lo_p3 : Q.◌≤◌ lo p3 = Q.≤_trans lo (Q.min p3 p4) p3 (q_min_le_right _ _) (q_min_le_left _ _) in
+    let lo_p4 : Q.◌≤◌ lo p4 = Q.≤_trans lo (Q.min p3 p4) p4 (q_min_le_right _ _) (q_min_le_right _ _) in
+    let p1_hi : Q.◌≤◌ p1 hi = Q.≤_trans p1 (Q.max p1 p2) hi (q_le_max_left _ _) (q_le_max_left _ _) in
+    let p2_hi : Q.◌≤◌ p2 hi = Q.≤_trans p2 (Q.max p1 p2) hi (q_le_max_right _ _) (q_le_max_left _ _) in
+    let p3_hi : Q.◌≤◌ p3 hi = Q.≤_trans p3 (Q.max p3 p4) hi (q_le_max_left _ _) (q_le_max_right _ _) in
+    let p4_hi : Q.◌≤◌ p4 hi = Q.≤_trans p4 (Q.max p3 p4) hi (q_le_max_right _ _) (q_le_max_right _ _) in
+    let step_x : (c : ℚ) → Q.◌≤◌ lo (Q.◌*◌ al c) → Q.◌≤◌ lo (Q.◌*◌ ah c)
+                 → Q.◌≤◌ (Q.◌*◌ al c) hi → Q.◌≤◌ (Q.◌*◌ ah c) hi
+                 → interval_contains lo hi (Q.◌*◌ x c) =
+      λ c hal hah ual uah.
+        elim (Q.≤_dec Q.𝟘 c) [
+        | inl c_pos ↦
+            (Q.≤_trans lo (Q.◌*◌ al c) (Q.◌*◌ x c) hal (q_mul_le_of_nonneg al x c hx1 c_pos),
+             Q.≤_trans (Q.◌*◌ x c) (Q.◌*◌ ah c) hi (q_mul_le_of_nonneg x ah c hx2 c_pos) uah)
+        | inr c_neg ↦
+            let cn : Q.◌≤◌ c Q.𝟘 = Q.total Q.𝟘 c c_neg in
+            (Q.≤_trans lo (Q.◌*◌ ah c) (Q.◌*◌ x c) hah (q_mul_le_of_nonpos x ah c hx2 cn),
+             Q.≤_trans (Q.◌*◌ x c) (Q.◌*◌ al c) hi (q_mul_le_of_nonpos al x c hx1 cn) ual)
+        ] in
+    let (hbl_lo, hbl_hi) = step_x bl lo_p1 lo_p3 p1_hi p3_hi in
+    let (hbh_lo, hbh_hi) = step_x bh lo_p2 lo_p4 p2_hi p4_hi in
+    elim (Q.≤_dec Q.𝟘 x) [
+    | inl x_pos ↦
+        (Q.≤_trans lo (Q.◌*◌ x bl) (Q.◌*◌ x y) hbl_lo
+           (rw (Q.mul_comm x bl, Q.mul_comm x y) (q_mul_le_of_nonneg bl y x hy1 x_pos)),
+         Q.≤_trans (Q.◌*◌ x y) (Q.◌*◌ x bh) hi
+           (rw (Q.mul_comm x y, Q.mul_comm x bh) (q_mul_le_of_nonneg y bh x hy2 x_pos)) hbh_hi)
+    | inr x_neg ↦
+        let xn : Q.◌≤◌ x Q.𝟘 = Q.total Q.𝟘 x x_neg in
+        (Q.≤_trans lo (Q.◌*◌ x bh) (Q.◌*◌ x y) hbh_lo
+           (rw (Q.mul_comm x bh, Q.mul_comm x y) (q_mul_le_of_nonpos y bh x hy2 xn)),
+         Q.≤_trans (Q.◌*◌ x y) (Q.◌*◌ x bl) hi
+           (rw (Q.mul_comm x y, Q.mul_comm x bl) (q_mul_le_of_nonpos bl y x hy1 xn)) hbl_hi)
+    ]
+
+pub box_intersect_sound : (rl1 rh1 il1 ih1 rl2 rh2 il2 ih2 : ℚ) (z : Gauss)
+    → box_contains rl1 rh1 il1 ih1 z
+    → box_contains rl2 rh2 il2 ih2 z
+    → box_contains (Q.max rl1 rl2) (Q.min rh1 rh2) (Q.max il1 il2) (Q.min ih1 ih2) z
+box_intersect_sound rl1 rh1 il1 ih1 rl2 rh2 il2 ih2 z ((a1, a2), (a3, a4)) ((b1, b2), (b3, b4)) =
+    ((q_max_le rl1 rl2 z.re a1 b1, q_le_min z.re rh1 rh2 a2 b2),
+     (q_max_le il1 il2 z.im a3 b3, q_le_min z.im ih1 ih2 a4 b4))
+
+-- =========================================================================
+-- 4. Vec-facts -> AreLimbs & Nat helper lemmas for bigint proofs
+-- =========================================================================
+
+
+pub nat_lt_dec : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+nat_lt_dec a b = go (ltb a b) refl
+  where
+    go : (c : Bool) → c ≡ ltb a b → (a < b) ⊎ (b ≤ a)
+    go true h = inl (grind only h)
+    go false h = inr (grind only h)
+
+pub are_limbs_of_all : (xs : List ℕ) → All xs (λ x. x < 2 ^ 64) → AreLimbs xs
+are_limbs_of_all xs all i =
+    elim (nat_lt_dec i (length xs)) [
+    | inl lt ↦
+        let (x, at_i) = has_some xs i lt in
+        rw (found xs i at_i) (all i x at_i)
+    | inr nlt ↦ rw (get_or-eq_default xs 0 (omega only nlt)) (omega only)
+    ]
+
+pub nat_val_eq_zero_iff : (xs : List ℕ) → nat_canonical xs → (eqb (nat_val xs) 0 ≡ eqb (length xs) 0)
+nat_val_eq_zero_iff [] _ = refl
+nat_val_eq_zero_iff (x ∷ xs) canon =
+    let pos_v : 0 < nat_val (x ∷ xs) = nat_val_pos_of_canonical (x ∷ xs) canon (omega only) in
+    grind only pos_v
+
+pub nat_val_is_one_true : (xs : List ℕ) → length xs ≡ 1 → get_or xs 0 0 ≡ 1 → eqb (nat_val xs) 1 ≡ true
+nat_val_is_one_true [] h _ = absurd (omega only h)
+nat_val_is_one_true (x ∷ []) _ h0 = grind only h0
+nat_val_is_one_true (_ ∷ _ ∷ _) h _ = absurd (omega only h)
+
+pub limb_weight_one : limb_weight 1 ≡ RADIX
+unfolding limb_weight
+limb_weight_one = refl
+
+pub nat_val_is_one_false_len : (xs : List ℕ) → nat_canonical xs → ¬ (length xs ≡ 1) → eqb (nat_val xs) 1 ≡ false
+nat_val_is_one_false_len [] _ _ = refl
+nat_val_is_one_false_len (_ ∷ []) _ ne1 = absurd (ne1 refl)
+nat_val_is_one_false_len (x ∷ y ∷ xs) canon _ =
+    let ge_w : limb_weight (length (x ∷ y ∷ xs) - 1) ≤ nat_val (x ∷ y ∷ xs) =
+      nat_val_ge_top_weight (x ∷ y ∷ xs) canon (omega only) in
+    let w1 : limb_weight 1 ≤ limb_weight (length (x ∷ y ∷ xs) - 1) =
+      limb_weight_mono 1 (length (x ∷ y ∷ xs) - 1) (omega only) in
+    grind only (ge_w, w1, limb_weight_one)
+
+pub nat_val_is_one_false_val : (xs : List ℕ) → length xs ≡ 1 → ¬ (get_or xs 0 0 ≡ 1) → eqb (nat_val xs) 1 ≡ false
+nat_val_is_one_false_val [] h _ = absurd (omega only h)
+nat_val_is_one_false_val (x ∷ []) _ h0 = grind only h0
+nat_val_is_one_false_val (_ ∷ _ ∷ _) h _ = absurd (omega only h)
+
+pub nat_val_mod2_cons : (x : ℕ) (xs : List ℕ) → nat_val (x ∷ xs) % 2 ≡ x % 2
+nat_val_mod2_cons x xs = omega only
+
+pub nat_val_add_step : (out a b : List ℕ) (i lo carry hi : ℕ)
+    → length out ≡ i
+    → lo + RADIX * hi ≡ get_or a i 0 + get_or b i 0 + carry
+    → nat_val out + carry * limb_weight i ≡ value_below a i + value_below b i
+    → nat_val (out ++ (lo ∷ [])) + hi * limb_weight (i + 1)
+      ≡ value_below a (i + 1) + value_below b (i + 1)
+nat_val_add_step out a b i lo carry hi len_eq step ih =
+    let w_step : (lo + RADIX * hi) * limb_weight i ≡ (get_or a i 0 + get_or b i 0 + carry) * limb_weight i =
+      ap (λ t. t * limb_weight i) step in
+    rw (nat_val_snoc out lo, len_eq, limb_weight_suc i, value_below_suc a i, value_below_suc b i)
+      (omega only (ih, w_step))
+
+pub nat_val_sub_step : (out a b : List ℕ) (i lo borrow hi : ℕ)
+    → length out ≡ i
+    → lo + get_or b i 0 + borrow ≡ get_or a i 0 + RADIX * hi
+    → nat_val out + value_below b i ≡ value_below a i + borrow * limb_weight i
+    → nat_val (out ++ (lo ∷ [])) + value_below b (i + 1)
+      ≡ value_below a (i + 1) + hi * limb_weight (i + 1)
+nat_val_sub_step out a b i lo borrow hi len_eq step ih =
+    let w_step : (lo + get_or b i 0 + borrow) * limb_weight i ≡ (get_or a i 0 + RADIX * hi) * limb_weight i =
+      ap (λ t. t * limb_weight i) step in
+    rw (nat_val_snoc out lo, len_eq, limb_weight_suc i, value_below_suc a i, value_below_suc b i)
+      (omega only (ih, w_step))
+
+pub push_zero_all_zero : (xs : List ℕ) → ((m : ℕ) → get_or xs m 0 ≡ 0)
+    → (m : ℕ) → get_or (xs ++ (0 ∷ [])) m 0 ≡ 0
+push_zero_all_zero [] h zero = refl
+push_zero_all_zero [] h (suc m) = refl
+push_zero_all_zero (x ∷ xs) h zero = h 0
+push_zero_all_zero (x ∷ xs) h (suc m) = push_zero_all_zero xs (λ k. h (suc k)) m
+
+pub nat_val_push_zero : (xs : List ℕ) → nat_val xs ≡ 0 → nat_val (xs ++ (0 ∷ [])) ≡ 0
+nat_val_push_zero xs h = rw (nat_val_snoc xs 0, h) (omega only)
+
+pub nat_div_unique : (a d q r : ℕ) → 0 < d → q * d + r ≡ a → r < d → q ≡ a / d
+nat_div_unique a d q r hd eq hr =
+    let dm : (a / d) * d + a % d ≡ a = omega only (div-add-mod a d) in
+    let rlt : a % d < d = omega only hd in
+    grind only (eq, hr, dm, rlt, hd)
+
+pub pow2_monotone : (a b : ℕ) → a ≤ b → 2 ^ a ≤ 2 ^ b
+pow2_monotone a b =
+    le_ind {n = a} (λ k. 2 ^ a ≤ 2 ^ k) (omega only) (λ k _ ih. omega only ih) b
+
+pub pow2_pos : (k : ℕ) → 0 < 2 ^ k
+pow2_pos zero = omega only
+pow2_pos (suc k) = omega only (pow2_pos k)
+
+pub pow2_split_bit : (w b : ℕ) → w % (2 ^ (b + 1)) ≡ ((w / (2 ^ b)) % 2) * (2 ^ b) + w % (2 ^ b)
+pow2_split_bit w b =
+    let pb = 2 ^ b in
+    let pb_pos : 0 < pb = pow2_pos b in
+    let p1 : 2 ^ (b + 1) ≡ 2 * pb = rw (pow-add 2 b 1) (omega only) in
+    let q = w / pb in
+    let r = w % pb in
+    let h_w : q * pb + r ≡ w = omega only (div-add-mod w pb) in
+    let h_r : r < pb = omega only pb_pos in
+    let q2 = q / 2 in
+    let bit = q % 2 in
+    let h_q : q2 * 2 + bit ≡ q = omega only (div-add-mod q 2) in
+    let h_bit : bit < 2 = omega only in
+    let rem = bit * pb + r in
+    let h_rem_lt : rem < 2 * pb = grind only (h_r, h_bit) in
+    let s1 : (q2 * 2 + bit) * pb + r ≡ w = rw h_q h_w in
+    let h_decomp : q2 * (2 * pb) + rem ≡ w = omega only s1 in
+    let dm2 : (w / (2 * pb)) * (2 * pb) + w % (2 * pb) ≡ w = omega only (div-add-mod w (2 * pb)) in
+    let rlt2 : w % (2 * pb) < 2 * pb = omega only pb_pos in
+    rw p1 (grind only (h_decomp, h_rem_lt, dm2, rlt2, pb_pos))
+
+pub pow_mul_base : (a b : ℕ) → a ^ (2 * b) ≡ (a * a) ^ b
+pow_mul_base a zero = grind only
+pow_mul_base a (suc b) =
+    let e : 2 * suc b ≡ 2 * b + 2 = omega only in
+    rw (e, pow-add a (2 * b) 2, pow_mul_base a b) (omega only)
+
+pub pow_step_odd : (r x e : ℕ) → e % 2 ≡ 1
+    → (r * x) * ((x * x) ^ (e / 2)) ≡ r * (x ^ e)
+pow_step_odd r x e hodd =
+    let k = e / 2 in
+    let ek : e ≡ 2 * k + 1 = omega only hodd in
+    let p1 : x ^ e ≡ (x * x) ^ k * x =
+      ap (λ t. x ^ t) ek ∙ pow-add x (2 * k) 1 ∙ ap (λ t. t * x ^ 1) (pow_mul_base x k) ∙ omega only in
+    rw p1 (omega only)
+
+pub pow_step_even : (r x e : ℕ) → e % 2 ≡ 0
+    → r * ((x * x) ^ (e / 2)) ≡ r * (x ^ e)
+pow_step_even r x e heven =
+    let k = e / 2 in
+    let ek : e ≡ 2 * k = omega only heven in
+    let p1 : x ^ e ≡ (x * x) ^ k = ap (λ t. x ^ t) ek ∙ pow_mul_base x k in
+    rw p1 refl
+
+pub nat_val_mul_step_j : (out a b : List ℕ) (i j ai cur carry lo hi : ℕ)
+    → i + j < length out
+    → cur ≡ get_or out (i + j) 0
+    → lo + RADIX * hi ≡ ai * get_or b j 0 + cur + carry
+    → nat_val out + carry * limb_weight (i + j)
+      ≡ value_below a i * nat_val b + ai * value_below b j * limb_weight i
+    → nat_val (set out (i + j) lo) + hi * limb_weight (i + (j + 1))
+      ≡ value_below a i * nat_val b + ai * value_below b (j + 1) * limb_weight i
+nat_val_mul_step_j out a b i j ai cur carry lo hi inside cur_eq ma_eq ih =
+    let w_ij = limb_weight (i + j) in
+    let set_eq : nat_val (set out (i + j) lo) + cur * w_ij ≡ nat_val out + lo * w_ij =
+      rw cur_eq (nat_val_set out (i + j) lo inside) in
+    let ma_w : (lo + RADIX * hi) * w_ij ≡ (ai * get_or b j 0 + cur + carry) * w_ij =
+      ap (λ t. t * w_ij) ma_eq in
+    let w_next : limb_weight (i + (j + 1)) ≡ w_ij * RADIX =
+      ap limb_weight (omega only) ∙ limb_weight_suc (i + j) in
+    let w_split : w_ij ≡ limb_weight i * limb_weight j = limb_weight_add i j in
+    let vb_step : value_below b (j + 1) ≡ value_below b j + get_or b j 0 * limb_weight j =
+      value_below_suc b j in
+    rw (w_next, vb_step) (
+      let lhs1 : nat_val (set out (i + j) lo) + cur * w_ij + hi * (w_ij * RADIX)
+                 ≡ nat_val out + (lo + RADIX * hi) * w_ij = omega only set_eq in
+      let lhs2 : nat_val (set out (i + j) lo) + cur * w_ij + hi * (w_ij * RADIX)
+                 ≡ nat_val out + (ai * get_or b j 0 + cur + carry) * w_ij =
+        lhs1 ∙ ap (λ t. nat_val out + t) ma_w in
+      let split_term : ai * (get_or b j 0 * limb_weight j) * limb_weight i
+                       ≡ ai * get_or b j 0 * w_ij =
+        rw w_split (omega only) in
+      omega only (lhs2, ih, split_term)
+    )
+
+pub nat_val_mul_step_i : (out a b : List ℕ) (i nb ai carry : ℕ)
+    → i + nb < length out
+    → get_or out (i + nb) 0 ≡ 0
+    → ai ≡ get_or a i 0
+    → nat_val out + carry * limb_weight (i + nb)
+      ≡ value_below a i * nat_val b + ai * nat_val b * limb_weight i
+    → nat_val (set out (i + nb) carry) ≡ value_below a (i + 1) * nat_val b
+nat_val_mul_step_i out a b i nb ai carry inside z_slot ai_eq ih =
+    let set_eq : nat_val (set out (i + nb) carry) + get_or out (i + nb) 0 * limb_weight (i + nb)
+                 ≡ nat_val out + carry * limb_weight (i + nb) =
+      nat_val_set out (i + nb) carry inside in
+    let set_eq2 : nat_val (set out (i + nb) carry) ≡ nat_val out + carry * limb_weight (i + nb) =
+      omega only (rw z_slot at set_eq) in
+    rw (value_below_suc a i, ← ai_eq) (omega only (set_eq2, ih))
+
+-- =========================================================================
+-- 5. Bit-shift, Divisibility, and Binary-GCD Lemmas for Nat
+-- =========================================================================
+
+pub pow2_mul_complement : (k : ℕ) → k ≤ 64 → (2 ^ k) * (2 ^ (64 - k)) ≡ RADIX
+pow2_mul_complement k hk =
+    let e : k + (64 - k) ≡ 64 = omega only hk in
+    sym (pow-add 2 k (64 - k)) ∙ ap (λ t. 2 ^ t) e
+
+pub pow2_dvd_pow2 : (a b : ℕ) → a ≤ b → (2 ^ a) ∣ (2 ^ b)
+pow2_dvd_pow2 a b hab =
+    let e : a + (b - a) ≡ b = omega only hab in
+    let p : (2 ^ a) * (2 ^ (b - a)) ≡ 2 ^ b =
+      sym (pow-add 2 a (b - a)) ∙ ap (λ t. 2 ^ t) e in
+    rw (← p) (dvd-mul_right (2 ^ a) (2 ^ (b - a)))
+
+pub dvd_div_mul : (d n : ℕ) → d ∣ n → (n / d) * d ≡ n
+dvd_div_mul d n hd =
+    let hm : n % d ≡ 0 = mod-eq-zero_of_dvd d hd in
+    let hdm : d * (n / d) + n % d ≡ n = div-add-mod n d in
+    let h1 : d * (n / d) ≡ n = omega only (hdm, hm) in
+    mul_comm (n / d) d ∙ h1
+
+pub dvd_div_pos : (d n : ℕ) → 0 < n → d ∣ n → 0 < n / d
+dvd_div_pos d n hn hd =
+    let eq = dvd_div_mul d n hd in
+    elim (nat_lt_dec 0 (n / d)) [
+    | inl h ↦ h
+    | inr le0 ↦
+        let z0 : n / d ≡ 0 = omega only le0 in
+        absurd (omega only (rw z0 at eq, hn))
+    ]
+
+pub dvd_mul_right_h : (d b c : ℕ) → d ∣ b → d ∣ (b * c)
+dvd_mul_right_h d b c hdb =
+    let eq : ((b / d) * c) * d ≡ b * c =
+      mul_assoc (b / d) c d
+      ∙ ap (λ u. (b / d) * u) (mul_comm c d)
+      ∙ sym (mul_assoc (b / d) d c)
+      ∙ ap (λ u. u * c) (dvd_div_mul d b hdb) in
+    rw (← eq) (dvd-mul_left d ((b / d) * c))
+
+pub dvd_mul_left_h : (d b c : ℕ) → d ∣ b → d ∣ (c * b)
+dvd_mul_left_h d b c hdb =
+    rw (mul_comm c b) (dvd_mul_right_h d b c hdb)
+
+pub dvd_add_h : (d a b : ℕ) → d ∣ a → d ∣ b → d ∣ (a + b)
+dvd_add_h d a b hda hdb =
+    let eq : (a / d + b / d) * d ≡ a + b =
+      add-mul (a / d) (b / d) d
+      ∙ ap (λ u. u + (b / d) * d) (dvd_div_mul d a hda)
+      ∙ ap (λ u. a + u) (dvd_div_mul d b hdb) in
+    rw (← eq) (dvd-mul_left d (a / d + b / d))
+
+pub dvd_mul_both_h : (a b c d : ℕ) → a ∣ b → c ∣ d → (a * c) ∣ (b * d)
+dvd_mul_both_h a b c d hab hcd =
+    let qb = b / a in
+    let qd = d / c in
+    let eq1 : (qb * qd) * (a * c) ≡ (qb * a) * (qd * c) =
+      mul_assoc qb qd (a * c)
+      ∙ ap (λ u. qb * u) (
+          sym (mul_assoc qd a c)
+          ∙ ap (λ u. u * c) (mul_comm qd a)
+          ∙ mul_assoc a qd c
+        )
+      ∙ sym (mul_assoc qb a (qd * c)) in
+    let eq : (qb * qd) * (a * c) ≡ b * d =
+      eq1 ∙ ap (λ u. u * (qd * c)) (dvd_div_mul a b hab) ∙ ap (λ u. b * u) (dvd_div_mul c d hcd) in
+    rw (← eq) (dvd-mul_left (a * c) (qb * qd))
+
+pub nat_val_single_limb : (xs : List ℕ) → length xs ≤ 1 → nat_val xs ≡ get_or xs 0 0
+nat_val_single_limb [] _ = refl
+nat_val_single_limb (x ∷ []) _ = omega only
+nat_val_single_limb (x ∷ y ∷ rest) h = absurd (omega only h)
+
+pub nat_val_split_weight : (xs : List ℕ) (k : ℕ) → AreLimbs xs
+    → (nat_val xs ≡ value_below xs k + (nat_val xs / limb_weight k) * limb_weight k)
+      × ((nat_val xs / limb_weight k) % RADIX ≡ get_or xs k 0)
+nat_val_split_weight [] k _ =
+    let h0 : 0 / limb_weight k ≡ 0 = omega only (limb_weight_pos k) in
+    let nil_xs : List ℕ = [] in
+    let hlen : length nil_xs ≤ k = omega only in
+    (rw ((value_below_zeros nil_xs 0 k (λ _ _. refl) (omega only) ∙ value_below_zero nil_xs), h0) (omega only),
+     rw h0 (omega only (get_or-eq_default nil_xs 0 hlen)))
+nat_val_split_weight (x ∷ rest) zero limbs =
+    let lw0 = limb_weight_zero in
+    let vb0 = value_below_zero (x ∷ rest) in
+    let d1 : nat_val (x ∷ rest) / 1 ≡ nat_val (x ∷ rest) = omega only in
+    (rw (lw0, vb0, d1) (omega only),
+     rw (lw0, d1) (omega only (limbs 0)))
+nat_val_split_weight (x ∷ rest) (suc k') limbs =
+    let ih = nat_val_split_weight rest k' (λ i. limbs (suc i)) in
+    let q = nat_val rest / limb_weight k' in
+    let vbc = value_below_cons x rest k' in
+    let lws = limb_weight_suc k' in
+    let eq1 : nat_val (x ∷ rest) ≡ (x + RADIX * value_below rest k') + RADIX * (q * limb_weight k') =
+      ap (λ t. x + RADIX * t) ih.0
+      ∙ rw (mul-add RADIX (value_below rest k') (q * limb_weight k')) (omega only) in
+    let eq2 : RADIX * (q * limb_weight k') ≡ q * (limb_weight k' * RADIX) =
+      rw (mul_comm RADIX (q * limb_weight k'), mul_assoc q (limb_weight k') RADIX) refl in
+    let eq_all : q * limb_weight (suc k') + value_below (x ∷ rest) (suc k') ≡ nat_val (x ∷ rest) =
+      rw (vbc, ← add-one k', lws) (omega only (eq1, eq2)) in
+    let vb_lt : value_below (x ∷ rest) (suc k') < limb_weight (suc k') =
+      value_below_fits (x ∷ rest) (suc k') limbs in
+    let q_eq : q ≡ nat_val (x ∷ rest) / limb_weight (suc k') =
+      nat_div_unique (nat_val (x ∷ rest)) (limb_weight (suc k')) q
+        (value_below (x ∷ rest) (suc k')) (limb_weight_pos (suc k')) eq_all vb_lt in
+    let eq_rev : nat_val (x ∷ rest) ≡ value_below (x ∷ rest) (suc k') + q * limb_weight (suc k') =
+      omega only eq_all in
+    (rw q_eq at eq_rev,
+     rw q_eq at ih.1)
+
+pub nat_val_dvd_weight : (xs : List ℕ) (i : ℕ) → AreLimbs xs → value_below xs i ≡ 0
+    → (2 ^ (64 * i)) ∣ nat_val xs
+nat_val_dvd_weight xs i limbs vb0 =
+    let sp = nat_val_split_weight xs i limbs in
+    let eq0 : nat_val xs ≡ (nat_val xs / limb_weight i) * limb_weight i = omega only (rw vb0 at sp.0) in
+    let eq : (nat_val xs / limb_weight i) * (2 ^ (64 * i)) ≡ nat_val xs =
+      sym (eq0 ∙ ap (λ u. (nat_val xs / limb_weight i) * u) (limb_weight_bits i)) in
+    rw (← eq) (dvd-mul_left (2 ^ (64 * i)) (nat_val xs / limb_weight i))
+
+pub nat_val_dvd_from_tz : (xs : List ℕ) (i tz : ℕ) → AreLimbs xs
+    → value_below xs i ≡ 0 → tz ≤ 64 → (2 ^ tz) ∣ get_or xs i 0
+    → (2 ^ (64 * i + tz)) ∣ nat_val xs
+nat_val_dvd_from_tz xs i tz limbs vb0 htz hdvd =
+    let sp = nat_val_split_weight xs i limbs in
+    let q = nat_val xs / limb_weight i in
+    let eq0 : nat_val xs ≡ q * limb_weight i = omega only (rw vb0 at sp.0) in
+    let eq_n : (2 ^ (64 * i)) * q ≡ nat_val xs =
+      mul_comm (2 ^ (64 * i)) q ∙ sym (eq0 ∙ ap (λ u. q * u) (limb_weight_bits i)) in
+    let d_mod : (2 ^ tz) ∣ (q % RADIX) = rw sp.1 hdvd in
+    let d_rad : (2 ^ tz) ∣ RADIX = pow2_dvd_pow2 tz 64 htz in
+    let d_hi : (2 ^ tz) ∣ (RADIX * (q / RADIX)) = dvd_mul_right_h (2 ^ tz) RADIX (q / RADIX) d_rad in
+    let q_eq : q % RADIX + RADIX * (q / RADIX) ≡ q = omega only (div-add-mod q RADIX) in
+    let d_q : (2 ^ tz) ∣ q = rw (← q_eq) (dvd_add_h (2 ^ tz) (q % RADIX) (RADIX * (q / RADIX)) d_mod d_hi) in
+    let d_prod : (2 ^ (64 * i)) * (2 ^ tz) ∣ (2 ^ (64 * i)) * q =
+      dvd_mul_both_h (2 ^ (64 * i)) (2 ^ (64 * i)) (2 ^ tz) q (dvd_refl (2 ^ (64 * i))) d_q in
+    rw (← pow-add 2 (64 * i) tz, eq_n) at d_prod
+
+pub nat_val_shr_zero_step : (out a : List ℕ) (ws i w : ℕ)
+    → length out ≡ i
+    → w ≡ get_or a (ws + i) 0
+    → value_below a ws + nat_val out * limb_weight ws ≡ value_below a (ws + i)
+    → value_below a ws + nat_val (out ++ (w ∷ [])) * limb_weight ws ≡ value_below a (ws + (i + 1))
+nat_val_shr_zero_step out a ws i w len_eq w_eq ih =
+    let snoc = rw len_eq at (nat_val_snoc out w) in
+    let add_w : (nat_val out + w * limb_weight i) * limb_weight ws
+                ≡ nat_val out * limb_weight ws + w * limb_weight (ws + i) =
+      add-mul (nat_val out) (w * limb_weight i) (limb_weight ws)
+      ∙ ap (λ t. nat_val out * limb_weight ws + t) (
+          mul_assoc w (limb_weight i) (limb_weight ws)
+          ∙ ap (λ u. w * u) (mul_comm (limb_weight i) (limb_weight ws) ∙ sym (limb_weight_add ws i))
+        ) in
+    let idx_eq : ws + (i + 1) ≡ (ws + i) + 1 = omega only in
+    let vbs = rw (← idx_eq) at (value_below_suc a (ws + i)) in
+    rw (snoc, add_w, vbs, ← w_eq) (omega only ih)
+
+pub nat_val_shr_step : (out a : List ℕ) (ws bs shift i div_p mul_p lo hi val rem0 : ℕ)
+    → 0 < bs → bs < 64
+    → div_p ≡ 2 ^ bs → mul_p ≡ 2 ^ (64 - bs) → shift ≡ 64 * ws + bs
+    → length out ≡ i
+    → lo ≡ get_or a (ws + i) 0 → hi ≡ get_or a (ws + i + 1) 0
+    → val ≡ lo / div_p + (hi % div_p) * mul_p
+    → rem0 + nat_val out * (2 ^ shift)
+      ≡ value_below a (ws + i) + (lo % div_p) * limb_weight (ws + i)
+    → rem0 + nat_val (out ++ (val ∷ [])) * (2 ^ shift)
+      ≡ value_below a (ws + (i + 1)) + (hi % div_p) * limb_weight (ws + (i + 1))
+nat_val_shr_step out a ws bs shift i div_p mul_p lo hi val rem0 hbs0 hbs64 hdp hmp hsh len_eq hlo hhi hval ih =
+    let sh_eq : 2 ^ shift ≡ limb_weight ws * div_p =
+      rw (hsh, pow-add 2 (64 * ws) bs, ← limb_weight_bits ws, ← hdp) refl in
+    let dm : div_p * mul_p ≡ RADIX = rw (hdp, hmp) (pow2_mul_complement bs (omega only hbs64)) in
+    let vd : val * div_p ≡ (lo / div_p) * div_p + (hi % div_p) * RADIX =
+      rw hval (
+        add-mul (lo / div_p) ((hi % div_p) * mul_p) div_p
+        ∙ ap (λ t. (lo / div_p) * div_p + t) (
+            mul_assoc (hi % div_p) mul_p div_p
+            ∙ ap (λ u. (hi % div_p) * u) (mul_comm mul_p div_p ∙ dm)
+          )
+      ) in
+    let w_step : limb_weight i * (limb_weight ws * div_p) ≡ div_p * limb_weight (ws + i) =
+      rw (← mul_assoc (limb_weight i) (limb_weight ws) div_p,
+          mul_comm (limb_weight i) (limb_weight ws),
+          ← limb_weight_add ws i,
+          mul_comm (limb_weight (ws + i)) div_p) refl in
+    let snoc = rw len_eq at (nat_val_snoc out val) in
+    let term : val * limb_weight i * (2 ^ shift)
+               ≡ (lo / div_p) * div_p * limb_weight (ws + i) + (hi % div_p) * limb_weight (ws + i + 1) =
+      rw sh_eq (
+        mul_assoc val (limb_weight i) (limb_weight ws * div_p)
+        ∙ ap (λ u. val * u) w_step
+        ∙ sym (mul_assoc val div_p (limb_weight (ws + i)))
+        ∙ ap (λ u. u * limb_weight (ws + i)) vd
+        ∙ add-mul ((lo / div_p) * div_p) ((hi % div_p) * RADIX) (limb_weight (ws + i))
+        ∙ ap (λ t. (lo / div_p) * div_p * limb_weight (ws + i) + t) (
+            mul_assoc (hi % div_p) RADIX (limb_weight (ws + i))
+            ∙ ap (λ u. (hi % div_p) * u) (mul_comm RADIX (limb_weight (ws + i)) ∙ sym (limb_weight_suc (ws + i)))
+          )
+      ) in
+    let lo_split : (lo % div_p) * limb_weight (ws + i) + (lo / div_p) * div_p * limb_weight (ws + i)
+                   ≡ lo * limb_weight (ws + i) =
+      sym (add-mul (lo % div_p) ((lo / div_p) * div_p) (limb_weight (ws + i)))
+      ∙ ap (λ u. u * limb_weight (ws + i)) (omega only (div-add-mod lo div_p)) in
+    let idx_eq : ws + (i + 1) ≡ ws + i + 1 = omega only in
+    let vbs = value_below_suc a (ws + i) in
+    rw (snoc, add-mul (nat_val out) (val * limb_weight i) (2 ^ shift), term, idx_eq, vbs, ← hlo)
+      (omega only (ih, lo_split))
+
+pub nat_val_shl_zero_step : (out a : List ℕ) (ws i w : ℕ)
+    → length out ≡ ws + i
+    → w ≡ get_or a i 0
+    → nat_val out ≡ value_below a i * limb_weight ws
+    → nat_val (out ++ (w ∷ [])) ≡ value_below a (i + 1) * limb_weight ws
+nat_val_shl_zero_step out a ws i w len_eq w_eq ih =
+    let snoc = rw len_eq at (nat_val_snoc out w) in
+    let lwa = limb_weight_add ws i in
+    let t_eq : w * (limb_weight ws * limb_weight i) ≡ w * limb_weight i * limb_weight ws =
+      rw (mul_comm (limb_weight ws) (limb_weight i), ← mul_assoc w (limb_weight i) (limb_weight ws)) refl in
+    rw (snoc, lwa, t_eq, value_below_suc a i, add-mul (value_below a i) (get_or a i 0 * limb_weight i) (limb_weight ws), ← w_eq)
+      (omega only ih)
+
+pub nat_val_shl_step : (out a : List ℕ) (ws bs shift i mul_p div_p w carry shifted carry_new : ℕ)
+    → 0 < bs → bs < 64
+    → mul_p ≡ 2 ^ bs → div_p ≡ 2 ^ (64 - bs) → shift ≡ 64 * ws + bs
+    → length out ≡ ws + i
+    → w ≡ get_or a i 0
+    → shifted ≡ (w % div_p) * mul_p + carry
+    → carry_new ≡ w / div_p
+    → nat_val out + carry * limb_weight (ws + i) ≡ value_below a i * (2 ^ shift)
+    → nat_val (out ++ (shifted ∷ [])) + carry_new * limb_weight (ws + (i + 1))
+      ≡ value_below a (i + 1) * (2 ^ shift)
+nat_val_shl_step out a ws bs shift i mul_p div_p w carry shifted carry_new hbs0 hbs64 hmp hdp hsh len_eq hw hshf hcn ih =
+    let sh_eq : 2 ^ shift ≡ limb_weight ws * mul_p =
+      rw (hsh, pow-add 2 (64 * ws) bs, ← limb_weight_bits ws, ← hmp) refl in
+    let md : mul_p * div_p ≡ RADIX = rw (hmp, hdp) (pow2_mul_complement bs (omega only hbs64)) in
+    let sc : shifted + carry_new * RADIX ≡ w * mul_p + carry =
+      rw (hshf, hcn, ← md) (
+        let t1 : (w / div_p) * (mul_p * div_p) ≡ (w / div_p) * div_p * mul_p =
+          ap (λ u. (w / div_p) * u) (mul_comm mul_p div_p) ∙ sym (mul_assoc (w / div_p) div_p mul_p) in
+        let t2 : (w % div_p) * mul_p + (w / div_p) * div_p * mul_p ≡ w * mul_p =
+          sym (add-mul (w % div_p) ((w / div_p) * div_p) mul_p)
+          ∙ ap (λ u. u * mul_p) (omega only (div-add-mod w div_p)) in
+        omega only (t1, t2)
+      ) in
+    let idx_eq : ws + (i + 1) ≡ (ws + i) + 1 = omega only in
+    let snoc = rw len_eq at (nat_val_snoc out shifted) in
+    let lws = rw (← idx_eq) at (limb_weight_suc (ws + i)) in
+    let lhs_comb : shifted * limb_weight (ws + i) + carry_new * (limb_weight (ws + i) * RADIX)
+                   ≡ (w * mul_p + carry) * limb_weight (ws + i) =
+      let c_term : carry_new * (limb_weight (ws + i) * RADIX) ≡ (carry_new * RADIX) * limb_weight (ws + i) =
+        ap (λ u. carry_new * u) (mul_comm (limb_weight (ws + i)) RADIX)
+        ∙ sym (mul_assoc carry_new RADIX (limb_weight (ws + i))) in
+      rw c_term (sym (add-mul shifted (carry_new * RADIX) (limb_weight (ws + i))) ∙ ap (λ u. u * limb_weight (ws + i)) sc) in
+    let rhs_term : (w * limb_weight i) * (limb_weight ws * mul_p) ≡ (w * mul_p) * limb_weight (ws + i) =
+      rw (limb_weight_add ws i) (
+        sym (mul_assoc (w * limb_weight i) (limb_weight ws) mul_p)
+        ∙ ap (λ u. u * mul_p) (mul_assoc w (limb_weight i) (limb_weight ws))
+        ∙ mul_assoc w (limb_weight i * limb_weight ws) mul_p
+        ∙ ap (λ u. w * u) (mul_comm (limb_weight i * limb_weight ws) mul_p)
+        ∙ sym (mul_assoc w mul_p (limb_weight i * limb_weight ws))
+        ∙ ap (λ u. (w * mul_p) * u) (mul_comm (limb_weight i) (limb_weight ws))
+      ) in
+    rw (snoc, lws, value_below_suc a i,
+        add-mul (value_below a i) (get_or a i 0 * limb_weight i) (2 ^ shift),
+        ← hw, sh_eq, rhs_term)
+      (omega only (rw sh_eq at ih, lhs_comb, add-mul (w * mul_p) carry (limb_weight (ws + i))))
+
+pub u64_split_div_lt : (x d m : ℕ) → x < RADIX → 0 < d → d * m ≡ RADIX → x / d < m
+u64_split_div_lt x d m hx hd hdm =
+    let dm : (x / d) * d + x % d ≡ x = omega only (div-add-mod x d) in
+    let lt_dm : (x / d) * d < m * d = rw (mul_comm m d, hdm) (omega only (hx, dm)) in
+    elim (nat_lt_dec (x / d) m) [
+    | inl h ↦ h
+    | inr ge ↦
+        let ge_mul : m * d ≤ (x / d) * d = mul-le-mul_right d ge in
+        absurd (omega only (lt_dm, ge_mul))
+    ]
+
+pub u64_split_mod_mul_add_lt : (x d m c : ℕ) → 0 < d → d * m ≡ RADIX → c < m
+    → ((x % d) * m < RADIX) × ((x % d) * m + c < RADIX)
+u64_split_mod_mul_add_lt x d m c hd hdm hc =
+    let r_le : x % d + 1 ≤ d = omega only (div-add-mod x d, hd) in
+    let p_le : (x % d + 1) * m ≤ d * m = mul-le-mul_right m r_le in
+    let p_exp : (x % d + 1) * m ≡ (x % d) * m + m =
+      add-mul (x % d) 1 m ∙ omega only in
+    let bound : (x % d) * m + m ≤ RADIX = rw (p_exp, hdm) at p_le in
+    (omega only (bound, hc), omega only (bound, hc))
+
+pub dvd_from_shr_common : (d n z c : ℕ) → c ≤ z → (2 ^ z) ∣ n → d ∣ (n / (2 ^ z))
+    → (d * (2 ^ c)) ∣ n
+dvd_from_shr_common d n z c hcz hdz hd =
+    let eq_n : (n / (2 ^ z)) * (2 ^ z) ≡ n = dvd_div_mul (2 ^ z) n hdz in
+    let d_pow : (2 ^ c) ∣ (2 ^ z) = pow2_dvd_pow2 c z hcz in
+    rw (← eq_n) (dvd_mul_both_h d (n / (2 ^ z)) (2 ^ c) (2 ^ z) hd d_pow)
+
+pub dvd_from_sub_shr : (d a b diff tz : ℕ) → diff + a ≡ b → (2 ^ tz) ∣ diff → d ∣ a → d ∣ (diff / (2 ^ tz))
+    → d ∣ b
+dvd_from_sub_shr d a b diff tz hsub htz hda hdb =
+    let eq_diff : (diff / (2 ^ tz)) * (2 ^ tz) ≡ diff = dvd_div_mul (2 ^ tz) diff htz in
+    let d_diff : d ∣ diff = rw (← eq_diff) (dvd_mul_right_h d (diff / (2 ^ tz)) (2 ^ tz) hdb) in
+    rw (← hsub) (dvd_add_h d diff a d_diff hda)
+
+pub dvd_from_euclid : (d x y q r : ℕ) → q * y + r ≡ x → d ∣ y → d ∣ r → d ∣ x
+dvd_from_euclid d x y q r hdiv hdy hdr =
+    let d_qy : d ∣ (q * y) = dvd_mul_left_h d y q hdy in
+    rw (← hdiv) (dvd_add_h d (q * y) r d_qy hdr)

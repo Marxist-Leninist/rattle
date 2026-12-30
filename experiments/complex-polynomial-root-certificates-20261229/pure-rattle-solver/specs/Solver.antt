@@ -1,0 +1,394 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Formal specification of the pure-Rattle complex polynomial root solver and
+-- independent certificate verifier:
+--   1. Executable total verifier/solver kernel specifications
+--      (header bounds, distinct multiplicities, unit/bounded winding,
+--       factor root-count matching, split conservation, work budget steps,
+--       CLI ray exit codes).
+--   2. Complete semantic certificate predicate `CertValid` linking exact
+--      rational certificate fields (monic square-free coprime factorization,
+--      strict Cauchy L1 bound, valid pairwise-disjoint root boxes, and
+--      certified 4-side adaptive shifted-Taylor contours with net winding 1)
+--      directly to Dedekind complex analysis over C = R x R via `MathBridge`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.poly_roots.specs use count_down, count_up, spec_ray_code
+use Rattle.poly_roots.specs.Arith as A
+use Rattle.poly_roots.specs.MathBridge as M
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+use native.Rat as Q
+from native.Rat use ℚ
+from reals.Dedekind use ℝ
+from reals.Rational.RatLaws use ℚ_algebra
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌↔◌, ◌⊎◌
+from std.Path use ◌≡◌
+
+-- =========================================================================
+-- 1. Executable Total Verifier & Solver Kernel Specifications
+-- =========================================================================
+
+-- Certificate header validity: schema == 1, bits <= 4096, bound != 0, deg < 2^32.
+abbrev pub spec_header_valid : ℕ → ℕ → Bool → ℕ → Bool
+spec_header_valid schema bits bound_nz deg =
+    cond (eqb schema 1)
+      (cond (leb bits 4096)
+        (cond bound_nz (ltb deg 4294967296) false)
+        false)
+      false
+
+-- Exact membership test in a u64 list.
+abbrev pub spec_mem_u64 : ℕ → List ℕ → Bool
+spec_mem_u64 _ [] = false
+spec_mem_u64 target (x ∷ xs) = cond (eqb x target) true (spec_mem_u64 target xs)
+
+-- Factor multiplicity entry validity: 0 < m <= deg and m not previously seen.
+abbrev pub spec_mult_entry_valid : ℕ → ℕ → List ℕ → Bool
+spec_mult_entry_valid m deg seen =
+    cond (ltb 0 m) (cond (leb m deg) (cond (spec_mem_u64 m seen) false true) false) false
+
+-- Unit winding acceptance predicate for certified single-root contour:
+-- all segments exclude zero, down <= up, and net winding up - down == 1.
+abbrev pub spec_winding_unit : ℕ → ℕ → ℕ → Bool
+spec_winding_unit all_excl up down =
+    cond (eqb all_excl 1) (cond (leb down up) (eqb (up - down) 1) false) false
+
+-- Exact equality of per-factor observed root counts against factor degrees.
+abbrev pub spec_counts_match : List ℕ → List ℕ → Bool
+spec_counts_match [] [] = true
+spec_counts_match [] (_ ∷ _) = false
+spec_counts_match (_ ∷ _) [] = false
+spec_counts_match (c ∷ cs) (d ∷ ds) = cond (eqb c d) (spec_counts_match cs ds) false
+
+-- Split winding conservation: c1 + c2 == parent (checked without overflow).
+abbrev pub spec_split_counts_conserved : ℕ → ℕ → ℕ → Bool
+spec_split_counts_conserved c1 c2 parent = eqb (c1 + c2) parent
+
+-- Contour side partition structural bounds: 4 sides, each with >= 2 endpoints.
+abbrev pub spec_side_len_bounds : ℕ → ℕ → Bool
+spec_side_len_bounds edges_len side_len = cond (eqb edges_len 4) (leb 2 side_len) false
+
+-- Isolate parameter guard code:
+--   1 = invalid bits (> 4096), 2 = invalid budget (max_work == 0), 0 = valid.
+abbrev pub spec_isolate_params : ℕ → ℕ → ℕ
+spec_isolate_params bits max_work =
+    cond (ltb 4096 bits) 1 (cond (eqb max_work 0) 2 0)
+
+-- CLI `ray` subcommand exit code:
+--   4 if any sign argument > 2, otherwise `spec_ray_code y0 y1 det`.
+abbrev pub spec_ray_cli_exit : ℕ → ℕ → ℕ → ℕ
+spec_ray_cli_exit y0 y1 det =
+    cond (ltb 2 y0) 4 (cond (ltb 2 y1) 4 (cond (ltb 2 det) 4 (spec_ray_code y0 y1 det)))
+
+-- Sum of a list of natural numbers (for multiplicity totals).
+abbrev pub spec_nat_sum : List ℕ → ℕ
+spec_nat_sum [] = 0
+spec_nat_sum (x ∷ xs) = x + spec_nat_sum xs
+
+
+
+-- Exact strictly-increasing [0, 1] grid step predicate: 0 <= t < u <= 1.
+abbrev pub spec_grid_step_q : ℚ → ℚ → Bool
+spec_grid_step_q t u =
+    cond (Q.ltb t Q.𝟘) false
+      (cond (Q.ltb t u)
+        (cond (Q.ltb Q.𝟙 u) false true)
+        false)
+
+
+-- Exact Gaussian corner of an axis-aligned rational box matching `solver::rbox_corner`.
+abbrev pub spec_rbox_corner_q : ℚ → ℚ → ℚ → ℚ → ℕ → A.Gauss
+spec_rbox_corner_q x0 x1 y0 y1 zero = A.mk_gauss x0 y0
+spec_rbox_corner_q x0 x1 y0 y1 (suc zero) = A.mk_gauss x1 y0
+spec_rbox_corner_q x0 x1 y0 y1 (suc (suc zero)) = A.mk_gauss x1 y1
+spec_rbox_corner_q x0 x1 y0 y1 (suc (suc (suc zero))) = A.mk_gauss x0 y1
+spec_rbox_corner_q x0 x1 y0 y1 _ = A.mk_gauss x0 y0
+
+-- Exact rational edge interpolation matching `solver::edge_point(a, b, t)`.
+abbrev pub spec_edge_point_q : ℚ → ℚ → ℚ → ℚ → ℚ → A.Gauss
+spec_edge_point_q ax ay bx by t =
+    A.mk_gauss
+        (Q.◌+◌ ax (Q.◌*◌ t (Q.◌-◌ bx ax)))
+        (Q.◌+◌ ay (Q.◌*◌ t (Q.◌-◌ by ay)))
+
+-- Exact rational open-interior disjointness predicate matching `solver::rect_disjoint`:
+-- (ax1 <= bx0) || (bx1 <= ax0) || (ay1 <= by0) || (by1 <= ay0).
+abbrev pub spec_rect_disjoint_q : ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → Bool
+spec_rect_disjoint_q ax0 ax1 ay0 ay1 bx0 bx1 by0 by1 =
+    cond (Q.leb ax1 bx0) true
+      (cond (Q.leb bx1 ax0) true
+        (cond (Q.leb ay1 by0) true
+          (Q.leb by1 ay0)))
+
+-- Exact rational root-box validity predicate matching `solver::verify_all_root_boxes_valid`:
+-- neg_b <= x0 < x1 <= b, neg_b <= y0 < y1 <= b, (x1 - x0) <= max_w, (y1 - y0) <= max_w.
+abbrev pub spec_root_box_valid_q : ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → Bool
+spec_root_box_valid_q x0 x1 y0 y1 neg_b b max_w =
+    cond (Q.ltb x0 neg_b) false
+      (cond (Q.ltb x0 x1)
+        (cond (Q.ltb b x1) false
+          (cond (Q.ltb y0 neg_b) false
+            (cond (Q.ltb y0 y1)
+              (cond (Q.ltb b y1) false
+                (cond (Q.ltb max_w (Q.◌-◌ x1 x0)) false
+                  (cond (Q.ltb max_w (Q.◌-◌ y1 y0)) false true)))
+              false)))
+        false)
+
+-- =========================================================================
+-- 2. Full Mathematical Certificate Specification (Q and Dedekind C = R x R)
+-- =========================================================================
+
+abbrev pub Cℚ : Type 0
+Cℚ = M.C ℚ_algebra
+
+abbrev pub Cℝ : Type 1
+Cℝ = M.C M.𝓡ℝ_spec
+
+abbrev pub RBoxℚ : Type 0
+RBoxℚ = M.RBox ℚ_algebra
+
+abbrev pub q_half : ℚ
+q_half = Q.◌//◌ 1 2
+
+abbrev pub q_midpoint : ℚ → ℚ → ℚ
+q_midpoint a b = Q.◌*◌ (Q.◌+◌ a b) q_half
+
+abbrev pub box_corner : RBoxℚ → ℕ → Cℚ
+box_corner b zero = (b.0, b.2)
+box_corner b (suc zero) = (b.1, b.2)
+box_corner b (suc (suc zero)) = (b.1, b.3)
+box_corner b (suc (suc (suc zero))) = (b.0, b.3)
+box_corner b _ = (b.0, b.2)
+
+-- Exact shifted-Taylor intersection enclosure on segment [a, b] parameterized by [t0, t1].
+abbrev pub seg_enclosure_q : List Cℚ → Cℚ → Cℚ → ℚ → ℚ → M.CBox ℚ_algebra
+seg_enclosure_q p a b t0 t1 =
+    let xa = M.c_lerp ℚ_algebra a b t0 in
+    let xb = M.c_lerp ℚ_algebra a b t1 in
+    let m = M.c_lerp ℚ_algebra a b (q_midpoint t0 t1) in
+    let zbox : M.CBox ℚ_algebra = (M.iv_span ℚ_algebra xa.0 xb.0, M.iv_span ℚ_algebra xa.1 xb.1) in
+    let dbox : M.CBox ℚ_algebra =
+      (M.iv_sub ℚ_algebra zbox.0 (M.iv_point ℚ_algebra m.0),
+       M.iv_sub ℚ_algebra zbox.1 (M.iv_point ℚ_algebra m.1)) in
+    M.cbox_inter ℚ_algebra
+      (M.cbox_horner ℚ_algebra p zbox)
+      (M.cbox_horner ℚ_algebra (M.c_poly_shift ℚ_algebra p m) dbox)
+
+-- Valid strictly monotone partition of [0, 1] along one rectangle side.
+abbrev pub SidePartitionValid : List ℚ → Type 0
+SidePartitionValid ts =
+    (2 ≤ length ts)
+    × (get_or ts 0 Q.𝟘 ≡ Q.𝟘)
+    × (get_or ts (length ts - 1) Q.𝟘 ≡ Q.𝟙)
+    × ((i : ℕ) → suc i < length ts → M.◌<◌ ℚ_algebra (get_or ts i Q.𝟘) (get_or ts (suc i) Q.𝟘))
+
+-- Every subsegment of a side partition has a zero-excluding enclosure and exact ray code.
+abbrev pub SideSegmentsCertified : List Cℚ → Cℚ → Cℚ → List ℚ → List ℕ → Type 0
+SideSegmentsCertified p a b ts codes =
+    (suc (length codes) ≡ length ts)
+    × ((i : ℕ) → i < length codes →
+        let t0 = get_or ts i Q.𝟘 in
+        let t1 = get_or ts (suc i) Q.𝟘 in
+        let xa = M.c_lerp ℚ_algebra a b t0 in
+        let xb = M.c_lerp ℚ_algebra a b t1 in
+        let za = M.c_eval ℚ_algebra p xa in
+        let zb = M.c_eval ℚ_algebra p xb in
+        let c = get_or codes i 0 in
+        M.cbox_excludes_zero ℚ_algebra (seg_enclosure_q p a b t0 t1)
+        × (c ≤ 2)
+        × ((c ≡ 1) ↔ M.UpwardRayCrossing ℚ_algebra za zb)
+        × ((c ≡ 2) ↔ M.DownwardRayCrossing ℚ_algebra za zb))
+
+-- Full 4-side certified contour predicate with exact net positive-ray winding `w`.
+abbrev pub ContourCertValid : List Cℚ → RBoxℚ → List (List ℚ) → ℕ → Type 0
+ContourCertValid p b edges w =
+    M.ValidRBox ℚ_algebra b
+    × (length edges ≡ 4)
+    × ((c0 : List ℕ) × (c1 : List ℕ) × (c2 : List ℕ) × (c3 : List ℕ)
+        × SidePartitionValid (get_or edges 0 [])
+        × SideSegmentsCertified p (box_corner b 0) (box_corner b 1) (get_or edges 0 []) c0
+        × SidePartitionValid (get_or edges 1 [])
+        × SideSegmentsCertified p (box_corner b 1) (box_corner b 2) (get_or edges 1 []) c1
+        × SidePartitionValid (get_or edges 2 [])
+        × SideSegmentsCertified p (box_corner b 2) (box_corner b 3) (get_or edges 2 []) c2
+        × SidePartitionValid (get_or edges 3 [])
+        × SideSegmentsCertified p (box_corner b 3) (box_corner b 4) (get_or edges 3 []) c3
+        × (count_down (c0 ++ c1 ++ c2 ++ c3) ≤ count_up (c0 ++ c1 ++ c2 ++ c3))
+        × (w ≡ count_up (c0 ++ c1 ++ c2 ++ c3) - count_down (c0 ++ c1 ++ c2 ++ c3)))
+
+-- Formal derivative over Q(i)[x].
+abbrev pub poly_deriv_q_from : ℕ → List Cℚ → List Cℚ
+poly_deriv_q_from _ [] = []
+poly_deriv_q_from k (c ∷ cs) =
+    (Q.◌*◌ (Q.nat k) c.0, Q.◌*◌ (Q.nat k) c.1) ∷ poly_deriv_q_from (suc k) cs
+
+abbrev pub poly_deriv_q : List Cℚ → List Cℚ
+poly_deriv_q [] = []
+poly_deriv_q (_ ∷ cs) = poly_deriv_q_from 1 cs
+
+-- Exact Bezout coprimality over Q(i)[x] (lifting cleanly to Dedekind C = R x R).
+abbrev pub PolyCoprimeQ : List Cℚ → List Cℚ → Type 0
+PolyCoprimeQ p q =
+    (u : List Cℚ) × (v : List Cℚ)
+    × ((z : Cℚ) →
+        M.c_add ℚ_algebra
+          (M.c_mul ℚ_algebra (M.c_eval ℚ_algebra u z) (M.c_eval ℚ_algebra p z))
+          (M.c_mul ℚ_algebra (M.c_eval ℚ_algebra v z) (M.c_eval ℚ_algebra q z))
+        ≡ M.c_one ℚ_algebra)
+
+-- Polynomial Bezout coprimality directly over Dedekind C = R x R (via coefficient Bezout identity).
+abbrev pub PolyCoprimeComplex : List Cℚ → List Cℚ → Type 1
+PolyCoprimeComplex p q =
+    (u : List Cℚ) × (v : List Cℚ)
+    × ((z : Cℝ) →
+        M.c_add M.𝓡ℝ_spec
+          (M.c_mul M.𝓡ℝ_spec (M.c_eval M.𝓡ℝ_spec (M.embed_poly u) z) (M.c_eval M.𝓡ℝ_spec (M.embed_poly p) z))
+          (M.c_mul M.𝓡ℝ_spec (M.c_eval M.𝓡ℝ_spec (M.embed_poly v) z) (M.c_eval M.𝓡ℝ_spec (M.embed_poly q) z))
+        ≡ M.c_one M.𝓡ℝ_spec)
+
+-- Monic polynomial decomposition `p = cs ++ [1]` with degree `length cs >= 1`.
+abbrev pub IsMonicNonConstQ : List Cℚ → Type 0
+IsMonicNonConstQ p =
+    (cs : List Cℚ) × (1 ≤ length cs) × (p ≡ cs ++ (M.c_one ℚ_algebra ∷ []))
+
+-- Mathematical records mirroring `FactorCert`, `RootCert`, `Certificate`.
+pub record FactorSpec : Type 0 where
+  pub poly : List Cℚ
+  pub mult : ℕ
+
+pub record RootSpec : Type 0 where
+  pub rbox : RBoxℚ
+  pub edges : List (List ℚ)
+  pub factor_idx : ℕ
+  pub factor_edges : List (List ℚ)
+  pub mult : ℕ
+
+pub record CertSpec : Type 0 where
+  pub schema : ℕ
+  pub bits : ℕ
+  pub bound_nat : ℕ
+  pub factors : List FactorSpec
+  pub roots : List RootSpec
+  pub work : ℕ
+
+abbrev pub empty_factor_spec : FactorSpec
+empty_factor_spec = record { poly = []; mult = 0 }
+
+abbrev pub empty_root_spec : RootSpec
+empty_root_spec = record {
+  rbox = (Q.𝟘, Q.𝟘, Q.𝟘, Q.𝟘);
+  edges = [];
+  factor_idx = 0;
+  factor_edges = [];
+  mult = 0;
+}
+
+abbrev pub factor_mult_product : List FactorSpec → List Cℚ
+factor_mult_product [] = M.c_one ℚ_algebra ∷ []
+factor_mult_product (f ∷ fs) =
+    M.c_poly_mul ℚ_algebra (M.c_poly_pow ℚ_algebra f.poly f.mult) (factor_mult_product fs)
+
+abbrev pub factor_sf_product : List FactorSpec → List Cℚ
+factor_sf_product [] = M.c_one ℚ_algebra ∷ []
+factor_sf_product (f ∷ fs) =
+    M.c_poly_mul ℚ_algebra f.poly (factor_sf_product fs)
+
+abbrev pub factor_deg_weighted_sum : List FactorSpec → ℕ
+factor_deg_weighted_sum [] = 0
+factor_deg_weighted_sum (f ∷ fs) =
+    f.mult * (length f.poly - 1) + factor_deg_weighted_sum fs
+
+abbrev pub root_mult_total : List RootSpec → ℕ
+root_mult_total [] = 0
+root_mult_total (r ∷ rs) = r.mult + root_mult_total rs
+
+abbrev pub count_roots_for_factor : List RootSpec → ℕ → ℕ
+count_roots_for_factor [] _ = 0
+count_roots_for_factor (r ∷ rs) fk =
+    cond (eqb r.factor_idx fk) 1 0 + count_roots_for_factor rs fk
+
+abbrev pub q_inv_pow2 : ℕ → ℚ
+q_inv_pow2 zero = Q.𝟙
+q_inv_pow2 (suc k) = Q.◌*◌ q_half (q_inv_pow2 k)
+
+-- =========================================================================
+-- 3. Complete End-to-End Certificate Validity Predicate `CertValid`
+-- =========================================================================
+
+-- `CertValid p_monic sf_init cert` characterizes a sound root-isolation
+-- certificate for monic polynomial `p_monic` of degree `n = length p_monic - 1`
+-- with square-free monic part `sf = sf_init ++ [1]`:
+--   * Schema / precision / positive bound / degree header invariants
+--   * Distinct positive factor multiplicities summing with degrees to `n`
+--   * Monic, non-constant, square-free, pairwise-coprime factorization
+--     whose product equals `p_monic` identically over C = R x R
+--   * Strict Cauchy L1 bound on `sf` (forcing every complex root inside (-B, B)^2)
+--   * `deg(sf)` valid, bounded, precision-meeting, pairwise-disjoint root boxes
+--   * Certified 4-side contours with exact net positive-ray winding 1 on BOTH
+--     `sf` and each root's attributed factor `F_{factor_idx}`
+--   * Exact conservation of total multiplicity (`n`) and per-factor root counts.
+abbrev pub CertValid : List Cℚ → List Cℚ → CertSpec → Type 1
+CertValid p_monic sf_init cert =
+    let n = length p_monic - 1 in
+    let b_q = Q.nat cert.bound_nat in
+    let neg_b_q = Q.neg b_q in
+    let max_w = q_inv_pow2 cert.bits in
+    let sf = sf_init ++ (M.c_one ℚ_algebra ∷ []) in
+    (1 ≤ length p_monic)
+    × (cert.schema ≡ 1)
+    × (cert.bits ≤ 4096)
+    × (0 < cert.bound_nat)
+    × (n < 4294967296)
+    × (M.◌<◌ ℚ_algebra Q.𝟘 b_q)
+    × ((n ≡ 0) → (cert.factors ≡ []) × (cert.roots ≡ []))
+    × ((0 < n) →
+        -- 1. Factor list non-empty, valid multiplicities, monic non-constant, square-free, coprime
+        (0 < length cert.factors)
+        × ((i : ℕ) → i < length cert.factors →
+            let fi = get_or cert.factors i empty_factor_spec in
+            (0 < fi.mult) × (fi.mult ≤ n)
+            × IsMonicNonConstQ fi.poly
+            × PolyCoprimeComplex fi.poly (poly_deriv_q fi.poly))
+        × ((i j : ℕ) → i < j → j < length cert.factors →
+            let fi = get_or cert.factors i empty_factor_spec in
+            let fj = get_or cert.factors j empty_factor_spec in
+            (fi.mult ≡ fj.mult → ⊥)
+            × PolyCoprimeComplex fi.poly fj.poly)
+        -- 2. Degree conservation and exact factorization over C = R x R
+        × (factor_deg_weighted_sum cert.factors ≡ n)
+        × ((z : Cℝ) →
+            M.c_eval M.𝓡ℝ_spec (M.embed_poly (factor_mult_product cert.factors)) z
+            ≡ M.c_eval M.𝓡ℝ_spec (M.embed_poly p_monic) z)
+        × ((z : Cℝ) →
+            M.c_eval M.𝓡ℝ_spec (M.embed_poly (factor_sf_product cert.factors)) z
+            ≡ M.c_eval M.𝓡ℝ_spec (M.embed_poly sf) z)
+        -- 3. Strict Cauchy L1 bound on square-free monic product `sf = sf_init ++ [1]`
+        × (M.◌<◌ ℚ_algebra (M.c_cauchy_sum ℚ_algebra sf_init b_q Q.𝟙) (M.r_pow ℚ_algebra b_q (length sf_init)))
+        -- 4. Root box count, bounds, precision, disjointness, and dual winding-1 contours
+        × (length cert.roots ≡ length sf_init)
+        × ((ri : ℕ) → ri < length cert.roots →
+            let r = get_or cert.roots ri empty_root_spec in
+            let fc = get_or cert.factors r.factor_idx empty_factor_spec in
+            (r.factor_idx < length cert.factors)
+            × (r.mult ≡ fc.mult)
+            × M.ValidRBox ℚ_algebra r.rbox
+            × (Q.◌≤◌ neg_b_q r.rbox.0) × (Q.◌≤◌ r.rbox.1 b_q)
+            × (Q.◌≤◌ neg_b_q r.rbox.2) × (Q.◌≤◌ r.rbox.3 b_q)
+            × (Q.◌≤◌ (M.◌-◌ ℚ_algebra r.rbox.1 r.rbox.0) max_w)
+            × (Q.◌≤◌ (M.◌-◌ ℚ_algebra r.rbox.3 r.rbox.2) max_w)
+            × ContourCertValid sf r.rbox r.edges 1
+            × ContourCertValid fc.poly r.rbox r.factor_edges 1)
+        × ((ri rj : ℕ) → ri < rj → rj < length cert.roots →
+            let r1 = get_or cert.roots ri empty_root_spec in
+            let r2 = get_or cert.roots rj empty_root_spec in
+            M.RBoxDisjoint ℚ_algebra r1.rbox r2.rbox)
+        -- 5. Multiplicity conservation and per-factor root-count conservation
+        × (root_mult_total cert.roots ≡ n)
+        × ((fk : ℕ) → fk < length cert.factors →
+            let fc = get_or cert.factors fk empty_factor_spec in
+            count_roots_for_factor cert.roots fk ≡ length fc.poly - 1))

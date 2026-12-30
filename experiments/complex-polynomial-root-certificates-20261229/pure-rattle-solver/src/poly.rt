@@ -8,23 +8,79 @@
 use crate::bigint::{exact_det_sign, Gaussian, Nat, Rat};
 use crate::proved_core::{box_excludes_zero_signs, ray_crossing_code};
 
-#[derive(Clone, PartialEq, Eq, Drop)]
+ghost { from native.List use get_or, length };
+ghost { from Rattle.alloc.specs.Vec use All };
+ghost { from Rattle.core.specs.Traits.Clone use Equal, always };
+ghost { from std.Bool use cond, false, true };
+ghost { from std.Logic use ◌↔◌ };
+ghost { from Rattle.poly_roots.specs use spec_box_excludes_zero, spec_ray_code };
+ghost {
+    from Rattle.poly_roots.specs.Arith use
+        nat_val, ℚ, rat_val_raw, rat_sign,
+        Gauss, mk_gauss, gauss_zero, gauss_one, gauss_add, gauss_sub, gauss_mul, gauss_det,
+        gauss_eqb, gauss_pow,
+        q_zero, q_one, q_nat, q_add, q_sub, q_mul, q_min, q_max,
+        poly_eval, poly_canonical, poly_deriv, cauchy_l1_strict,
+        interval_ordered, interval_contains, box_contains, box_excludes_zero_pred,
+        seg_box_contains,
+        list_map, poly_scale_div
+};
+
+#[derive(PartialEq, Eq, Drop)]
 pub(crate) struct Poly {
     pub(crate) coeffs: Vec<Gaussian>,
 }
 
+impl Clone for Poly {
+    ghost is_clone = { Equal };
+    ghost exact = { always };
+
+    fn clone(&self) -> Poly {
+        Poly {
+            coeffs: self.coeffs.clone(),
+        }
+    }
+}
+
 impl Poly {
-    pub(crate) fn trim(mut coeffs: Vec<Gaussian>) -> Poly {
+    pub(crate) fn trim(mut coeffs: Vec<Gaussian>) -> Poly
+        ensures canonical {
+            poly_canonical (list_map
+                (λ c. mk_gauss
+                    (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                    (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                result.coeffs)
+        }
+        ensures eval_eq {
+            (z : Gauss) →
+                poly_eval (list_map
+                    (λ c. mk_gauss
+                        (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                        (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                    result.coeffs) z
+                ≡ poly_eval (list_map
+                    (λ c. mk_gauss
+                        (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                        (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                    coeffs) z
+        }
+        ensures len_le { length result.coeffs ≤ length coeffs }
+        ensures preserve_canon {
+            poly_canonical (list_map
+                (λ c. mk_gauss
+                    (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                    (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                coeffs)
+            → result.coeffs ≡ coeffs
+        }
+    {
         loop {
             let n = coeffs.len();
             if n == 0 {
                 break;
             }
             let last_idx = n - 1;
-            let is_z = match coeffs.get(last_idx) {
-                Some(c) => c.is_zero(),
-                None => break,
-            };
+            let is_z = coeffs[last_idx].is_zero();
             if is_z {
                 let _ = coeffs.pop();
             } else {
@@ -34,126 +90,252 @@ impl Poly {
         Poly { coeffs }
     }
 
-    pub(crate) fn zero() -> Poly {
+    pub(crate) fn zero() -> Poly
+        ensures canonical {
+            poly_canonical (list_map
+                (λ c. mk_gauss
+                    (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                    (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                result.coeffs)
+        }
+        ensures empty { length result.coeffs ≡ 0 }
+    {
         Poly { coeffs: Vec::new() }
     }
 
-    pub(crate) fn one() -> Poly {
+    pub(crate) fn one() -> Poly
+        ensures canonical {
+            poly_canonical (list_map
+                (λ c. mk_gauss
+                    (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                    (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                result.coeffs)
+        }
+        ensures exact {
+            list_map
+                (λ c. mk_gauss
+                    (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                    (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                result.coeffs
+                ≡ gauss_one ∷ []
+        }
+    {
         Poly {
             coeffs: vec![Gaussian::one()],
         }
     }
 
-    pub(crate) fn is_zero(&self) -> bool {
+    pub(crate) fn is_zero(&self) -> bool
+        ensures exact { result ≡ eqb (length self.now.coeffs) 0 }
+    {
         self.coeffs.is_empty()
     }
 
-    pub(crate) fn is_one(&self) -> bool {
+    pub(crate) fn is_one(&self) -> bool
+        ensures exact {
+            result ≡ cond (eqb (length self.now.coeffs) 1)
+                (gauss_eqb
+                    (get_or (list_map
+                        (λ c. mk_gauss
+                            (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                            (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                        self.now.coeffs) 0 gauss_zero)
+                    gauss_one)
+                false
+        }
+    {
         if self.coeffs.len() != 1 {
             return false;
         }
-        match self.coeffs.get(0) {
-            Some(c) => c.is_one(),
-            None => false,
-        }
+        self.coeffs[0].is_one()
     }
 
-    pub(crate) fn degree(&self) -> usize {
+    pub(crate) fn degree(&self) -> usize
+        ensures exact { result ≡ length self.now.coeffs - 1 }
+    {
         let n = self.coeffs.len();
         if n == 0 { 0 } else { n - 1 }
     }
 
-    pub(crate) fn coeff(&self, i: usize) -> Gaussian {
-        match self.coeffs.get(i) {
-            Some(c) => c.clone(),
-            None => Gaussian::zero(),
+    pub(crate) fn coeff(&self, i: usize) -> Gaussian
+        ensures exact {
+            mk_gauss
+                (rat_val_raw result.re.n.neg result.re.n.mag.v result.re.d.v)
+                (rat_val_raw result.im.n.neg result.im.n.mag.v result.im.d.v)
+                ≡ get_or (list_map
+                    (λ c. mk_gauss
+                        (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                        (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                    self.now.coeffs) i gauss_zero
+        }
+    {
+        if i < self.coeffs.len() {
+            self.coeffs[i].clone()
+        } else {
+            Gaussian::zero()
         }
     }
 
-    pub(crate) fn leading(&self) -> Option<Gaussian> {
+    pub(crate) fn leading(&self) -> Option<Gaussian>
+        ensures exact {
+            elim result [
+            | None ↦ length self.now.coeffs ≡ 0
+            | Some c ↦
+                (0 < length self.now.coeffs)
+                × (mk_gauss
+                    (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                    (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v)
+                   ≡ get_or (list_map
+                       (λ x. mk_gauss
+                           (rat_val_raw x.re.n.neg x.re.n.mag.v x.re.d.v)
+                           (rat_val_raw x.im.n.neg x.im.n.mag.v x.im.d.v))
+                       self.now.coeffs) (length self.now.coeffs - 1) gauss_zero)
+            ]
+        }
+    {
         let n = self.coeffs.len();
         if n == 0 {
             return None;
         }
-        match self.coeffs.get(n - 1) {
-            Some(c) => Some(c.clone()),
-            None => None,
-        }
+        Some(self.coeffs[n - 1].clone())
     }
 
-    pub(crate) fn monic(&self) -> Option<Poly> {
-        let lead = self.leading()?;
+    pub(crate) fn monic(&self) -> Option<Poly>
+        ensures exact {
+            elim result [
+            | None ↦ ⊤
+            | Some m ↦
+                poly_canonical (list_map
+                    (λ c. mk_gauss
+                        (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                        (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                    m.coeffs)
+                × (0 < length self.now.coeffs)
+                × (¬ (get_or (list_map
+                    (λ c. mk_gauss
+                        (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                        (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                    self.now.coeffs) (length self.now.coeffs - 1) gauss_zero ≡ gauss_zero))
+                × (list_map
+                    (λ c. mk_gauss
+                        (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                        (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                    m.coeffs
+                   ≡ poly_scale_div
+                       (list_map
+                           (λ c. mk_gauss
+                               (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                               (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                           self.now.coeffs)
+                       (get_or (list_map
+                           (λ c. mk_gauss
+                               (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                               (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                           self.now.coeffs) (length self.now.coeffs - 1) gauss_zero))
+            ]
+        }
+    {
+        let lead = match self.leading() {
+            Some(c) => c,
+            None => return None,
+        };
         if lead.is_zero() {
             return None;
         }
+        let n = self.coeffs.len();
         let mut out: Vec<Gaussian> = Vec::new();
         let mut i: usize = 0;
-        while i < self.coeffs.len() {
-            let q = self.coeff(i).div(&lead)?;
-            out.push(q);
-            i = match i.checked_add(1) {
-                Some(next) => next,
+        while i < n {
+            let q = match self.coeff(i).div(&lead) {
+                Some(v) => v,
                 None => return None,
             };
+            out.push(q);
+            i += 1;
         }
         Some(Self::trim(out))
     }
 
-    pub(crate) fn mul(&self, b: &Poly) -> Poly {
+    pub(crate) fn mul(&self, b: &Poly) -> Poly
+        ensures canonical {
+            poly_canonical (list_map
+                (λ c. mk_gauss
+                    (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                    (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                result.coeffs)
+        }
+        ensures exact {
+            (z : Gauss) →
+                poly_eval (list_map
+                    (λ c. mk_gauss
+                        (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                        (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                    result.coeffs) z
+                ≡ gauss_mul
+                    (poly_eval (list_map
+                        (λ c. mk_gauss
+                            (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                            (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                        self.now.coeffs) z)
+                    (poly_eval (list_map
+                        (λ c. mk_gauss
+                            (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                            (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                        b.now.coeffs) z)
+        }
+    {
         if self.is_zero() || b.is_zero() {
             return Self::zero();
         }
         let na = self.coeffs.len();
         let nb = b.coeffs.len();
-        let sum_len = match na.checked_add(nb) {
-            Some(s) => s,
-            None => return Self::zero(),
-        };
-        if sum_len == 0 {
-            return Self::zero();
-        }
-        let out_len = sum_len - 1;
+        let out_len = (na + nb) - 1;
         let mut out: Vec<Gaussian> = Vec::new();
         let mut k: usize = 0;
         while k < out_len {
             out.push(Gaussian::zero());
-            k = match k.checked_add(1) {
-                Some(next) => next,
-                None => break,
-            };
+            k += 1;
         }
         let mut i: usize = 0;
         while i < na {
             let ci = self.coeff(i);
             let mut j: usize = 0;
             while j < nb {
-                let idx = match i.checked_add(j) {
-                    Some(x) => x,
-                    None => break,
-                };
+                let idx = i + j;
                 let prod = ci.mul(&b.coeff(j));
-                let cur = match out.get(idx) {
-                    Some(v) => v.clone(),
-                    None => Gaussian::zero(),
-                };
-                let updated = cur.add(&prod);
-                if let Some(slot) = out.get_mut(idx) {
-                    *slot = updated;
-                }
-                j = match j.checked_add(1) {
-                    Some(next) => next,
-                    None => break,
-                };
+                let updated = out[idx].add(&prod);
+                out[idx] = updated;
+                j += 1;
             }
-            i = match i.checked_add(1) {
-                Some(next) => next,
-                None => break,
-            };
+            i += 1;
         }
         Self::trim(out)
     }
 
-    pub(crate) fn pow_u64(&self, mut exp: u64) -> Poly {
+    pub(crate) fn pow_u64(&self, mut exp: u64) -> Poly
+        ensures canonical {
+            poly_canonical (list_map
+                (λ c. mk_gauss
+                    (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                    (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                result.coeffs)
+        }
+        ensures exact {
+            (z : Gauss) →
+                poly_eval (list_map
+                    (λ c. mk_gauss
+                        (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                        (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                    result.coeffs) z
+                ≡ gauss_pow
+                    (poly_eval (list_map
+                        (λ c. mk_gauss
+                            (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                            (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                        self.now.coeffs) z)
+                    exp
+        }
+    {
         let mut res = Self::one();
         let mut base = self.clone();
         while exp > 0 {
@@ -168,7 +350,28 @@ impl Poly {
         res
     }
 
-    pub(crate) fn deriv(&self) -> Poly {
+    pub(crate) fn deriv(&self) -> Poly
+        ensures canonical {
+            poly_canonical (list_map
+                (λ c. mk_gauss
+                    (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                    (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                result.coeffs)
+        }
+        ensures exact {
+            (z : Gauss) →
+                poly_eval (list_map
+                    (λ c. mk_gauss
+                        (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                        (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                    result.coeffs) z
+                ≡ poly_eval (poly_deriv (list_map
+                    (λ c. mk_gauss
+                        (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                        (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                    self.now.coeffs)) z
+        }
+    {
         let n = self.coeffs.len();
         if n <= 1 {
             return Self::zero();
@@ -178,26 +381,65 @@ impl Poly {
         while i < n {
             let factor = Gaussian::from_rat(Rat::from_u64(i as u64));
             out.push(self.coeff(i).mul(&factor));
-            i = match i.checked_add(1) {
-                Some(next) => next,
-                None => break,
-            };
+            i += 1;
         }
         Self::trim(out)
     }
 
-    pub(crate) fn div_rem(&self, b: &Poly) -> Option<(Poly, Poly)> {
+    pub(crate) fn div_rem(&self, b: &Poly) -> Option<(Poly, Poly)>
+        ensures exact {
+            elim result [
+            | None ↦ ⊤
+            | Some qr ↦
+                (0 < length b.now.coeffs)
+                × (length qr.1.coeffs < length b.now.coeffs)
+                × poly_canonical (list_map
+                    (λ c. mk_gauss
+                        (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                        (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                    qr.0.coeffs)
+                × poly_canonical (list_map
+                    (λ c. mk_gauss
+                        (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                        (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                    qr.1.coeffs)
+                × ((z : Gauss) →
+                    gauss_add
+                        (gauss_mul
+                            (poly_eval (list_map
+                                (λ c. mk_gauss
+                                    (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                    (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                qr.0.coeffs) z)
+                            (poly_eval (list_map
+                                (λ c. mk_gauss
+                                    (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                    (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                b.now.coeffs) z))
+                        (poly_eval (list_map
+                            (λ c. mk_gauss
+                                (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                            qr.1.coeffs) z)
+                    ≡ poly_eval (list_map
+                        (λ c. mk_gauss
+                            (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                            (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                        self.now.coeffs) z)
+            ]
+        }
+    {
         if b.is_zero() {
             return None;
         }
         let nb = b.coeffs.len();
-        let b_lead = b.leading()?;
-        let mut x = self.clone();
-        let q_len = if self.coeffs.len() >= nb {
-            match (self.coeffs.len() - nb).checked_add(1) {
-                Some(v) => v,
-                None => return None,
-            }
+        let b_lead = match b.leading() {
+            Some(c) => c,
+            None => return None,
+        };
+        let mut x = Self::trim(self.coeffs.clone());
+        let q_len = if x.coeffs.len() >= nb {
+            (x.coeffs.len() - nb) + 1
         } else {
             0
         };
@@ -205,82 +447,176 @@ impl Poly {
         let mut k: usize = 0;
         while k < q_len {
             q.push(Gaussian::zero());
-            k = match k.checked_add(1) {
-                Some(next) => next,
-                None => break,
-            };
+            k += 1;
         }
         while x.coeffs.len() >= nb {
             let nx = x.coeffs.len();
             let shift = nx - nb;
-            let x_lead = x.leading()?;
-            let t = x_lead.div(&b_lead)?;
-            if let Some(slot) = q.get_mut(shift) {
-                *slot = t.clone();
-            }
+            let x_lead = match x.leading() {
+                Some(c) => c,
+                None => return None,
+            };
+            let t = match x_lead.div(&b_lead) {
+                Some(v) => v,
+                None => return None,
+            };
+            q[shift] = q[shift].add(&t);
             let mut i: usize = 0;
             while i < nb {
-                let idx = match i.checked_add(shift) {
-                    Some(v) => v,
-                    None => break,
-                };
+                let idx = i + shift;
                 let sub_val = t.mul(&b.coeff(i));
-                let cur = x.coeff(idx);
-                let updated = cur.sub(&sub_val);
-                if let Some(slot) = x.coeffs.get_mut(idx) {
-                    *slot = updated;
-                }
-                i = match i.checked_add(1) {
-                    Some(next) => next,
-                    None => break,
-                };
+                let updated = x.coeffs[idx].sub(&sub_val);
+                x.coeffs[idx] = updated;
+                i += 1;
             }
             x = Self::trim(x.coeffs);
         }
         Some((Self::trim(q), x))
     }
 
-    pub(crate) fn div_exact(&self, b: &Poly) -> Option<Poly> {
-        let (q, r) = self.div_rem(b)?;
+    pub(crate) fn div_exact(&self, b: &Poly) -> Option<Poly>
+        ensures exact {
+            elim result [
+            | None ↦ ⊤
+            | Some q ↦
+                poly_canonical (list_map
+                    (λ c. mk_gauss
+                        (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                        (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                    q.coeffs)
+                × ((z : Gauss) →
+                    gauss_mul
+                        (poly_eval (list_map
+                            (λ c. mk_gauss
+                                (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                            q.coeffs) z)
+                        (poly_eval (list_map
+                            (λ c. mk_gauss
+                                (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                            b.now.coeffs) z)
+                    ≡ poly_eval (list_map
+                        (λ c. mk_gauss
+                            (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                            (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                        self.now.coeffs) z)
+            ]
+        }
+    {
+        let (q, r) = match self.div_rem(b) {
+            Some(qr) => qr,
+            None => return None,
+        };
         if !r.is_zero() {
             return None;
         }
         Some(q)
     }
 
-    pub(crate) fn gcd(mut a: Poly, mut b: Poly) -> Option<Poly> {
+    pub(crate) fn gcd(mut a: Poly, mut b: Poly) -> Option<Poly>
+        ensures exact {
+            elim result [
+            | None ↦ ⊤
+            | Some g ↦
+                poly_canonical (list_map
+                    (λ c. mk_gauss
+                        (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                        (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                    g.coeffs)
+                × ((z : Gauss) →
+                    ((poly_eval (list_map
+                        (λ c. mk_gauss
+                            (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                            (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                        a.coeffs) z ≡ gauss_zero)
+                     × (poly_eval (list_map
+                        (λ c. mk_gauss
+                            (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                            (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                        b.coeffs) z ≡ gauss_zero))
+                    ↔ (poly_eval (list_map
+                        (λ c. mk_gauss
+                            (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                            (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                        g.coeffs) z ≡ gauss_zero))
+            ]
+        }
+    {
         while !b.is_zero() {
-            let (_, r) = a.div_rem(&b)?;
+            let (_, r) = match a.div_rem(&b) {
+                Some(qr) => qr,
+                None => return None,
+            };
             a = b;
             b = r;
         }
         if a.is_zero() {
             Some(Self::zero())
         } else {
-            a.monic()
+            match a.monic() {
+                Some(m) => Some(m),
+                None => None,
+            }
         }
     }
 
     /// Yun/Musser exact square-free decomposition over Q(i)[x].
-    pub(crate) fn squarefree_factors(&self) -> Option<Vec<(Poly, u64)>> {
-        let p = self.monic()?;
+    pub(crate) fn squarefree_factors(&self) -> Option<Vec<(Poly, u64)>>
+        ensures well_formed {
+            elim result [
+            | None ↦ ⊤
+            | Some fs ↦
+                All fs (λ fm.
+                    poly_canonical (list_map
+                        (λ c. mk_gauss
+                            (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                            (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                        fm.0.coeffs)
+                    × (1 < length fm.0.coeffs)
+                    × (1 ≤ fm.1))
+            ]
+        }
+    {
+        let p = match self.monic() {
+            Some(m) => m,
+            None => return None,
+        };
         if p.coeffs.len() <= 1 {
             return Some(Vec::new());
         }
         let dp = p.deriv();
-        let mut c = Self::gcd(p.clone(), dp)?;
-        let mut w = p.div_exact(&c)?;
+        let mut c = match Self::gcd(p.clone(), dp) {
+            Some(g) => g,
+            None => return None,
+        };
+        let mut w = match p.div_exact(&c) {
+            Some(q) => q,
+            None => return None,
+        };
         let mut i: u64 = 1;
         let mut factors: Vec<(Poly, u64)> = Vec::new();
         while w.coeffs.len() > 1 {
-            let y = Self::gcd(w.clone(), c.clone())?;
-            let z = w.div_exact(&y)?;
+            let y = match Self::gcd(w.clone(), c.clone()) {
+                Some(g) => g,
+                None => return None,
+            };
+            let z = match w.div_exact(&y) {
+                Some(q) => q,
+                None => return None,
+            };
             if z.coeffs.len() > 1 {
-                let zm = z.monic()?;
+                let zm = match z.monic() {
+                    Some(m) => m,
+                    None => return None,
+                };
                 factors.push((zm, i));
             }
             w = y.clone();
-            c = c.div_exact(&y)?;
+            c = match c.div_exact(&y) {
+                Some(q) => q,
+                None => return None,
+            };
             i = match i.checked_add(1) {
                 Some(next) => next,
                 None => return None,
@@ -289,10 +625,41 @@ impl Poly {
         Some(factors)
     }
 
-    /// Strict leading-term Cauchy L1 root bound: smallest power of two B >= 1
-    /// such that sum_{i=0}^{n-1} (|Re(p_i)| + |Im(p_i)|) * B^i < B^n.
-    pub(crate) fn strict_bound_check(&self, b_nat: &Nat) -> Option<bool> {
-        let p = self.monic()?;
+    /// Strict leading-term Cauchy L1 root bound: checks whether B >= 1
+    /// satisfies sum_{i=0}^{n-1} (|Re(p_i)| + |Im(p_i)|) * B^i < B^n
+    /// for the monic normalization of `self`.
+    pub(crate) fn strict_bound_check(&self, b_nat: &Nat) -> Option<bool>
+        ensures exact {
+            elim result [
+            | None ↦ ⊤
+            | Some ok ↦
+                (0 < length self.now.coeffs)
+                × (¬ (get_or (list_map
+                    (λ c. mk_gauss
+                        (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                        (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                    self.now.coeffs) (length self.now.coeffs - 1) gauss_zero ≡ gauss_zero))
+                × (ok ≡ true →
+                    cauchy_l1_strict
+                        (poly_scale_div
+                            (list_map
+                                (λ c. mk_gauss
+                                    (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                    (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                self.now.coeffs)
+                            (get_or (list_map
+                                (λ c. mk_gauss
+                                    (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                    (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                self.now.coeffs) (length self.now.coeffs - 1) gauss_zero))
+                        (q_nat (nat_val b_nat.now.v)))
+            ]
+        }
+    {
+        let p = match self.monic() {
+            Some(m) => m,
+            None => return None,
+        };
         let n = p.degree();
         let b_rat = Rat::from_nat(b_nat.clone());
         let mut b_pow = Rat::one();
@@ -302,32 +669,93 @@ impl Poly {
             let term = p.coeff(i).l1_bound().mul(&b_pow);
             acc = acc.add(&term);
             b_pow = b_pow.mul(&b_rat);
-            i = match i.checked_add(1) {
-                Some(next) => next,
-                None => return None,
-            };
+            i += 1;
         }
         Some(acc.lt(&b_pow))
     }
 
-    pub(crate) fn root_bound(&self) -> Option<Nat> {
-        let p = self.monic()?;
-        let mut b = Nat::one();
-        let mut guard: usize = 0;
-        while guard < 8192 {
-            if p.strict_bound_check(&b)? {
-                return Some(b);
-            }
-            b = b.shl1();
-            guard = match guard.checked_add(1) {
-                Some(next) => next,
-                None => return None,
-            };
+    /// Smallest power of two B = 2^k >= 1 satisfying `strict_bound_check(&B)`.
+    /// Uses exponential search + binary search over k with no fixed 2^8191 cap.
+    pub(crate) fn root_bound(&self) -> Option<Nat>
+        ensures exact {
+            elim result [
+            | None ↦ ⊤
+            | Some b ↦
+                (0 < nat_val b.v)
+                × cauchy_l1_strict
+                    (poly_scale_div
+                        (list_map
+                            (λ c. mk_gauss
+                                (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                            self.now.coeffs)
+                        (get_or (list_map
+                            (λ c. mk_gauss
+                                (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                            self.now.coeffs) (length self.now.coeffs - 1) gauss_zero))
+                    (q_nat (nat_val b.v))
+            ]
         }
-        None
+    {
+        let p = match self.monic() {
+            Some(m) => m,
+            None => return None,
+        };
+        let one = Nat::one();
+        match p.strict_bound_check(&one) {
+            Some(true) => return Some(one),
+            Some(false) => {}
+            None => return None,
+        }
+        let mut lo: usize = 0;
+        let mut hi: usize = 1;
+        loop {
+            let b_hi = Nat::pow2(hi);
+            match p.strict_bound_check(&b_hi) {
+                Some(true) => break,
+                Some(false) => {
+                    lo = hi;
+                    hi = match hi.checked_mul(2) {
+                        Some(next) => next,
+                        None => return None,
+                    };
+                }
+                None => return None,
+            }
+        }
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            let b_mid = Nat::pow2(mid);
+            match p.strict_bound_check(&b_mid) {
+                Some(true) => {
+                    hi = mid;
+                }
+                Some(false) => {
+                    lo = mid;
+                }
+                None => return None,
+            }
+        }
+        Some(Nat::pow2(hi))
     }
 
-    pub(crate) fn eval_at(&self, z: &Gaussian) -> Gaussian {
+    pub(crate) fn eval_at(&self, z: &Gaussian) -> Gaussian
+        ensures exact {
+            mk_gauss
+                (rat_val_raw result.re.n.neg result.re.n.mag.v result.re.d.v)
+                (rat_val_raw result.im.n.neg result.im.n.mag.v result.im.d.v)
+                ≡ poly_eval
+                    (list_map
+                        (λ c. mk_gauss
+                            (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                            (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                        self.now.coeffs)
+                    (mk_gauss
+                        (rat_val_raw z.now.re.n.neg z.now.re.n.mag.v z.now.re.d.v)
+                        (rat_val_raw z.now.im.n.neg z.now.im.n.mag.v z.now.im.d.v))
+        }
+    {
         let mut v = Gaussian::zero();
         let mut i = self.coeffs.len();
         while i > 0 {
@@ -338,60 +766,51 @@ impl Poly {
     }
 
     /// Exact synthetic Taylor expansion P(center + u) over Q(i).
-    pub(crate) fn shift_coeffs(&self, center: &Gaussian) -> Vec<Gaussian> {
+    pub(crate) fn shift_coeffs(&self, center: &Gaussian) -> Vec<Gaussian>
+        ensures exact {
+            (u : Gauss) →
+                poly_eval
+                    (list_map
+                        (λ c. mk_gauss
+                            (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                            (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                        result)
+                    u
+                ≡ poly_eval
+                    (list_map
+                        (λ c. mk_gauss
+                            (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                            (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                        self.now.coeffs)
+                    (gauss_add
+                        (mk_gauss
+                            (rat_val_raw center.now.re.n.neg center.now.re.n.mag.v center.now.re.d.v)
+                            (rat_val_raw center.now.im.n.neg center.now.im.n.mag.v center.now.im.d.v))
+                        u)
+        }
+    {
         let mut co: Vec<Gaussian> = Vec::new();
         let mut idx = self.coeffs.len();
         while idx > 0 {
             idx = idx - 1;
-            let new_len = match co.len().checked_add(1) {
-                Some(v) => v,
-                None => break,
-            };
+            let new_len = co.len() + 1;
             let mut next_co: Vec<Gaussian> = Vec::new();
             let mut k: usize = 0;
             while k < new_len {
                 next_co.push(Gaussian::zero());
-                k = match k.checked_add(1) {
-                    Some(v) => v,
-                    None => break,
-                };
+                k += 1;
             }
             let mut i: usize = 0;
             while i < co.len() {
-                let ci = match co.get(i) {
-                    Some(c) => c.clone(),
-                    None => Gaussian::zero(),
-                };
+                let ci = co[i].clone();
                 let prod = center.mul(&ci);
-                let cur_i = match next_co.get(i) {
-                    Some(v) => v.clone(),
-                    None => Gaussian::zero(),
-                };
-                if let Some(slot) = next_co.get_mut(i) {
-                    *slot = cur_i.add(&prod);
-                }
-                if let Some(i1) = i.checked_add(1) {
-                    let cur_i1 = match next_co.get(i1) {
-                        Some(v) => v.clone(),
-                        None => Gaussian::zero(),
-                    };
-                    if let Some(slot) = next_co.get_mut(i1) {
-                        *slot = cur_i1.add(&ci);
-                    }
-                }
-                i = match i.checked_add(1) {
-                    Some(v) => v,
-                    None => break,
-                };
+                next_co[i] = next_co[i].add(&prod);
+                let i1 = i + 1;
+                next_co[i1] = next_co[i1].add(&ci);
+                i += 1;
             }
             let a_val = self.coeff(idx);
-            let cur0 = match next_co.get(0) {
-                Some(v) => v.clone(),
-                None => Gaussian::zero(),
-            };
-            if let Some(slot) = next_co.get_mut(0) {
-                *slot = cur0.add(&a_val);
-            }
+            next_co[0] = next_co[0].add(&a_val);
             co = next_co;
         }
         co
@@ -402,21 +821,60 @@ impl Poly {
 // Exact rational interval arithmetic & complex interval Horner
 // =========================================================================
 
-#[derive(Clone, PartialEq, Eq, Drop)]
+#[derive(PartialEq, Eq, Drop)]
 pub(crate) struct Interval {
     pub(crate) lo: Rat,
     pub(crate) hi: Rat,
+    ghost ordered: {
+        interval_ordered
+            (rat_val_raw lo.n.neg lo.n.mag.v lo.d.v)
+            (rat_val_raw hi.n.neg hi.n.mag.v hi.d.v)
+    },
+}
+
+impl Clone for Interval {
+    ghost is_clone = { Equal };
+    ghost exact = { always };
+
+    fn clone(&self) -> Interval {
+        Interval {
+            lo: self.lo.clone(),
+            hi: self.hi.clone(),
+        }
+    }
 }
 
 impl Interval {
-    pub(crate) fn point(x: Rat) -> Interval {
+    pub(crate) fn point(x: Rat) -> Interval
+        ensures lo_eq {
+            rat_val_raw result.lo.n.neg result.lo.n.mag.v result.lo.d.v
+                ≡ rat_val_raw x.n.neg x.n.mag.v x.d.v
+        }
+        ensures hi_eq {
+            rat_val_raw result.hi.n.neg result.hi.n.mag.v result.hi.d.v
+                ≡ rat_val_raw x.n.neg x.n.mag.v x.d.v
+        }
+    {
         Interval {
             lo: x.clone(),
             hi: x,
         }
     }
 
-    pub(crate) fn from_endpoints(a: &Rat, b: &Rat) -> Interval {
+    pub(crate) fn from_endpoints(a: &Rat, b: &Rat) -> Interval
+        ensures lo_eq {
+            rat_val_raw result.lo.n.neg result.lo.n.mag.v result.lo.d.v
+                ≡ q_min
+                    (rat_val_raw a.now.n.neg a.now.n.mag.v a.now.d.v)
+                    (rat_val_raw b.now.n.neg b.now.n.mag.v b.now.d.v)
+        }
+        ensures hi_eq {
+            rat_val_raw result.hi.n.neg result.hi.n.mag.v result.hi.d.v
+                ≡ q_max
+                    (rat_val_raw a.now.n.neg a.now.n.mag.v a.now.d.v)
+                    (rat_val_raw b.now.n.neg b.now.n.mag.v b.now.d.v)
+        }
+    {
         if a.le(b) {
             Interval {
                 lo: a.clone(),
@@ -430,21 +888,63 @@ impl Interval {
         }
     }
 
-    pub(crate) fn add(&self, b: &Interval) -> Interval {
+    pub(crate) fn add(&self, b: &Interval) -> Interval
+        ensures lo_eq {
+            rat_val_raw result.lo.n.neg result.lo.n.mag.v result.lo.d.v
+                ≡ q_add
+                    (rat_val_raw self.now.lo.n.neg self.now.lo.n.mag.v self.now.lo.d.v)
+                    (rat_val_raw b.now.lo.n.neg b.now.lo.n.mag.v b.now.lo.d.v)
+        }
+        ensures hi_eq {
+            rat_val_raw result.hi.n.neg result.hi.n.mag.v result.hi.d.v
+                ≡ q_add
+                    (rat_val_raw self.now.hi.n.neg self.now.hi.n.mag.v self.now.hi.d.v)
+                    (rat_val_raw b.now.hi.n.neg b.now.hi.n.mag.v b.now.hi.d.v)
+        }
+    {
         Interval {
             lo: self.lo.add(&b.lo),
             hi: self.hi.add(&b.hi),
         }
     }
 
-    pub(crate) fn sub(&self, b: &Interval) -> Interval {
+    pub(crate) fn sub(&self, b: &Interval) -> Interval
+        ensures lo_eq {
+            rat_val_raw result.lo.n.neg result.lo.n.mag.v result.lo.d.v
+                ≡ q_sub
+                    (rat_val_raw self.now.lo.n.neg self.now.lo.n.mag.v self.now.lo.d.v)
+                    (rat_val_raw b.now.hi.n.neg b.now.hi.n.mag.v b.now.hi.d.v)
+        }
+        ensures hi_eq {
+            rat_val_raw result.hi.n.neg result.hi.n.mag.v result.hi.d.v
+                ≡ q_sub
+                    (rat_val_raw self.now.hi.n.neg self.now.hi.n.mag.v self.now.hi.d.v)
+                    (rat_val_raw b.now.lo.n.neg b.now.lo.n.mag.v b.now.lo.d.v)
+        }
+    {
         Interval {
             lo: self.lo.sub(&b.hi),
             hi: self.hi.sub(&b.lo),
         }
     }
 
-    pub(crate) fn mul(&self, b: &Interval) -> Interval {
+    pub(crate) fn mul(&self, b: &Interval) -> Interval
+        ensures sound {
+            (x y : ℚ)
+                → interval_contains
+                    (rat_val_raw self.now.lo.n.neg self.now.lo.n.mag.v self.now.lo.d.v)
+                    (rat_val_raw self.now.hi.n.neg self.now.hi.n.mag.v self.now.hi.d.v)
+                    x
+                → interval_contains
+                    (rat_val_raw b.now.lo.n.neg b.now.lo.n.mag.v b.now.lo.d.v)
+                    (rat_val_raw b.now.hi.n.neg b.now.hi.n.mag.v b.now.hi.d.v)
+                    y
+                → interval_contains
+                    (rat_val_raw result.lo.n.neg result.lo.n.mag.v result.lo.d.v)
+                    (rat_val_raw result.hi.n.neg result.hi.n.mag.v result.hi.d.v)
+                    (q_mul x y)
+        }
+    {
         let p1 = self.lo.mul(&b.lo);
         let p2 = self.lo.mul(&b.hi);
         let p3 = self.hi.mul(&b.lo);
@@ -455,16 +955,42 @@ impl Interval {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Drop)]
+#[derive(PartialEq, Eq, Drop)]
 pub(crate) struct ComplexBox {
     pub(crate) re: Interval,
     pub(crate) im: Interval,
+}
+
+impl Clone for ComplexBox {
+    ghost is_clone = { Equal };
+    ghost exact = { always };
+
+    fn clone(&self) -> ComplexBox {
+        ComplexBox {
+            re: self.re.clone(),
+            im: self.im.clone(),
+        }
+    }
 }
 
 impl ComplexBox {
     /// Checks zero-exclusion via the formally proved `box_excludes_zero_signs` kernel.
     pub(crate) fn excludes_zero_flag(&self) -> u64
         ensures bound { result ≤ 1 }
+        ensures exact {
+            result ≡ spec_box_excludes_zero
+                (rat_sign (rat_val_raw self.now.re.lo.n.neg self.now.re.lo.n.mag.v self.now.re.lo.d.v))
+                (rat_sign (rat_val_raw self.now.re.hi.n.neg self.now.re.hi.n.mag.v self.now.re.hi.d.v))
+                (rat_sign (rat_val_raw self.now.im.lo.n.neg self.now.im.lo.n.mag.v self.now.im.lo.d.v))
+                (rat_sign (rat_val_raw self.now.im.hi.n.neg self.now.im.hi.n.mag.v self.now.im.hi.d.v))
+        }
+        ensures sound {
+            result ≡ 1 → box_excludes_zero_pred
+                (rat_val_raw self.now.re.lo.n.neg self.now.re.lo.n.mag.v self.now.re.lo.d.v)
+                (rat_val_raw self.now.re.hi.n.neg self.now.re.hi.n.mag.v self.now.re.hi.d.v)
+                (rat_val_raw self.now.im.lo.n.neg self.now.im.lo.n.mag.v self.now.im.lo.d.v)
+                (rat_val_raw self.now.im.hi.n.neg self.now.im.hi.n.mag.v self.now.im.hi.d.v)
+        }
     {
         box_excludes_zero_signs(
             self.re.lo.sign_code(),
@@ -475,16 +1001,35 @@ impl ComplexBox {
     }
 }
 
-pub(crate) fn interval_horner(coeffs: &[Gaussian], zr: &Interval, zi: &Interval) -> ComplexBox {
+pub(crate) fn interval_horner(coeffs: &[Gaussian], zr: &Interval, zi: &Interval) -> ComplexBox
+    ensures sound {
+        (z : Gauss)
+            → box_contains
+                (rat_val_raw zr.now.lo.n.neg zr.now.lo.n.mag.v zr.now.lo.d.v)
+                (rat_val_raw zr.now.hi.n.neg zr.now.hi.n.mag.v zr.now.hi.d.v)
+                (rat_val_raw zi.now.lo.n.neg zi.now.lo.n.mag.v zi.now.lo.d.v)
+                (rat_val_raw zi.now.hi.n.neg zi.now.hi.n.mag.v zi.now.hi.d.v)
+                z
+            → box_contains
+                (rat_val_raw result.re.lo.n.neg result.re.lo.n.mag.v result.re.lo.d.v)
+                (rat_val_raw result.re.hi.n.neg result.re.hi.n.mag.v result.re.hi.d.v)
+                (rat_val_raw result.im.lo.n.neg result.im.lo.n.mag.v result.im.lo.d.v)
+                (rat_val_raw result.im.hi.n.neg result.im.hi.n.mag.v result.im.hi.d.v)
+                (poly_eval
+                    (list_map
+                        (λ c. mk_gauss
+                            (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                            (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                        coeffs.now)
+                    z)
+    }
+{
     let mut vr = Interval::point(Rat::zero());
     let mut vi = Interval::point(Rat::zero());
     let mut i = coeffs.len();
     while i > 0 {
         i = i - 1;
-        let c = match coeffs.get(i) {
-            Some(v) => v.clone(),
-            None => Gaussian::zero(),
-        };
+        let c = coeffs[i].clone();
         let wr = vr.mul(zr).sub(&vi.mul(zi)).add(&Interval::point(c.re));
         let wi = vr.mul(zi).add(&vi.mul(zr)).add(&Interval::point(c.im));
         vr = wr;
@@ -496,7 +1041,35 @@ pub(crate) fn interval_horner(coeffs: &[Gaussian], zr: &Interval, zi: &Interval)
 /// Exact interval enclosure for P(z) on the segment [a, b]. Uses direct interval
 /// Horner first, then exact shifted Taylor-Horner centered at the midpoint and
 /// intersects both enclosures to cancel dependency near clustered roots.
-pub(crate) fn enclosure(p: &Poly, a: &Gaussian, b: &Gaussian) -> Option<ComplexBox> {
+pub(crate) fn enclosure(p: &Poly, a: &Gaussian, b: &Gaussian) -> Option<ComplexBox>
+    ensures sound {
+        elim result [
+        | None ↦ ⊤
+        | Some bx ↦
+            (z : Gauss)
+                → seg_box_contains
+                    (mk_gauss
+                        (rat_val_raw a.now.re.n.neg a.now.re.n.mag.v a.now.re.d.v)
+                        (rat_val_raw a.now.im.n.neg a.now.im.n.mag.v a.now.im.d.v))
+                    (mk_gauss
+                        (rat_val_raw b.now.re.n.neg b.now.re.n.mag.v b.now.re.d.v)
+                        (rat_val_raw b.now.im.n.neg b.now.im.n.mag.v b.now.im.d.v))
+                    z
+                → box_contains
+                    (rat_val_raw bx.re.lo.n.neg bx.re.lo.n.mag.v bx.re.lo.d.v)
+                    (rat_val_raw bx.re.hi.n.neg bx.re.hi.n.mag.v bx.re.hi.d.v)
+                    (rat_val_raw bx.im.lo.n.neg bx.im.lo.n.mag.v bx.im.lo.d.v)
+                    (rat_val_raw bx.im.hi.n.neg bx.im.hi.n.mag.v bx.im.hi.d.v)
+                    (poly_eval
+                        (list_map
+                            (λ c. mk_gauss
+                                (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                            p.now.coeffs)
+                        z)
+        ]
+    }
+{
     let zr = Interval::from_endpoints(&a.re, &b.re);
     let zi = Interval::from_endpoints(&a.im, &b.im);
     let direct = interval_horner(&p.coeffs, &zr, &zi);
@@ -538,6 +1111,18 @@ pub(crate) fn enclosure(p: &Poly, a: &Gaussian, b: &Gaussian) -> Option<ComplexB
 /// then evaluates crossing via `proved_core::ray_crossing_code`.
 pub(crate) fn segment_ray_code(za: &Gaussian, zb: &Gaussian) -> u64
     ensures bound { result ≤ 2 }
+    ensures exact {
+        result ≡ spec_ray_code
+            (rat_sign (rat_val_raw za.now.im.n.neg za.now.im.n.mag.v za.now.im.d.v))
+            (rat_sign (rat_val_raw zb.now.im.n.neg zb.now.im.n.mag.v zb.now.im.d.v))
+            (rat_sign (gauss_det
+                (mk_gauss
+                    (rat_val_raw za.now.re.n.neg za.now.re.n.mag.v za.now.re.d.v)
+                    (rat_val_raw za.now.im.n.neg za.now.im.n.mag.v za.now.im.d.v))
+                (mk_gauss
+                    (rat_val_raw zb.now.re.n.neg zb.now.re.n.mag.v zb.now.re.d.v)
+                    (rat_val_raw zb.now.im.n.neg zb.now.im.n.mag.v zb.now.im.d.v))))
+    }
 {
     let y0 = za.im.sign_code();
     let y1 = zb.im.sign_code();

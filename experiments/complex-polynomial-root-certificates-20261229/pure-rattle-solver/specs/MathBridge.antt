@@ -1,0 +1,239 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Zero-axiom mathematical specifications over any OrderedAlgebra {ℓ}
+-- (instantiated at both exact rationals ℚ : Type 0 and Dedekind reals ℝ : Type 1):
+--   * Complex arithmetic C = R x R, norm-squared, L1 norm, 2x2 determinant
+--   * Univariate polynomial evaluation, addition, scaling, multiplication, powers,
+--     and exact synthetic Taylor shift P(center + delta) = P(z)
+--   * Exact interval & complex-box arithmetic, Horner and intersected enclosures
+--   * Convex zero-exclusion, straight-line chord homotopy, positive-ray crossing
+--   * Axis-aligned rectangle geometry, open-interior disjointness, and Cauchy sum
+
+from Prim.Native.Nat use suc, zero, ℕ
+use reals.Rational.Rat as Q
+from reals.Dedekind.Real use ℝ_field
+from reals.Dedekind use ℝ
+from reals.Field.CompleteField use rat as r_rat
+from reals.Field.FieldLaws use algebra as f_algebra
+from reals.Rational.Rat use ℚ
+from reals.Rational.RatLaws use ℚ_algebra
+from reals.Solver.Ordered use OrderedAlgebra
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+
+mod _ {ℓ} (𝓡 : OrderedAlgebra {ℓ}) where
+  infixl 65 ◌+◌ ◌-◌
+  infixl 70 ◌*◌
+  infix 50 ◌≤◌ ◌<◌
+  open 𝓡 use R, ◌+◌, ◌*◌, neg, max, min, rat, ◌≤◌
+
+  abbrev pub 𝟘 : R
+  𝟘 = rat Q.𝟘
+
+  abbrev pub 𝟙 : R
+  𝟙 = rat Q.𝟙
+
+  abbrev pub ◌-◌ : R → R → R
+  x - y = x + neg y
+
+  abbrev pub ◌<◌ : R → R → Type 0
+  x < y = ¬ (y ≤ x)
+
+  abbrev pub abs : R → R
+  abs x = max x (neg x)
+
+  abbrev pub r_pow : R → ℕ → R
+  r_pow _ zero = 𝟙
+  r_pow x (suc n) = x * r_pow x n
+
+  -- Exact sign predicate matching proved_core encoding: 0 = zero, 1 = neg, 2 = pos.
+  -- Uses (x ≤ 0) × (0 ≤ x) for zero so IsSignCode stays in Type 0 for all universe levels ℓ.
+  abbrev pub IsSignCode : R → ℕ → Type 0
+  IsSignCode x zero = (x ≤ 𝟘) × (𝟘 ≤ x)
+  IsSignCode x (suc zero) = x < 𝟘
+  IsSignCode x (suc (suc _)) = 𝟘 < x
+
+  -- Complex numbers C = R x R.
+  abbrev pub C : Type ℓ
+  C = R × R
+
+  abbrev pub c_zero : C
+  c_zero = (𝟘, 𝟘)
+
+  abbrev pub c_one : C
+  c_one = (𝟙, 𝟘)
+
+  abbrev pub c_neg : C → C
+  c_neg z = (neg z.0, neg z.1)
+
+  abbrev pub c_add : C → C → C
+  c_add a b = (a.0 + b.0, a.1 + b.1)
+
+  abbrev pub c_sub : C → C → C
+  c_sub a b = (a.0 - b.0, a.1 - b.1)
+
+  abbrev pub c_mul : C → C → C
+  c_mul a b = (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+
+  abbrev pub c_scale : R → C → C
+  c_scale s z = (s * z.0, s * z.1)
+
+  abbrev pub c_pow : C → ℕ → C
+  c_pow _ zero = c_one
+  c_pow z (suc n) = c_mul z (c_pow z n)
+
+  abbrev pub c_norm_sq : C → R
+  c_norm_sq z = z.0 * z.0 + z.1 * z.1
+
+  abbrev pub c_l1 : C → R
+  c_l1 z = abs z.0 + abs z.1
+
+  abbrev pub c_det : C → C → R
+  c_det a b = a.0 * b.1 - a.1 * b.0
+
+  -- Linear interpolation matching solver::edge_point(a, b, t).
+  abbrev pub c_lerp : C → C → R → C
+  c_lerp a b t = c_add a (c_scale t (c_sub b a))
+
+  -- Univariate polynomials over C in ascending-degree coefficient order.
+  abbrev pub c_eval : List C → C → C
+  c_eval [] _ = c_zero
+  c_eval (c ∷ cs) z = c_add c (c_mul z (c_eval cs z))
+
+  abbrev pub c_poly_add : List C → List C → List C
+  c_poly_add [] q = q
+  c_poly_add (a ∷ p) [] = a ∷ p
+  c_poly_add (a ∷ p) (b ∷ q) = c_add a b ∷ c_poly_add p q
+
+  abbrev pub c_poly_scale : C → List C → List C
+  c_poly_scale _ [] = []
+  c_poly_scale s (a ∷ p) = c_mul s a ∷ c_poly_scale s p
+
+  abbrev pub c_poly_mul : List C → List C → List C
+  c_poly_mul [] _ = []
+  c_poly_mul (a ∷ p) q = c_poly_add (c_poly_scale a q) (c_zero ∷ c_poly_mul p q)
+
+  abbrev pub c_poly_pow : List C → ℕ → List C
+  c_poly_pow _ zero = [ c_one ]
+  c_poly_pow p (suc n) = c_poly_mul p (c_poly_pow p n)
+
+  -- Exact synthetic Taylor shift: P(center + delta) = eval (c_poly_shift p center) delta.
+  abbrev pub c_poly_shift : List C → C → List C
+  c_poly_shift [] _ = []
+  c_poly_shift (a ∷ ps) center =
+      let q = c_poly_shift ps center in
+      c_poly_add [ a ] (c_poly_add (c_poly_scale center q) (c_zero ∷ q))
+
+  -- Strict Cauchy L1 bound weighted sum: sum_{i=0}^{k-1} (|Re c_i| + |Im c_i|) * b_pow * B^i.
+  abbrev pub c_cauchy_sum : List C → R → R → R
+  c_cauchy_sum [] _ _ = 𝟘
+  c_cauchy_sum (c ∷ cs) b b_pow = c_l1 c * b_pow + c_cauchy_sum cs b (b_pow * b)
+
+  -- Exact closed interval [lo, hi] and containment predicate.
+  abbrev pub Iv : Type ℓ
+  Iv = R × R
+
+  abbrev pub InIv : R → Iv → Type 0
+  InIv x I = (I.0 ≤ x) × (x ≤ I.1)
+
+  abbrev pub iv_point : R → Iv
+  iv_point x = (x, x)
+
+  abbrev pub iv_span : R → R → Iv
+  iv_span a b = (min a b, max a b)
+
+  abbrev pub iv_add : Iv → Iv → Iv
+  iv_add I J = (I.0 + J.0, I.1 + J.1)
+
+  abbrev pub iv_sub : Iv → Iv → Iv
+  iv_sub I J = (I.0 - J.1, I.1 - J.0)
+
+  abbrev pub iv_mul : Iv → Iv → Iv
+  iv_mul I J =
+      let p1 = I.0 * J.0 in
+      let p2 = I.0 * J.1 in
+      let p3 = I.1 * J.0 in
+      let p4 = I.1 * J.1 in
+      (min (min p1 p2) (min p3 p4), max (max p1 p2) (max p3 p4))
+
+  -- Axis-aligned complex rectangle [re_lo, re_hi] x [im_lo, im_hi].
+  abbrev pub CBox : Type ℓ
+  CBox = Iv × Iv
+
+  abbrev pub InCBox : C → CBox → Type 0
+  InCBox z B = InIv z.0 B.0 × InIv z.1 B.1
+
+  abbrev pub cbox_add : CBox → CBox → CBox
+  cbox_add A B = (iv_add A.0 B.0, iv_add A.1 B.1)
+
+  abbrev pub cbox_mul : CBox → CBox → CBox
+  cbox_mul A B = (iv_sub (iv_mul A.0 B.0) (iv_mul A.1 B.1), iv_add (iv_mul A.0 B.1) (iv_mul A.1 B.0))
+
+  abbrev pub cbox_point : C → CBox
+  cbox_point z = (iv_point z.0, iv_point z.1)
+
+  abbrev pub cbox_inter : CBox → CBox → CBox
+  cbox_inter A B = ((max A.0.0 B.0.0, min A.0.1 B.0.1), (max A.1.0 B.1.0, min A.1.1 B.1.1))
+
+  abbrev pub cbox_horner : List C → CBox → CBox
+  cbox_horner [] _ = cbox_point c_zero
+  cbox_horner (c ∷ cs) Z = cbox_add (cbox_point c) (cbox_mul Z (cbox_horner cs Z))
+
+  abbrev pub cbox_excludes_zero : CBox → Type 0
+  cbox_excludes_zero B = (𝟘 < B.0.0) ⊎ (B.0.1 < 𝟘) ⊎ (𝟘 < B.1.0) ⊎ (B.1.1 < 𝟘)
+
+  -- Axis-aligned root box (x0, x1, y0, y1).
+  abbrev pub RBox : Type ℓ
+  RBox = R × R × R × R
+
+  abbrev pub ValidRBox : RBox → Type 0
+  ValidRBox b = (b.0 < b.1) × (b.2 < b.3)
+
+  abbrev pub InOpenRBox : C → RBox → Type 0
+  InOpenRBox z b = (b.0 < z.0) × (z.0 < b.1) × (b.2 < z.1) × (z.1 < b.3)
+
+  abbrev pub InClosedRBox : C → RBox → Type 0
+  InClosedRBox z b = (b.0 ≤ z.0) × (z.0 ≤ b.1) × (b.2 ≤ z.1) × (z.1 ≤ b.3)
+
+  -- Boundary of closed box in Type 0 for all universe levels ℓ.
+  abbrev pub OnRBoxBoundary : C → RBox → Type 0
+  OnRBoxBoundary z b =
+      InClosedRBox z b × ((z.0 ≤ b.0) ⊎ (b.1 ≤ z.0) ⊎ (z.1 ≤ b.2) ⊎ (b.3 ≤ z.1))
+
+  abbrev pub RBoxDisjoint : RBox → RBox → Type 0
+  RBoxDisjoint a b = (a.1 ≤ b.0) ⊎ (b.1 ≤ a.0) ⊎ (a.3 ≤ b.2) ⊎ (b.3 ≤ a.2)
+
+  -- Half-open positive real ray crossing predicates.
+  abbrev pub UpwardRayCrossing : C → C → Type 0
+  UpwardRayCrossing za zb = (za.1 ≤ 𝟘) × (𝟘 < zb.1) × (𝟘 < c_det za zb)
+
+  abbrev pub DownwardRayCrossing : C → C → Type 0
+  DownwardRayCrossing za zb = (zb.1 ≤ 𝟘) × (𝟘 < za.1) × (c_det za zb < 𝟘)
+
+
+-- =========================================================================
+-- Canonical Embedding Q -> Dedekind R (and Q(i) -> C = R x R)
+-- =========================================================================
+
+abbrev pub 𝓡ℝ_spec : OrderedAlgebra {1}
+𝓡ℝ_spec = f_algebra ℝ
+
+abbrev pub embed_q : ℚ → ℝ
+embed_q q = r_rat {R = ℝ} q
+
+abbrev pub embed_c : C ℚ_algebra → C 𝓡ℝ_spec
+embed_c z = (embed_q z.0, embed_q z.1)
+
+abbrev pub embed_poly : List (C ℚ_algebra) → List (C 𝓡ℝ_spec)
+embed_poly [] = []
+embed_poly (c ∷ cs) = embed_c c ∷ embed_poly cs
+
+abbrev pub embed_iv : Iv ℚ_algebra → Iv 𝓡ℝ_spec
+embed_iv iv = (embed_q iv.0, embed_q iv.1)
+
+abbrev pub embed_cbox : CBox ℚ_algebra → CBox 𝓡ℝ_spec
+embed_cbox B = (embed_iv B.0, embed_iv B.1)
+
+abbrev pub embed_rbox : RBox ℚ_algebra → RBox 𝓡ℝ_spec
+embed_rbox b = (embed_q b.0, embed_q b.1, embed_q b.2, embed_q b.3)

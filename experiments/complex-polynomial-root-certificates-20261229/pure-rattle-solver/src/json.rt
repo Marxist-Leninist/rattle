@@ -1,12 +1,206 @@
 // Copyright 2026 Rattle Foundation contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Strict pure-Rattle JSON parser and serializer for polynomial solver inputs
-//! and certificates (wire-compatible with complex_roots.py).
+//! Strict pure-Rattle RFC 8259 JSON parser and serializer for polynomial solver
+//! inputs and certificates, backed by formally proved total lexical, escape,
+//! UTF-16 surrogate, strict integer, whitespace-skipping, and byte-slice
+//! equality kernels. Rejects leading-zero numbers, duplicate object keys, and
+//! unknown schema keys.
 
 use crate::bigint::{push_u64_dec, Gaussian, Nat, Rat};
 use crate::poly::Poly;
 use crate::solver::{Certificate, FactorCert, RectBox, RootCert};
+
+// =========================================================================
+// Formally proved total RFC 8259 JSON lexical & structural kernels
+// =========================================================================
+
+#[total]
+pub fn is_json_ws(b: u8) -> bool
+    ensures exact { result ≡ specs.spec_is_ws b }
+{
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r'
+}
+
+#[total]
+pub fn is_ascii_digit(b: u8) -> bool
+    ensures exact { result ≡ specs.spec_is_digit b }
+{
+    b >= b'0' && b <= b'9'
+}
+
+#[total]
+pub fn hex_nibble(b: u8) -> u64
+    ensures exact { result ≡ specs.spec_hex_nibble b }
+    ensures bound { result ≤ 16 }
+{
+    if b >= b'0' && b <= b'9' {
+        (b - b'0') as u64
+    } else if b >= b'A' && b <= b'F' {
+        (b - b'A' + 10) as u64
+    } else if b >= b'a' && b <= b'f' {
+        (b - b'a' + 10) as u64
+    } else {
+        16
+    }
+}
+
+#[total]
+pub fn decode_hex4(h0: u8, h1: u8, h2: u8, h3: u8) -> u64
+    ensures exact { result ≡ specs.spec_decode_hex4 h0 h1 h2 h3 }
+    ensures bound { result ≤ 65536 }
+{
+    let n0 = hex_nibble(h0);
+    let n1 = hex_nibble(h1);
+    let n2 = hex_nibble(h2);
+    let n3 = hex_nibble(h3);
+    if n0 < 16 && n1 < 16 && n2 < 16 && n3 < 16 {
+        n0 * 4096 + n1 * 256 + n2 * 16 + n3
+    } else {
+        65536
+    }
+}
+
+#[total]
+pub fn decode_surrogate_pair(hi: u64, lo: u64) -> u64
+    ensures exact { result ≡ specs.spec_decode_surrogate_pair hi lo }
+    ensures bound { result ≤ 1114111 }
+{
+    if hi >= 55296 && hi <= 56319 && lo >= 56320 && lo <= 57343 {
+        65536 + (hi - 55296) * 1024 + (lo - 56320)
+    } else {
+        0
+    }
+}
+
+#[total]
+pub fn simple_escape_byte(esc: u8) -> u64
+    ensures exact { result ≡ specs.spec_simple_escape esc }
+    ensures bound { result ≤ 256 }
+{
+    if esc == b'"' {
+        34
+    } else if esc == b'\\' {
+        92
+    } else if esc == b'/' {
+        47
+    } else if esc == b'b' {
+        8
+    } else if esc == b'f' {
+        12
+    } else if esc == b'n' {
+        10
+    } else if esc == b'r' {
+        13
+    } else if esc == b't' {
+        9
+    } else {
+        256
+    }
+}
+
+#[total]
+pub fn needs_json_escape(b: u8) -> bool
+    ensures exact { result ≡ specs.spec_needs_json_escape b }
+{
+    b < 0x20 || b == b'"' || b == b'\\'
+}
+
+#[total]
+pub fn all_digits_slice(bytes: &[u8]) -> bool
+    ensures exact { result ≡ specs.spec_all_digits bytes.now }
+{
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if !is_ascii_digit(bytes[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+pub fn is_strict_nat_bytes(bytes: &[u8]) -> bool
+    ensures exact { result ≡ specs.spec_strict_nat_bytes bytes.now }
+{
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes.len() == 1 {
+        return is_ascii_digit(bytes[0]);
+    }
+    let first = bytes[0];
+    if first < b'1' || first > b'9' {
+        return false;
+    }
+    all_digits_slice(&bytes[1..])
+}
+
+#[total]
+pub fn is_strict_int_bytes(bytes: &[u8]) -> bool
+    ensures exact { result ≡ specs.spec_strict_int_bytes bytes.now }
+{
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes[0] == b'-' {
+        is_strict_nat_bytes(&bytes[1..])
+    } else {
+        is_strict_nat_bytes(bytes)
+    }
+}
+
+#[total]
+pub fn is_pos_nat_bytes(bytes: &[u8]) -> bool
+    ensures exact { result ≡ specs.spec_pos_nat_bytes bytes.now }
+{
+    if bytes.is_empty() {
+        return false;
+    }
+    let first = bytes[0];
+    if first < b'1' || first > b'9' {
+        return false;
+    }
+    all_digits_slice(&bytes[1..])
+}
+
+#[total]
+pub fn skip_ws_offset(bytes: &[u8], start: usize) -> usize
+    requires { start ≤ length bytes.now }
+    ensures exact { result ≡ start + specs.spec_ws_prefix_len (drop start bytes.now) }
+    ensures bound { start ≤ result × result ≤ length bytes.now }
+{
+    let mut i: usize = start;
+    while i < bytes.len() {
+        if !is_json_ws(bytes[i]) {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+#[total]
+pub fn bytes_eq_slice(a: &[u8], b: &[u8]) -> bool
+    ensures exact { result ≡ specs.spec_bytes_eq a.now b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// =========================================================================
+// Strict RFC 8259 JSON AST & Parser
+// =========================================================================
 
 #[derive(Clone, Drop)]
 pub(crate) enum Json {
@@ -44,15 +238,58 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_ws(&mut self) {
-        while let Some(b) = self.peek() {
-            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
-                match self.pos.checked_add(1) {
-                    Some(v) => self.pos = v,
-                    None => break,
-                }
-            } else {
-                break;
+        if self.pos <= self.bytes.len() {
+            self.pos = skip_ws_offset(self.bytes, self.pos);
+        }
+    }
+
+    fn read_hex4(&mut self) -> Option<u32> {
+        let h0 = self.bump()?;
+        let h1 = self.bump()?;
+        let h2 = self.bump()?;
+        let h3 = self.bump()?;
+        let u = decode_hex4(h0, h1, h2, h3);
+        if u < 65536 { Some(u as u32) } else { None }
+    }
+
+    fn parse_utf8_multibyte(&mut self, first: u8) -> Option<char> {
+        if first >= 0xC2 && first <= 0xDF {
+            let b1 = self.bump()?;
+            if (b1 & 0xC0) != 0x80 {
+                return None;
             }
+            let cp = (((first & 0x1F) as u32) << 6) | ((b1 & 0x3F) as u32);
+            char::from_u32(cp)
+        } else if first >= 0xE0 && first <= 0xEF {
+            let b1 = self.bump()?;
+            let b2 = self.bump()?;
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+                return None;
+            }
+            let cp = (((first & 0x0F) as u32) << 12)
+                | (((b1 & 0x3F) as u32) << 6)
+                | ((b2 & 0x3F) as u32);
+            if cp < 0x800 {
+                return None;
+            }
+            char::from_u32(cp)
+        } else if first >= 0xF0 && first <= 0xF4 {
+            let b1 = self.bump()?;
+            let b2 = self.bump()?;
+            let b3 = self.bump()?;
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+                return None;
+            }
+            let cp = (((first & 0x07) as u32) << 18)
+                | (((b1 & 0x3F) as u32) << 12)
+                | (((b2 & 0x3F) as u32) << 6)
+                | ((b3 & 0x3F) as u32);
+            if cp < 0x10000 || cp > 0x10FFFF {
+                return None;
+            }
+            char::from_u32(cp)
+        } else {
+            None
         }
     }
 
@@ -67,19 +304,36 @@ impl<'a> Parser<'a> {
             }
             if b == b'\\' {
                 let esc = self.bump()?;
-                match esc {
-                    b'"' => s.push('"'),
-                    b'\\' => s.push('\\'),
-                    b'/' => s.push('/'),
-                    b'n' => s.push('\n'),
-                    b'r' => s.push('\r'),
-                    b't' => s.push('\t'),
-                    _ => return None,
+                if esc == b'u' {
+                    let u = self.read_hex4()?;
+                    if u >= 55296 && u <= 56319 {
+                        if self.bump()? != b'\\' || self.bump()? != b'u' {
+                            return None;
+                        }
+                        let lo = self.read_hex4()?;
+                        let cp = decode_surrogate_pair(u as u64, lo as u64);
+                        if cp == 0 {
+                            return None;
+                        }
+                        s.push(char::from_u32(cp as u32)?);
+                    } else if u >= 56320 && u <= 57343 {
+                        return None;
+                    } else {
+                        s.push(char::from_u32(u)?);
+                    }
+                } else {
+                    let mapped = simple_escape_byte(esc);
+                    if mapped >= 256 {
+                        return None;
+                    }
+                    s.push((mapped as u8) as char);
                 }
             } else if b < 0x20 {
                 return None;
-            } else {
+            } else if b < 0x80 {
                 s.push(b as char);
+            } else {
+                s.push(self.parse_utf8_multibyte(b)?);
             }
         }
         None
@@ -90,16 +344,18 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b'-') {
             let _ = self.bump()?;
         }
-        let mut digits: usize = 0;
         while let Some(b) = self.peek() {
-            if b >= b'0' && b <= b'9' {
+            if is_ascii_digit(b) {
                 let _ = self.bump()?;
-                digits = digits.checked_add(1)?;
             } else {
                 break;
             }
         }
-        if digits == 0 {
+        let int_end = self.pos;
+        if int_end > self.bytes.len() || start >= int_end {
+            return None;
+        }
+        if !is_strict_int_bytes(&self.bytes[start..int_end]) {
             return None;
         }
         let mut is_float = false;
@@ -108,7 +364,7 @@ impl<'a> Parser<'a> {
             let _ = self.bump()?;
             let mut fdigits: usize = 0;
             while let Some(b) = self.peek() {
-                if b >= b'0' && b <= b'9' {
+                if is_ascii_digit(b) {
                     let _ = self.bump()?;
                     fdigits = fdigits.checked_add(1)?;
                 } else {
@@ -127,7 +383,7 @@ impl<'a> Parser<'a> {
             }
             let mut edigits: usize = 0;
             while let Some(b) = self.peek() {
-                if b >= b'0' && b <= b'9' {
+                if is_ascii_digit(b) {
                     let _ = self.bump()?;
                     edigits = edigits.checked_add(1)?;
                 } else {
@@ -141,10 +397,9 @@ impl<'a> Parser<'a> {
         if is_float {
             return Some(Json::FloatNum);
         }
-        let end = self.pos;
         let mut s = String::new();
         let mut i = start;
-        while i < end {
+        while i < int_end {
             if let Some(b) = self.bytes.get(i) {
                 s.push(*b as char);
             }
@@ -154,22 +409,18 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_literal(&mut self, lit: &[u8]) -> bool {
-        let mut i: usize = 0;
-        while i < lit.len() {
-            let expected = match lit.get(i) {
-                Some(v) => *v,
-                None => return false,
-            };
-            match self.bump() {
-                Some(b) if b == expected => {}
-                _ => return false,
-            }
-            i = match i.checked_add(1) {
-                Some(v) => v,
-                None => return false,
-            };
+        let Some(end) = self.pos.checked_add(lit.len()) else {
+            return false;
+        };
+        if end > self.bytes.len() {
+            return false;
         }
-        true
+        if bytes_eq_slice(&self.bytes[self.pos..end], lit) {
+            self.pos = end;
+            true
+        } else {
+            false
+        }
     }
 
     fn parse_value(&mut self, depth: usize) -> Option<Json> {
@@ -214,13 +465,16 @@ impl<'a> Parser<'a> {
             let next_d = depth.checked_add(1)?;
             loop {
                 self.skip_ws();
-                let key = self.parse_string()?;
+                let k = self.parse_string()?;
+                if obj_has_key(&pairs, k.as_str()) {
+                    return None;
+                }
                 self.skip_ws();
                 if self.bump()? != b':' {
                     return None;
                 }
-                let val = self.parse_value(next_d)?;
-                pairs.push((key, val));
+                let v = self.parse_value(next_d)?;
+                pairs.push((k, v));
                 self.skip_ws();
                 let sep = self.bump()?;
                 if sep == b'}' {
@@ -249,7 +503,7 @@ impl<'a> Parser<'a> {
             }
             return None;
         }
-        if b == b'-' || (b >= b'0' && b <= b'9') {
+        if b == b'-' || is_ascii_digit(b) {
             return self.parse_number();
         }
         None
@@ -266,11 +520,27 @@ pub(crate) fn parse_json(bytes: &[u8]) -> Option<Json> {
     Some(val)
 }
 
+fn obj_has_key(pairs: &[(String, Json)], key: &str) -> bool {
+    let mut i: usize = 0;
+    while i < pairs.len() {
+        if let Some((k, _)) = pairs.get(i) {
+            if bytes_eq_slice(k.as_bytes(), key.as_bytes()) {
+                return true;
+            }
+        }
+        i = match i.checked_add(1) {
+            Some(v) => v,
+            None => return false,
+        };
+    }
+    false
+}
+
 fn obj_get<'a>(pairs: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
     let mut i: usize = 0;
     while i < pairs.len() {
         if let Some((k, v)) = pairs.get(i) {
-            if k.as_str() == key {
+            if bytes_eq_slice(k.as_bytes(), key.as_bytes()) {
                 return Some(v);
             }
         }
@@ -360,15 +630,25 @@ pub(crate) fn decode_solve_input(j: &Json) -> Option<SolveInput> {
         Json::Obj(p) => p,
         _ => return None,
     };
+    let mut expected_len: usize = 1;
     let coefficients = parse_coeffs_json(obj_get(pairs, "coefficients")?)?;
     let bits = match obj_get(pairs, "bits") {
-        Some(v) => parse_u64_json(v)?,
+        Some(v) => {
+            expected_len = expected_len.checked_add(1)?;
+            parse_u64_json(v)?
+        }
         None => 12u64,
     };
     let max_work = match obj_get(pairs, "max_work") {
-        Some(v) => parse_u64_json(v)?,
+        Some(v) => {
+            expected_len = expected_len.checked_add(1)?;
+            parse_u64_json(v)?
+        }
         None => 3_000_000u64,
     };
+    if pairs.len() != expected_len {
+        return None;
+    }
     Some(SolveInput {
         coefficients,
         bits,
@@ -409,6 +689,9 @@ pub(crate) fn decode_verify_input(j: &Json) -> Option<(Vec<Gaussian>, Certificat
         Json::Obj(p) => p,
         _ => return None,
     };
+    if pairs.len() != 2 {
+        return None;
+    }
     let coefficients = parse_coeffs_json(obj_get(pairs, "coefficients")?)?;
     let cert_pairs = match obj_get(pairs, "certificate")? {
         Json::Obj(p) => p,
@@ -502,6 +785,48 @@ pub(crate) fn decode_verify_input(j: &Json) -> Option<(Vec<Gaussian>, Certificat
 // =========================================================================
 // Wire-compatible JSON Serializer
 // =========================================================================
+
+fn push_hex_digit(out: &mut String, nibble: u8)
+    requires { nibble < 16 }
+{
+    let ch = if nibble < 10 {
+        (b'0' + nibble) as char
+    } else {
+        (b'a' + (nibble - 10)) as char
+    };
+    out.push(ch);
+}
+
+fn push_escaped_json_str(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if let Some(&b) = bytes.get(i) {
+            if needs_json_escape(b) {
+                match b {
+                    b'"' => out.push_str("\\\""),
+                    b'\\' => out.push_str("\\\\"),
+                    0x08 => out.push_str("\\b"),
+                    0x0C => out.push_str("\\f"),
+                    b'\n' => out.push_str("\\n"),
+                    b'\r' => out.push_str("\\r"),
+                    b'\t' => out.push_str("\\t"),
+                    _ => {
+                        out.push_str("\\u00");
+                        push_hex_digit(out, (b >> 4) & 0x0F);
+                        push_hex_digit(out, b & 0x0F);
+                    }
+                }
+            } else {
+                out.push(b as char);
+            }
+        }
+        i = match i.checked_add(1) {
+            Some(v) => v,
+            None => break,
+        };
+    }
+}
 
 fn push_rat_str(out: &mut String, r: &Rat) {
     out.push('"');
@@ -637,7 +962,7 @@ pub(crate) fn format_certificate_output(coeffs: &[Gaussian], cert: &Certificate)
 
 pub(crate) fn format_unsupported(reason: &str) -> String {
     let mut out = String::from("{\"status\":\"unsupported\",\"reason\":\"");
-    out.push_str(reason);
+    push_escaped_json_str(&mut out, reason);
     out.push_str("\"}\n");
     out
 }
@@ -648,4 +973,84 @@ pub(crate) fn format_verified(ok: bool) -> String {
     } else {
         String::from("{\"verified\":false}\n")
     }
+}
+
+#[test]
+fn test_json_rfc8259_escapes_and_strict_numbers() {
+    // 1. Proved RFC 8259 lexical kernels
+    assert!(is_strict_int_bytes(b"0"));
+    assert!(is_strict_int_bytes(b"-0"));
+    assert!(is_strict_int_bytes(b"42"));
+    assert!(is_strict_int_bytes(b"-105"));
+    assert!(!is_strict_int_bytes(b"01"));
+    assert!(!is_strict_int_bytes(b"-01"));
+    assert!(!is_strict_int_bytes(b"00"));
+    assert!(!is_strict_int_bytes(b"-"));
+    assert!(!is_strict_int_bytes(b""));
+    assert!(is_pos_nat_bytes(b"1"));
+    assert!(is_pos_nat_bytes(b"10"));
+    assert!(!is_pos_nat_bytes(b"0"));
+    assert!(!is_pos_nat_bytes(b"01"));
+    assert_eq!(decode_hex4(b'0', b'0', b'4', b'1'), 0x41);
+    assert_eq!(decode_hex4(b'd', b'8', b'3', b'd'), 0xD83D);
+    assert_eq!(decode_hex4(b'1', b'2', b'3', b'G'), 65536);
+    assert_eq!(decode_surrogate_pair(0xD83D, 0xDE00), 0x1F600);
+    assert_eq!(decode_surrogate_pair(0xD800, 0x0041), 0);
+    assert_eq!(skip_ws_offset(b" \t\r\n42", 0), 4);
+    assert!(bytes_eq_slice(b"true", b"true"));
+    assert!(!bytes_eq_slice(b"true", b"truf"));
+
+    // 2. Parser rejects RFC 8259 leading-zero numbers (int, float, exponent)
+    assert!(parse_json(b"01").is_none());
+    assert!(parse_json(b"-01").is_none());
+    assert!(parse_json(b"00").is_none());
+    assert!(parse_json(b"01.5").is_none());
+    assert!(parse_json(b"-00.5").is_none());
+    assert!(parse_json(b"01e2").is_none());
+    assert!(parse_json(b"0").is_some());
+    assert!(parse_json(b"-0").is_some());
+    assert!(parse_json(b"0.5").is_some());
+    assert!(parse_json(b"-0.5").is_some());
+
+    // 3. Parser handles \uXXXX, surrogate pairs, \b, \f and rejects lone surrogates
+    match parse_json(b"\"\\u0041\\b\\f\\n\\r\\t\\/\\\\\\\"\"") {
+        Some(Json::Str(s)) => assert_eq!(s.as_str(), "A\x08\x0C\n\r\t/\\\""),
+        _ => panic!("expected escaped string"),
+    }
+    match parse_json(b"\"\\uD83D\\uDE00\"") {
+        Some(Json::Str(s)) => assert_eq!(s.as_str(), "\u{1F600}"),
+        _ => panic!("expected surrogate pair emoji"),
+    }
+    assert!(parse_json(b"\"\\uD800\"").is_none());
+    assert!(parse_json(b"\"\\uDC00\"").is_none());
+    assert!(parse_json(b"\"\\uD800\\u0041\"").is_none());
+    assert!(parse_json(b"\"\\u123G\"").is_none());
+
+    // 4. Strict JSON rejects 007, duplicate object keys, and unknown schema keys
+    assert!(parse_json(b"007").is_none());
+    assert!(parse_json(b"{\"coefficients\":[007,1]}").is_none());
+    assert!(parse_json(b"{\"coefficients\":[-1,0,1],\"bits\":007}").is_none());
+    assert!(parse_json(b"{\"bits\":8,\"bits\":12}").is_none());
+    assert!(parse_json(b"{\"coefficients\":[-1,0,1],\"bits\":8,\"bits\":12}").is_none());
+    assert!(parse_json(b"{\"re\":1,\"re\":2}").is_none());
+    match parse_json(b"{\"coefficients\":[-1,0,1],\"bit\":30}") {
+        Some(j) => assert!(decode_solve_input(&j).is_none()),
+        None => panic!("valid JSON syntax with unknown key should parse then fail schema"),
+    }
+    match parse_json(b"{\"coefficients\":[-1,0,1],\"bits\":8,\"extra\":1}") {
+        Some(j) => assert!(decode_solve_input(&j).is_none()),
+        None => panic!("valid JSON syntax with extra key should parse then fail schema"),
+    }
+    match parse_json(b"{\"coefficients\":[-1,0,1],\"bits\":8,\"max_work\":1000}") {
+        Some(j) => assert!(decode_solve_input(&j).is_some()),
+        None => panic!("valid solve request should parse"),
+    }
+    match parse_json(b"{\"coefficients\":[-1,0,1],\"certificate\":{},\"extra\":1}") {
+        Some(j) => assert!(decode_verify_input(&j).is_none()),
+        None => panic!("valid JSON syntax with extra verify key should parse then fail schema"),
+    }
+
+    // 5. format_unsupported always produces parseable JSON even with quotes/backslashes/newlines
+    let err_json = format_unsupported("bad \"quote\" \\ slash\nline");
+    assert!(parse_json(err_json.as_bytes()).is_some());
 }

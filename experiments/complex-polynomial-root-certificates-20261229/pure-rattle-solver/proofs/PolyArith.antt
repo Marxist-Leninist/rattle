@@ -1,0 +1,986 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Zero-axiom AnTT algebra, list, polynomial, Cauchy-bound, and interval lemmas
+-- for full functional correctness proofs of `src/poly.rt`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.poly_roots.crate.proofs.Arith use
+    box_intersect_sound, interval_add_sound, interval_mul_sound, interval_sub_sound, nat_lt_dec,
+    q_le_min, q_max_le, q_min_le_left, q_min_le_right, q_le_max_left, q_le_max_right, q_mul_le_of_nonneg,
+    q_neg_anti, q_neg_neg, q_sub_nonneg
+from Rattle.poly_roots.crate.proofs.RatArith use
+    q_div_eq_of_mul, q_eq_of_eqb, q_eqb_false_of_ne, q_eqb_of_eq, q_leb_false, q_leb_true,
+    q_ne_of_eqb_false
+from Rattle.poly_roots.specs use spec_box_excludes_zero
+from Rattle.poly_roots.specs.Arith use
+    Gauss, box_contains, box_excludes_zero_pred, cauchy_l1_strict, gauss_add, gauss_div,
+    gauss_eqb, gauss_l1, gauss_mul, gauss_neg, gauss_norm, gauss_one, gauss_pow, gauss_sub,
+    gauss_zero, interval_contains, interval_ordered, list_drop, list_map, mk_gauss,
+    poly_canonical, poly_deriv, poly_deriv_from, poly_eval, poly_l1_sum_init, poly_l1_sum_prefix,
+    poly_prefix_eval, poly_scale_div, rat_sign, seg_box_contains, ℚ
+from native.Bool use eqb, leb, ltb
+from Rattle.alloc.specs.Vec use All
+from native.List use get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-append, get_or-eq_default, get_or-set-ne, get_or-set_same, get_or-take, length, length-append, length-set, length-take_of_le, set, take
+from native.Nat use add-mul, div-add-mod, mul_assoc, mul_comm, pow-add, pow-zero
+use native.Rat as Q
+from reals.Rational.RatLaws use ℚ_algebra
+from reals.Solver.Linear use over
+from reals.Solver.RatSolve use fold-//, reify
+from reals.Solver.Poly use alike
+from reals.Solver.Ring use ring
+from std.Bool use Bool, Bool-set, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- =========================================================================
+-- 1. Q and Gauss Ring / Field Laws
+-- =========================================================================
+
+fold_q_sub : (x y : ℚ) → Q.◌-◌ x y ≡ Q.◌+◌ x (Q.neg y)
+fold_q_sub _ _ = refl
+
+pub gauss_eq : {a b : Gauss} → a.re ≡ b.re → a.im ≡ b.im → a ≡ b
+gauss_eq er ei = ap₂ mk_gauss er ei
+
+pub q_add_zero_l : (x : ℚ) → Q.◌+◌ Q.𝟘 x ≡ x
+q_add_zero_l = over ℚ_algebra 1 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+
+pub q_neg_zero : Q.neg Q.𝟘 ≡ Q.𝟘
+q_neg_zero = sym (q_add_zero_l (Q.neg Q.𝟘)) ∙ Q.add-neg Q.𝟘
+
+pub q_mul_one_l : (x : ℚ) → Q.◌*◌ Q.𝟙 x ≡ x
+q_mul_one_l = over ℚ_algebra 1 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+
+pub q_add_sub_cancel_l : (x y : ℚ) → Q.◌+◌ x (Q.◌-◌ y x) ≡ y
+q_add_sub_cancel_l = over ℚ_algebra 2 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+
+pub gauss_add_zero_l : (a : Gauss) → gauss_add gauss_zero a ≡ a
+gauss_add_zero_l a = gauss_eq (q_add_zero_l a.re) (q_add_zero_l a.im)
+
+pub gauss_add_zero_r : (a : Gauss) → gauss_add a gauss_zero ≡ a
+gauss_add_zero_r a = gauss_eq (Q.add-zero a.re) (Q.add-zero a.im)
+
+pub gauss_add_comm : (a b : Gauss) → gauss_add a b ≡ gauss_add b a
+gauss_add_comm a b = gauss_eq (Q.add_comm a.re b.re) (Q.add_comm a.im b.im)
+
+pub gauss_add_assoc : (a b c : Gauss) → gauss_add (gauss_add a b) c ≡ gauss_add a (gauss_add b c)
+gauss_add_assoc a b c = gauss_eq (Q.add_assoc a.re b.re c.re) (Q.add_assoc a.im b.im c.im)
+
+pub gauss_add_sub_cancel : (a b : Gauss) → gauss_add a (gauss_sub b a) ≡ b
+gauss_add_sub_cancel a b = gauss_eq (q_add_sub_cancel_l a.re b.re) (q_add_sub_cancel_l a.im b.im)
+
+pub gauss_sub_self : (a : Gauss) → gauss_sub a a ≡ gauss_zero
+gauss_sub_self a = gauss_eq (Q.add-neg a.re) (Q.add-neg a.im)
+
+pub gauss_sub_zero : (a : Gauss) → gauss_sub a gauss_zero ≡ a
+gauss_sub_zero a = gauss_eq (g a.re) (g a.im)
+  where
+    g : (x : ℚ) → Q.◌-◌ x Q.𝟘 ≡ x
+    g = over ℚ_algebra 1 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+
+pub gauss_add_sub_assoc : (a b c : Gauss) → gauss_sub (gauss_add a b) c ≡ gauss_add a (gauss_sub b c)
+gauss_add_sub_assoc a b c = gauss_eq (g a.re b.re c.re) (g a.im b.im c.im)
+  where
+    g : (x y z : ℚ) → Q.◌-◌ (Q.◌+◌ x y) z ≡ Q.◌+◌ x (Q.◌-◌ y z)
+    g = over ℚ_algebra 3 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+
+pub gauss_sub_add_cancel : (a b : Gauss) → gauss_add (gauss_sub a b) b ≡ a
+gauss_sub_add_cancel a b = gauss_eq (g a.re b.re) (g a.im b.im)
+  where
+    g : (x y : ℚ) → Q.◌+◌ (Q.◌-◌ x y) y ≡ x
+    g = over ℚ_algebra 2 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+
+pub gauss_sub_sub_combine : (a b c : Gauss) → gauss_sub (gauss_sub a b) c ≡ gauss_sub a (gauss_add b c)
+gauss_sub_sub_combine a b c = gauss_eq (g a.re b.re c.re) (g a.im b.im c.im)
+  where
+    g : (x y z : ℚ) → Q.◌-◌ (Q.◌-◌ x y) z ≡ Q.◌-◌ x (Q.◌+◌ y z)
+    g = over ℚ_algebra 3 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+
+pub gauss_mul_zero_l : (a : Gauss) → gauss_mul gauss_zero a ≡ gauss_zero
+gauss_mul_zero_l a = gauss_eq (g0 a.re a.im) (g1 a.re a.im)
+  where
+    g0 : (x y : ℚ) → Q.◌-◌ (Q.◌*◌ Q.𝟘 x) (Q.◌*◌ Q.𝟘 y) ≡ Q.𝟘
+    g0 = over ℚ_algebra 2 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+    g1 : (x y : ℚ) → Q.◌+◌ (Q.◌*◌ Q.𝟘 y) (Q.◌*◌ Q.𝟘 x) ≡ Q.𝟘
+    g1 = over ℚ_algebra 2 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+
+pub gauss_mul_zero_r : (a : Gauss) → gauss_mul a gauss_zero ≡ gauss_zero
+gauss_mul_zero_r a = gauss_eq (g0 a.re a.im) (g1 a.re a.im)
+  where
+    g0 : (x y : ℚ) → Q.◌-◌ (Q.◌*◌ x Q.𝟘) (Q.◌*◌ y Q.𝟘) ≡ Q.𝟘
+    g0 = over ℚ_algebra 2 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+    g1 : (x y : ℚ) → Q.◌+◌ (Q.◌*◌ x Q.𝟘) (Q.◌*◌ y Q.𝟘) ≡ Q.𝟘
+    g1 = over ℚ_algebra 2 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+
+pub gauss_mul_one_l : (a : Gauss) → gauss_mul gauss_one a ≡ a
+gauss_mul_one_l a = gauss_eq (g0 a.re a.im) (g1 a.re a.im)
+  where
+    g0 : (x y : ℚ) → Q.◌-◌ (Q.◌*◌ Q.𝟙 x) (Q.◌*◌ Q.𝟘 y) ≡ x
+    g0 = over ℚ_algebra 2 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+    g1 : (x y : ℚ) → Q.◌+◌ (Q.◌*◌ Q.𝟙 y) (Q.◌*◌ Q.𝟘 x) ≡ y
+    g1 = over ℚ_algebra 2 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+
+pub gauss_mul_one_r : (a : Gauss) → gauss_mul a gauss_one ≡ a
+gauss_mul_one_r a = gauss_eq (g0 a.re a.im) (g1 a.re a.im)
+  where
+    g0 : (x y : ℚ) → Q.◌-◌ (Q.◌*◌ x Q.𝟙) (Q.◌*◌ y Q.𝟘) ≡ x
+    g0 = over ℚ_algebra 2 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+    g1 : (x y : ℚ) → Q.◌+◌ (Q.◌*◌ x Q.𝟘) (Q.◌*◌ y Q.𝟙) ≡ y
+    g1 = over ℚ_algebra 2 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+
+pub gauss_mul_comm : (a b : Gauss) → gauss_mul a b ≡ gauss_mul b a
+gauss_mul_comm a b = gauss_eq (g0 a.re a.im b.re b.im) (g1 a.re a.im b.re b.im)
+  where
+    g0 : (ar ai br bi : ℚ) → Q.◌-◌ (Q.◌*◌ ar br) (Q.◌*◌ ai bi) ≡ Q.◌-◌ (Q.◌*◌ br ar) (Q.◌*◌ bi ai)
+    g0 = over ℚ_algebra 4 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+    g1 : (ar ai br bi : ℚ) → Q.◌+◌ (Q.◌*◌ ar bi) (Q.◌*◌ ai br) ≡ Q.◌+◌ (Q.◌*◌ br ai) (Q.◌*◌ bi ar)
+    g1 = over ℚ_algebra 4 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+
+pub gauss_mul_assoc : (a b c : Gauss) → gauss_mul (gauss_mul a b) c ≡ gauss_mul a (gauss_mul b c)
+gauss_mul_assoc a b c = gauss_eq (g0 a.re a.im b.re b.im c.re c.im) (g1 a.re a.im b.re b.im c.re c.im)
+  where
+    g0 : (ar ai br bi cr ci : ℚ)
+        → Q.◌-◌ (Q.◌*◌ (Q.◌-◌ (Q.◌*◌ ar br) (Q.◌*◌ ai bi)) cr) (Q.◌*◌ (Q.◌+◌ (Q.◌*◌ ar bi) (Q.◌*◌ ai br)) ci)
+          ≡ Q.◌-◌ (Q.◌*◌ ar (Q.◌-◌ (Q.◌*◌ br cr) (Q.◌*◌ bi ci))) (Q.◌*◌ ai (Q.◌+◌ (Q.◌*◌ br ci) (Q.◌*◌ bi cr)))
+    g0 = over ℚ_algebra 6 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+    g1 : (ar ai br bi cr ci : ℚ)
+        → Q.◌+◌ (Q.◌*◌ (Q.◌-◌ (Q.◌*◌ ar br) (Q.◌*◌ ai bi)) ci) (Q.◌*◌ (Q.◌+◌ (Q.◌*◌ ar bi) (Q.◌*◌ ai br)) cr)
+          ≡ Q.◌+◌ (Q.◌*◌ ar (Q.◌+◌ (Q.◌*◌ br ci) (Q.◌*◌ bi cr))) (Q.◌*◌ ai (Q.◌-◌ (Q.◌*◌ br cr) (Q.◌*◌ bi ci)))
+    g1 = over ℚ_algebra 6 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+
+pub gauss_mul_add_l : (a b c : Gauss) → gauss_mul a (gauss_add b c) ≡ gauss_add (gauss_mul a b) (gauss_mul a c)
+gauss_mul_add_l a b c = gauss_eq (g0 a.re a.im b.re b.im c.re c.im) (g1 a.re a.im b.re b.im c.re c.im)
+  where
+    g0 : (ar ai br bi cr ci : ℚ)
+        → Q.◌-◌ (Q.◌*◌ ar (Q.◌+◌ br cr)) (Q.◌*◌ ai (Q.◌+◌ bi ci))
+          ≡ Q.◌+◌ (Q.◌-◌ (Q.◌*◌ ar br) (Q.◌*◌ ai bi)) (Q.◌-◌ (Q.◌*◌ ar cr) (Q.◌*◌ ai ci))
+    g0 = over ℚ_algebra 6 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+    g1 : (ar ai br bi cr ci : ℚ)
+        → Q.◌+◌ (Q.◌*◌ ar (Q.◌+◌ bi ci)) (Q.◌*◌ ai (Q.◌+◌ br cr))
+          ≡ Q.◌+◌ (Q.◌+◌ (Q.◌*◌ ar bi) (Q.◌*◌ ai br)) (Q.◌+◌ (Q.◌*◌ ar ci) (Q.◌*◌ ai cr))
+    g1 = over ℚ_algebra 6 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+
+pub gauss_mul_add_r : (a b c : Gauss) → gauss_mul (gauss_add a b) c ≡ gauss_add (gauss_mul a c) (gauss_mul b c)
+gauss_mul_add_r a b c =
+    gauss_mul_comm (gauss_add a b) c
+    ∙ gauss_mul_add_l c a b
+    ∙ ap₂ gauss_add (gauss_mul_comm c a) (gauss_mul_comm c b)
+
+pub gauss_mul_sub_l : (a b c : Gauss) → gauss_mul a (gauss_sub b c) ≡ gauss_sub (gauss_mul a b) (gauss_mul a c)
+gauss_mul_sub_l a b c = gauss_eq (g0 a.re a.im b.re b.im c.re c.im) (g1 a.re a.im b.re b.im c.re c.im)
+  where
+    g0 : (ar ai br bi cr ci : ℚ)
+        → Q.◌-◌ (Q.◌*◌ ar (Q.◌-◌ br cr)) (Q.◌*◌ ai (Q.◌-◌ bi ci))
+          ≡ Q.◌-◌ (Q.◌-◌ (Q.◌*◌ ar br) (Q.◌*◌ ai bi)) (Q.◌-◌ (Q.◌*◌ ar cr) (Q.◌*◌ ai ci))
+    g0 = over ℚ_algebra 6 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+    g1 : (ar ai br bi cr ci : ℚ)
+        → Q.◌+◌ (Q.◌*◌ ar (Q.◌-◌ bi ci)) (Q.◌*◌ ai (Q.◌-◌ br cr))
+          ≡ Q.◌-◌ (Q.◌+◌ (Q.◌*◌ ar bi) (Q.◌*◌ ai br)) (Q.◌+◌ (Q.◌*◌ ar ci) (Q.◌*◌ ai cr))
+    g1 = over ℚ_algebra 6 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+
+pub gauss_mul_sub_r : (a b c : Gauss) → gauss_mul (gauss_sub a b) c ≡ gauss_sub (gauss_mul a c) (gauss_mul b c)
+gauss_mul_sub_r a b c =
+    gauss_mul_comm (gauss_sub a b) c
+    ∙ gauss_mul_sub_l c a b
+    ∙ ap₂ gauss_sub (gauss_mul_comm c a) (gauss_mul_comm c b)
+
+pub gauss_mul_scale_rat : (r : ℚ) (c : Gauss)
+    → gauss_mul c (mk_gauss r Q.𝟘) ≡ mk_gauss (Q.◌*◌ r c.re) (Q.◌*◌ r c.im)
+gauss_mul_scale_rat r c = gauss_eq (g0 c.re c.im r) (g1 c.re c.im r)
+  where
+    g0 : (x y k : ℚ) → Q.◌-◌ (Q.◌*◌ x k) (Q.◌*◌ y Q.𝟘) ≡ Q.◌*◌ k x
+    g0 = over ℚ_algebra 3 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+    g1 : (x y k : ℚ) → Q.◌+◌ (Q.◌*◌ x Q.𝟘) (Q.◌*◌ y k) ≡ Q.◌*◌ k y
+    g1 = over ℚ_algebra 3 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+
+pub q_sq_nonneg : (x : ℚ) → Q.◌≤◌ Q.𝟘 (Q.◌*◌ x x)
+q_sq_nonneg x =
+    elim (Q.≤_dec Q.𝟘 x) [
+    | inl hx ↦ Q.mul_nonneg x x hx hx
+    | inr nhx ↦
+        let le0 : Q.◌≤◌ x Q.𝟘 = Q.total Q.𝟘 x nhx in
+        let npos : Q.◌≤◌ Q.𝟘 (Q.neg x) = rw (← q_neg_zero) (q_neg_anti x Q.𝟘 le0) in
+        let sq_eq : Q.◌*◌ (Q.neg x) (Q.neg x) ≡ Q.◌*◌ x x =
+          over ℚ_algebra 1 (λ t. Q.◌*◌ (Q.neg t) (Q.neg t) ≡ Q.◌*◌ t t)
+            (λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)) x in
+        rw (← sq_eq) (Q.mul_nonneg (Q.neg x) (Q.neg x) npos npos)
+    ]
+
+pub q_sq_pos_of_ne_zero : (x : ℚ) → ¬ (x ≡ Q.𝟘) → Q.◌<◌ Q.𝟘 (Q.◌*◌ x x)
+q_sq_pos_of_ne_zero x hne =
+    elim (Q.≤_dec Q.𝟘 x) [
+    | inl hx ↦
+        let xpos : Q.◌<◌ Q.𝟘 x = λ hle. hne (Q.≤_antisymm x Q.𝟘 hle hx) in
+        Q.mul-pos x x xpos xpos
+    | inr nhx ↦
+        let npos : Q.◌<◌ Q.𝟘 (Q.neg x) = λ hle.
+          let xge : Q.◌≤◌ Q.𝟘 x = rw (← q_neg_neg x, ← q_neg_zero) (q_neg_anti (Q.neg x) Q.𝟘 hle) in
+          nhx xge in
+        let sq_eq : Q.◌*◌ (Q.neg x) (Q.neg x) ≡ Q.◌*◌ x x =
+          over ℚ_algebra 1 (λ t. Q.◌*◌ (Q.neg t) (Q.neg t) ≡ Q.◌*◌ t t)
+            (λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)) x in
+        rw (← sq_eq) (Q.mul-pos (Q.neg x) (Q.neg x) npos npos)
+    ]
+
+pub gauss_norm_ne_zero : (b : Gauss) → ¬ (b ≡ gauss_zero) → ¬ (gauss_norm b ≡ Q.𝟘)
+gauss_norm_ne_zero b hne heq =
+    elim (Q.≤_dec Q.𝟘 b.re) [
+    | inl hre0 ↦ check_re b hne heq
+    | inr _ ↦ check_re b hne heq
+    ]
+  where
+    check_re : (g : Gauss) → ¬ (g ≡ gauss_zero) → ¬ (gauss_norm g ≡ Q.𝟘)
+    check_re g gnz gnorm0 =
+        elim (Q.≤_dec g.re Q.𝟘) [
+        | inl rle ↦
+            elim (Q.≤_dec Q.𝟘 g.re) [
+            | inl rge ↦
+                let re0 : g.re ≡ Q.𝟘 = Q.≤_antisymm g.re Q.𝟘 rle rge in
+                let im_nz : ¬ (g.im ≡ Q.𝟘) = λ im0. gnz (gauss_eq re0 im0) in
+                let im2_pos : Q.◌<◌ Q.𝟘 (Q.◌*◌ g.im g.im) = q_sq_pos_of_ne_zero g.im im_nz in
+                let n_eq : gauss_norm g ≡ Q.◌*◌ g.im g.im =
+                  rw (re0, Q.zero-mul Q.𝟘, q_add_zero_l (Q.◌*◌ g.im g.im)) refl in
+                im2_pos (Q.≤_of_≡ (Q.◌*◌ g.im g.im) Q.𝟘 (sym n_eq ∙ gnorm0))
+            | inr nrge ↦
+                let re_nz : ¬ (g.re ≡ Q.𝟘) = λ r0. nrge (Q.≤_of_≡ Q.𝟘 g.re (sym r0)) in
+                let re2_pos : Q.◌<◌ Q.𝟘 (Q.◌*◌ g.re g.re) = q_sq_pos_of_ne_zero g.re re_nz in
+                let im2_nn : Q.◌≤◌ Q.𝟘 (Q.◌*◌ g.im g.im) = q_sq_nonneg g.im in
+                let sum_ge : Q.◌≤◌ (Q.◌*◌ g.re g.re) (gauss_norm g) =
+                  subst (λ u. Q.◌≤◌ u (gauss_norm g)) (q_add_zero_l (Q.◌*◌ g.re g.re))
+                    (rw (Q.add_comm (Q.◌*◌ g.re g.re) (Q.◌*◌ g.im g.im))
+                      (Q.add_mono Q.𝟘 (Q.◌*◌ g.im g.im) (Q.◌*◌ g.re g.re) im2_nn)) in
+                let sum_pos : Q.◌<◌ Q.𝟘 (gauss_norm g) = Q.<_of_<_of_≤ Q.𝟘 (Q.◌*◌ g.re g.re) (gauss_norm g) re2_pos sum_ge in
+                sum_pos (Q.≤_of_≡ (gauss_norm g) Q.𝟘 gnorm0)
+            ]
+        | inr nrle ↦
+            let re_nz : ¬ (g.re ≡ Q.𝟘) = λ r0. nrle (Q.≤_of_≡ g.re Q.𝟘 r0) in
+            let re2_pos : Q.◌<◌ Q.𝟘 (Q.◌*◌ g.re g.re) = q_sq_pos_of_ne_zero g.re re_nz in
+            let im2_nn : Q.◌≤◌ Q.𝟘 (Q.◌*◌ g.im g.im) = q_sq_nonneg g.im in
+            let sum_ge : Q.◌≤◌ (Q.◌*◌ g.re g.re) (gauss_norm g) =
+              subst (λ u. Q.◌≤◌ u (gauss_norm g)) (q_add_zero_l (Q.◌*◌ g.re g.re))
+                (rw (Q.add_comm (Q.◌*◌ g.re g.re) (Q.◌*◌ g.im g.im))
+                  (Q.add_mono Q.𝟘 (Q.◌*◌ g.im g.im) (Q.◌*◌ g.re g.re) im2_nn)) in
+            let sum_pos : Q.◌<◌ Q.𝟘 (gauss_norm g) = Q.<_of_<_of_≤ Q.𝟘 (Q.◌*◌ g.re g.re) (gauss_norm g) re2_pos sum_ge in
+            sum_pos (Q.≤_of_≡ (gauss_norm g) Q.𝟘 gnorm0)
+        ]
+
+pub gauss_mul_div_cancel : (a b : Gauss) → ¬ (b ≡ gauss_zero) → gauss_mul b (gauss_div a b) ≡ a
+gauss_mul_div_cancel a b hnz =
+    let d : ℚ = gauss_norm b in
+    let dnz : ¬ (d ≡ Q.𝟘) = gauss_norm_ne_zero b hnz in
+    let inv_d : ℚ = Q.inv d in
+    let di : Q.◌*◌ d inv_d ≡ Q.𝟙 = Q.mul-inv d dnz in
+    let re_id : Q.◌-◌ (Q.◌*◌ b.re (Q.◌*◌ (Q.◌+◌ (Q.◌*◌ a.re b.re) (Q.◌*◌ a.im b.im)) inv_d))
+                      (Q.◌*◌ b.im (Q.◌*◌ (Q.◌-◌ (Q.◌*◌ a.im b.re) (Q.◌*◌ a.re b.im)) inv_d))
+                ≡ Q.◌*◌ a.re (Q.◌*◌ d inv_d) =
+      over ℚ_algebra 5
+        (λ ar ai br bi iv.
+          Q.◌-◌ (Q.◌*◌ br (Q.◌*◌ (Q.◌+◌ (Q.◌*◌ ar br) (Q.◌*◌ ai bi)) iv))
+                (Q.◌*◌ bi (Q.◌*◌ (Q.◌-◌ (Q.◌*◌ ai br) (Q.◌*◌ ar bi)) iv))
+          ≡ Q.◌*◌ ar (Q.◌*◌ (Q.◌+◌ (Q.◌*◌ br br) (Q.◌*◌ bi bi)) iv))
+        (λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt))
+        a.re a.im b.re b.im inv_d in
+    let im_id : Q.◌+◌ (Q.◌*◌ b.re (Q.◌*◌ (Q.◌-◌ (Q.◌*◌ a.im b.re) (Q.◌*◌ a.re b.im)) inv_d))
+                      (Q.◌*◌ b.im (Q.◌*◌ (Q.◌+◌ (Q.◌*◌ a.re b.re) (Q.◌*◌ a.im b.im)) inv_d))
+                ≡ Q.◌*◌ a.im (Q.◌*◌ d inv_d) =
+      over ℚ_algebra 5
+        (λ ar ai br bi iv.
+          Q.◌+◌ (Q.◌*◌ br (Q.◌*◌ (Q.◌-◌ (Q.◌*◌ ai br) (Q.◌*◌ ar bi)) iv))
+                (Q.◌*◌ bi (Q.◌*◌ (Q.◌+◌ (Q.◌*◌ ar br) (Q.◌*◌ ai bi)) iv))
+          ≡ Q.◌*◌ ai (Q.◌*◌ (Q.◌+◌ (Q.◌*◌ br br) (Q.◌*◌ bi bi)) iv))
+        (λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt))
+        a.re a.im b.re b.im inv_d in
+    gauss_eq
+      (re_id ∙ ap (λ u. Q.◌*◌ a.re u) di ∙ Q.mul-one a.re)
+      (im_id ∙ ap (λ u. Q.◌*◌ a.im u) di ∙ Q.mul-one a.im)
+
+pub gauss_div_self_one : (b : Gauss) → ¬ (b ≡ gauss_zero) → gauss_div b b ≡ gauss_one
+gauss_div_self_one b hnz =
+    let d : ℚ = gauss_norm b in
+    let dnz : ¬ (d ≡ Q.𝟘) = gauss_norm_ne_zero b hnz in
+    let im_num : Q.◌-◌ (Q.◌*◌ b.im b.re) (Q.◌*◌ b.re b.im) ≡ Q.𝟘 =
+      over ℚ_algebra 2 (λ x y. Q.◌-◌ (Q.◌*◌ y x) (Q.◌*◌ x y) ≡ Q.𝟘)
+        (λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt))
+        b.re b.im in
+    gauss_eq
+      (Q.mul-inv d dnz)
+      (ap (λ u. Q.◌*◌ u (Q.inv d)) im_num ∙ Q.zero-mul (Q.inv d))
+
+pub gauss_div_one_r : (a : Gauss) → gauss_div a gauss_one ≡ a
+gauss_div_one_r a =
+    let n1 : gauss_norm gauss_one ≡ Q.𝟙 =
+      rw (Q.mul-one Q.𝟙, Q.zero-mul Q.𝟘, Q.add-zero Q.𝟙) refl in
+    let nz1 : ¬ (Q.𝟙 ≡ Q.𝟘) = λ e. Q.zero-lt-one (Q.≤_of_≡ Q.𝟙 Q.𝟘 e) in
+    let inv1 : Q.inv Q.𝟙 ≡ Q.𝟙 = sym (q_mul_one_l (Q.inv Q.𝟙)) ∙ Q.mul-inv Q.𝟙 nz1 in
+    let num_re : Q.◌+◌ (Q.◌*◌ a.re Q.𝟙) (Q.◌*◌ a.im Q.𝟘) ≡ a.re =
+      over ℚ_algebra 2 (λ x y. Q.◌+◌ (Q.◌*◌ x Q.𝟙) (Q.◌*◌ y Q.𝟘) ≡ x)
+        (λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)) a.re a.im in
+    let num_im : Q.◌-◌ (Q.◌*◌ a.im Q.𝟙) (Q.◌*◌ a.re Q.𝟘) ≡ a.im =
+      over ℚ_algebra 2 (λ x y. Q.◌-◌ (Q.◌*◌ y Q.𝟙) (Q.◌*◌ x Q.𝟘) ≡ y)
+        (λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)) a.re a.im in
+    gauss_eq
+      (rw (n1, inv1, num_re) (Q.mul-one a.re))
+      (rw (n1, inv1, num_im) (Q.mul-one a.im))
+
+pub gauss_eq_zero_of_mul : (a b : Gauss) → ¬ (a ≡ gauss_zero) → gauss_mul a b ≡ gauss_zero → b ≡ gauss_zero
+gauss_eq_zero_of_mul a b hnz hmul =
+    let step : gauss_mul (gauss_div gauss_one a) (gauss_mul a b) ≡ gauss_zero =
+      ap (λ u. gauss_mul (gauss_div gauss_one a) u) hmul ∙ gauss_mul_zero_r (gauss_div gauss_one a) in
+    let inv_a : gauss_mul (gauss_div gauss_one a) a ≡ gauss_one =
+      gauss_mul_comm (gauss_div gauss_one a) a ∙ gauss_mul_div_cancel gauss_one a hnz in
+    let lhs : gauss_mul (gauss_div gauss_one a) (gauss_mul a b) ≡ b =
+      sym (gauss_mul_assoc (gauss_div gauss_one a) a b)
+      ∙ ap (λ u. gauss_mul u b) inv_a
+      ∙ gauss_mul_one_l b in
+    sym lhs ∙ step
+
+pub gauss_one_ne_zero : ¬ (gauss_one ≡ gauss_zero)
+gauss_one_ne_zero h = Q.zero-lt-one (Q.≤_of_≡ Q.𝟙 Q.𝟘 (ap (λ g. g.re) h))
+
+pub gauss_eqb_true_iff : (a b : Gauss) → gauss_eqb a b ≡ true → a ≡ b
+gauss_eqb_true_iff a b h =
+    go (Q.eqb a.re b.re) (Q.eqb a.im b.im) refl refl h
+  where
+    go : (b1 b2 : Bool) → b1 ≡ Q.eqb a.re b.re → b2 ≡ Q.eqb a.im b.im → cond b1 b2 false ≡ true → a ≡ b
+    go true true h1 h2 _ = gauss_eq (q_eq_of_eqb a.re b.re (sym h1)) (q_eq_of_eqb a.im b.im (sym h2))
+    go true false _ _ hbad = absurd (grind only hbad)
+    go false _ _ _ hbad = absurd (grind only hbad)
+
+pub gauss_eqb_of_eq : (a b : Gauss) → a ≡ b → gauss_eqb a b ≡ true
+gauss_eqb_of_eq a b h =
+    rw (q_eqb_of_eq a.re b.re (ap (λ g. g.re) h), q_eqb_of_eq a.im b.im (ap (λ g. g.im) h)) refl
+
+pub gauss_ne_of_eqb_false : (a b : Gauss) → gauss_eqb a b ≡ false → ¬ (a ≡ b)
+gauss_ne_of_eqb_false a b hf heq =
+    let ht : gauss_eqb a b ≡ true = gauss_eqb_of_eq a b heq in
+    grind only (hf, ht)
+
+pub gauss_pow_add : (z : Gauss) (m n : ℕ) → gauss_pow z (m + n) ≡ gauss_mul (gauss_pow z m) (gauss_pow z n)
+gauss_pow_add z zero n = let h0 : 0 + n ≡ n = omega only in rw h0 (sym (gauss_mul_one_l (gauss_pow z n)))
+gauss_pow_add z (suc m) n =
+    let h_suc : suc m + n ≡ suc (m + n) = omega only in
+    rw h_suc (
+      ap (λ u. gauss_mul z u) (gauss_pow_add z m n)
+      ∙ sym (gauss_mul_assoc z (gauss_pow z m) (gauss_pow z n))
+    )
+
+pub gauss_pow_even : (z : Gauss) (k : ℕ) → gauss_pow (gauss_mul z z) k ≡ gauss_pow z (2 * k)
+gauss_pow_even z zero = refl
+gauss_pow_even z (suc k) =
+    let e_idx : 2 * suc k ≡ suc (suc (2 * k)) = omega only in
+    rw e_idx (
+      ap (λ u. gauss_mul (gauss_mul z z) u) (gauss_pow_even z k)
+      ∙ gauss_mul_assoc z z (gauss_pow z (2 * k))
+    )
+
+pub gauss_pow_step_odd : (res base : Gauss) (e : ℕ) → e % 2 ≡ 1
+    → gauss_mul (gauss_mul res base) (gauss_pow (gauss_mul base base) (e / 2))
+      ≡ gauss_mul res (gauss_pow base e)
+gauss_pow_step_odd res base e hodd =
+    let de : 2 * (e / 2) + 1 ≡ e = omega only (div-add-mod e 2, hodd) in
+    let p_eq : gauss_pow (gauss_mul base base) (e / 2) ≡ gauss_pow base (2 * (e / 2)) =
+      gauss_pow_even base (e / 2) in
+    let step : gauss_mul base (gauss_pow base (2 * (e / 2))) ≡ gauss_pow base e =
+      let h_suc : suc (2 * (e / 2)) ≡ e = omega only (div-add-mod e 2, hodd) in
+      ap (λ k. gauss_pow base k) h_suc in
+    gauss_mul_assoc res base (gauss_pow (gauss_mul base base) (e / 2))
+    ∙ ap (λ u. gauss_mul res u) (ap (λ v. gauss_mul base v) p_eq ∙ step)
+
+pub gauss_pow_step_even : (res base : Gauss) (e : ℕ) → e % 2 ≡ 0
+    → gauss_mul res (gauss_pow (gauss_mul base base) (e / 2))
+      ≡ gauss_mul res (gauss_pow base e)
+gauss_pow_step_even res base e heven =
+    let de : 2 * (e / 2) ≡ e = omega only (div-add-mod e 2, heven) in
+    ap (λ u. gauss_mul res u) (gauss_pow_even base (e / 2) ∙ ap (λ k. gauss_pow base k) de)
+
+-- =========================================================================
+-- 2. List & Map Helpers
+-- =========================================================================
+
+pub list_map_length : {A B : Type 0} (f : A → B) (xs : List A) → length (list_map f xs) ≡ length xs
+list_map_length _ [] = refl
+list_map_length f (_ ∷ xs) = ap suc (list_map_length f xs)
+
+pub list_map_append : {A B : Type 0} (f : A → B) (xs ys : List A)
+    → list_map f (xs ++ ys) ≡ list_map f xs ++ list_map f ys
+list_map_append _ [] _ = refl
+list_map_append f (x ∷ xs) ys = ap (λ tl. f x ∷ tl) (list_map_append f xs ys)
+
+pub list_map_get_or : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (da : A) (db : B)
+    → i < length xs → get_or (list_map f xs) i db ≡ f (get_or xs i da)
+list_map_get_or _ [] _ _ _ h = absurd (omega only h)
+list_map_get_or _ (_ ∷ _) zero _ _ _ = refl
+list_map_get_or f (_ ∷ xs) (suc i) da db h = list_map_get_or f xs i da db (omega only h)
+
+pub list_map_set : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (v : A)
+    → list_map f (set xs i v) ≡ set (list_map f xs) i (f v)
+list_map_set _ [] _ _ = refl
+list_map_set _ (_ ∷ _) zero _ = refl
+list_map_set f (x ∷ xs) (suc i) v = ap (λ tl. f x ∷ tl) (list_map_set f xs i v)
+
+pub list_drop_length : {A : Type 0} (xs : List A) → list_drop (length xs) xs ≡ []
+list_drop_length [] = refl
+list_drop_length (_ ∷ xs) = list_drop_length xs
+
+pub list_drop_step : {A : Type 0} (xs : List A) (i : ℕ) (d : A) → i < length xs
+    → list_drop i xs ≡ get_or xs i d ∷ list_drop (suc i) xs
+list_drop_step [] _ _ h = absurd (omega only h)
+list_drop_step (_ ∷ _) zero _ _ = refl
+list_drop_step (_ ∷ xs) (suc i) d h = list_drop_step xs i d (omega only h)
+
+-- =========================================================================
+-- 3. Polynomial Evaluation, Addition-at-Index, Multiplication, Shift, Division, Cauchy
+-- =========================================================================
+
+pub poly_eval_snoc_zero : (xs : List Gauss) (z : Gauss)
+    → poly_eval (xs ++ (gauss_zero ∷ [])) z ≡ poly_eval xs z
+poly_eval_snoc_zero [] z =
+    gauss_add_zero_l (gauss_mul z gauss_zero) ∙ gauss_mul_zero_r z
+poly_eval_snoc_zero (c ∷ xs) z =
+    ap (λ u. gauss_add c (gauss_mul z u)) (poly_eval_snoc_zero xs z)
+
+pub poly_eval_all_zero : (xs : List Gauss) (z : Gauss)
+    → ((i : ℕ) → get_or xs i gauss_zero ≡ gauss_zero)
+    → poly_eval xs z ≡ gauss_zero
+poly_eval_all_zero [] _ _ = refl
+poly_eval_all_zero (c ∷ xs) z hall =
+    let hc : c ≡ gauss_zero = hall 0 in
+    let htl : poly_eval xs z ≡ gauss_zero = poly_eval_all_zero xs z (λ i. hall (suc i)) in
+    ap₂ (λ a b. gauss_add a (gauss_mul z b)) hc htl ∙ ap (λ u. gauss_add gauss_zero u) (gauss_mul_zero_r z) ∙ gauss_add_zero_l gauss_zero
+
+pub poly_eval_add_at : (xs : List Gauss) (idx : ℕ) (delta z : Gauss)
+    → idx < length xs
+    → poly_eval (set xs idx (gauss_add (get_or xs idx gauss_zero) delta)) z
+      ≡ gauss_add (poly_eval xs z) (gauss_mul delta (gauss_pow z idx))
+poly_eval_add_at [] _ _ _ h = absurd (omega only h)
+poly_eval_add_at (c ∷ xs) zero delta z _ =
+    let tail : Gauss = gauss_mul z (poly_eval xs z) in
+    gauss_add_assoc c delta tail
+    ∙ ap (λ u. gauss_add c u) (gauss_add_comm delta tail)
+    ∙ sym (gauss_add_assoc c tail delta)
+    ∙ ap (λ u. gauss_add (gauss_add c tail) u) (sym (gauss_mul_one_r delta))
+poly_eval_add_at (c ∷ xs) (suc idx) delta z h =
+    let ih : poly_eval (set xs idx (gauss_add (get_or xs idx gauss_zero) delta)) z
+             ≡ gauss_add (poly_eval xs z) (gauss_mul delta (gauss_pow z idx)) =
+      poly_eval_add_at xs idx delta z (omega only h) in
+    let term : gauss_mul z (gauss_mul delta (gauss_pow z idx)) ≡ gauss_mul delta (gauss_mul z (gauss_pow z idx)) =
+      sym (gauss_mul_assoc z delta (gauss_pow z idx))
+      ∙ ap (λ u. gauss_mul u (gauss_pow z idx)) (gauss_mul_comm z delta)
+      ∙ gauss_mul_assoc delta z (gauss_pow z idx) in
+    ap (λ u. gauss_add c (gauss_mul z u)) ih
+    ∙ ap (λ u. gauss_add c u) (gauss_mul_add_l z (poly_eval xs z) (gauss_mul delta (gauss_pow z idx)))
+    ∙ sym (gauss_add_assoc c (gauss_mul z (poly_eval xs z)) (gauss_mul z (gauss_mul delta (gauss_pow z idx))))
+    ∙ ap (λ u. gauss_add (poly_eval (c ∷ xs) z) u) term
+
+pub poly_eval_sub_at : (xs : List Gauss) (idx : ℕ) (delta z : Gauss)
+    → idx < length xs
+    → poly_eval (set xs idx (gauss_sub (get_or xs idx gauss_zero) delta)) z
+      ≡ gauss_sub (poly_eval xs z) (gauss_mul delta (gauss_pow z idx))
+poly_eval_sub_at [] _ _ _ h = absurd (omega only h)
+poly_eval_sub_at (c ∷ xs) zero delta z _ =
+    let tail : Gauss = gauss_mul z (poly_eval xs z) in
+    let lhs_rw : gauss_add (gauss_sub c delta) tail ≡ gauss_sub (gauss_add c tail) delta =
+      gauss_eq (g c.re delta.re tail.re) (g c.im delta.im tail.im) in
+    lhs_rw ∙ ap (λ u. gauss_sub (gauss_add c tail) u) (sym (gauss_mul_one_r delta))
+  where
+    g : (x y t : ℚ) → Q.◌+◌ (Q.◌-◌ x y) t ≡ Q.◌-◌ (Q.◌+◌ x t) y
+    g = over ℚ_algebra 3 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+poly_eval_sub_at (c ∷ xs) (suc idx) delta z h =
+    let ih : poly_eval (set xs idx (gauss_sub (get_or xs idx gauss_zero) delta)) z
+             ≡ gauss_sub (poly_eval xs z) (gauss_mul delta (gauss_pow z idx)) =
+      poly_eval_sub_at xs idx delta z (omega only h) in
+    let term : gauss_mul z (gauss_mul delta (gauss_pow z idx)) ≡ gauss_mul delta (gauss_mul z (gauss_pow z idx)) =
+      sym (gauss_mul_assoc z delta (gauss_pow z idx))
+      ∙ ap (λ u. gauss_mul u (gauss_pow z idx)) (gauss_mul_comm z delta)
+      ∙ gauss_mul_assoc delta z (gauss_pow z idx) in
+    ap (λ u. gauss_add c (gauss_mul z u)) ih
+    ∙ ap (λ u. gauss_add c u) (gauss_mul_sub_l z (poly_eval xs z) (gauss_mul delta (gauss_pow z idx)))
+    ∙ sym (gauss_add_sub_assoc c (gauss_mul z (poly_eval xs z)) (gauss_mul z (gauss_mul delta (gauss_pow z idx))))
+    ∙ ap (λ u. gauss_sub (poly_eval (c ∷ xs) z) u) term
+
+pub poly_prefix_eval_shift : (c : Gauss) (xs : List Gauss) (k : ℕ) (z : Gauss)
+    → poly_prefix_eval (c ∷ xs) (suc k) z ≡ gauss_add c (gauss_mul z (poly_prefix_eval xs k z))
+poly_prefix_eval_shift c xs zero z =
+    gauss_add_zero_l (gauss_mul c gauss_one)
+    ∙ gauss_mul_one_r c
+    ∙ sym (gauss_add_zero_r c)
+    ∙ ap (λ u. gauss_add c u) (sym (gauss_mul_zero_r z))
+poly_prefix_eval_shift c xs (suc k) z =
+    let ih : poly_prefix_eval (c ∷ xs) (suc k) z ≡ gauss_add c (gauss_mul z (poly_prefix_eval xs k z)) =
+      poly_prefix_eval_shift c xs k z in
+    let term : gauss_mul (get_or xs k gauss_zero) (gauss_mul z (gauss_pow z k))
+               ≡ gauss_mul z (gauss_mul (get_or xs k gauss_zero) (gauss_pow z k)) =
+      sym (gauss_mul_assoc (get_or xs k gauss_zero) z (gauss_pow z k))
+      ∙ ap (λ u. gauss_mul u (gauss_pow z k)) (gauss_mul_comm (get_or xs k gauss_zero) z)
+      ∙ gauss_mul_assoc z (get_or xs k gauss_zero) (gauss_pow z k) in
+    ap (λ u. gauss_add u (gauss_mul (get_or xs k gauss_zero) (gauss_mul z (gauss_pow z k)))) ih
+    ∙ gauss_add_assoc c (gauss_mul z (poly_prefix_eval xs k z)) (gauss_mul (get_or xs k gauss_zero) (gauss_mul z (gauss_pow z k)))
+    ∙ ap (λ u. gauss_add c u) (
+        ap (λ v. gauss_add (gauss_mul z (poly_prefix_eval xs k z)) v) term
+        ∙ sym (gauss_mul_add_l z (poly_prefix_eval xs k z) (gauss_mul (get_or xs k gauss_zero) (gauss_pow z k)))
+      )
+
+pub poly_prefix_eval_full : (cs : List Gauss) (z : Gauss)
+    → poly_prefix_eval cs (length cs) z ≡ poly_eval cs z
+poly_prefix_eval_full [] _ = refl
+poly_prefix_eval_full (c ∷ cs) z =
+    poly_prefix_eval_shift c cs (length cs) z
+    ∙ ap (λ u. gauss_add c (gauss_mul z u)) (poly_prefix_eval_full cs z)
+
+pub poly_eval_scale_div : (cs : List Gauss) (lead z : Gauss) → ¬ (lead ≡ gauss_zero)
+    → gauss_mul lead (poly_eval (poly_scale_div cs lead) z) ≡ poly_eval cs z
+poly_eval_scale_div [] lead _ _ = gauss_mul_zero_r lead
+poly_eval_scale_div (c ∷ cs) lead z hnz =
+    let ih : gauss_mul lead (poly_eval (poly_scale_div cs lead) z) ≡ poly_eval cs z =
+      poly_eval_scale_div cs lead z hnz in
+    let t1 : gauss_mul lead (gauss_div c lead) ≡ c = gauss_mul_div_cancel c lead hnz in
+    let t2 : gauss_mul lead (gauss_mul z (poly_eval (poly_scale_div cs lead) z))
+             ≡ gauss_mul z (gauss_mul lead (poly_eval (poly_scale_div cs lead) z)) =
+      sym (gauss_mul_assoc lead z (poly_eval (poly_scale_div cs lead) z))
+      ∙ ap (λ u. gauss_mul u (poly_eval (poly_scale_div cs lead) z)) (gauss_mul_comm lead z)
+      ∙ gauss_mul_assoc z lead (poly_eval (poly_scale_div cs lead) z) in
+    gauss_mul_add_l lead (gauss_div c lead) (gauss_mul z (poly_eval (poly_scale_div cs lead) z))
+    ∙ ap₂ gauss_add t1 (t2 ∙ ap (λ u. gauss_mul z u) ih)
+
+pub poly_scale_div_one : (cs : List Gauss) → poly_scale_div cs gauss_one ≡ cs
+poly_scale_div_one [] = refl
+poly_scale_div_one (c ∷ cs) = ap₂ (λ h t. h ∷ t) (gauss_div_one_r c) (poly_scale_div_one cs)
+
+pub poly_scale_div_lead_one : (cs : List Gauss) (lead : Gauss)
+    → 0 < length cs
+    → get_or cs (length cs - 1) gauss_zero ≡ lead
+    → ¬ (lead ≡ gauss_zero)
+    → get_or (poly_scale_div cs lead) (length (poly_scale_div cs lead) - 1) gauss_zero ≡ gauss_one
+poly_scale_div_lead_one cs lead hpos hlead hnz =
+    let l_eq : length (poly_scale_div cs lead) ≡ length cs = list_map_length (λ c. gauss_div c lead) cs in
+    let idx_lt : length cs - 1 < length cs = omega only hpos in
+    rw l_eq (
+      list_map_get_or (λ c. gauss_div c lead) cs (length cs - 1) gauss_zero gauss_zero idx_lt
+      ∙ ap (λ u. gauss_div u lead) hlead
+      ∙ gauss_div_self_one lead hnz
+    )
+
+pub poly_scale_div_idemp : (cs : List Gauss) (lead : Gauss)
+    → 0 < length cs
+    → get_or cs (length cs - 1) gauss_zero ≡ lead
+    → ¬ (lead ≡ gauss_zero)
+    → poly_scale_div (poly_scale_div cs lead)
+        (get_or (poly_scale_div cs lead) (length (poly_scale_div cs lead) - 1) gauss_zero)
+      ≡ poly_scale_div cs lead
+poly_scale_div_idemp cs lead hpos hlead hnz =
+    rw (poly_scale_div_lead_one cs lead hpos hlead hnz) (poly_scale_div_one (poly_scale_div cs lead))
+
+pub poly_eval_snoc : (xs : List Gauss) (a z : Gauss)
+    → poly_eval (xs ++ (a ∷ [])) z ≡ gauss_add (poly_eval xs z) (gauss_mul a (gauss_pow z (length xs)))
+poly_eval_snoc [] a z =
+    ap (λ u. gauss_add a u) (gauss_mul_zero_r z)
+    ∙ gauss_add_zero_r a
+    ∙ sym (gauss_add_zero_l a)
+    ∙ ap (λ u. gauss_add gauss_zero u) (sym (gauss_mul_one_r a))
+poly_eval_snoc (c ∷ xs) a z =
+    let ih : poly_eval (xs ++ (a ∷ [])) z ≡ gauss_add (poly_eval xs z) (gauss_mul a (gauss_pow z (length xs))) =
+      poly_eval_snoc xs a z in
+    let term : gauss_mul z (gauss_mul a (gauss_pow z (length xs))) ≡ gauss_mul a (gauss_mul z (gauss_pow z (length xs))) =
+      sym (gauss_mul_assoc z a (gauss_pow z (length xs)))
+      ∙ ap (λ u. gauss_mul u (gauss_pow z (length xs))) (gauss_mul_comm z a)
+      ∙ gauss_mul_assoc a z (gauss_pow z (length xs)) in
+    ap (λ u. gauss_add c (gauss_mul z u)) ih
+    ∙ ap (λ u. gauss_add c u) (gauss_mul_add_l z (poly_eval xs z) (gauss_mul a (gauss_pow z (length xs))))
+    ∙ sym (gauss_add_assoc c (gauss_mul z (poly_eval xs z)) (gauss_mul z (gauss_mul a (gauss_pow z (length xs)))))
+    ∙ ap (λ u. gauss_add (poly_eval (c ∷ xs) z) u) term
+
+pub poly_deriv_from_length : (k : ℕ) (cs : List Gauss) → length (poly_deriv_from k cs) ≡ length cs
+poly_deriv_from_length _ [] = refl
+poly_deriv_from_length k (_ ∷ cs) = ap suc (poly_deriv_from_length (suc k) cs)
+
+pub poly_deriv_from_get_or : (k : ℕ) (cs : List Gauss) (i : ℕ) → i < length cs
+    → get_or (poly_deriv_from k cs) i gauss_zero
+      ≡ mk_gauss (Q.◌*◌ (Q.nat (k + i)) (get_or cs i gauss_zero).re)
+                 (Q.◌*◌ (Q.nat (k + i)) (get_or cs i gauss_zero).im)
+poly_deriv_from_get_or _ [] _ h = absurd (omega only h)
+poly_deriv_from_get_or k (c ∷ _) zero _ =
+    let hk : k + 0 ≡ k = omega only in
+    rw hk refl
+poly_deriv_from_get_or k (_ ∷ cs) (suc i) h =
+    let hk : suc k + i ≡ k + suc i = omega only in
+    poly_deriv_from_get_or (suc k) cs i (omega only h)
+    ∙ rw hk refl
+
+pub poly_deriv_get_or : (cs : List Gauss) (i : ℕ) → suc i < length cs
+    → get_or (poly_deriv cs) i gauss_zero
+      ≡ mk_gauss (Q.◌*◌ (Q.nat (suc i)) (get_or cs (suc i) gauss_zero).re)
+                 (Q.◌*◌ (Q.nat (suc i)) (get_or cs (suc i) gauss_zero).im)
+poly_deriv_get_or [] _ h = absurd (omega only h)
+poly_deriv_get_or (_ ∷ cs) i h =
+    let hk : 1 + i ≡ suc i = omega only in
+    poly_deriv_from_get_or 1 cs i (omega only h)
+    ∙ rw hk refl
+
+pub poly_deriv_length : (cs : List Gauss) → length (poly_deriv cs) ≡ length cs - 1
+poly_deriv_length [] = refl
+poly_deriv_length (_ ∷ cs) = omega only (poly_deriv_from_length 1 cs)
+
+-- Weighted L1 sum equivalence: prefix loop equals recursive `poly_l1_sum_init`.
+poly_l1_sum_init_scale : (cs : List Gauss) (b r : ℚ)
+    → poly_l1_sum_init cs b r ≡ Q.◌*◌ r (poly_l1_sum_init cs b Q.𝟙)
+poly_l1_sum_init_scale [] _ r = sym (Q.mul-zero r)
+poly_l1_sum_init_scale (_ ∷ []) _ r = sym (Q.mul-zero r)
+poly_l1_sum_init_scale (x ∷ y ∷ rest) b r =
+    let ih1 : poly_l1_sum_init (y ∷ rest) b (Q.◌*◌ r b) ≡ Q.◌*◌ (Q.◌*◌ r b) (poly_l1_sum_init (y ∷ rest) b Q.𝟙) =
+      poly_l1_sum_init_scale (y ∷ rest) b (Q.◌*◌ r b) in
+    let ih2 : poly_l1_sum_init (y ∷ rest) b (Q.◌*◌ Q.𝟙 b) ≡ Q.◌*◌ (Q.◌*◌ Q.𝟙 b) (poly_l1_sum_init (y ∷ rest) b Q.𝟙) =
+      poly_l1_sum_init_scale (y ∷ rest) b (Q.◌*◌ Q.𝟙 b) in
+    let tail_val : ℚ = poly_l1_sum_init (y ∷ rest) b Q.𝟙 in
+    rw (ih1, ih2) (g (gauss_l1 x) b r tail_val)
+  where
+    g : (lx bb rr tv : ℚ)
+        → Q.◌+◌ (Q.◌*◌ lx rr) (Q.◌*◌ (Q.◌*◌ rr bb) tv)
+          ≡ Q.◌*◌ rr (Q.◌+◌ (Q.◌*◌ lx Q.𝟙) (Q.◌*◌ (Q.◌*◌ Q.𝟙 bb) tv))
+    g = over ℚ_algebra 4 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+
+poly_l1_sum_prefix_shift : (c : Gauss) (xs : List Gauss) (b : ℚ) (k : ℕ)
+    → poly_l1_sum_prefix (c ∷ xs) b (suc k)
+      ≡ Q.◌+◌ (gauss_l1 c) (Q.◌*◌ b (poly_l1_sum_prefix xs b k))
+poly_l1_sum_prefix_shift c xs b zero =
+    q_add_zero_l (Q.◌*◌ (gauss_l1 c) Q.𝟙)
+    ∙ Q.mul-one (gauss_l1 c)
+    ∙ sym (Q.add-zero (gauss_l1 c))
+    ∙ ap (λ u. Q.◌+◌ (gauss_l1 c) u) (sym (Q.mul-zero b))
+poly_l1_sum_prefix_shift c xs b (suc k) =
+    let ih = poly_l1_sum_prefix_shift c xs b k in
+    rw ih (g (gauss_l1 c) b (poly_l1_sum_prefix xs b k) (gauss_l1 (get_or xs k gauss_zero)) (Q.◌^◌ b k))
+  where
+    g : (lc bb ps lxk bk : ℚ)
+        → Q.◌+◌ (Q.◌+◌ lc (Q.◌*◌ bb ps)) (Q.◌*◌ lxk (Q.◌*◌ bb bk))
+          ≡ Q.◌+◌ lc (Q.◌*◌ bb (Q.◌+◌ ps (Q.◌*◌ lxk bk)))
+    g = over ℚ_algebra 5 _ λ ρ. simp (fold_q_sub, reify, fold-// ρ) (ring ℚ_algebra _ _ _ unfold alike in tt)
+
+pub poly_l1_sum_prefix_eq_init : (c : Gauss) (rest : List Gauss) (b : ℚ)
+    → poly_l1_sum_prefix (c ∷ rest) b (length rest) ≡ poly_l1_sum_init (c ∷ rest) b Q.𝟙
+poly_l1_sum_prefix_eq_init _ [] _ = refl
+poly_l1_sum_prefix_eq_init c (y ∷ rest) b =
+    let ih : poly_l1_sum_prefix (y ∷ rest) b (length rest) ≡ poly_l1_sum_init (y ∷ rest) b Q.𝟙 =
+      poly_l1_sum_prefix_eq_init y rest b in
+    let sc : poly_l1_sum_init (y ∷ rest) b (Q.◌*◌ Q.𝟙 b) ≡ Q.◌*◌ (Q.◌*◌ Q.𝟙 b) (poly_l1_sum_init (y ∷ rest) b Q.𝟙) =
+      poly_l1_sum_init_scale (y ∷ rest) b (Q.◌*◌ Q.𝟙 b) in
+    poly_l1_sum_prefix_shift c (y ∷ rest) b (length rest)
+    ∙ ap (λ u. Q.◌+◌ (gauss_l1 c) (Q.◌*◌ b u)) ih
+    ∙ ap₂ Q.◌+◌ (sym (Q.mul-one (gauss_l1 c))) (ap (λ u. Q.◌*◌ u (poly_l1_sum_init (y ∷ rest) b Q.𝟙)) (sym (q_mul_one_l b)) ∙ sym sc)
+
+-- =========================================================================
+-- 4. Order, Interval, ComplexBox, Zero-Exclusion & Horner Soundness Helpers
+-- =========================================================================
+
+pub q_le_of_leb_true : (x y : ℚ) → Q.leb x y ≡ true → Q.◌≤◌ x y
+q_le_of_leb_true x y h =
+    elim (Q.≤_dec x y) [
+    | inl le ↦ le
+    | inr nle ↦
+        let hf : Q.leb x y ≡ false = q_leb_false x y nle in
+        absurd (grind only (h, hf))
+    ]
+
+pub q_le_of_leb_false : (x y : ℚ) → Q.leb x y ≡ false → Q.◌≤◌ y x
+q_le_of_leb_false x y h =
+    elim (Q.≤_dec x y) [
+    | inl le ↦
+        let ht : Q.leb x y ≡ true = q_leb_true x y le in
+        absurd (grind only (h, ht))
+    | inr nle ↦ Q.total x y nle
+    ]
+
+pub q_lt_of_ltb_true : (x y : ℚ) → Q.ltb x y ≡ true → Q.◌<◌ x y
+q_lt_of_ltb_true x y h =
+    let f_yx : Q.leb y x ≡ false =
+      elim (Q.≤_dec y x) [
+      | inl le ↦
+          let ht : Q.leb y x ≡ true = q_leb_true y x le in
+          absurd (grind only (h, ht))
+      | inr nle ↦ q_leb_false y x nle
+      ] in
+    λ le_yx.
+      let ht : Q.leb y x ≡ true = q_leb_true y x le_yx in
+      grind only (ht, f_yx)
+
+pub q_le_of_ltb_false : (x y : ℚ) → Q.ltb y x ≡ false → Q.◌≤◌ x y
+q_le_of_ltb_false x y h =
+    elim (Q.≤_dec x y) [
+    | inl le ↦ le
+    | inr nle ↦
+        let hf : Q.leb x y ≡ false = q_leb_false x y nle in
+        absurd (grind only (h, hf))
+    ]
+
+pub interval_mul_ordered : (p1 p2 p3 p4 : ℚ)
+    → Q.◌≤◌ (Q.min (Q.min p1 p2) (Q.min p3 p4)) (Q.max (Q.max p1 p2) (Q.max p3 p4))
+interval_mul_ordered p1 p2 p3 p4 =
+    let l1 : Q.◌≤◌ (Q.min (Q.min p1 p2) (Q.min p3 p4)) p1 =
+      Q.≤_trans (Q.min (Q.min p1 p2) (Q.min p3 p4)) (Q.min p1 p2) p1
+        (q_min_le_left (Q.min p1 p2) (Q.min p3 p4)) (q_min_le_left p1 p2) in
+    let u1 : Q.◌≤◌ p1 (Q.max (Q.max p1 p2) (Q.max p3 p4)) =
+      Q.≤_trans p1 (Q.max p1 p2) (Q.max (Q.max p1 p2) (Q.max p3 p4))
+        (q_le_max_left p1 p2) (q_le_max_left (Q.max p1 p2) (Q.max p3 p4)) in
+    Q.≤_trans _ p1 _ l1 u1
+
+pub interval_sub_point_shift : (lo hi m x : ℚ)
+    → interval_contains lo hi x
+    → interval_contains (Q.◌-◌ lo m) (Q.◌-◌ hi m) (Q.◌-◌ x m)
+interval_sub_point_shift lo hi m x (h1, h2) =
+    (Q.add_mono lo x (Q.neg m) h1, Q.add_mono x hi (Q.neg m) h2)
+
+pub interval_sub_point_ordered : (lo hi m : ℚ)
+    → Q.◌≤◌ lo hi → Q.◌≤◌ (Q.◌-◌ lo m) (Q.◌-◌ hi m)
+interval_sub_point_ordered lo hi m h = Q.add_mono lo hi (Q.neg m) h
+
+pub interval_horner_step_sound : (vr_lo vr_hi vi_lo vi_hi zr_lo zr_hi zi_lo zi_hi : ℚ)
+    (v z c : Gauss)
+    → box_contains vr_lo vr_hi vi_lo vi_hi v
+    → box_contains zr_lo zr_hi zi_lo zi_hi z
+    → (p_rr_lo p_rr_hi p_ii_lo p_ii_hi p_ri_lo p_ri_hi p_ir_lo p_ir_hi : ℚ)
+    → interval_contains p_rr_lo p_rr_hi (Q.◌*◌ v.re z.re)
+    → interval_contains p_ii_lo p_ii_hi (Q.◌*◌ v.im z.im)
+    → interval_contains p_ri_lo p_ri_hi (Q.◌*◌ v.re z.im)
+    → interval_contains p_ir_lo p_ir_hi (Q.◌*◌ v.im z.re)
+    → box_contains
+        (Q.◌+◌ (Q.◌-◌ p_rr_lo p_ii_hi) c.re)
+        (Q.◌+◌ (Q.◌-◌ p_rr_hi p_ii_lo) c.re)
+        (Q.◌+◌ (Q.◌+◌ p_ri_lo p_ir_lo) c.im)
+        (Q.◌+◌ (Q.◌+◌ p_ri_hi p_ir_hi) c.im)
+        (gauss_add c (gauss_mul z v))
+interval_horner_step_sound _ _ _ _ _ _ _ _ v z c _ _ p_rr_lo p_rr_hi p_ii_lo p_ii_hi p_ri_lo p_ri_hi p_ir_lo p_ir_hi hrr hii hri hir =
+    let sub_re = interval_sub_sound p_rr_lo p_rr_hi p_ii_lo p_ii_hi (Q.◌*◌ v.re z.re) (Q.◌*◌ v.im z.im) hrr hii in
+    let add_re = interval_add_sound (Q.◌-◌ p_rr_lo p_ii_hi) (Q.◌-◌ p_rr_hi p_ii_lo) c.re c.re
+                   (Q.◌-◌ (Q.◌*◌ v.re z.re) (Q.◌*◌ v.im z.im)) c.re sub_re (Q.≤_refl c.re, Q.≤_refl c.re) in
+    let add_im1 = interval_add_sound p_ri_lo p_ri_hi p_ir_lo p_ir_hi (Q.◌*◌ v.re z.im) (Q.◌*◌ v.im z.re) hri hir in
+    let add_im = interval_add_sound (Q.◌+◌ p_ri_lo p_ir_lo) (Q.◌+◌ p_ri_hi p_ir_hi) c.im c.im
+                   (Q.◌+◌ (Q.◌*◌ v.re z.im) (Q.◌*◌ v.im z.re)) c.im add_im1 (Q.≤_refl c.im, Q.≤_refl c.im) in
+    let eq_val : gauss_add (gauss_mul v z) c ≡ gauss_add c (gauss_mul z v) =
+      gauss_add_comm (gauss_mul v z) c ∙ ap (λ u. gauss_add c u) (gauss_mul_comm v z) in
+    subst (λ g. box_contains (Q.◌+◌ (Q.◌-◌ p_rr_lo p_ii_hi) c.re) (Q.◌+◌ (Q.◌-◌ p_rr_hi p_ii_lo) c.re) (Q.◌+◌ (Q.◌+◌ p_ri_lo p_ir_lo) c.im) (Q.◌+◌ (Q.◌+◌ p_ri_hi p_ir_hi) c.im) g) eq_val (add_re, add_im)
+
+pub rat_pos_of_sign_2 : (x : ℚ) → rat_sign x ≡ 2 → Q.◌<◌ Q.𝟘 x
+rat_pos_of_sign_2 x h le0 =
+    elim (Q.≤_dec Q.𝟘 x) [
+    | inl ge0 ↦
+        let eq0 : Q.eqb x Q.𝟘 ≡ true = q_eqb_of_eq x Q.𝟘 (Q.≤_antisymm x Q.𝟘 le0 ge0) in
+        let s0 : rat_sign x ≡ 0 = rw eq0 refl in
+        grind only (h, s0)
+    | inr nge0 ↦
+        let flt : Q.leb Q.𝟘 x ≡ false = q_leb_false Q.𝟘 x nge0 in
+        let lt_t : Q.ltb x Q.𝟘 ≡ true = grind only flt in
+        go_pos (Q.eqb x Q.𝟘) refl lt_t h
+    ]
+  where
+    go_pos : (b : Bool) → b ≡ Q.eqb x Q.𝟘 → Q.ltb x Q.𝟘 ≡ true
+        → ◌≡◌ {A = ℕ} (cond (Q.eqb x Q.𝟘) 0 (cond (Q.ltb x Q.𝟘) 1 2)) 2 → ⊥
+    go_pos true hb _ hs = grind only (hb, hs)
+    go_pos false hb hlt hs = grind only (hb, hlt, hs)
+
+pub rat_neg_of_sign_1 : (x : ℚ) → rat_sign x ≡ 1 → Q.◌<◌ x Q.𝟘
+rat_neg_of_sign_1 x h ge0 =
+    let t_ge : Q.leb Q.𝟘 x ≡ true = q_leb_true Q.𝟘 x ge0 in
+    let lt_f : Q.ltb x Q.𝟘 ≡ false = grind only t_ge in
+    go_neg (Q.eqb x Q.𝟘) refl lt_f h
+  where
+    go_neg : (b : Bool) → b ≡ Q.eqb x Q.𝟘 → Q.ltb x Q.𝟘 ≡ false
+        → ◌≡◌ {A = ℕ} (cond (Q.eqb x Q.𝟘) 0 (cond (Q.ltb x Q.𝟘) 1 2)) 1 → ⊥
+    go_neg true hb _ hs = grind only (hb, hs)
+    go_neg false hb hlt hs = grind only (hb, hlt, hs)
+
+pub box_excludes_zero_sound : (rl rh il ih : ℚ)
+    → spec_box_excludes_zero (rat_sign rl) (rat_sign rh) (rat_sign il) (rat_sign ih) ≡ 1
+    → box_excludes_zero_pred rl rh il ih
+box_excludes_zero_sound rl rh il ih h ((r1, r2), (i1, i2)) =
+    go (eqb (rat_sign rl) 2) (eqb (rat_sign rh) 1) (eqb (rat_sign il) 2) (eqb (rat_sign ih) 1)
+       refl refl refl refl h
+  where
+    go : (b1 b2 b3 b4 : Bool)
+        → b1 ≡ eqb (rat_sign rl) 2
+        → b2 ≡ eqb (rat_sign rh) 1
+        → b3 ≡ eqb (rat_sign il) 2
+        → b4 ≡ eqb (rat_sign ih) 1
+        → ◌≡◌ {A = ℕ} (cond b1 1 (cond b2 1 (cond b3 1 (cond b4 1 0)))) 1
+        → ⊥
+    go true _ _ _ h1 _ _ _ _ = rat_pos_of_sign_2 rl (grind only h1) r1
+    go false true _ _ _ h2 _ _ _ = rat_neg_of_sign_1 rh (grind only h2) r2
+    go false false true _ _ _ h3 _ _ = rat_pos_of_sign_2 il (grind only h3) i1
+    go false false false true _ _ _ h4 _ = rat_neg_of_sign_1 ih (grind only h4) i2
+    go false false false false _ _ _ _ hbad = grind only hbad
+
+-- =========================================================================
+-- 5. Extra Helpers for PolyProofs.antt
+-- =========================================================================
+
+pub list_eq_of_get_or : {A : Type 0} (xs ys : List A) (d : A)
+    → length xs ≡ length ys
+    → ((k : ℕ) → k < length xs → get_or xs k d ≡ get_or ys k d)
+    → xs ≡ ys
+list_eq_of_get_or [] [] _ _ _ = refl
+list_eq_of_get_or [] (_ ∷ _) _ hlen _ = absurd (omega only hlen)
+list_eq_of_get_or (_ ∷ _) [] _ hlen _ = absurd (omega only hlen)
+list_eq_of_get_or (x ∷ xs) (y ∷ ys) d hlen hall =
+    let h0 : x ≡ y = hall 0 (omega only) in
+    let htl : xs ≡ ys = list_eq_of_get_or xs ys d (omega only hlen) (λ k hk. hall (suc k) (omega only hk)) in
+    ap₂ (λ a b. a ∷ b) h0 htl
+
+pub poly_eval_mul_step_j : (acc a_i b_j : Gauss) (z : Gauss) (i j : ℕ) (pb : Gauss)
+    → gauss_add (gauss_add acc (gauss_mul (gauss_mul a_i (gauss_pow z i)) pb))
+                (gauss_mul (gauss_mul a_i b_j) (gauss_pow z (i + j)))
+      ≡ gauss_add acc (gauss_mul (gauss_mul a_i (gauss_pow z i)) (gauss_add pb (gauss_mul b_j (gauss_pow z j))))
+poly_eval_mul_step_j acc a_i b_j z i j pb =
+    let term : gauss_mul (gauss_mul a_i b_j) (gauss_pow z (i + j))
+               ≡ gauss_mul (gauss_mul a_i (gauss_pow z i)) (gauss_mul b_j (gauss_pow z j)) =
+      ap (λ u. gauss_mul (gauss_mul a_i b_j) u) (gauss_pow_add z i j)
+      ∙ gauss_mul_assoc a_i b_j (gauss_mul (gauss_pow z i) (gauss_pow z j))
+      ∙ ap (λ u. gauss_mul a_i u) (
+          sym (gauss_mul_assoc b_j (gauss_pow z i) (gauss_pow z j))
+          ∙ ap (λ v. gauss_mul v (gauss_pow z j)) (gauss_mul_comm b_j (gauss_pow z i))
+          ∙ gauss_mul_assoc (gauss_pow z i) b_j (gauss_pow z j)
+        )
+      ∙ sym (gauss_mul_assoc a_i (gauss_pow z i) (gauss_mul b_j (gauss_pow z j))) in
+    gauss_add_assoc acc (gauss_mul (gauss_mul a_i (gauss_pow z i)) pb) (gauss_mul (gauss_mul a_i b_j) (gauss_pow z (i + j)))
+    ∙ ap (λ u. gauss_add acc u) (
+        ap (λ v. gauss_add (gauss_mul (gauss_mul a_i (gauss_pow z i)) pb) v) term
+        ∙ sym (gauss_mul_add_l (gauss_mul a_i (gauss_pow z i)) pb (gauss_mul b_j (gauss_pow z j)))
+      )
+
+pub poly_eval_mul_step_i : (pa a_i zi pb : Gauss)
+    → gauss_add (gauss_mul pa pb) (gauss_mul (gauss_mul a_i zi) pb)
+      ≡ gauss_mul (gauss_add pa (gauss_mul a_i zi)) pb
+poly_eval_mul_step_i pa a_i zi pb = sym (gauss_mul_add_r pa (gauss_mul a_i zi) pb)
+
+pub poly_eval_shift_step_i : (center u ci prev : Gauss) (i : ℕ)
+    → gauss_add (gauss_add (gauss_mul (gauss_add center u) prev)
+                           (gauss_mul (gauss_mul center ci) (gauss_pow u i)))
+                (gauss_mul ci (gauss_pow u (suc i)))
+      ≡ gauss_mul (gauss_add center u) (gauss_add prev (gauss_mul ci (gauss_pow u i)))
+poly_eval_shift_step_i center u ci prev i =
+    let t1 : gauss_mul (gauss_mul center ci) (gauss_pow u i)
+             ≡ gauss_mul center (gauss_mul ci (gauss_pow u i)) =
+      gauss_mul_assoc center ci (gauss_pow u i) in
+    let t2 : gauss_mul ci (gauss_pow u (suc i))
+             ≡ gauss_mul u (gauss_mul ci (gauss_pow u i)) =
+      sym (gauss_mul_assoc ci u (gauss_pow u i))
+      ∙ ap (λ v. gauss_mul v (gauss_pow u i)) (gauss_mul_comm ci u)
+      ∙ gauss_mul_assoc u ci (gauss_pow u i) in
+    let comb : gauss_add (gauss_mul (gauss_mul center ci) (gauss_pow u i)) (gauss_mul ci (gauss_pow u (suc i)))
+               ≡ gauss_mul (gauss_add center u) (gauss_mul ci (gauss_pow u i)) =
+      ap₂ gauss_add t1 t2 ∙ sym (gauss_mul_add_r center u (gauss_mul ci (gauss_pow u i))) in
+    gauss_add_assoc (gauss_mul (gauss_add center u) prev)
+                    (gauss_mul (gauss_mul center ci) (gauss_pow u i))
+                    (gauss_mul ci (gauss_pow u (suc i)))
+    ∙ ap (λ v. gauss_add (gauss_mul (gauss_add center u) prev) v) comb
+    ∙ sym (gauss_mul_add_l (gauss_add center u) prev (gauss_mul ci (gauss_pow u i)))
+
+pub poly_eval_div_step_i : (x0 t b_i z : Gauss) (i shift : ℕ) (pb : Gauss)
+    → gauss_sub (gauss_sub x0 (gauss_mul (gauss_mul t (gauss_pow z shift)) pb))
+                (gauss_mul (gauss_mul t b_i) (gauss_pow z (i + shift)))
+      ≡ gauss_sub x0 (gauss_mul (gauss_mul t (gauss_pow z shift)) (gauss_add pb (gauss_mul b_i (gauss_pow z i))))
+poly_eval_div_step_i x0 t b_i z i shift pb =
+    let sh_comm : i + shift ≡ shift + i = omega only in
+    let term : gauss_mul (gauss_mul t b_i) (gauss_pow z (i + shift))
+               ≡ gauss_mul (gauss_mul t (gauss_pow z shift)) (gauss_mul b_i (gauss_pow z i)) =
+      ap (λ k. gauss_mul (gauss_mul t b_i) (gauss_pow z k)) sh_comm
+      ∙ ap (λ u. gauss_mul (gauss_mul t b_i) u) (gauss_pow_add z shift i)
+      ∙ gauss_mul_assoc t b_i (gauss_mul (gauss_pow z shift) (gauss_pow z i))
+      ∙ ap (λ u. gauss_mul t u) (
+          sym (gauss_mul_assoc b_i (gauss_pow z shift) (gauss_pow z i))
+          ∙ ap (λ v. gauss_mul v (gauss_pow z i)) (gauss_mul_comm b_i (gauss_pow z shift))
+          ∙ gauss_mul_assoc (gauss_pow z shift) b_i (gauss_pow z i)
+        )
+      ∙ sym (gauss_mul_assoc t (gauss_pow z shift) (gauss_mul b_i (gauss_pow z i))) in
+    gauss_sub_sub_combine x0 (gauss_mul (gauss_mul t (gauss_pow z shift)) pb) (gauss_mul (gauss_mul t b_i) (gauss_pow z (i + shift)))
+    ∙ ap (λ v. gauss_sub x0 v) (
+        ap (λ v. gauss_add (gauss_mul (gauss_mul t (gauss_pow z shift)) pb) v) term
+        ∙ sym (gauss_mul_add_l (gauss_mul t (gauss_pow z shift)) pb (gauss_mul b_i (gauss_pow z i)))
+      )
+
+pub poly_eval_div_outer_step : (q b x tz s : Gauss)
+    → gauss_add (gauss_mul q b) x ≡ s
+    → gauss_add (gauss_mul (gauss_add q tz) b) (gauss_sub x (gauss_mul tz b)) ≡ s
+poly_eval_div_outer_step q b x tz s heq =
+    let step : gauss_add (gauss_mul (gauss_add q tz) b) (gauss_sub x (gauss_mul tz b))
+               ≡ gauss_add (gauss_mul q b) x =
+      ap (λ u. gauss_add u (gauss_sub x (gauss_mul tz b))) (gauss_mul_add_r q tz b)
+      ∙ gauss_add_assoc (gauss_mul q b) (gauss_mul tz b) (gauss_sub x (gauss_mul tz b))
+      ∙ ap (λ u. gauss_add (gauss_mul q b) u) (gauss_add_sub_cancel (gauss_mul tz b) x) in
+    step ∙ heq
+
+pub poly_eval_gcd_step : (a b q r : Gauss)
+    → gauss_add (gauss_mul q b) r ≡ a
+    → ((a ≡ gauss_zero) × (b ≡ gauss_zero)) ↔ ((b ≡ gauss_zero) × (r ≡ gauss_zero))
+poly_eval_gcd_step a b q r hdiv =
+    (λ (ha, hb).
+        let qb0 : gauss_mul q b ≡ gauss_zero = ap (λ u. gauss_mul q u) hb ∙ gauss_mul_zero_r q in
+        let r0 : r ≡ gauss_zero = sym (gauss_add_zero_l r) ∙ ap (λ u. gauss_add u r) (sym qb0) ∙ hdiv ∙ ha in
+        (hb, r0),
+     λ (hb, hr).
+        let qb0 : gauss_mul q b ≡ gauss_zero = ap (λ u. gauss_mul q u) hb ∙ gauss_mul_zero_r q in
+        let a0 : a ≡ gauss_zero = sym hdiv ∙ ap₂ gauss_add qb0 hr ∙ gauss_add_zero_l gauss_zero in
+        (a0, hb))
+
+pub found_any : {A : Type 0} (xs : List A) (i : ℕ) (d : A) {x : A}
+    → get_elem? xs i ≡ some x → get_or xs i d ≡ x
+found_any xs i d there = grind only (there, get_elem?-eq-get_or, get_elem?-eq-none)
+
+pub all_snoc : {A : Type 0} (xs : List A) (v : A) (P : A → Type 0)
+    → All xs P → P v → All (xs ++ (v ∷ [])) P
+all_snoc [] v P _ pv zero x h =
+    let eq_vx : v ≡ x = found_any (v ∷ []) zero v h in
+    subst P eq_vx pv
+all_snoc [] _ _ _ _ (suc _) _ h = absurd (grind only h)
+all_snoc (_ ∷ _) _ _ all_xs _ zero x h = all_xs zero x h
+all_snoc (_ ∷ xs) v P all_xs pv (suc i) x h =
+    all_snoc xs v P (λ k y hk. all_xs (suc k) y hk) pv i x h
+
+pub list_map_get_or_oob : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (db : B)
+    → length xs ≤ i → get_or (list_map f xs) i db ≡ db
+list_map_get_or_oob f xs i db hle =
+    get_or-eq_default (list_map f xs) db (rw (list_map_length f xs) hle)
+
+pub list_map_take : {A B : Type 0} (f : A → B) (n : ℕ) (xs : List A)
+    → list_map f (take n xs) ≡ take n (list_map f xs)
+list_map_take _ zero _ = refl
+list_map_take _ (suc _) [] = refl
+list_map_take f (suc n) (x ∷ xs) = ap (λ tl. f x ∷ tl) (list_map_take f n xs)
+
+pub list_take_last_snoc : {A : Type 0} (xs : List A) (d : A) → 0 < length xs
+    → xs ≡ take (length xs - 1) xs ++ (get_or xs (length xs - 1) d ∷ [])
+list_take_last_snoc [] _ h = absurd (omega only h)
+list_take_last_snoc (_ ∷ []) _ _ = refl
+list_take_last_snoc (x ∷ y ∷ xs) d _ =
+    let hlen : length (x ∷ y ∷ xs) - 1 ≡ suc (length (y ∷ xs) - 1) = omega only in
+    rw hlen (ap (λ tl. x ∷ tl) (list_take_last_snoc (y ∷ xs) d (omega only)))
+
+pub poly_eval_pop_zero : (xs : List Gauss) → 0 < length xs
+    → get_or xs (length xs - 1) gauss_zero ≡ gauss_zero
+    → (z : Gauss) → poly_eval (take (length xs - 1) xs) z ≡ poly_eval xs z
+poly_eval_pop_zero xs hpos hlast z =
+    let decomp : xs ≡ take (length xs - 1) xs ++ (gauss_zero ∷ []) =
+      rw hlast at (list_take_last_snoc xs gauss_zero hpos) in
+    sym (poly_eval_snoc_zero (take (length xs - 1) xs) z) ∙ ap (λ l. poly_eval l z) (sym decomp)
+
+pub list_nil_of_length_zero : {A : Type 0} (xs : List A) → length xs ≡ 0 → xs ≡ []
+list_nil_of_length_zero [] _ = refl
+list_nil_of_length_zero (_ ∷ _) h = absurd (omega only h)
+
+pub poly_eval_of_len_zero : (xs : List Gauss) → length xs ≡ 0 → (z : Gauss) → poly_eval xs z ≡ gauss_zero
+poly_eval_of_len_zero xs h z = ap (λ l. poly_eval l z) (list_nil_of_length_zero xs h)
+
+pub poly_deriv_of_len_le1 : (xs : List Gauss) → length xs ≤ 1 → poly_deriv xs ≡ []
+poly_deriv_of_len_le1 [] _ = refl
+poly_deriv_of_len_le1 (_ ∷ []) _ = refl
+poly_deriv_of_len_le1 (_ ∷ _ ∷ _) h = absurd (omega only h)
+
+pub poly_cauchy_of_prefix : (cs : List Gauss) (b : ℚ)
+    → 0 < length cs
+    → Q.◌<◌ (poly_l1_sum_prefix cs b (length cs - 1)) (Q.◌^◌ b (length cs - 1))
+    → cauchy_l1_strict cs b
+poly_cauchy_of_prefix [] _ h _ = absurd (omega only h)
+poly_cauchy_of_prefix (c ∷ rest) b _ hlt =
+    let hl : length (c ∷ rest) - 1 ≡ length rest = omega only in
+    let h1 : Q.◌<◌ (poly_l1_sum_prefix (c ∷ rest) b (length rest)) (Q.◌^◌ b (length rest)) = rw hl at hlt in
+    rw (poly_l1_sum_prefix_eq_init c rest b) at h1

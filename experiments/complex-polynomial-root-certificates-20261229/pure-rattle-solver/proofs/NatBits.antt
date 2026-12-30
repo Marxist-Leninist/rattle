@@ -1,0 +1,618 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod NatBits ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Limbs use limb_weight, value_below
+from Rattle.poly_roots.crate.needs use
+    bigint-impl-Nat-trailing_zeros_u64-loop-x-preserved-goal,
+    bigint-impl-Nat-trailing_zeros_u64-returns-clause-bound-goal,
+    bigint-impl-Nat-trailing_zeros_u64-returns-clause-exact_pos-goal,
+    bigint-impl-Nat-trailing_zeros-loop-i-init-goal,
+    bigint-impl-Nat-trailing_zeros-loop-i-preserved-goal,
+    bigint-impl-Nat-trailing_zeros-returns-in-None-clause-divides-goal,
+    bigint-impl-Nat-trailing_zeros-returns-then-w-ne0-clause-divides-goal,
+    bigint-impl-Nat-trailing_zeros-returns-clause-divides-goal,
+    bigint-impl-Nat-pow2_exp-loop-i-init-goal,
+    bigint-impl-Nat-pow2_exp-loop-i-preserved-goal,
+    bigint-impl-Nat-shr_bits-returns-then-word_shift-n-clause-exact-goal,
+    bigint-impl-Nat-shr_bits-loop-i-preserved-goal,
+    bigint-impl-Nat-shr_bits-returns-then-bit_shift-eq0-clause-exact-goal,
+    bigint-impl-Nat-shr_bits-nonzero_div-val-goal,
+    bigint-impl-Nat-shr_bits-nonzero_rem-val-goal,
+    bigint-impl-Nat-shr_bits-overflow_mul-val-goal,
+    bigint-impl-Nat-shr_bits-overflow_add-val-goal,
+    bigint-impl-Nat-shr_bits-loop-i-2-preserved-goal,
+    bigint-impl-Nat-shr_bits-returns-clause-exact-goal,
+    bigint-impl-Nat-shl_bits-loop-z-preserved-goal,
+    bigint-impl-Nat-shl_bits-loop-i-init-goal,
+    bigint-impl-Nat-shl_bits-loop-i-preserved-goal,
+    bigint-impl-Nat-shl_bits-returns-then-bit_shift-eq0-clause-exact-goal,
+    bigint-impl-Nat-shl_bits-loop-i-2-init-goal,
+    bigint-impl-Nat-shl_bits-nonzero_rem-shifted-goal,
+    bigint-impl-Nat-shl_bits-overflow_mul-shifted-goal,
+    bigint-impl-Nat-shl_bits-overflow_add-shifted-goal,
+    bigint-impl-Nat-shl_bits-nonzero_div-carry-goal,
+    bigint-impl-Nat-shl_bits-loop-i-2-preserved-goal,
+    bigint-impl-Nat-shl_bits-returns-clause-exact-goal,
+    bigint-impl-Nat-pow2_exp-returns-in-Some-clause-exact-goal,
+    bigint-impl-Nat-gcd-loop-y-preserved-goal,
+    bigint-impl-Nat-gcd-returns-then-len-le1-clause-dvd_a-goal,
+    bigint-impl-Nat-gcd-returns-then-len-le1-clause-dvd_b-goal,
+    bigint-impl-Nat-gcd-loop-a-init-goal,
+    bigint-impl-Nat-gcd-loop-y-then-len-le1-init-goal,
+    bigint-impl-Nat-gcd-loop-y-then-len-le1-preserved-goal,
+    bigint-impl-Nat-gcd-returns-then-len-le1-2-clause-dvd_a-goal,
+    bigint-impl-Nat-gcd-returns-then-ord-eq0-clause-dvd_a-goal,
+    bigint-impl-Nat-gcd-returns-then-ord-eq0-clause-dvd_b-goal,
+    bigint-impl-Nat-gcd-loop-a-preserved-goal
+from Rattle.poly_roots.crate.proofs.Arith use
+    are_limbs_of_all, dvd_div_pos, dvd_from_euclid, dvd_from_shr_common, dvd_from_sub_shr,
+    limb_weight_add, nat_val_single_limb, limb_weight_bits, limb_weight_mono, limb_weight_pos,
+    limb_weight_zero, nat_div_unique, nat_val_dvd_from_tz, nat_val_dvd_weight,
+    nat_val_eq_number, nat_val_fits, nat_val_push_zero, nat_val_shl_step, nat_val_shl_zero_step,
+    nat_val_shr_step, nat_val_shr_zero_step, nat_val_snoc, pow2_monotone, pow2_mul_complement,
+    pow2_pos, u64_split_div_lt, u64_split_mod_mul_add_lt, value_below_fits, value_below_suc,
+    value_below_zero
+from Rattle.poly_roots.specs.Arith use RADIX, nat_dvd, nat_val
+from native.List use get_or, get_or-eq_default, length, length-append
+from native.Nat use div-add-mod, dvd-mul_left, dvd-zero, dvd_refl, mul-le-mul_right, mul_assoc, mul_comm, one-dvd, pow-add, pow-zero
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Nat::trailing_zeros_u64
+
+pub bigint-impl-Nat-trailing_zeros_u64-loop-x-preserved {𝓁} : bigint-impl-Nat-trailing_zeros_u64-loop-x-preserved-goal {𝓁}
+bigint-impl-Nat-trailing_zeros_u64-loop-x-preserved it =
+    let now = it.loop-x in
+    let inv = now.invariant in
+    let x_half : it.x.result * 2 ≡ now.x =
+      omega only (div-add-mod now.x 2, it.if-x-eq0-2.is, it.x.is) in
+    let step : it.x.result * (2 ^ (now.c + 1)) ≡ now.x * (2 ^ now.c) =
+      rw (pow-add 2 now.c 1) (
+        ap (λ u. it.x.result * u) (mul_comm (2 ^ now.c) 2)
+        ∙ sym (mul_assoc it.x.result 2 (2 ^ now.c))
+        ∙ ap (λ u. u * (2 ^ now.c)) x_half
+      ) in
+    (omega only (it.if-c-lt64.is, it.c.is),
+     rw it.c.is (step ∙ inv.1))
+
+pub bigint-impl-Nat-trailing_zeros_u64-returns-clause-bound {𝓁} : bigint-impl-Nat-trailing_zeros_u64-returns-clause-bound-goal {𝓁}
+bigint-impl-Nat-trailing_zeros_u64-returns-clause-bound it = it.loop-x.invariant.0
+
+pub bigint-impl-Nat-trailing_zeros_u64-returns-clause-exact_pos {𝓁} : bigint-impl-Nat-trailing_zeros_u64-returns-clause-exact_pos-goal {𝓁}
+bigint-impl-Nat-trailing_zeros_u64-returns-clause-exact_pos it hx =
+    let now = it.loop-x in
+    let inv = now.invariant in
+    let lt64 : now.c < 64 =
+      elim it.not-then-x-eq0.branch [
+      | inl _ ↦
+          let ne64 : now.c ≡ 64 → ⊥ = λ hc.
+            let eq64 : now.x * RADIX ≡ it.args.x = rw hc at inv.1 in
+            omega only (eq64, it.ranges.x, hx) in
+          omega only (inv.0, ne64)
+      | inr way ↦
+          let hc : now.c ≡ 64 = omega only (inv.0, way.if-c-lt64.is) in
+          let eq64 : now.x * RADIX ≡ it.args.x = rw hc at inv.1 in
+          absurd (omega only (eq64, it.ranges.x, hx))
+      ] in
+    (lt64, rw (← inv.1) (dvd-mul_left (2 ^ now.c) now.x))
+
+-- ---- Nat::trailing_zeros
+
+pub bigint-impl-Nat-trailing_zeros-loop-i-init {𝓁} : bigint-impl-Nat-trailing_zeros-loop-i-init-goal {𝓁}
+bigint-impl-Nat-trailing_zeros-loop-i-init it =
+    (omega only, value_below_zero it.args.self.now.v)
+
+pub bigint-impl-Nat-trailing_zeros-loop-i-preserved {𝓁} : bigint-impl-Nat-trailing_zeros-loop-i-preserved-goal {𝓁}
+bigint-impl-Nat-trailing_zeros-loop-i-preserved it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let vb_next : value_below it.args.self.now.v (now.i + 1) ≡ 0 =
+      rw (value_below_suc it.args.self.now.v now.i, inv.1, ← it.limb-w.ensures.value, it.if-w-ne0.is)
+        (omega only) in
+    (omega only (it.loop-i-test.is, it.i.is),
+     rw it.i.is vb_next)
+
+pub bigint-impl-Nat-trailing_zeros-returns-in-None-clause-divides {𝓁} : bigint-impl-Nat-trailing_zeros-returns-in-None-clause-divides-goal {𝓁}
+bigint-impl-Nat-trailing_zeros-returns-in-None-clause-divides it =
+    rw (pow-zero 2) (one-dvd (nat_val it.args.self.now.v))
+
+pub bigint-impl-Nat-trailing_zeros-returns-clause-divides {𝓁} : bigint-impl-Nat-trailing_zeros-returns-clause-divides-goal {𝓁}
+bigint-impl-Nat-trailing_zeros-returns-clause-divides it =
+    rw (pow-zero 2) (one-dvd (nat_val it.args.self.now.v))
+
+pub bigint-impl-Nat-trailing_zeros-returns-then-w-ne0-clause-divides {𝓁} : bigint-impl-Nat-trailing_zeros-returns-then-w-ne0-clause-divides-goal {𝓁}
+bigint-impl-Nat-trailing_zeros-returns-then-w-ne0-clause-divides it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let limbs = are_limbs_of_all it.args.self.now.v it.ranges.self-v-facts.1 in
+    let w_bits_eq : it.in-Some.field-0 ≡ 64 * now.i =
+      let h = rw it.in-Some.is at it.checked_mul.ensures.value in
+      omega only h in
+    elim it.match-checked_add.branch [
+    | inl way ↦
+        let sum_eq : way.in-Some-checked_add.field-0 ≡ 64 * now.i + it.trailing_zeros_u64.result =
+          let h = rw way.in-Some-checked_add.is at it.checked_add.ensures.value in
+          omega only (h, w_bits_eq) in
+        let tz_h = it.trailing_zeros_u64.ensures.exact_pos (omega only it.if-w-ne0.is) in
+        let hdvd_w : nat_dvd (2 ^ it.trailing_zeros_u64.result) (get_or it.args.self.now.v now.i 0) =
+          rw it.limb-w.ensures.value at tz_h.1 in
+        rw (way.value-is, sum_eq)
+          (nat_val_dvd_from_tz it.args.self.now.v now.i it.trailing_zeros_u64.result limbs inv.1
+            (omega only tz_h.0) hdvd_w)
+    | inr way ↦
+        rw (way.value-is, w_bits_eq)
+          (nat_val_dvd_weight it.args.self.now.v now.i limbs inv.1)
+    ]
+
+-- ---- Nat::pow2_exp
+
+pub bigint-impl-Nat-pow2_exp-loop-i-init {𝓁} : bigint-impl-Nat-pow2_exp-loop-i-init-goal {𝓁}
+bigint-impl-Nat-pow2_exp-loop-i-init it =
+    (omega only, value_below_zero it.args.self.now.v)
+
+pub bigint-impl-Nat-pow2_exp-loop-i-preserved {𝓁} : bigint-impl-Nat-pow2_exp-loop-i-preserved-goal {𝓁}
+bigint-impl-Nat-pow2_exp-loop-i-preserved it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let vb_next : value_below it.args.self.now.v (now.i + 1) ≡ 0 =
+      rw (value_below_suc it.args.self.now.v now.i, inv.1, ← it.limb.ensures.value, it.if-limb-ne0.is)
+        (omega only) in
+    (omega only (it.loop-i-test.is, it.i.is),
+     rw it.i.is vb_next)
+
+-- ---- Nat::shr_bits
+
+pub bigint-impl-Nat-shr_bits-returns-then-word_shift-n-clause-exact {𝓁} : bigint-impl-Nat-shr_bits-returns-then-word_shift-n-clause-exact-goal {𝓁}
+bigint-impl-Nat-shr_bits-returns-then-word_shift-n-clause-exact it =
+    let limbs = are_limbs_of_all it.args.self.now.v it.ranges.self-v-facts.1 in
+    let fits : nat_val it.args.self.now.v < limb_weight (length it.args.self.now.v) =
+      nat_val_fits it.args.self.now.v limbs in
+    let mono_w : limb_weight (length it.args.self.now.v) ≤ limb_weight it.word_shift.result =
+      limb_weight_mono (length it.args.self.now.v) it.word_shift.result
+        (omega only (it.if-word_shift-n.is, it.len-n.ensures.value)) in
+    let sh_ge : 64 * it.word_shift.result ≤ it.args.shift = omega only it.word_shift.is in
+    let mono_p : limb_weight it.word_shift.result ≤ 2 ^ it.args.shift =
+      rw (limb_weight_bits it.word_shift.result) (pow2_monotone (64 * it.word_shift.result) it.args.shift sh_ge) in
+    let lt_sh : nat_val it.args.self.now.v < 2 ^ it.args.shift = omega only (fits, mono_w, mono_p) in
+    it.zero.ensures.value ∙ nat_div_unique (nat_val it.args.self.now.v) (2 ^ it.args.shift) 0 (nat_val it.args.self.now.v) (pow2_pos it.args.shift) (omega only) lt_sh
+
+pub bigint-impl-Nat-shr_bits-loop-i-preserved {𝓁} : bigint-impl-Nat-shr_bits-loop-i-preserved-goal {𝓁}
+bigint-impl-Nat-shr_bits-loop-i-preserved it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    (omega only (it.loop-i-test.is, it.i.is),
+     rw (it.push.ensures.value, length-append now.out (it.limb.result ∷ [])) (omega only (inv.1, it.i.is)),
+     rw (it.push.ensures.value, it.i.is)
+       (nat_val_shr_zero_step now.out it.args.self.now.v it.word_shift.result now.i it.limb.result
+         inv.1 it.limb.ensures.value inv.2))
+
+pub bigint-impl-Nat-shr_bits-returns-then-bit_shift-eq0-clause-exact {𝓁} : bigint-impl-Nat-shr_bits-returns-then-bit_shift-eq0-clause-exact-goal {𝓁}
+bigint-impl-Nat-shr_bits-returns-then-bit_shift-eq0-clause-exact it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let limbs = are_limbs_of_all it.args.self.now.v it.ranges.self-v-facts.1 in
+    let i_eq : now.i ≡ it.out_len.result = omega only (inv.0, it.loop-i-test.is) in
+    let end_eq : it.word_shift.result + now.i ≡ length it.args.self.now.v =
+      omega only (i_eq, it.out_len.is, it.if-word_shift-n.is, it.len-n.ensures.value) in
+    let sh_eq : 64 * it.word_shift.result ≡ it.args.shift =
+      omega only (it.word_shift.is, it.bit_shift.is, it.if-bit_shift-eq0.is) in
+    let lw_eq : limb_weight it.word_shift.result ≡ 2 ^ it.args.shift =
+      limb_weight_bits it.word_shift.result ∙ ap (λ e. 2 ^ e) sh_eq in
+    let eq_all : nat_val now.out * (2 ^ it.args.shift) + value_below it.args.self.now.v it.word_shift.result
+                 ≡ nat_val it.args.self.now.v =
+      let h = rw (end_eq, sym (nat_val_eq_number it.args.self.now.v), lw_eq) at inv.2 in
+      omega only h in
+    let rem_lt : value_below it.args.self.now.v it.word_shift.result < 2 ^ it.args.shift =
+      rw lw_eq at (value_below_fits it.args.self.now.v it.word_shift.result limbs) in
+    it.normalized.ensures.exact
+    ∙ nat_div_unique (nat_val it.args.self.now.v) (2 ^ it.args.shift) (nat_val now.out)
+        (value_below it.args.self.now.v it.word_shift.result) (pow2_pos it.args.shift) eq_all rem_lt
+
+pub bigint-impl-Nat-shr_bits-nonzero_div-val {𝓁} : bigint-impl-Nat-shr_bits-nonzero_div-val-goal {𝓁}
+bigint-impl-Nat-shr_bits-nonzero_div-val it =
+    let pm = pow2_monotone it.bit_shift.result 63 (omega only it.bit_shift.is) in
+    let dp : it.div_p.result ≡ 2 ^ it.bit_shift.result = omega only (it.div_p.is, pm) in
+    rw dp (pow2_pos it.bit_shift.result)
+
+pub bigint-impl-Nat-shr_bits-nonzero_rem-val {𝓁} : bigint-impl-Nat-shr_bits-nonzero_rem-val-goal {𝓁}
+bigint-impl-Nat-shr_bits-nonzero_rem-val it =
+    let pm = pow2_monotone it.bit_shift.result 63 (omega only it.bit_shift.is) in
+    let dp : it.div_p.result ≡ 2 ^ it.bit_shift.result = omega only (it.div_p.is, pm) in
+    rw dp (pow2_pos it.bit_shift.result)
+
+pub bigint-impl-Nat-shr_bits-overflow_mul-val {𝓁} : bigint-impl-Nat-shr_bits-overflow_mul-val-goal {𝓁}
+bigint-impl-Nat-shr_bits-overflow_mul-val it =
+    let bs = it.bit_shift.result in
+    let dp : it.div_p.result ≡ 2 ^ bs =
+      omega only (it.div_p.is, pow2_monotone bs 63 (omega only it.bit_shift.is)) in
+    let mp : it.mul_p.result ≡ 2 ^ (64 - bs) =
+      omega only (rw it.inv.is at it.mul_p.is, pow2_monotone (64 - bs) 63 (omega only it.if-bit_shift-eq0.is)) in
+    let dm : it.div_p.result * it.mul_p.result ≡ RADIX =
+      rw (dp, mp) (pow2_mul_complement bs (omega only it.bit_shift.is)) in
+    let bnd = u64_split_mod_mul_add_lt it.limb-hi.result it.div_p.result it.mul_p.result 0
+      (rw dp (pow2_pos bs)) dm (rw mp (pow2_pos (64 - bs))) in
+    bnd.0
+
+pub bigint-impl-Nat-shr_bits-overflow_add-val {𝓁} : bigint-impl-Nat-shr_bits-overflow_add-val-goal {𝓁}
+bigint-impl-Nat-shr_bits-overflow_add-val it =
+    let bs = it.bit_shift.result in
+    let dp : it.div_p.result ≡ 2 ^ bs =
+      omega only (it.div_p.is, pow2_monotone bs 63 (omega only it.bit_shift.is)) in
+    let mp : it.mul_p.result ≡ 2 ^ (64 - bs) =
+      omega only (rw it.inv.is at it.mul_p.is, pow2_monotone (64 - bs) 63 (omega only it.if-bit_shift-eq0.is)) in
+    let dm : it.div_p.result * it.mul_p.result ≡ RADIX =
+      rw (dp, mp) (pow2_mul_complement bs (omega only it.bit_shift.is)) in
+    let dpos : 0 < it.div_p.result = rw dp (pow2_pos bs) in
+    let q_lt : it.limb-lo.result / it.div_p.result < it.mul_p.result =
+      u64_split_div_lt it.limb-lo.result it.div_p.result it.mul_p.result it.limb-lo.range dpos dm in
+    let bnd = u64_split_mod_mul_add_lt it.limb-hi.result it.div_p.result it.mul_p.result
+      (it.limb-lo.result / it.div_p.result) dpos dm q_lt in
+    omega only bnd.1
+
+pub bigint-impl-Nat-shr_bits-loop-i-2-preserved {𝓁} : bigint-impl-Nat-shr_bits-loop-i-2-preserved-goal {𝓁}
+bigint-impl-Nat-shr_bits-loop-i-2-preserved it =
+    let now = it.loop-i-2 in
+    let inv = now.invariant in
+    let bs = it.bit_shift.result in
+    let dp : it.div_p.result ≡ 2 ^ bs =
+      omega only (it.div_p.is, pow2_monotone bs 63 (omega only it.bit_shift.is)) in
+    let mp : it.mul_p.result ≡ 2 ^ (64 - bs) =
+      omega only (rw it.inv.is at it.mul_p.is, pow2_monotone (64 - bs) 63 (omega only it.if-bit_shift-eq0.is)) in
+    let sh_eq : it.args.shift ≡ 64 * it.word_shift.result + bs =
+      omega only (it.word_shift.is, it.bit_shift.is) in
+    let step = nat_val_shr_step now.out it.args.self.now.v it.word_shift.result bs it.args.shift
+      now.i it.div_p.result it.mul_p.result it.limb-lo.result it.limb-hi.result it.val.result
+      (value_below it.args.self.now.v it.word_shift.result
+        + (get_or it.args.self.now.v it.word_shift.result 0 % it.div_p.result) * limb_weight it.word_shift.result)
+      (omega only it.if-bit_shift-eq0.is) (omega only it.bit_shift.is) dp mp sh_eq
+      inv.1 it.limb-lo.ensures.value it.limb-hi.ensures.value it.val.is
+      (rw (← it.limb-lo.ensures.value) at inv.2) in
+    (omega only (it.loop-i-2-test.is, it.i.is),
+     rw (it.push-2.ensures.value, length-append now.out (it.val.result ∷ [])) (omega only (inv.1, it.i.is)),
+     let hi_idx : it.word_shift.result + now.i + 1 ≡ it.word_shift.result + (now.i + 1) = omega only in
+     rw (it.push-2.ensures.value, it.i.is) (rw (it.limb-hi.ensures.value, hi_idx) at step))
+
+pub bigint-impl-Nat-shr_bits-returns-clause-exact {𝓁} : bigint-impl-Nat-shr_bits-returns-clause-exact-goal {𝓁}
+bigint-impl-Nat-shr_bits-returns-clause-exact it =
+    let now = it.loop-i-2 in
+    let inv = now.invariant in
+    let limbs = are_limbs_of_all it.args.self.now.v it.ranges.self-v-facts.1 in
+    let bs = it.bit_shift.result in
+    let dp : it.div_p.result ≡ 2 ^ bs =
+      omega only (it.div_p.is, pow2_monotone bs 63 (omega only it.bit_shift.is)) in
+    let dpos : 0 < it.div_p.result = rw dp (pow2_pos bs) in
+    let i_eq : now.i ≡ it.out_len.result = omega only (inv.0, it.loop-i-2-test.is) in
+    let end_eq : it.word_shift.result + now.i ≡ length it.args.self.now.v =
+      omega only (i_eq, it.out_len.is, it.if-word_shift-n.is, it.len-n.ensures.value) in
+    let end_le : length it.args.self.now.v ≤ it.word_shift.result + now.i = omega only end_eq in
+    let z_end : get_or it.args.self.now.v (it.word_shift.result + now.i) 0 ≡ 0 =
+      get_or-eq_default it.args.self.now.v 0 end_le in
+    let z_mod : get_or it.args.self.now.v (it.word_shift.result + now.i) 0 % it.div_p.result ≡ 0 =
+      rw z_end (omega only dpos) in
+    let rem = value_below it.args.self.now.v it.word_shift.result
+              + (get_or it.args.self.now.v it.word_shift.result 0 % it.div_p.result) * limb_weight it.word_shift.result in
+    let eq_all : nat_val now.out * (2 ^ it.args.shift) + rem ≡ nat_val it.args.self.now.v =
+      let h = rw (z_mod, end_eq, sym (nat_val_eq_number it.args.self.now.v)) at inv.2 in
+      omega only h in
+    let sh_eq : 2 ^ it.args.shift ≡ it.div_p.result * limb_weight it.word_shift.result =
+      let e : it.args.shift ≡ 64 * it.word_shift.result + bs = omega only (it.word_shift.is, it.bit_shift.is) in
+      rw (e, pow-add 2 (64 * it.word_shift.result) bs, ← limb_weight_bits it.word_shift.result, ← dp,
+          mul_comm (limb_weight it.word_shift.result) it.div_p.result) refl in
+    let rem_mod_le : (get_or it.args.self.now.v it.word_shift.result 0 % it.div_p.result) + 1 ≤ it.div_p.result =
+      omega only (div-add-mod (get_or it.args.self.now.v it.word_shift.result 0) it.div_p.result, dpos) in
+    let mul_le : ((get_or it.args.self.now.v it.word_shift.result 0 % it.div_p.result) + 1) * limb_weight it.word_shift.result
+                 ≤ it.div_p.result * limb_weight it.word_shift.result =
+      mul-le-mul_right (limb_weight it.word_shift.result) rem_mod_le in
+    let vb_lt : value_below it.args.self.now.v it.word_shift.result < limb_weight it.word_shift.result =
+      value_below_fits it.args.self.now.v it.word_shift.result limbs in
+    let rem_lt : rem < 2 ^ it.args.shift =
+      rw sh_eq (omega only (mul_le, vb_lt)) in
+    it.normalized-2.ensures.exact
+    ∙ nat_div_unique (nat_val it.args.self.now.v) (2 ^ it.args.shift) (nat_val now.out) rem
+        (pow2_pos it.args.shift) eq_all rem_lt
+
+-- ---- Nat::shl_bits
+
+pub bigint-impl-Nat-shl_bits-loop-z-preserved {𝓁} : bigint-impl-Nat-shl_bits-loop-z-preserved-goal {𝓁}
+bigint-impl-Nat-shl_bits-loop-z-preserved it =
+    let now = it.loop-z in
+    let inv = now.invariant in
+    (omega only (it.loop-z-test.is, it.z.is),
+     rw (it.push.ensures.value, length-append now.out (0 ∷ [])) (omega only (inv.1, it.z.is)),
+     rw it.push.ensures.value (nat_val_push_zero now.out inv.2))
+
+pub bigint-impl-Nat-shl_bits-loop-i-init {𝓁} : bigint-impl-Nat-shl_bits-loop-i-init-goal {𝓁}
+bigint-impl-Nat-shl_bits-loop-i-init it =
+    let zinv = it.loop-z.invariant in
+    let z_eq : it.loop-z.z ≡ it.word_shift.result = omega only (zinv.0, it.loop-z-test.is) in
+    (omega only,
+     omega only (rw z_eq at zinv.1),
+     rw (value_below_zero it.args.self.now.v) (omega only zinv.2))
+
+pub bigint-impl-Nat-shl_bits-loop-i-preserved {𝓁} : bigint-impl-Nat-shl_bits-loop-i-preserved-goal {𝓁}
+bigint-impl-Nat-shl_bits-loop-i-preserved it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    (omega only (it.loop-i-test.is, it.i.is),
+     rw (it.push-then-bit_shift-eq0.ensures.value, length-append now.out (it.limb.result ∷ []))
+       (omega only (inv.1, it.i.is)),
+     rw (it.push-then-bit_shift-eq0.ensures.value, it.i.is)
+       (nat_val_shl_zero_step now.out it.args.self.now.v it.word_shift.result now.i it.limb.result
+         inv.1 it.limb.ensures.value inv.2))
+
+pub bigint-impl-Nat-shl_bits-returns-then-bit_shift-eq0-clause-exact {𝓁} : bigint-impl-Nat-shl_bits-returns-then-bit_shift-eq0-clause-exact-goal {𝓁}
+bigint-impl-Nat-shl_bits-returns-then-bit_shift-eq0-clause-exact it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let i_eq : now.i ≡ length it.args.self.now.v = omega only (inv.0, it.loop-i-test.is, it.len-n.ensures.value) in
+    let sh_eq : 64 * it.word_shift.result ≡ it.args.shift =
+      omega only (it.word_shift.is, it.bit_shift.is, it.if-bit_shift-eq0.is) in
+    let lw_eq : limb_weight it.word_shift.result ≡ 2 ^ it.args.shift =
+      limb_weight_bits it.word_shift.result ∙ ap (λ e. 2 ^ e) sh_eq in
+    it.normalized.ensures.exact
+    ∙ rw (i_eq, sym (nat_val_eq_number it.args.self.now.v), lw_eq) at inv.2
+
+pub bigint-impl-Nat-shl_bits-loop-i-2-init {𝓁} : bigint-impl-Nat-shl_bits-loop-i-2-init-goal {𝓁}
+bigint-impl-Nat-shl_bits-loop-i-2-init it =
+    let zinv = it.loop-z.invariant in
+    let z_eq : it.loop-z.z ≡ it.word_shift.result = omega only (zinv.0, it.loop-z-test.is) in
+    let bs = it.bit_shift.result in
+    let mp : it.mul_p.result ≡ 2 ^ bs =
+      omega only (it.mul_p.is, pow2_monotone bs 63 (omega only it.bit_shift.is)) in
+    (omega only,
+     omega only (rw z_eq at zinv.1),
+     rw mp (pow2_pos bs),
+     rw (value_below_zero it.args.self.now.v) (omega only zinv.2))
+
+pub bigint-impl-Nat-shl_bits-nonzero_rem-shifted {𝓁} : bigint-impl-Nat-shl_bits-nonzero_rem-shifted-goal {𝓁}
+bigint-impl-Nat-shl_bits-nonzero_rem-shifted it =
+    let bs = it.bit_shift.result in
+    let dp : it.div_p.result ≡ 2 ^ (64 - bs) =
+      omega only (rw it.inv.is at it.div_p.is, pow2_monotone (64 - bs) 63 (omega only it.if-bit_shift-eq0.is)) in
+    rw dp (pow2_pos (64 - bs))
+
+pub bigint-impl-Nat-shl_bits-nonzero_div-carry {𝓁} : bigint-impl-Nat-shl_bits-nonzero_div-carry-goal {𝓁}
+bigint-impl-Nat-shl_bits-nonzero_div-carry it =
+    let bs = it.bit_shift.result in
+    let dp : it.div_p.result ≡ 2 ^ (64 - bs) =
+      omega only (rw it.inv.is at it.div_p.is, pow2_monotone (64 - bs) 63 (omega only it.if-bit_shift-eq0.is)) in
+    rw dp (pow2_pos (64 - bs))
+
+pub bigint-impl-Nat-shl_bits-overflow_mul-shifted {𝓁} : bigint-impl-Nat-shl_bits-overflow_mul-shifted-goal {𝓁}
+bigint-impl-Nat-shl_bits-overflow_mul-shifted it =
+    let bs = it.bit_shift.result in
+    let mp : it.mul_p.result ≡ 2 ^ bs =
+      omega only (it.mul_p.is, pow2_monotone bs 63 (omega only it.bit_shift.is)) in
+    let dp : it.div_p.result ≡ 2 ^ (64 - bs) =
+      omega only (rw it.inv.is at it.div_p.is, pow2_monotone (64 - bs) 63 (omega only it.if-bit_shift-eq0.is)) in
+    let dm : it.div_p.result * it.mul_p.result ≡ RADIX =
+      rw (dp, mp, mul_comm (2 ^ (64 - bs)) (2 ^ bs)) (pow2_mul_complement bs (omega only it.bit_shift.is)) in
+    let bnd = u64_split_mod_mul_add_lt it.limb-w.result it.div_p.result it.mul_p.result
+      it.loop-i-2.carry (rw dp (pow2_pos (64 - bs))) dm it.loop-i-2.invariant.2 in
+    bnd.0
+
+pub bigint-impl-Nat-shl_bits-overflow_add-shifted {𝓁} : bigint-impl-Nat-shl_bits-overflow_add-shifted-goal {𝓁}
+bigint-impl-Nat-shl_bits-overflow_add-shifted it =
+    let bs = it.bit_shift.result in
+    let mp : it.mul_p.result ≡ 2 ^ bs =
+      omega only (it.mul_p.is, pow2_monotone bs 63 (omega only it.bit_shift.is)) in
+    let dp : it.div_p.result ≡ 2 ^ (64 - bs) =
+      omega only (rw it.inv.is at it.div_p.is, pow2_monotone (64 - bs) 63 (omega only it.if-bit_shift-eq0.is)) in
+    let dm : it.div_p.result * it.mul_p.result ≡ RADIX =
+      rw (dp, mp, mul_comm (2 ^ (64 - bs)) (2 ^ bs)) (pow2_mul_complement bs (omega only it.bit_shift.is)) in
+    let bnd = u64_split_mod_mul_add_lt it.limb-w.result it.div_p.result it.mul_p.result
+      it.loop-i-2.carry (rw dp (pow2_pos (64 - bs))) dm it.loop-i-2.invariant.2 in
+    bnd.1
+
+pub bigint-impl-Nat-shl_bits-loop-i-2-preserved {𝓁} : bigint-impl-Nat-shl_bits-loop-i-2-preserved-goal {𝓁}
+bigint-impl-Nat-shl_bits-loop-i-2-preserved it =
+    let now = it.loop-i-2 in
+    let inv = now.invariant in
+    let bs = it.bit_shift.result in
+    let mp : it.mul_p.result ≡ 2 ^ bs =
+      omega only (it.mul_p.is, pow2_monotone bs 63 (omega only it.bit_shift.is)) in
+    let dp : it.div_p.result ≡ 2 ^ (64 - bs) =
+      omega only (rw it.inv.is at it.div_p.is, pow2_monotone (64 - bs) 63 (omega only it.if-bit_shift-eq0.is)) in
+    let dm : it.div_p.result * it.mul_p.result ≡ RADIX =
+      rw (dp, mp, mul_comm (2 ^ (64 - bs)) (2 ^ bs)) (pow2_mul_complement bs (omega only it.bit_shift.is)) in
+    let c_lt : it.carry.result < it.mul_p.result =
+      rw it.carry.is (u64_split_div_lt it.limb-w.result it.div_p.result it.mul_p.result
+        it.limb-w.range (rw dp (pow2_pos (64 - bs))) dm) in
+    let sh_eq : it.args.shift ≡ 64 * it.word_shift.result + bs =
+      omega only (it.word_shift.is, it.bit_shift.is) in
+    let step = nat_val_shl_step now.out it.args.self.now.v it.word_shift.result bs it.args.shift
+      now.i it.mul_p.result it.div_p.result it.limb-w.result now.carry it.shifted.result it.carry.result
+      (omega only it.if-bit_shift-eq0.is) (omega only it.bit_shift.is) mp dp sh_eq
+      inv.1 it.limb-w.ensures.value it.shifted.is it.carry.is inv.3 in
+    (omega only (it.loop-i-2-test.is, it.i.is),
+     rw (it.push-2.ensures.value, length-append now.out (it.shifted.result ∷ [])) (omega only (inv.1, it.i.is)),
+     c_lt,
+     rw (it.push-2.ensures.value, it.i.is) step)
+
+pub bigint-impl-Nat-shl_bits-returns-clause-exact {𝓁} : bigint-impl-Nat-shl_bits-returns-clause-exact-goal {𝓁}
+bigint-impl-Nat-shl_bits-returns-clause-exact it =
+    let now = it.loop-i-2 in
+    let inv = now.invariant in
+    let i_eq : now.i ≡ length it.args.self.now.v =
+      omega only (inv.0, it.loop-i-2-test.is, it.len-n.ensures.value) in
+    let vb_full : value_below it.args.self.now.v now.i ≡ nat_val it.args.self.now.v =
+      rw i_eq (sym (nat_val_eq_number it.args.self.now.v)) in
+    let base_eq : nat_val now.out + now.carry * limb_weight (it.word_shift.result + now.i)
+                  ≡ nat_val it.args.self.now.v * (2 ^ it.args.shift) =
+      rw vb_full at inv.3 in
+    let nv : nat_val it.if-carry-ne0.out ≡ nat_val it.args.self.now.v * (2 ^ it.args.shift) =
+      elim it.if-carry-ne0.branch [
+      | inl way ↦
+          rw (way.out-is, way.push-then-carry-ne0.ensures.value, nat_val_snoc now.out now.carry, inv.1) base_eq
+      | inr way ↦
+          rw way.out-is (omega only (rw way.if-carry-ne0.is at base_eq))
+      ] in
+    it.normalized-2.ensures.exact ∙ nv
+
+-- ---- Nat::pow2_exp return Some
+
+pub bigint-impl-Nat-pow2_exp-returns-in-Some-clause-exact {𝓁} : bigint-impl-Nat-pow2_exp-returns-in-Some-clause-exact-goal {𝓁}
+bigint-impl-Nat-pow2_exp-returns-in-Some-clause-exact it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let i_eq : now.i ≡ it.last_idx.result = omega only (inv.0, it.loop-i-test.is) in
+    let vb0 : value_below it.args.self.now.v it.last_idx.result ≡ 0 = rw i_eq at inv.1 in
+    let n_eq : it.last_idx.result + 1 ≡ length it.args.self.now.v =
+      omega only (it.if-n-eq0.is, it.last_idx.is, it.len-n.ensures.value) in
+    let tz = it.trailing_zeros_u64-tz.result in
+    let tz_lt : tz < 64 = omega only it.if-tz-ge64.is in
+    let pm : 2 ^ tz ≤ 2 ^ 63 = pow2_monotone tz 63 (omega only tz_lt) in
+    let top_eq : it.limb-top.result ≡ 2 ^ tz = omega only (it.if-top-tz.is, pm) in
+    let nv : nat_val it.args.self.now.v ≡ 2 ^ (64 * it.last_idx.result + tz) =
+      nat_val_eq_number it.args.self.now.v
+      ∙ ap (value_below it.args.self.now.v) (sym n_eq)
+      ∙ value_below_suc it.args.self.now.v it.last_idx.result
+      ∙ rw (vb0, ← it.limb-top.ensures.value, top_eq, limb_weight_bits it.last_idx.result,
+            pow-add 2 (64 * it.last_idx.result) tz) (omega only) in
+    let base_eq : it.in_ok-base.field-0 ≡ 64 * it.last_idx.result =
+      let h = rw it.in_ok-base.is at it.checked_mul-base.ensures.value in
+      omega only h in
+    let k_eq : it.in-Some.field-0 ≡ 64 * it.last_idx.result + tz =
+      let h = rw it.in-Some.is at it.checked_add.ensures.value in
+      omega only (h, base_eq) in
+    rw k_eq nv
+
+-- ---- Nat::gcd
+
+pub bigint-impl-Nat-gcd-loop-y-preserved {𝓁} : bigint-impl-Nat-gcd-loop-y-preserved-goal {𝓁}
+bigint-impl-Nat-gcd-loop-y-preserved it =
+    let now = it.loop-y in
+    let inv = now.invariant in
+    let hdiv : it.div_limb-r.result.0 * now.y + it.div_limb-r.result.1 ≡ now.x =
+      omega only it.div_limb-r.ensures.exact in
+    (omega only it.loop-y-test.is,
+     λ d hdy hdr. inv.1 d (dvd_from_euclid d now.x now.y it.div_limb-r.result.0 it.div_limb-r.result.1 hdiv hdy hdr) hdy)
+
+pub bigint-impl-Nat-gcd-returns-then-len-le1-clause-dvd_a {𝓁} : bigint-impl-Nat-gcd-returns-then-len-le1-clause-dvd_a-goal {𝓁}
+bigint-impl-Nat-gcd-returns-then-len-le1-clause-dvd_a it =
+    let now = it.loop-y in
+    let inv = now.invariant in
+    let y0 : now.y ≡ 0 = it.loop-y-test.is in
+    let h = inv.1 now.x (dvd_refl now.x) (rw y0 (dvd-zero now.x)) in
+    rw it.word.ensures.value h.0
+
+pub bigint-impl-Nat-gcd-returns-then-len-le1-clause-dvd_b {𝓁} : bigint-impl-Nat-gcd-returns-then-len-le1-clause-dvd_b-goal {𝓁}
+bigint-impl-Nat-gcd-returns-then-len-le1-clause-dvd_b it =
+    let now = it.loop-y in
+    let inv = now.invariant in
+    let y0 : now.y ≡ 0 = it.loop-y-test.is in
+    let h = inv.1 now.x (dvd_refl now.x) (rw y0 (dvd-zero now.x)) in
+    rw it.word.ensures.value h.1
+
+pub bigint-impl-Nat-gcd-loop-a-init {𝓁} : bigint-impl-Nat-gcd-loop-a-init-goal {𝓁}
+bigint-impl-Nat-gcd-loop-a-init it =
+    let ha_pos : 0 < nat_val it.args.a.v = grind only (it.is_zero.ensures.value, it.if-is_zero.is) in
+    let hb_pos : 0 < nat_val it.args.b.v = grind only (it.is_zero-2.ensures.value, it.if-is_zero-2.is) in
+    let za = it.trailing_zeros-za.result in
+    let zb = it.trailing_zeros-zb.result in
+    let c = it.if-za-zb.common in
+    let c_le : (c ≤ za) × (c ≤ zb) =
+      elim it.if-za-zb.branch [
+      | inl way ↦ (rw way.common-is (omega only), rw way.common-is (omega only way.if-za-zb.is))
+      | inr way ↦ (rw way.common-is (omega only way.if-za-zb.is), rw way.common-is (omega only))
+      ] in
+    (rw it.shr_bits-a.ensures.exact (dvd_div_pos (2 ^ za) (nat_val it.args.a.v) ha_pos it.trailing_zeros-za.ensures.divides),
+     rw it.shr_bits-b.ensures.exact (dvd_div_pos (2 ^ zb) (nat_val it.args.b.v) hb_pos it.trailing_zeros-zb.ensures.divides),
+     λ d hda hdb.
+       (dvd_from_shr_common d (nat_val it.args.a.v) za c c_le.0
+          it.trailing_zeros-za.ensures.divides (rw it.shr_bits-a.ensures.exact at hda),
+        dvd_from_shr_common d (nat_val it.args.b.v) zb c c_le.1
+          it.trailing_zeros-zb.ensures.divides (rw it.shr_bits-b.ensures.exact at hdb)))
+
+pub bigint-impl-Nat-gcd-loop-y-then-len-le1-init {𝓁} : bigint-impl-Nat-gcd-loop-y-then-len-le1-init-goal {𝓁}
+bigint-impl-Nat-gcd-loop-y-then-len-le1-init it =
+    let inv = it.loop-a.invariant in
+    let a_eq : nat_val it.loop-a.a.v ≡ it.limb-x-then-len-le1.result =
+      nat_val_single_limb it.loop-a.a.v (omega only (it.len-2.ensures.value, it.if-len-le1-2.is))
+      ∙ sym it.limb-x-then-len-le1.ensures.value in
+    let b_eq : nat_val it.loop-a.b.v ≡ it.limb-y-then-len-le1.result =
+      nat_val_single_limb it.loop-a.b.v (omega only (it.len-then-len-le1-2.ensures.value, it.if-len-le1-then-len-le1-2.is))
+      ∙ sym it.limb-y-then-len-le1.ensures.value in
+    (rw a_eq at inv.0,
+     λ d hdx hdy. inv.2 d (rw a_eq hdx) (rw b_eq hdy))
+
+pub bigint-impl-Nat-gcd-loop-y-then-len-le1-preserved {𝓁} : bigint-impl-Nat-gcd-loop-y-then-len-le1-preserved-goal {𝓁}
+bigint-impl-Nat-gcd-loop-y-then-len-le1-preserved it =
+    let now = it.loop-y-then-len-le1 in
+    let inv = now.invariant in
+    let hdiv : it.div_limb-r-then-len-le1.result.0 * now.y + it.div_limb-r-then-len-le1.result.1 ≡ now.x =
+      omega only it.div_limb-r-then-len-le1.ensures.exact in
+    (omega only it.loop-y-then-len-le1-test.is,
+     λ d hdy hdr. inv.1 d (dvd_from_euclid d now.x now.y it.div_limb-r-then-len-le1.result.0 it.div_limb-r-then-len-le1.result.1 hdiv hdy hdr) hdy)
+
+pub bigint-impl-Nat-gcd-returns-then-len-le1-2-clause-dvd_a {𝓁} : bigint-impl-Nat-gcd-returns-then-len-le1-2-clause-dvd_a-goal {𝓁}
+bigint-impl-Nat-gcd-returns-then-len-le1-2-clause-dvd_a it =
+    let now = it.loop-y-then-len-le1 in
+    let inv = now.invariant in
+    let h = inv.1 now.x (dvd_refl now.x) (rw it.loop-y-then-len-le1-test.is (dvd-zero now.x)) in
+    rw (it.shl_bits.ensures.exact, it.word-then-len-le1.ensures.value) h.0
+
+pub bigint-impl-Nat-gcd-returns-then-ord-eq0-clause-dvd_a {𝓁} : bigint-impl-Nat-gcd-returns-then-ord-eq0-clause-dvd_a-goal {𝓁}
+bigint-impl-Nat-gcd-returns-then-ord-eq0-clause-dvd_a it =
+    let inv = it.loop-a.invariant in
+    let ab_eq : nat_val it.loop-a.a.v ≡ nat_val it.loop-a.b.v =
+      grind only (it.cmp_code-ord.ensures.exact, it.if-ord-eq0.is) in
+    let h = inv.2 (nat_val it.loop-a.a.v) (dvd_refl (nat_val it.loop-a.a.v)) (rw (← ab_eq) (dvd_refl (nat_val it.loop-a.a.v))) in
+    rw it.shl_bits-then-ord-eq0.ensures.exact h.0
+
+pub bigint-impl-Nat-gcd-returns-then-ord-eq0-clause-dvd_b {𝓁} : bigint-impl-Nat-gcd-returns-then-ord-eq0-clause-dvd_b-goal {𝓁}
+bigint-impl-Nat-gcd-returns-then-ord-eq0-clause-dvd_b it =
+    let inv = it.loop-a.invariant in
+    let ab_eq : nat_val it.loop-a.a.v ≡ nat_val it.loop-a.b.v =
+      grind only (it.cmp_code-ord.ensures.exact, it.if-ord-eq0.is) in
+    let h = inv.2 (nat_val it.loop-a.a.v) (dvd_refl (nat_val it.loop-a.a.v)) (rw (← ab_eq) (dvd_refl (nat_val it.loop-a.a.v))) in
+    rw it.shl_bits-then-ord-eq0.ensures.exact h.1
+
+pub bigint-impl-Nat-gcd-loop-a-preserved {𝓁} : bigint-impl-Nat-gcd-loop-a-preserved-goal {𝓁}
+bigint-impl-Nat-gcd-loop-a-preserved it =
+    let inv = it.loop-a.invariant in
+    elim it.if-ord-eq1.branch [
+    | inl way ↦
+        let lt_ab : nat_val it.loop-a.a.v < nat_val it.loop-a.b.v =
+          grind only (it.cmp_code-ord.ensures.exact, way.if-ord-eq1.is) in
+        let sub_h = way.sub_checked.ensures.ge_some (omega only lt_ab) in
+        let diff_eq : nat_val way.in-Some.field-0.v + nat_val it.loop-a.a.v ≡ nat_val it.loop-a.b.v =
+          rw way.in-Some.is at sub_h in
+        let diff_pos : 0 < nat_val way.in-Some.field-0.v = omega only (diff_eq, lt_ab) in
+        let b_pos : 0 < nat_val way.shr_bits-b-then-ord-eq1.result.v =
+          rw way.shr_bits-b-then-ord-eq1.ensures.exact
+            (dvd_div_pos (2 ^ way.trailing_zeros-tz.result) (nat_val way.in-Some.field-0.v) diff_pos
+              way.trailing_zeros-tz.ensures.divides) in
+        (rw way.a-v-is inv.0,
+         rw way.b-v-is b_pos,
+         λ d hda hdb.
+           let hda0 = rw way.a-v-is at hda in
+           let hdb0 = rw (way.b-v-is, way.shr_bits-b-then-ord-eq1.ensures.exact) at hdb in
+           inv.2 d hda0 (dvd_from_sub_shr d (nat_val it.loop-a.a.v) (nat_val it.loop-a.b.v)
+             (nat_val way.in-Some.field-0.v) way.trailing_zeros-tz.result diff_eq
+             way.trailing_zeros-tz.ensures.divides hda0 hdb0))
+    | inr way ↦
+        let gt_ab : nat_val it.loop-a.b.v < nat_val it.loop-a.a.v =
+          grind only (it.cmp_code-ord.ensures.exact, it.if-ord-eq0.is, way.if-ord-eq1.is) in
+        let sub_h = way.sub_checked-else-ord-eq1.ensures.ge_some (omega only gt_ab) in
+        let diff_eq : nat_val way.in-Some-sub_checked.field-0.v + nat_val it.loop-a.b.v ≡ nat_val it.loop-a.a.v =
+          rw way.in-Some-sub_checked.is at sub_h in
+        let diff_pos : 0 < nat_val way.in-Some-sub_checked.field-0.v = omega only (diff_eq, gt_ab) in
+        let a_pos : 0 < nat_val way.shr_bits-a-else-ord-eq1.result.v =
+          rw way.shr_bits-a-else-ord-eq1.ensures.exact
+            (dvd_div_pos (2 ^ way.trailing_zeros-tz-else-ord-eq1.result) (nat_val way.in-Some-sub_checked.field-0.v)
+              diff_pos way.trailing_zeros-tz-else-ord-eq1.ensures.divides) in
+        (rw way.a-v-is a_pos,
+         rw way.b-v-is inv.1,
+         λ d hda hdb.
+           let hdb0 = rw way.b-v-is at hdb in
+           let hda0 = rw (way.a-v-is, way.shr_bits-a-else-ord-eq1.ensures.exact) at hda in
+           inv.2 d (dvd_from_sub_shr d (nat_val it.loop-a.b.v) (nat_val it.loop-a.a.v)
+             (nat_val way.in-Some-sub_checked.field-0.v) way.trailing_zeros-tz-else-ord-eq1.result diff_eq
+             way.trailing_zeros-tz-else-ord-eq1.ensures.divides hdb0 hda0) hdb0)
+    ]

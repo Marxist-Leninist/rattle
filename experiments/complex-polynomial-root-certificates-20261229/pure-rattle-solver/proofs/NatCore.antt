@@ -1,0 +1,313 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod NatCore ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Limbs use AreLimbs, limb_weight, value_below
+from Rattle.poly_roots.crate.needs use
+    bigint-impl-Nat-normalized-loop-count-preserved-goal,
+    bigint-impl-Nat-normalized-invariant_of-result-goal,
+    bigint-impl-Nat-is_zero-returns-goal,
+    bigint-impl-Nat-is_one-returns-goal,
+    bigint-impl-Nat-is_even-returns-goal,
+    bigint-impl-Nat-limb-returns-goal,
+    bigint-impl-Nat-cmp_code-returns-then-na-nb-clause-exact-goal,
+    bigint-impl-Nat-cmp_code-returns-then-na-nb-2-clause-exact-goal,
+    bigint-impl-Nat-cmp_code-returns-then-a_i-b_i-clause-exact-goal,
+    bigint-impl-Nat-cmp_code-returns-then-a_i-b_i-2-clause-exact-goal,
+    bigint-impl-Nat-cmp_code-returns-clause-exact-goal,
+    bigint-impl-Nat-add-loop-i-init-goal,
+    bigint-impl-Nat-add-loop-i-preserved-goal,
+    bigint-impl-Nat-add-returns-clause-exact-goal,
+    bigint-impl-Nat-sub_checked-loop-i-init-goal,
+    bigint-impl-Nat-sub_checked-loop-i-preserved-goal,
+    bigint-impl-Nat-sub_checked-returns-then-borrow-ne0-clause-ge_some-goal,
+    bigint-impl-Nat-sub_checked-returns-clause-ge_some-goal
+from Rattle.poly_roots.crate.proofs.Arith use
+    are_limbs_of_all, found, nat_lt_dec, limb_weight_zero, nat_val_add_step, nat_val_eq_number,
+    nat_val_eq_zero_iff, nat_val_fits, nat_val_is_one_false_len, nat_val_is_one_false_val,
+    nat_val_is_one_true, nat_val_lt_of_len_lt, nat_val_mod2_cons, nat_val_snoc, nat_val_sub_step,
+    nat_val_trim_zero, value_below_lt_of_high_limb, value_below_past_len, value_below_same,
+    value_below_zero
+from Rattle.poly_roots.specs.Arith use nat_cmp, nat_val
+from native.Bool use eqb
+from native.List use get_elem?, get_or, get_or-eq_default, length, length-append, length-take_of_le
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Nat::normalized
+
+pub bigint-impl-Nat-normalized-loop-count-preserved {𝓁} :
+    bigint-impl-Nat-normalized-loop-count-preserved-goal {𝓁}
+bigint-impl-Nat-normalized-loop-count-preserved it =
+    let now = it.loop-count in
+    let size : length now.v ≡ it.i.result + 1 = omega only (now.invariant.0, it.i.is, it.loop-count-test.is) in
+    let zero_top : get_or now.v it.i.result 0 ≡ 0 =
+      rw it.deref.ensures.value at
+        (found it.deref.result.now it.i.result it.element-value.is ∙ it.if-deref-ne0.is) in
+    let i_eq : length now.v - 1 ≡ it.i.result = omega only size in
+    rw (it.pop.ensures.rest, i_eq)
+      (omega only (length-take_of_le it.i.result now.v (omega only size)),
+       nat_val_trim_zero now.v it.i.result size zero_top ∙ now.invariant.1,
+       omega only (length-take_of_le it.i.result now.v (omega only size), now.invariant.2, size))
+
+pub bigint-impl-Nat-normalized-invariant_of-result {𝓁} :
+    bigint-impl-Nat-normalized-invariant_of-result-goal {𝓁}
+bigint-impl-Nat-normalized-invariant_of-result it =
+    let now = it.loop-count in
+    elim it.after-loop-count.branch [
+    | inl way ↦
+        let idx : length now.v - 1 ≡ way.i.result = omega only (now.invariant.0, way.i.is) in
+        let h : get_or now.v way.i.result 0 ≡ way.element-value.value =
+          rw way.deref.ensures.value at (found way.deref.result.now way.i.result way.element-value.is) in
+        record { canonical = inr (rw (idx, h) (omega only way.if-deref-ne0.is)) }
+    | inr way ↦ record { canonical = inl (omega only (now.invariant.0, way.loop-count-test.is)) }
+    ]
+
+-- ---- Nat::is_zero, is_one, is_even, limb
+
+pub bigint-impl-Nat-is_zero-returns {𝓁} : bigint-impl-Nat-is_zero-returns-goal {𝓁}
+bigint-impl-Nat-is_zero-returns it =
+    it.is_empty.ensures.value ∙ sym (nat_val_eq_zero_iff it.args.self.now.v it.ranges.self-invariant.canonical)
+
+pub bigint-impl-Nat-is_one-returns {𝓁} : bigint-impl-Nat-is_one-returns-goal {𝓁}
+bigint-impl-Nat-is_one-returns it =
+    let v = it.args.self.now.v in
+    elim it.after-if-len-eq1.branch [
+    | inl way ↦
+        let len1 : length v ≡ 1 = sym it.len.ensures.value ∙ way.if-len-eq1.is in
+        let v0 : get_or v 0 0 ≡ 1 =
+          rw way.deref.ensures.value at (found way.deref.result.now 0 way.element-value.is ∙ way.if-deref-eq1.is) in
+        way.value-is ∙ sym (nat_val_is_one_true v len1 v0)
+    | inr way ↦
+        elim way.not-then-len-eq1.branch [
+        | inl ne_len ↦
+            let ne1 : ¬ (length v ≡ 1) = λ e. ne_len.if-len-eq1.is (it.len.ensures.value ∙ e) in
+            way.value-is ∙ sym (nat_val_is_one_false_len v it.ranges.self-invariant.canonical ne1)
+        | inr ne_val ↦
+            let len1 : length v ≡ 1 = sym it.len.ensures.value ∙ ne_val.if-len-eq1.is in
+            let v0 : get_or v 0 0 ≡ ne_val.element-value.value =
+              rw ne_val.deref.ensures.value at (found ne_val.deref.result.now 0 ne_val.element-value.is) in
+            let ne1 : ¬ (get_or v 0 0 ≡ 1) = λ e. ne_val.if-deref-eq1.is (sym v0 ∙ e) in
+            way.value-is ∙ sym (nat_val_is_one_false_val v len1 ne1)
+        ]
+    ]
+
+pub bigint-impl-Nat-is_even-returns {𝓁} : bigint-impl-Nat-is_even-returns-goal {𝓁}
+bigint-impl-Nat-is_even-returns it =
+    let v = it.args.self.now.v in
+    elim it.if-is_empty.branch [
+    | inl way ↦
+        let len0 : length v ≡ 0 = grind only (it.is_empty.ensures.value, way.if-is_empty.is) in
+        elim v as (λ xs. length xs ≡ 0 → it.if-is_empty.value ≡ eqb (nat_val xs % 2) 0) [
+        | [] ↦ λ _. way.value-is
+        | _ ∷ _ ↦ λ h. absurd (omega only h)
+        ] len0
+    | inr way ↦
+        let v0 : get_or v 0 0 ≡ way.element-value.value =
+          rw way.deref.ensures.value at (found way.deref.result.now 0 way.element-value.is) in
+        let len_pos : 0 < length v = grind only (it.is_empty.ensures.value, way.if-is_empty.is) in
+        elim v as (λ xs. 0 < length xs → get_or xs 0 0 ≡ way.element-value.value
+                     → it.if-is_empty.value ≡ eqb (nat_val xs % 2) 0) [
+        | [] ↦ λ h _. absurd (omega only h)
+        | x ∷ xs ↦ λ _ hx.
+            rw (nat_val_mod2_cons x xs) (grind only (way.value-is, hx))
+        ] len_pos v0
+    ]
+
+pub bigint-impl-Nat-limb-returns {𝓁} : bigint-impl-Nat-limb-returns-goal {𝓁}
+bigint-impl-Nat-limb-returns it =
+    let v = it.args.self.now.v in
+    elim it.if-i-len.branch [
+    | inl way ↦
+        way.value-is ∙ sym (rw way.deref.ensures.value at (found way.deref.result.now it.args.i way.element-value.is))
+    | inr way ↦
+        way.value-is ∙ sym (get_or-eq_default v 0 (omega only (it.len.ensures.value, way.if-i-len.is)))
+    ]
+
+-- ---- Nat::cmp_code
+
+pub bigint-impl-Nat-cmp_code-returns-then-na-nb-clause-exact {𝓁} :
+    bigint-impl-Nat-cmp_code-returns-then-na-nb-clause-exact-goal {𝓁}
+bigint-impl-Nat-cmp_code-returns-then-na-nb-clause-exact it =
+    let a = it.args.self.now.v in
+    let b = it.args.b.now.v in
+    let lt_len : length a < length b = omega only (it.len-na.ensures.value, it.len-nb.ensures.value, it.if-na-nb.is) in
+    let fit_a : AreLimbs a = are_limbs_of_all a it.ranges.self-v-facts.1 in
+    let lt_v : nat_val a < nat_val b = nat_val_lt_of_len_lt a b fit_a it.ranges.b-invariant.canonical lt_len in
+    grind only lt_v
+
+pub bigint-impl-Nat-cmp_code-returns-then-na-nb-2-clause-exact {𝓁} :
+    bigint-impl-Nat-cmp_code-returns-then-na-nb-2-clause-exact-goal {𝓁}
+bigint-impl-Nat-cmp_code-returns-then-na-nb-2-clause-exact it =
+    let a = it.args.self.now.v in
+    let b = it.args.b.now.v in
+    let lt_len : length b < length a = omega only (it.len-na.ensures.value, it.len-nb.ensures.value, it.if-na-nb-2.is) in
+    let fit_b : AreLimbs b = are_limbs_of_all b it.ranges.b-v-facts.1 in
+    let lt_v : nat_val b < nat_val a = nat_val_lt_of_len_lt b a fit_b it.ranges.self-invariant.canonical lt_len in
+    grind only lt_v
+
+pub bigint-impl-Nat-cmp_code-returns-then-a_i-b_i-clause-exact {𝓁} :
+    bigint-impl-Nat-cmp_code-returns-then-a_i-b_i-clause-exact-goal {𝓁}
+bigint-impl-Nat-cmp_code-returns-then-a_i-b_i-clause-exact it =
+    let a = it.args.self.now.v in
+    let b = it.args.b.now.v in
+    let inv = it.loop-i.invariant in
+    let fit_a : AreLimbs a = are_limbs_of_all a it.ranges.self-v-facts.1 in
+    let lt_i : get_or a it.i.result 0 < get_or b it.i.result 0 =
+      omega only (it.limb-a_i.ensures.value, it.limb-b_i.ensures.value, it.if-a_i-b_i.is) in
+    let lt_vb : value_below a (length a) < value_below b (length a) =
+      value_below_lt_of_high_limb a b it.i.result (length a) fit_a
+        (omega only (inv.0, it.loop-i-test.is, it.i.is)) lt_i
+        (λ k gt lt. inv.2 k (omega only (gt, it.i.is)) lt) in
+    let lt_v : nat_val a < nat_val b =
+      rw (nat_val_eq_number a, nat_val_eq_number b, ← inv.1) lt_vb in
+    grind only lt_v
+
+pub bigint-impl-Nat-cmp_code-returns-then-a_i-b_i-2-clause-exact {𝓁} :
+    bigint-impl-Nat-cmp_code-returns-then-a_i-b_i-2-clause-exact-goal {𝓁}
+bigint-impl-Nat-cmp_code-returns-then-a_i-b_i-2-clause-exact it =
+    let a = it.args.self.now.v in
+    let b = it.args.b.now.v in
+    let inv = it.loop-i.invariant in
+    let fit_b : AreLimbs b = are_limbs_of_all b it.ranges.b-v-facts.1 in
+    let lt_i : get_or b it.i.result 0 < get_or a it.i.result 0 =
+      omega only (it.limb-a_i.ensures.value, it.limb-b_i.ensures.value, it.if-a_i-b_i-2.is) in
+    let lt_vb : value_below b (length a) < value_below a (length a) =
+      value_below_lt_of_high_limb b a it.i.result (length a) fit_b
+        (omega only (inv.0, it.loop-i-test.is, it.i.is)) lt_i
+        (λ k gt lt. sym (inv.2 k (omega only (gt, it.i.is)) lt)) in
+    let lt_v : nat_val b < nat_val a =
+      rw (nat_val_eq_number a, nat_val_eq_number b, ← inv.1) lt_vb in
+    grind only lt_v
+
+pub bigint-impl-Nat-cmp_code-returns-clause-exact {𝓁} :
+    bigint-impl-Nat-cmp_code-returns-clause-exact-goal {𝓁}
+bigint-impl-Nat-cmp_code-returns-clause-exact it =
+    let a = it.args.self.now.v in
+    let b = it.args.b.now.v in
+    let inv = it.loop-i.invariant in
+    let eq_vb : value_below a (length a) ≡ value_below b (length a) =
+      value_below_same a b (length a) (λ k lt. inv.2 k (omega only it.loop-i-test.is) lt) in
+    let eq_v : nat_val a ≡ nat_val b =
+      rw (nat_val_eq_number a, nat_val_eq_number b, ← inv.1) eq_vb in
+    grind only eq_v
+
+-- ---- Nat::add
+
+pub bigint-impl-Nat-add-loop-i-init {𝓁} : bigint-impl-Nat-add-loop-i-init-goal {𝓁}
+bigint-impl-Nat-add-loop-i-init it =
+    (omega only, omega only, rw it.new-out.ensures.value refl,
+     rw (it.new-out.ensures.value, value_below_zero it.args.self.now.v, value_below_zero it.args.b.now.v) (omega only))
+
+pub bigint-impl-Nat-add-loop-i-preserved {𝓁} : bigint-impl-Nat-add-loop-i-preserved-goal {𝓁}
+bigint-impl-Nat-add-loop-i-preserved it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let step_eq : it.add_carry-lo.result.0 + 18446744073709551616 * it.add_carry-lo.result.1
+                  ≡ get_or it.args.self.now.v now.i 0 + get_or it.args.b.now.v now.i 0 + now.carry =
+      omega only (it.add_carry-lo.ensures.exact, it.limb.ensures.value, it.limb-2.ensures.value) in
+    (omega only (it.loop-i-test.is, it.i.is),
+     it.add_carry-lo.ensures.carry,
+     rw (it.push.ensures.value, length-append now.out (it.add_carry-lo.result.0 ∷ [])) (omega only (inv.2, it.i.is)),
+     rw (it.push.ensures.value, it.i.is)
+       (nat_val_add_step now.out it.args.self.now.v it.args.b.now.v now.i
+          it.add_carry-lo.result.0 now.carry it.add_carry-lo.result.1 inv.2 step_eq inv.3))
+
+pub bigint-impl-Nat-add-returns-clause-exact {𝓁} : bigint-impl-Nat-add-returns-clause-exact-goal {𝓁}
+bigint-impl-Nat-add-returns-clause-exact it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let a = it.args.self.now.v in
+    let b = it.args.b.now.v in
+    let i_eq_n : now.i ≡ it.if-na-nb.n = omega only (inv.0, it.loop-i-test.is) in
+    let na_le : length a ≤ now.i =
+      elim it.if-na-nb.branch [
+      | inl way ↦ omega only (it.len-na.ensures.value, it.len-nb.ensures.value, way.if-na-nb.is, way.n-is, i_eq_n)
+      | inr way ↦ omega only (it.len-na.ensures.value, it.len-nb.ensures.value, way.if-na-nb.is, way.n-is, i_eq_n)
+      ] in
+    let nb_le : length b ≤ now.i =
+      elim it.if-na-nb.branch [
+      | inl way ↦ omega only (it.len-na.ensures.value, it.len-nb.ensures.value, way.if-na-nb.is, way.n-is, i_eq_n)
+      | inr way ↦ omega only (it.len-na.ensures.value, it.len-nb.ensures.value, way.if-na-nb.is, way.n-is, i_eq_n)
+      ] in
+    let va : value_below a now.i ≡ nat_val a = value_below_past_len a now.i na_le ∙ sym (nat_val_eq_number a) in
+    let vb : value_below b now.i ≡ nat_val b = value_below_past_len b now.i nb_le ∙ sym (nat_val_eq_number b) in
+    let out_eq : nat_val it.if-carry-gt0.out ≡ nat_val a + nat_val b =
+      elim it.if-carry-gt0.branch [
+      | inl way ↦
+          rw (way.out-is, way.push-then-carry-gt0.ensures.value, nat_val_snoc now.out now.carry, inv.2)
+            (omega only (inv.3, va, vb))
+      | inr way ↦
+          let c0 : now.carry ≡ 0 = omega only way.if-carry-gt0.is in rw way.out-is (omega only (rw c0 at inv.3, va, vb))
+      ] in
+    it.normalized.ensures.exact ∙ out_eq
+
+-- ---- Nat::sub_checked
+
+pub bigint-impl-Nat-sub_checked-loop-i-init {𝓁} : bigint-impl-Nat-sub_checked-loop-i-init-goal {𝓁}
+bigint-impl-Nat-sub_checked-loop-i-init it =
+    (omega only, omega only, rw it.new-out.ensures.value refl,
+     rw (it.new-out.ensures.value, value_below_zero it.args.self.now.v, value_below_zero it.args.b.now.v) (omega only))
+
+pub bigint-impl-Nat-sub_checked-loop-i-preserved {𝓁} : bigint-impl-Nat-sub_checked-loop-i-preserved-goal {𝓁}
+bigint-impl-Nat-sub_checked-loop-i-preserved it =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let step_eq : it.sub_borrow-lo.result.0 + get_or it.args.b.now.v now.i 0 + now.borrow
+                  ≡ get_or it.args.self.now.v now.i 0 + 18446744073709551616 * it.sub_borrow-lo.result.1 =
+      omega only (it.sub_borrow-lo.ensures.exact, it.limb.ensures.value, it.limb-2.ensures.value) in
+    (omega only (it.loop-i-test.is, it.i.is),
+     it.sub_borrow-lo.ensures.borrow,
+     rw (it.push.ensures.value, length-append now.out (it.sub_borrow-lo.result.0 ∷ [])) (omega only (inv.2, it.i.is)),
+     rw (it.push.ensures.value, it.i.is)
+       (nat_val_sub_step now.out it.args.self.now.v it.args.b.now.v now.i
+          it.sub_borrow-lo.result.0 now.borrow it.sub_borrow-lo.result.1 inv.2 step_eq inv.3))
+
+pub bigint-impl-Nat-sub_checked-returns-then-borrow-ne0-clause-ge_some {𝓁} :
+    bigint-impl-Nat-sub_checked-returns-then-borrow-ne0-clause-ge_some-goal {𝓁}
+bigint-impl-Nat-sub_checked-returns-then-borrow-ne0-clause-ge_some it le_ba =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let a = it.args.self.now.v in
+    let b = it.args.b.now.v in
+    let i_eq : now.i ≡ length a = omega only (inv.0, it.loop-i-test.is, it.len-n.ensures.value) in
+    let nb_le : length b ≤ length a =
+      let fit_a : AreLimbs a = are_limbs_of_all a it.ranges.self-v-facts.1 in
+      elim (nat_lt_dec (length a) (length b)) [
+      | inl lt_ab ↦
+          absurd (omega only (le_ba, nat_val_lt_of_len_lt a b fit_a it.ranges.b-invariant.canonical lt_ab))
+      | inr nlt ↦ omega only nlt
+      ] in
+    let va : value_below a now.i ≡ nat_val a = rw i_eq (sym (nat_val_eq_number a)) in
+    let vb : value_below b now.i ≡ nat_val b =
+      value_below_past_len b now.i (omega only (nb_le, i_eq)) ∙ sym (nat_val_eq_number b) in
+    let out_fits : nat_val now.out < limb_weight now.i =
+      rw (← inv.2) (nat_val_fits now.out (are_limbs_of_all now.out it.ranges-loop-i.out-facts.1)) in
+    let b1 : now.borrow ≡ 1 = omega only (inv.1, it.if-borrow-ne0.is) in
+    omega only (rw b1 at inv.3, va, vb, out_fits, le_ba)
+
+pub bigint-impl-Nat-sub_checked-returns-clause-ge_some {𝓁} :
+    bigint-impl-Nat-sub_checked-returns-clause-ge_some-goal {𝓁}
+bigint-impl-Nat-sub_checked-returns-clause-ge_some it le_ba =
+    let now = it.loop-i in
+    let inv = now.invariant in
+    let a = it.args.self.now.v in
+    let b = it.args.b.now.v in
+    let i_eq : now.i ≡ length a = omega only (inv.0, it.loop-i-test.is, it.len-n.ensures.value) in
+    let nb_le : length b ≤ length a =
+      let fit_a : AreLimbs a = are_limbs_of_all a it.ranges.self-v-facts.1 in
+      elim (nat_lt_dec (length a) (length b)) [
+      | inl lt_ab ↦
+          absurd (omega only (le_ba, nat_val_lt_of_len_lt a b fit_a it.ranges.b-invariant.canonical lt_ab))
+      | inr nlt ↦ omega only nlt
+      ] in
+    let va : value_below a now.i ≡ nat_val a = rw i_eq (sym (nat_val_eq_number a)) in
+    let vb : value_below b now.i ≡ nat_val b =
+      value_below_past_len b now.i (omega only (nb_le, i_eq)) ∙ sym (nat_val_eq_number b) in
+    omega only (it.normalized.ensures.exact, rw it.if-borrow-ne0.is at inv.3, va, vb)

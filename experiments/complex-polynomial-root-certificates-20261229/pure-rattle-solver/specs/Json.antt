@@ -1,0 +1,110 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Formal RFC 8259 lexical, escape, UTF-16 surrogate, strict integer/rational,
+-- whitespace-skipping, and byte-slice equality specifications for src/json.rt.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, leb, length, ltb, true, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌,
+    ◌≡◌, ◌≤◌
+
+-- RFC 8259 §2 insignificant whitespace: SP (0x20), HT (0x09), LF (0x0A), CR (0x0D).
+abbrev pub spec_is_ws : ℕ → Bool
+spec_is_ws b =
+    cond (eqb b 32) true (cond (eqb b 9) true (cond (eqb b 10) true (eqb b 13)))
+
+-- ASCII decimal digits '0'..'9' (48..57) and nonzero digits '1'..'9' (49..57).
+abbrev pub spec_is_digit : ℕ → Bool
+spec_is_digit b = cond (leb 48 b) (leb b 57) false
+
+abbrev pub spec_is_nonzero_digit : ℕ → Bool
+spec_is_nonzero_digit b = cond (leb 49 b) (leb b 57) false
+
+abbrev pub spec_all_digits : List ℕ → Bool
+spec_all_digits [] = true
+spec_all_digits (b ∷ bs) = cond (spec_is_digit b) (spec_all_digits bs) false
+
+-- RFC 8259 §6 unsigned integer grammar: "0" or [1-9][0-9]* (no leading zeros).
+abbrev pub spec_strict_nat_bytes : List ℕ → Bool
+spec_strict_nat_bytes [] = false
+spec_strict_nat_bytes (b ∷ []) = spec_is_digit b
+spec_strict_nat_bytes (b ∷ c ∷ rest) =
+    cond (spec_is_nonzero_digit b) (spec_all_digits (c ∷ rest)) false
+
+-- RFC 8259 §6 signed integer grammar: optional '-' followed by strict unsigned integer.
+abbrev pub spec_strict_int_bytes : List ℕ → Bool
+spec_strict_int_bytes [] = false
+spec_strict_int_bytes (b ∷ rest) =
+    cond (eqb b 45) (spec_strict_nat_bytes rest) (spec_strict_nat_bytes (b ∷ rest))
+
+-- Strictly positive canonical unsigned integer: [1-9][0-9]* (rejects "0" and leading zeros).
+abbrev pub spec_pos_nat_bytes : List ℕ → Bool
+spec_pos_nat_bytes [] = false
+spec_pos_nat_bytes (b ∷ rest) = cond (spec_is_nonzero_digit b) (spec_all_digits rest) false
+
+-- RFC 8259 §7 hexadecimal digit value in 0..15, or 16 if not a hex digit.
+abbrev pub spec_hex_nibble : ℕ → ℕ
+spec_hex_nibble b =
+    cond (spec_is_digit b) (b - 48)
+      (cond (cond (leb 65 b) (leb b 70) false) (b - 55)
+        (cond (cond (leb 97 b) (leb b 102) false) (b - 87) 16))
+
+-- Decode 4 hex bytes into a 16-bit UTF-16 code unit (0..65535), or 65536 on invalid hex.
+abbrev pub spec_decode_hex4 : ℕ → ℕ → ℕ → ℕ → ℕ
+spec_decode_hex4 h0 h1 h2 h3 =
+    cond (ltb (spec_hex_nibble h0) 16)
+      (cond (ltb (spec_hex_nibble h1) 16)
+        (cond (ltb (spec_hex_nibble h2) 16)
+          (cond (ltb (spec_hex_nibble h3) 16)
+            (spec_hex_nibble h0 * 4096 + spec_hex_nibble h1 * 256
+             + spec_hex_nibble h2 * 16 + spec_hex_nibble h3)
+            65536)
+          65536)
+        65536)
+      65536
+
+abbrev pub spec_is_high_surrogate : ℕ → Bool
+spec_is_high_surrogate u = cond (leb 55296 u) (leb u 56319) false
+
+abbrev pub spec_is_low_surrogate : ℕ → Bool
+spec_is_low_surrogate u = cond (leb 56320 u) (leb u 57343) false
+
+-- Decode UTF-16 surrogate pair (hi in 0xD800..=0xDBFF, lo in 0xDC00..=0xDFFF)
+-- into supplementary Unicode scalar value in 0x10000..=0x10FFFF, or 0 if invalid.
+abbrev pub spec_decode_surrogate_pair : ℕ → ℕ → ℕ
+spec_decode_surrogate_pair hi lo =
+    cond (spec_is_high_surrogate hi)
+      (cond (spec_is_low_surrogate lo)
+        (65536 + (hi - 55296) * 1024 + (lo - 56320))
+        0)
+      0
+
+-- RFC 8259 §7 simple string escape table: returns unescaped byte (< 256) or 256 if invalid.
+abbrev pub spec_simple_escape : ℕ → ℕ
+spec_simple_escape b =
+    cond (eqb b 34) 34
+      (cond (eqb b 92) 92
+        (cond (eqb b 47) 47
+          (cond (eqb b 98) 8
+            (cond (eqb b 102) 12
+              (cond (eqb b 110) 10
+                (cond (eqb b 114) 13
+                  (cond (eqb b 116) 9 256)))))))
+
+-- RFC 8259 §7 characters that MUST be escaped in emitted JSON strings.
+abbrev pub spec_needs_json_escape : ℕ → Bool
+spec_needs_json_escape b =
+    cond (ltb b 32) true (cond (eqb b 34) true (eqb b 92))
+
+-- Length of the maximal leading RFC 8259 whitespace prefix.
+abbrev pub spec_ws_prefix_len : List ℕ → ℕ
+spec_ws_prefix_len [] = 0
+spec_ws_prefix_len (b ∷ bs) = cond (spec_is_ws b) (1 + spec_ws_prefix_len bs) 0
+
+-- Exact byte-slice equality.
+abbrev pub spec_bytes_eq : List ℕ → List ℕ → Bool
+spec_bytes_eq [] [] = true
+spec_bytes_eq [] (_ ∷ _) = false
+spec_bytes_eq (_ ∷ _) [] = false
+spec_bytes_eq (a ∷ as_) (b ∷ bs) = cond (eqb a b) (spec_bytes_eq as_ bs) false

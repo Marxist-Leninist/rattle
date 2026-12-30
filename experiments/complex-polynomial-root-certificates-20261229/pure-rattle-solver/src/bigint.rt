@@ -12,41 +12,69 @@ use crate::proved_core::{
     sub_borrow,
 };
 
-#[derive(Clone, PartialEq, Eq, Drop)]
+ghost { from native.List use get_or };
+ghost { from Rattle.core.specs.Traits.Clone use Equal, always };
+ghost { from std.Bool use cond, false, true };
+ghost {
+    from Rattle.poly_roots.specs.Arith use
+        nat_val, nat_canonical, nat_cmp, nat_dvd,
+        IntZ, int_val_of, int_val_raw, int_canonical, int_sign, int_cmp,
+        ℚ, rat_of_parts, rat_val_raw, rat_sign, rat_cmp,
+        Gauss, mk_gauss, gauss_zero, gauss_one, gauss_neg, gauss_add, gauss_sub, gauss_mul,
+        gauss_norm, gauss_div, gauss_l1, gauss_det,
+        q_zero, q_one, q_nat, q_frac, q_neg, q_abs, q_add, q_sub, q_mul, q_div, q_pow,
+        q_min, q_max, q_le, q_lt, q_leb, q_ltb, q_eqb,
+        z_zero, z_one, z_of_nat, z_neg, z_add, z_sub, z_mul
+};
+
+#[derive(PartialEq, Eq, Drop)]
 pub(crate) struct Nat {
     pub(crate) v: Vec<u64>,
+    ghost canonical: { nat_canonical v },
+}
+
+impl Clone for Nat {
+    ghost is_clone = { Equal };
+    ghost exact = { always };
+
+    fn clone(&self) -> Nat {
+        Nat { v: self.v.clone() }
+    }
 }
 
 impl Nat {
-    pub(crate) fn normalized(mut v: Vec<u64>) -> Nat {
-        loop {
-            let n = v.len();
-            if n == 0 {
+    #[total]
+    pub(crate) fn normalized(mut v: Vec<u64>) -> Nat
+        ensures exact { nat_val result.v ≡ nat_val v }
+        ensures length_bound { length result.v ≤ length v }
+    {
+        let mut count = v.len();
+        while count > 0 {
+            let i = count - 1;
+            if v[i] != 0 {
                 break;
             }
-            let last_idx = n - 1;
-            let last_val = match v.get(last_idx) {
-                Some(x) => *x,
-                None => break,
-            };
-            if last_val == 0 {
-                let _ = v.pop();
-            } else {
-                break;
-            }
+            let _ = v.pop();
+            count = i;
         }
         Nat { v }
     }
 
-    pub(crate) fn zero() -> Nat {
+    pub(crate) fn zero() -> Nat
+        ensures { nat_val result.v ≡ 0 }
+    {
         Nat { v: Vec::new() }
     }
 
-    pub(crate) fn one() -> Nat {
+    pub(crate) fn one() -> Nat
+        ensures { nat_val result.v ≡ 1 }
+    {
         Nat { v: vec![1u64] }
     }
 
-    pub(crate) fn word(a: u64) -> Nat {
+    pub(crate) fn word(a: u64) -> Nat
+        ensures { nat_val result.v ≡ a }
+    {
         if a == 0 {
             Self::zero()
         } else {
@@ -54,36 +82,42 @@ impl Nat {
         }
     }
 
-    pub(crate) fn is_zero(&self) -> bool {
+    #[total]
+    pub(crate) fn is_zero(&self) -> bool
+        ensures { result ≡ eqb (nat_val self.now.v) 0 }
+    {
         self.v.is_empty()
     }
 
-    pub(crate) fn is_one(&self) -> bool {
-        if self.v.len() != 1 {
-            return false;
-        }
-        match self.v.get(0) {
-            Some(x) => *x == 1,
-            None => false,
+    #[total]
+    pub(crate) fn is_one(&self) -> bool
+        ensures { result ≡ eqb (nat_val self.now.v) 1 }
+    {
+        self.v.len() == 1 && self.v[0] == 1
+    }
+
+    #[total]
+    pub(crate) fn is_even(&self) -> bool
+        ensures { result ≡ eqb (nat_val self.now.v % 2) 0 }
+    {
+        if self.v.is_empty() {
+            true
+        } else {
+            (self.v[0] % 2u64) == 0
         }
     }
 
-    pub(crate) fn is_even(&self) -> bool {
-        match self.v.get(0) {
-            Some(x) => (*x & 1u64) == 0,
-            None => true,
-        }
-    }
-
-    pub(crate) fn limb(&self, i: usize) -> u64 {
-        match self.v.get(i) {
-            Some(x) => *x,
-            None => 0,
-        }
+    #[total]
+    pub(crate) fn limb(&self, i: usize) -> u64
+        ensures { result ≡ get_or self.now.v i 0 }
+    {
+        if i < self.v.len() { self.v[i] } else { 0 }
     }
 
     /// Compare magnitudes: 0 => equal, 1 => self < other, 2 => self > other.
+    #[total]
     pub(crate) fn cmp_code(&self, b: &Nat) -> u64
+        ensures exact { result ≡ nat_cmp (nat_val self.now.v) (nat_val b.now.v) }
         ensures bound { result ≤ 2 }
     {
         let na = self.v.len();
@@ -109,7 +143,9 @@ impl Nat {
         0
     }
 
-    pub(crate) fn add(&self, b: &Nat) -> Nat {
+    pub(crate) fn add(&self, b: &Nat) -> Nat
+        ensures exact { nat_val result.v ≡ nat_val self.now.v + nat_val b.now.v }
+    {
         let na = self.v.len();
         let nb = b.v.len();
         let n = if na > nb { na } else { nb };
@@ -117,14 +153,10 @@ impl Nat {
         let mut carry: u64 = 0;
         let mut i: usize = 0;
         while i < n {
-            let c = if carry <= 1 { carry } else { 0 };
-            let (lo, hi) = add_carry(self.limb(i), b.limb(i), c);
+            let (lo, hi) = add_carry(self.limb(i), b.limb(i), carry);
             out.push(lo);
             carry = hi;
-            i = match i.checked_add(1) {
-                Some(next) => next,
-                None => break,
-            };
+            i += 1;
         }
         if carry > 0 {
             out.push(carry);
@@ -132,7 +164,13 @@ impl Nat {
         Self::normalized(out)
     }
 
-    pub(crate) fn sub_checked(&self, b: &Nat) -> Option<Nat> {
+    pub(crate) fn sub_checked(&self, b: &Nat) -> Option<Nat>
+        ensures lt_none { nat_val self.now.v < nat_val b.now.v → result ≡ None }
+        ensures ge_some {
+            nat_val b.now.v ≤ nat_val self.now.v →
+              elim result [ None ↦ ⊥ | Some d ↦ nat_val d.v + nat_val b.now.v ≡ nat_val self.now.v ]
+        }
+    {
         if self.cmp_code(b) == 1 {
             return None;
         }
@@ -141,14 +179,10 @@ impl Nat {
         let mut borrow: u64 = 0;
         let mut i: usize = 0;
         while i < n {
-            let br = if borrow <= 1 { borrow } else { 0 };
-            let (lo, hi) = sub_borrow(self.limb(i), b.limb(i), br);
+            let (lo, hi) = sub_borrow(self.limb(i), b.limb(i), borrow);
             out.push(lo);
             borrow = hi;
-            i = match i.checked_add(1) {
-                Some(next) => next,
-                None => break,
-            };
+            i += 1;
         }
         if borrow != 0 {
             return None;
@@ -156,24 +190,20 @@ impl Nat {
         Some(Self::normalized(out))
     }
 
-    pub(crate) fn mul(&self, b: &Nat) -> Nat {
+    pub(crate) fn mul(&self, b: &Nat) -> Nat
+        ensures exact { nat_val result.v ≡ nat_val self.now.v * nat_val b.now.v }
+    {
         if self.is_zero() || b.is_zero() {
             return Self::zero();
         }
         let na = self.v.len();
         let nb = b.v.len();
-        let total_len = match na.checked_add(nb) {
-            Some(t) => t,
-            None => return Self::zero(),
-        };
+        let total_len = na + nb;
         let mut out: Vec<u64> = Vec::new();
         let mut k: usize = 0;
         while k < total_len {
             out.push(0u64);
-            k = match k.checked_add(1) {
-                Some(next) => next,
-                None => break,
-            };
+            k += 1;
         }
         let mut i: usize = 0;
         while i < na {
@@ -181,38 +211,22 @@ impl Nat {
             let mut carry: u64 = 0;
             let mut j: usize = 0;
             while j < nb {
-                let idx = match i.checked_add(j) {
-                    Some(x) => x,
-                    None => break,
-                };
-                let cur = match out.get(idx) {
-                    Some(v) => *v,
-                    None => 0,
-                };
+                let idx = i + j;
+                let cur = out[idx];
                 let (lo, hi) = mul_add(ai, b.limb(j), cur, carry);
-                if let Some(slot) = out.get_mut(idx) {
-                    *slot = lo;
-                }
+                out[idx] = lo;
                 carry = hi;
-                j = match j.checked_add(1) {
-                    Some(next) => next,
-                    None => break,
-                };
+                j += 1;
             }
-            if let Some(end_idx) = i.checked_add(nb) {
-                if let Some(slot) = out.get_mut(end_idx) {
-                    *slot = carry;
-                }
-            }
-            i = match i.checked_add(1) {
-                Some(next) => next,
-                None => break,
-            };
+            out[i + nb] = carry;
+            i += 1;
         }
         Self::normalized(out)
     }
 
-    pub(crate) fn mul_word(&self, b: u64) -> Nat {
+    pub(crate) fn mul_word(&self, b: u64) -> Nat
+        ensures exact { nat_val result.v ≡ nat_val self.now.v * b }
+    {
         if b == 0 || self.is_zero() {
             return Self::zero();
         }
@@ -224,10 +238,7 @@ impl Nat {
             let (lo, hi) = mul_add(self.limb(i), b, 0, carry);
             out.push(lo);
             carry = hi;
-            i = match i.checked_add(1) {
-                Some(next) => next,
-                None => break,
-            };
+            i += 1;
         }
         if carry > 0 {
             out.push(carry);
@@ -235,7 +246,9 @@ impl Nat {
         Self::normalized(out)
     }
 
-    pub(crate) fn shl1(&self) -> Nat {
+    pub(crate) fn shl1(&self) -> Nat
+        ensures exact { nat_val result.v ≡ 2 * nat_val self.now.v }
+    {
         if self.is_zero() {
             return Self::zero();
         }
@@ -244,15 +257,11 @@ impl Nat {
         let mut carry: u64 = 0;
         let mut i: usize = 0;
         while i < n {
-            let c = if carry <= 1 { carry } else { 0 };
             let x = self.limb(i);
-            let (lo, hi) = add_carry(x, x, c);
+            let (lo, hi) = add_carry(x, x, carry);
             out.push(lo);
             carry = hi;
-            i = match i.checked_add(1) {
-                Some(next) => next,
-                None => break,
-            };
+            i += 1;
         }
         if carry > 0 {
             out.push(carry);
@@ -260,7 +269,9 @@ impl Nat {
         Self::normalized(out)
     }
 
-    pub(crate) fn shr1(&self) -> Nat {
+    pub(crate) fn shr1(&self) -> Nat
+        ensures exact { nat_val result.v ≡ nat_val self.now.v / 2 }
+    {
         if self.is_zero() {
             return Self::zero();
         }
@@ -269,69 +280,66 @@ impl Nat {
         let mut k: usize = 0;
         while k < n {
             out.push(0u64);
-            k = match k.checked_add(1) {
-                Some(next) => next,
-                None => break,
-            };
+            k += 1;
         }
         let mut hi_bit: u64 = 0;
         let mut i = n;
         while i > 0 {
             i = i - 1;
-            let hb = if hi_bit <= 1 { hi_bit } else { 0 };
-            let (q, r) = shr1_limb(self.limb(i), hb);
-            if let Some(slot) = out.get_mut(i) {
-                *slot = q;
-            }
+            let (q, r) = shr1_limb(self.limb(i), hi_bit);
+            out[i] = q;
             hi_bit = r;
         }
         Self::normalized(out)
     }
 
-    pub(crate) fn pow2(bits: usize) -> Nat {
+    pub(crate) fn pow2(bits: usize) -> Nat
+        ensures exact { nat_val result.v ≡ 2 ^ bits }
+    {
         let words = bits / 64;
         let rem_bits = bits % 64;
         let mut v: Vec<u64> = Vec::new();
         let mut i: usize = 0;
         while i < words {
             v.push(0u64);
-            i = match i.checked_add(1) {
-                Some(next) => next,
-                None => break,
-            };
+            i += 1;
         }
-        let top = if rem_bits < 64 {
-            1u64 << rem_bits
-        } else {
-            1u64
-        };
+        let top = 1u64 << rem_bits;
         v.push(top);
-        Nat { v }
+        Self::normalized(v)
     }
 
-    pub(crate) fn shift_add_bit(&mut self, bit: u64) {
-        let mut carry = if bit <= 1 { bit } else { 0 };
+    pub(crate) fn shift_add_bit(&mut self, bit: u64)
+        requires { bit ≤ 1 }
+        ensures exact { nat_val self.new.v ≡ 2 * nat_val self.old.v + bit }
+    {
+        let mut out: Vec<u64> = Vec::new();
+        let mut carry = bit;
         let n = self.v.len();
         let mut i: usize = 0;
         while i < n {
             let x = self.limb(i);
-            let c = if carry <= 1 { carry } else { 0 };
-            let (lo, hi) = add_carry(x, x, c);
-            if let Some(slot) = self.v.get_mut(i) {
-                *slot = lo;
-            }
+            let (lo, hi) = add_carry(x, x, carry);
+            out.push(lo);
             carry = hi;
-            i = match i.checked_add(1) {
-                Some(next) => next,
-                None => break,
-            };
+            i += 1;
         }
         if carry > 0 {
-            self.v.push(carry);
+            out.push(carry);
         }
+        *self = Self::normalized(out);
     }
 
-    pub(crate) fn div_word(&self, d: u64) -> Option<(Nat, u64)> {
+    pub(crate) fn div_word(&self, d: u64) -> Option<(Nat, u64)>
+        ensures zero_none { d ≡ 0 → result ≡ None }
+        ensures pos_exact {
+            0 < d →
+              elim result [
+                None ↦ ⊥
+              | Some qr ↦ (nat_val qr.0.v * d + qr.1 ≡ nat_val self.now.v) × (qr.1 < d)
+              ]
+        }
+    {
         if d == 0 {
             return None;
         }
@@ -343,26 +351,31 @@ impl Nat {
         let mut k: usize = 0;
         while k < n {
             out.push(0u64);
-            k = match k.checked_add(1) {
-                Some(next) => next,
-                None => break,
-            };
+            k += 1;
         }
         let mut rem: u64 = 0;
         let mut i = n;
         while i > 0 {
             i = i - 1;
-            let hi = if rem < d { rem } else { 0 };
-            let (q, r) = div_limb(hi, self.limb(i), d);
-            if let Some(slot) = out.get_mut(i) {
-                *slot = q;
-            }
+            let (q, r) = div_limb(rem, self.limb(i), d);
+            out[i] = q;
             rem = r;
         }
         Some((Self::normalized(out), rem))
     }
 
-    pub(crate) fn div_rem(&self, b: &Nat) -> Option<(Nat, Nat)> {
+    pub(crate) fn div_rem(&self, b: &Nat) -> Option<(Nat, Nat)>
+        ensures zero_none { nat_val b.now.v ≡ 0 → result ≡ None }
+        ensures pos_exact {
+            0 < nat_val b.now.v →
+              elim result [
+                None ↦ ⊥
+              | Some qr ↦
+                  (nat_val qr.0.v * nat_val b.now.v + nat_val qr.1.v ≡ nat_val self.now.v)
+                  × (nat_val qr.1.v < nat_val b.now.v)
+              ]
+        }
+    {
         if b.is_zero() {
             return None;
         }
@@ -384,52 +397,52 @@ impl Nat {
         let mut k: usize = 0;
         while k < n {
             quotient.push(0u64);
-            k = match k.checked_add(1) {
-                Some(next) => next,
-                None => break,
-            };
+            k += 1;
         }
         let mut i = n;
         while i > 0 {
             i = i - 1;
             let word_i = self.limb(i);
+            let mut q_word: u64 = 0;
             let mut bit: usize = 64;
             while bit > 0 {
                 bit = bit - 1;
-                let bval = if bit < 64 { (word_i >> bit) & 1u64 } else { 0 };
+                let bval = (word_i >> bit) % 2u64;
                 rem.shift_add_bit(bval);
+                q_word = q_word * 2u64;
                 if rem.cmp_code(b) != 1 {
-                    rem = rem.sub_checked(b)?;
-                    if bit < 64 {
-                        let mask = 1u64 << bit;
-                        if let Some(slot) = quotient.get_mut(i) {
-                            *slot = *slot | mask;
-                        }
+                    if let Some(d) = rem.sub_checked(b) {
+                        rem = d;
                     }
+                    q_word += 1u64;
                 }
             }
+            quotient[i] = q_word;
         }
         Some((Self::normalized(quotient), rem))
     }
 
-    pub(crate) fn trailing_zeros_u64(mut x: u64) -> usize {
+    pub(crate) fn trailing_zeros_u64(mut x: u64) -> usize
+        ensures bound { result ≤ 64 }
+        ensures exact_pos { 0 < x → (result < 64) × nat_dvd (2 ^ result) x }
+    {
         if x == 0 {
             return 64;
         }
         let mut c: usize = 0;
-        while (x & 1u64) == 0 && c < 64 {
-            x = x >> 1;
-            c = match c.checked_add(1) {
-                Some(v) => v,
-                None => break,
-            };
+        while (x % 2u64) == 0 && c < 64 {
+            x = x / 2u64;
+            c = c + 1;
         }
         c
     }
 
-    pub(crate) fn trailing_zeros(&self) -> usize {
+    pub(crate) fn trailing_zeros(&self) -> usize
+        ensures divides { nat_dvd (2 ^ result) (nat_val self.now.v) }
+    {
         let mut i: usize = 0;
-        while i < self.v.len() {
+        let n = self.v.len();
+        while i < n {
             let w = self.limb(i);
             if w != 0 {
                 let w_bits = match i.checked_mul(64) {
@@ -441,23 +454,28 @@ impl Nat {
                     None => w_bits,
                 };
             }
-            i = match i.checked_add(1) {
-                Some(v) => v,
-                None => break,
-            };
+            i = i + 1;
         }
         0
     }
 
     /// Returns Some(k) iff self == 2^k, else None. O(limbs) with early exit.
-    pub(crate) fn pow2_exp(&self) -> Option<usize> {
+    pub(crate) fn pow2_exp(&self) -> Option<usize>
+        ensures exact {
+            elim result [
+              None ↦ ⊤
+            | Some k ↦ nat_val self.now.v ≡ 2 ^ k
+            ]
+        }
+    {
         let n = self.v.len();
         if n == 0 {
             return None;
         }
         let last_idx = n - 1;
         let top = self.limb(last_idx);
-        if top == 0 || (top & (top - 1)) != 0 {
+        let tz = Self::trailing_zeros_u64(top);
+        if top == 0 || tz >= 64 || top != (1u64 << tz) {
             return None;
         }
         let mut i: usize = 0;
@@ -465,13 +483,18 @@ impl Nat {
             if self.limb(i) != 0 {
                 return None;
             }
-            i = i.checked_add(1)?;
+            i = i + 1;
         }
         let base = last_idx.checked_mul(64)?;
-        base.checked_add(Self::trailing_zeros_u64(top))
+        match base.checked_add(tz) {
+            Some(k) => return Some(k),
+            None => return None,
+        }
     }
 
-    pub(crate) fn shr_bits(&self, shift: usize) -> Nat {
+    pub(crate) fn shr_bits(&self, shift: usize) -> Nat
+        ensures exact { nat_val result.v ≡ nat_val self.now.v / (2 ^ shift) }
+    {
         if shift == 0 || self.is_zero() {
             return self.clone();
         }
@@ -483,36 +506,31 @@ impl Nat {
         }
         let out_len = n - word_shift;
         let mut out: Vec<u64> = Vec::new();
+        if bit_shift == 0 {
+            let mut i: usize = 0;
+            while i < out_len {
+                out.push(self.limb(word_shift + i));
+                i = i + 1;
+            }
+            return Self::normalized(out);
+        }
+        let inv = 64 - bit_shift;
+        let div_p: u64 = 1u64 << bit_shift;
+        let mul_p: u64 = 1u64 << inv;
         let mut i: usize = 0;
         while i < out_len {
-            let src = match i.checked_add(word_shift) {
-                Some(v) => v,
-                None => break,
-            };
-            let lo = self.limb(src);
-            let val = if bit_shift == 0 {
-                lo
-            } else if bit_shift < 64 {
-                let inv = 64 - bit_shift;
-                let hi = match src.checked_add(1) {
-                    Some(s1) => self.limb(s1),
-                    None => 0,
-                };
-                let hi_part = if inv < 64 { hi << inv } else { 0 };
-                (lo >> bit_shift) | hi_part
-            } else {
-                0
-            };
+            let lo = self.limb(word_shift + i);
+            let hi = self.limb(word_shift + i + 1);
+            let val = (lo / div_p) + (hi % div_p) * mul_p;
             out.push(val);
-            i = match i.checked_add(1) {
-                Some(v) => v,
-                None => break,
-            };
+            i = i + 1;
         }
         Self::normalized(out)
     }
 
-    pub(crate) fn shl_bits(&self, shift: usize) -> Nat {
+    pub(crate) fn shl_bits(&self, shift: usize) -> Nat
+        ensures exact { nat_val result.v ≡ nat_val self.now.v * (2 ^ shift) }
+    {
         if shift == 0 || self.is_zero() {
             return self.clone();
         }
@@ -523,27 +541,27 @@ impl Nat {
         let mut z: usize = 0;
         while z < word_shift {
             out.push(0u64);
-            z = match z.checked_add(1) {
-                Some(v) => v,
-                None => break,
-            };
+            z = z + 1;
         }
+        if bit_shift == 0 {
+            let mut i: usize = 0;
+            while i < n {
+                out.push(self.limb(i));
+                i = i + 1;
+            }
+            return Self::normalized(out);
+        }
+        let inv = 64 - bit_shift;
+        let mul_p: u64 = 1u64 << bit_shift;
+        let div_p: u64 = 1u64 << inv;
         let mut carry: u64 = 0;
         let mut i: usize = 0;
         while i < n {
             let w = self.limb(i);
-            if bit_shift == 0 {
-                out.push(w);
-            } else if bit_shift < 64 {
-                let inv = 64 - bit_shift;
-                let shifted = (w << bit_shift) | carry;
-                out.push(shifted);
-                carry = if inv < 64 { w >> inv } else { 0 };
-            }
-            i = match i.checked_add(1) {
-                Some(v) => v,
-                None => break,
-            };
+            let shifted = (w % div_p) * mul_p + carry;
+            out.push(shifted);
+            carry = w / div_p;
+            i = i + 1;
         }
         if carry != 0 {
             out.push(carry);
@@ -552,7 +570,11 @@ impl Nat {
     }
 
     /// Binary Stein's GCD: zero multi-word divisions, O(bits * limbs) shifts & subtractions.
-    pub(crate) fn gcd(mut a: Nat, mut b: Nat) -> Nat {
+    pub(crate) fn gcd(mut a: Nat, mut b: Nat) -> Nat
+        ensures dvd_a { nat_dvd (nat_val result.v) (nat_val a.v) }
+        ensures dvd_b { nat_dvd (nat_val result.v) (nat_val b.v) }
+        ensures pos_of_pos { (0 < nat_val a.v) ⊎ (0 < nat_val b.v) → 0 < nat_val result.v }
+    {
         if a.is_zero() {
             return b;
         }
@@ -607,14 +629,16 @@ impl Nat {
         }
     }
 
-    pub(crate) fn pow_u64(&self, mut exp: u64) -> Nat {
+    pub(crate) fn pow_u64(&self, mut exp: u64) -> Nat
+        ensures exact { nat_val result.v ≡ nat_val self.now.v ^ exp }
+    {
         let mut res = Self::one();
         let mut base = self.clone();
         while exp > 0 {
-            if (exp & 1u64) == 1 {
+            if (exp % 2u64) == 1 {
                 res = res.mul(&base);
             }
-            exp = exp >> 1;
+            exp = exp / 2u64;
             if exp > 0 {
                 base = base.mul(&base);
             }
@@ -728,14 +752,29 @@ fn push_u64_dec_padded9(out: &mut String, mut val: u64) {
 // Signed arbitrary-precision integer Int
 // =========================================================================
 
-#[derive(Clone, PartialEq, Eq, Drop)]
+#[derive(PartialEq, Eq, Drop)]
 pub(crate) struct Int {
     pub(crate) neg: bool,
     pub(crate) mag: Nat,
+    ghost canonical_zero: { int_canonical neg mag.v },
+}
+
+impl Clone for Int {
+    ghost is_clone = { Equal };
+    ghost exact = { always };
+
+    fn clone(&self) -> Int {
+        Int {
+            neg: self.neg,
+            mag: self.mag.clone(),
+        }
+    }
 }
 
 impl Int {
-    pub(crate) fn new(neg: bool, mag: Nat) -> Int {
+    pub(crate) fn new(neg: bool, mag: Nat) -> Int
+        ensures exact { int_val_raw result.neg result.mag.v ≡ int_val_raw neg mag.v }
+    {
         if mag.is_zero() {
             Int { neg: false, mag }
         } else {
@@ -743,14 +782,18 @@ impl Int {
         }
     }
 
-    pub(crate) fn zero() -> Int {
+    pub(crate) fn zero() -> Int
+        ensures exact { int_val_raw result.neg result.mag.v ≡ z_zero }
+    {
         Int {
             neg: false,
             mag: Nat::zero(),
         }
     }
 
-    pub(crate) fn one() -> Int {
+    pub(crate) fn one() -> Int
+        ensures exact { int_val_raw result.neg result.mag.v ≡ z_one }
+    {
         Int {
             neg: false,
             mag: Nat::one(),
@@ -778,17 +821,22 @@ impl Int {
         }
     }
 
-    pub(crate) fn from_u64(x: u64) -> Int {
+    pub(crate) fn from_u64(x: u64) -> Int
+        ensures exact { int_val_raw result.neg result.mag.v ≡ z_of_nat x }
+    {
         Self::new(false, Nat::word(x))
     }
 
-    pub(crate) fn is_zero(&self) -> bool {
+    pub(crate) fn is_zero(&self) -> bool
+        ensures exact { result ≡ eqb (nat_val self.now.mag.v) 0 }
+    {
         self.mag.is_zero()
     }
 
     /// Sign code compatible with `proved_core`: 0=zero, 1=neg, 2=pos.
     pub(crate) fn sign_code(&self) -> u64
         ensures bound { result ≤ 2 }
+        ensures exact { result ≡ int_sign (int_val_raw self.now.neg self.now.mag.v) }
     {
         if self.mag.is_zero() {
             0
@@ -799,7 +847,11 @@ impl Int {
         }
     }
 
-    pub(crate) fn negated(&self) -> Int {
+    pub(crate) fn negated(&self) -> Int
+        ensures exact {
+            int_val_raw result.neg result.mag.v ≡ z_neg (int_val_raw self.now.neg self.now.mag.v)
+        }
+    {
         if self.mag.is_zero() {
             Self::zero()
         } else {
@@ -810,7 +862,12 @@ impl Int {
         }
     }
 
-    pub(crate) fn add(&self, b: &Int) -> Int {
+    pub(crate) fn add(&self, b: &Int) -> Int
+        ensures exact {
+            int_val_raw result.neg result.mag.v
+                ≡ z_add (int_val_raw self.now.neg self.now.mag.v) (int_val_raw b.now.neg b.now.mag.v)
+        }
+    {
         if self.neg == b.neg {
             return Self::new(self.neg, self.mag.add(&b.mag));
         }
@@ -830,11 +887,21 @@ impl Int {
         }
     }
 
-    pub(crate) fn sub(&self, b: &Int) -> Int {
+    pub(crate) fn sub(&self, b: &Int) -> Int
+        ensures exact {
+            int_val_raw result.neg result.mag.v
+                ≡ z_sub (int_val_raw self.now.neg self.now.mag.v) (int_val_raw b.now.neg b.now.mag.v)
+        }
+    {
         self.add(&b.negated())
     }
 
-    pub(crate) fn mul(&self, b: &Int) -> Int {
+    pub(crate) fn mul(&self, b: &Int) -> Int
+        ensures exact {
+            int_val_raw result.neg result.mag.v
+                ≡ z_mul (int_val_raw self.now.neg self.now.mag.v) (int_val_raw b.now.neg b.now.mag.v)
+        }
+    {
         let s = product_sign(self.sign_code(), b.sign_code());
         if s == 0 {
             Self::zero()
@@ -844,7 +911,12 @@ impl Int {
     }
 
     /// Compare via proved `diff_sign_ordered`: 0 => ==, 1 => self < b, 2 => self > b.
-    pub(crate) fn cmp_code(&self, b: &Int) -> u64 {
+    pub(crate) fn cmp_code(&self, b: &Int) -> u64
+        ensures bound { result ≤ 2 }
+        ensures exact {
+            result ≡ int_cmp (int_val_raw self.now.neg self.now.mag.v) (int_val_raw b.now.neg b.now.mag.v)
+        }
+    {
         let sa = self.sign_code();
         let sb = b.sign_code();
         let mc = self.mag.cmp_code(&b.mag);
@@ -892,21 +964,38 @@ impl Int {
 // Exact reduced rational Rat = n / d, d >= 1, gcd(|n|, d) == 1
 // =========================================================================
 
-#[derive(Clone, PartialEq, Eq, Drop)]
+#[derive(PartialEq, Eq, Drop)]
 pub(crate) struct Rat {
     pub(crate) n: Int,
     pub(crate) d: Nat,
+    ghost denom_pos: { 0 < nat_val d.v },
+}
+
+impl Clone for Rat {
+    ghost is_clone = { Equal };
+    ghost exact = { always };
+
+    fn clone(&self) -> Rat {
+        Rat {
+            n: self.n.clone(),
+            d: self.d.clone(),
+        }
+    }
 }
 
 impl Rat {
-    pub(crate) fn zero() -> Rat {
+    pub(crate) fn zero() -> Rat
+        ensures exact { rat_val_raw result.n.neg result.n.mag.v result.d.v ≡ q_zero }
+    {
         Rat {
             n: Int::zero(),
             d: Nat::one(),
         }
     }
 
-    pub(crate) fn one() -> Rat {
+    pub(crate) fn one() -> Rat
+        ensures exact { rat_val_raw result.n.neg result.n.mag.v result.d.v ≡ q_one }
+    {
         Rat {
             n: Int::one(),
             d: Nat::one(),
@@ -920,21 +1009,34 @@ impl Rat {
         }
     }
 
-    pub(crate) fn from_u64(x: u64) -> Rat {
+    pub(crate) fn from_u64(x: u64) -> Rat
+        ensures exact { rat_val_raw result.n.neg result.n.mag.v result.d.v ≡ q_nat x }
+    {
         Rat {
             n: Int::from_u64(x),
             d: Nat::one(),
         }
     }
 
-    pub(crate) fn from_nat(x: Nat) -> Rat {
+    pub(crate) fn from_nat(x: Nat) -> Rat
+        ensures exact { rat_val_raw result.n.neg result.n.mag.v result.d.v ≡ q_nat (nat_val x.v) }
+    {
         Rat {
             n: Int::new(false, x),
             d: Nat::one(),
         }
     }
 
-    pub(crate) fn new(n: Int, d: Nat) -> Option<Rat> {
+    pub(crate) fn new(n: Int, d: Nat) -> Option<Rat>
+        ensures zero_none { nat_val d.v ≡ 0 → result ≡ None }
+        ensures pos_exact {
+            0 < nat_val d.v →
+              elim result [
+                None ↦ ⊥
+              | Some r ↦ rat_val_raw r.n.neg r.n.mag.v r.d.v ≡ rat_val_raw n.neg n.mag.v d.v
+              ]
+        }
+    {
         if d.is_zero() {
             return None;
         }
@@ -971,42 +1073,66 @@ impl Rat {
         })
     }
 
-    pub(crate) fn from_nonzero(n: Int, d: Nat) -> Rat {
+    pub(crate) fn from_nonzero(n: Int, d: Nat) -> Rat
+        requires d_pos { 0 < nat_val d.v }
+        ensures exact { rat_val_raw result.n.neg result.n.mag.v result.d.v ≡ rat_val_raw n.neg n.mag.v d.v }
+    {
         match Self::new(n, d) {
             Some(r) => r,
             None => Self::zero(),
         }
     }
 
-    pub(crate) fn inv_pow2(bits: usize) -> Rat {
+    pub(crate) fn inv_pow2(bits: usize) -> Rat
+        ensures exact { rat_val_raw result.n.neg result.n.mag.v result.d.v ≡ q_frac 1 (2 ^ bits) }
+    {
         Rat {
             n: Int::one(),
             d: Nat::pow2(bits),
         }
     }
 
-    pub(crate) fn is_zero(&self) -> bool {
+    pub(crate) fn is_zero(&self) -> bool
+        ensures exact {
+            result ≡ q_eqb (rat_val_raw self.now.n.neg self.now.n.mag.v self.now.d.v) q_zero
+        }
+    {
         self.n.is_zero()
     }
 
-    pub(crate) fn is_one(&self) -> bool {
-        !self.n.neg && self.n.mag.is_one() && self.d.is_one()
+    pub(crate) fn is_one(&self) -> bool
+        ensures exact {
+            result ≡ q_eqb (rat_val_raw self.now.n.neg self.now.n.mag.v self.now.d.v) q_one
+        }
+    {
+        !self.n.neg && self.n.mag.cmp_code(&self.d) == 0
     }
 
     pub(crate) fn sign_code(&self) -> u64
         ensures bound { result ≤ 2 }
+        ensures exact { result ≡ rat_sign (rat_val_raw self.now.n.neg self.now.n.mag.v self.now.d.v) }
     {
         self.n.sign_code()
     }
 
-    pub(crate) fn abs(&self) -> Rat {
+    pub(crate) fn abs(&self) -> Rat
+        ensures exact {
+            rat_val_raw result.n.neg result.n.mag.v result.d.v
+                ≡ q_abs (rat_val_raw self.now.n.neg self.now.n.mag.v self.now.d.v)
+        }
+    {
         Rat {
             n: Int::new(false, self.n.mag.clone()),
             d: self.d.clone(),
         }
     }
 
-    pub(crate) fn neg(&self) -> Rat {
+    pub(crate) fn neg(&self) -> Rat
+        ensures exact {
+            rat_val_raw result.n.neg result.n.mag.v result.d.v
+                ≡ q_neg (rat_val_raw self.now.n.neg self.now.n.mag.v self.now.d.v)
+        }
+    {
         Rat {
             n: self.n.negated(),
             d: self.d.clone(),
@@ -1014,7 +1140,12 @@ impl Rat {
     }
 
     /// Exact division by 2 without running GCD (maintains canonical reduced form).
-    pub(crate) fn half(&self) -> Rat {
+    pub(crate) fn half(&self) -> Rat
+        ensures exact {
+            rat_val_raw result.n.neg result.n.mag.v result.d.v
+                ≡ q_div (rat_val_raw self.now.n.neg self.now.n.mag.v self.now.d.v) (q_nat 2)
+        }
+    {
         if self.n.is_zero() {
             return Self::zero();
         }
@@ -1031,14 +1162,21 @@ impl Rat {
         }
     }
 
-    pub(crate) fn add(&self, b: &Rat) -> Rat {
+    pub(crate) fn add(&self, b: &Rat) -> Rat
+        ensures exact {
+            rat_val_raw result.n.neg result.n.mag.v result.d.v
+                ≡ q_add
+                    (rat_val_raw self.now.n.neg self.now.n.mag.v self.now.d.v)
+                    (rat_val_raw b.now.n.neg b.now.n.mag.v b.now.d.v)
+        }
+    {
         if self.is_zero() {
             return b.clone();
         }
         if b.is_zero() {
             return self.clone();
         }
-        if self.d == b.d {
+        if self.d.cmp_code(&b.d) == 0 {
             return Self::from_nonzero(self.n.add(&b.n), self.d.clone());
         }
         // Fast dyadic add: a/2^ka + b/2^kb without multiplying or running GCD
@@ -1056,18 +1194,47 @@ impl Rat {
         Self::from_nonzero(l.add(&r), self.d.mul(&b.d))
     }
 
-    pub(crate) fn sub(&self, b: &Rat) -> Rat {
+    pub(crate) fn sub(&self, b: &Rat) -> Rat
+        ensures exact {
+            rat_val_raw result.n.neg result.n.mag.v result.d.v
+                ≡ q_sub
+                    (rat_val_raw self.now.n.neg self.now.n.mag.v self.now.d.v)
+                    (rat_val_raw b.now.n.neg b.now.n.mag.v b.now.d.v)
+        }
+    {
         self.add(&b.neg())
     }
 
-    pub(crate) fn mul(&self, b: &Rat) -> Rat {
+    pub(crate) fn mul(&self, b: &Rat) -> Rat
+        ensures exact {
+            rat_val_raw result.n.neg result.n.mag.v result.d.v
+                ≡ q_mul
+                    (rat_val_raw self.now.n.neg self.now.n.mag.v self.now.d.v)
+                    (rat_val_raw b.now.n.neg b.now.n.mag.v b.now.d.v)
+        }
+    {
         if self.is_zero() || b.is_zero() {
             return Self::zero();
         }
         Self::from_nonzero(self.n.mul(&b.n), self.d.mul(&b.d))
     }
 
-    pub(crate) fn div(&self, b: &Rat) -> Option<Rat> {
+    pub(crate) fn div(&self, b: &Rat) -> Option<Rat>
+        ensures zero_none {
+            rat_val_raw b.now.n.neg b.now.n.mag.v b.now.d.v ≡ q_zero → result ≡ None
+        }
+        ensures nonzero_exact {
+            ¬ (rat_val_raw b.now.n.neg b.now.n.mag.v b.now.d.v ≡ q_zero) →
+              elim result [
+                None ↦ ⊥
+              | Some r ↦
+                  rat_val_raw r.n.neg r.n.mag.v r.d.v
+                    ≡ q_div
+                        (rat_val_raw self.now.n.neg self.now.n.mag.v self.now.d.v)
+                        (rat_val_raw b.now.n.neg b.now.n.mag.v b.now.d.v)
+              ]
+        }
+    {
         if b.is_zero() {
             return None;
         }
@@ -1077,11 +1244,21 @@ impl Rat {
         let s = product_sign(self.sign_code(), b.sign_code());
         let num = Int::new(s == 1, self.n.mag.mul(&b.d));
         let den = self.d.mul(&b.n.mag);
-        Self::new(num, den)
+        match Self::new(num, den) {
+            Some(r) => return Some(r),
+            None => return None,
+        }
     }
 
     /// Compare via proved `diff_sign_ordered`: 0 => ==, 1 => self < b, 2 => self > b.
-    pub(crate) fn cmp_code(&self, b: &Rat) -> u64 {
+    pub(crate) fn cmp_code(&self, b: &Rat) -> u64
+        ensures bound { result ≤ 2 }
+        ensures exact {
+            result ≡ rat_cmp
+                (rat_val_raw self.now.n.neg self.now.n.mag.v self.now.d.v)
+                (rat_val_raw b.now.n.neg b.now.n.mag.v b.now.d.v)
+        }
+    {
         let sa = self.sign_code();
         let sb = b.sign_code();
         if sa != sb {
@@ -1096,23 +1273,55 @@ impl Rat {
         diff_sign_ordered(sa, sb, mc)
     }
 
-    pub(crate) fn lt(&self, b: &Rat) -> bool {
+    pub(crate) fn lt(&self, b: &Rat) -> bool
+        ensures exact {
+            result ≡ q_ltb
+                (rat_val_raw self.now.n.neg self.now.n.mag.v self.now.d.v)
+                (rat_val_raw b.now.n.neg b.now.n.mag.v b.now.d.v)
+        }
+    {
         self.cmp_code(b) == 1
     }
 
-    pub(crate) fn le(&self, b: &Rat) -> bool {
+    pub(crate) fn le(&self, b: &Rat) -> bool
+        ensures exact {
+            result ≡ q_leb
+                (rat_val_raw self.now.n.neg self.now.n.mag.v self.now.d.v)
+                (rat_val_raw b.now.n.neg b.now.n.mag.v b.now.d.v)
+        }
+    {
         self.cmp_code(b) != 2
     }
 
-    pub(crate) fn gt(&self, b: &Rat) -> bool {
+    pub(crate) fn gt(&self, b: &Rat) -> bool
+        ensures exact {
+            result ≡ q_ltb
+                (rat_val_raw b.now.n.neg b.now.n.mag.v b.now.d.v)
+                (rat_val_raw self.now.n.neg self.now.n.mag.v self.now.d.v)
+        }
+    {
         self.cmp_code(b) == 2
     }
 
-    pub(crate) fn min_of(a: &Rat, b: &Rat) -> Rat {
+    pub(crate) fn min_of(a: &Rat, b: &Rat) -> Rat
+        ensures exact {
+            rat_val_raw result.n.neg result.n.mag.v result.d.v
+                ≡ q_min
+                    (rat_val_raw a.now.n.neg a.now.n.mag.v a.now.d.v)
+                    (rat_val_raw b.now.n.neg b.now.n.mag.v b.now.d.v)
+        }
+    {
         if a.le(b) { a.clone() } else { b.clone() }
     }
 
-    pub(crate) fn max_of(a: &Rat, b: &Rat) -> Rat {
+    pub(crate) fn max_of(a: &Rat, b: &Rat) -> Rat
+        ensures exact {
+            rat_val_raw result.n.neg result.n.mag.v result.d.v
+                ≡ q_max
+                    (rat_val_raw a.now.n.neg a.now.n.mag.v a.now.d.v)
+                    (rat_val_raw b.now.n.neg b.now.n.mag.v b.now.d.v)
+        }
+    {
         if a.le(b) { b.clone() } else { a.clone() }
     }
 
@@ -1177,74 +1386,193 @@ impl Rat {
 // Exact Gaussian rational Gaussian = re + im * i over Q(i)
 // =========================================================================
 
-#[derive(Clone, PartialEq, Eq, Drop)]
+#[derive(PartialEq, Eq, Drop)]
 pub(crate) struct Gaussian {
     pub(crate) re: Rat,
     pub(crate) im: Rat,
 }
 
+impl Clone for Gaussian {
+    ghost is_clone = { Equal };
+    ghost exact = { always };
+
+    fn clone(&self) -> Gaussian {
+        Gaussian {
+            re: self.re.clone(),
+            im: self.im.clone(),
+        }
+    }
+}
+
 impl Gaussian {
-    pub(crate) fn zero() -> Gaussian {
+    pub(crate) fn zero() -> Gaussian
+        ensures exact {
+            mk_gauss
+                (rat_val_raw result.re.n.neg result.re.n.mag.v result.re.d.v)
+                (rat_val_raw result.im.n.neg result.im.n.mag.v result.im.d.v)
+                ≡ gauss_zero
+        }
+    {
         Gaussian {
             re: Rat::zero(),
             im: Rat::zero(),
         }
     }
 
-    pub(crate) fn one() -> Gaussian {
+    pub(crate) fn one() -> Gaussian
+        ensures exact {
+            mk_gauss
+                (rat_val_raw result.re.n.neg result.re.n.mag.v result.re.d.v)
+                (rat_val_raw result.im.n.neg result.im.n.mag.v result.im.d.v)
+                ≡ gauss_one
+        }
+    {
         Gaussian {
             re: Rat::one(),
             im: Rat::zero(),
         }
     }
 
-    pub(crate) fn from_rat(r: Rat) -> Gaussian {
+    pub(crate) fn from_rat(r: Rat) -> Gaussian
+        ensures exact {
+            mk_gauss
+                (rat_val_raw result.re.n.neg result.re.n.mag.v result.re.d.v)
+                (rat_val_raw result.im.n.neg result.im.n.mag.v result.im.d.v)
+                ≡ mk_gauss (rat_val_raw r.n.neg r.n.mag.v r.d.v) q_zero
+        }
+    {
         Gaussian {
             re: r,
             im: Rat::zero(),
         }
     }
 
-    pub(crate) fn from_pair(re: Rat, im: Rat) -> Gaussian {
+    pub(crate) fn from_pair(re: Rat, im: Rat) -> Gaussian
+        ensures exact {
+            mk_gauss
+                (rat_val_raw result.re.n.neg result.re.n.mag.v result.re.d.v)
+                (rat_val_raw result.im.n.neg result.im.n.mag.v result.im.d.v)
+                ≡ mk_gauss (rat_val_raw re.n.neg re.n.mag.v re.d.v) (rat_val_raw im.n.neg im.n.mag.v im.d.v)
+        }
+    {
         Gaussian { re, im }
     }
 
-    pub(crate) fn is_zero(&self) -> bool {
+    pub(crate) fn is_zero(&self) -> bool
+        ensures exact {
+            result ≡ cond
+                (q_eqb (rat_val_raw self.now.re.n.neg self.now.re.n.mag.v self.now.re.d.v) q_zero)
+                (q_eqb (rat_val_raw self.now.im.n.neg self.now.im.n.mag.v self.now.im.d.v) q_zero)
+                false
+        }
+    {
         self.re.is_zero() && self.im.is_zero()
     }
 
-    pub(crate) fn is_one(&self) -> bool {
+    pub(crate) fn is_one(&self) -> bool
+        ensures exact {
+            result ≡ cond
+                (q_eqb (rat_val_raw self.now.re.n.neg self.now.re.n.mag.v self.now.re.d.v) q_one)
+                (q_eqb (rat_val_raw self.now.im.n.neg self.now.im.n.mag.v self.now.im.d.v) q_zero)
+                false
+        }
+    {
         self.re.is_one() && self.im.is_zero()
     }
 
-    pub(crate) fn neg(&self) -> Gaussian {
+    pub(crate) fn neg(&self) -> Gaussian
+        ensures exact {
+            mk_gauss
+                (rat_val_raw result.re.n.neg result.re.n.mag.v result.re.d.v)
+                (rat_val_raw result.im.n.neg result.im.n.mag.v result.im.d.v)
+                ≡ gauss_neg (mk_gauss
+                    (rat_val_raw self.now.re.n.neg self.now.re.n.mag.v self.now.re.d.v)
+                    (rat_val_raw self.now.im.n.neg self.now.im.n.mag.v self.now.im.d.v))
+        }
+    {
         Gaussian {
             re: self.re.neg(),
             im: self.im.neg(),
         }
     }
 
-    pub(crate) fn add(&self, b: &Gaussian) -> Gaussian {
+    pub(crate) fn add(&self, b: &Gaussian) -> Gaussian
+        ensures exact {
+            mk_gauss
+                (rat_val_raw result.re.n.neg result.re.n.mag.v result.re.d.v)
+                (rat_val_raw result.im.n.neg result.im.n.mag.v result.im.d.v)
+                ≡ gauss_add
+                    (mk_gauss
+                        (rat_val_raw self.now.re.n.neg self.now.re.n.mag.v self.now.re.d.v)
+                        (rat_val_raw self.now.im.n.neg self.now.im.n.mag.v self.now.im.d.v))
+                    (mk_gauss
+                        (rat_val_raw b.now.re.n.neg b.now.re.n.mag.v b.now.re.d.v)
+                        (rat_val_raw b.now.im.n.neg b.now.im.n.mag.v b.now.im.d.v))
+        }
+    {
         Gaussian {
             re: self.re.add(&b.re),
             im: self.im.add(&b.im),
         }
     }
 
-    pub(crate) fn sub(&self, b: &Gaussian) -> Gaussian {
+    pub(crate) fn sub(&self, b: &Gaussian) -> Gaussian
+        ensures exact {
+            mk_gauss
+                (rat_val_raw result.re.n.neg result.re.n.mag.v result.re.d.v)
+                (rat_val_raw result.im.n.neg result.im.n.mag.v result.im.d.v)
+                ≡ gauss_sub
+                    (mk_gauss
+                        (rat_val_raw self.now.re.n.neg self.now.re.n.mag.v self.now.re.d.v)
+                        (rat_val_raw self.now.im.n.neg self.now.im.n.mag.v self.now.im.d.v))
+                    (mk_gauss
+                        (rat_val_raw b.now.re.n.neg b.now.re.n.mag.v b.now.re.d.v)
+                        (rat_val_raw b.now.im.n.neg b.now.im.n.mag.v b.now.im.d.v))
+        }
+    {
         Gaussian {
             re: self.re.sub(&b.re),
             im: self.im.sub(&b.im),
         }
     }
 
-    pub(crate) fn mul(&self, b: &Gaussian) -> Gaussian {
+    pub(crate) fn mul(&self, b: &Gaussian) -> Gaussian
+        ensures exact {
+            mk_gauss
+                (rat_val_raw result.re.n.neg result.re.n.mag.v result.re.d.v)
+                (rat_val_raw result.im.n.neg result.im.n.mag.v result.im.d.v)
+                ≡ gauss_mul
+                    (mk_gauss
+                        (rat_val_raw self.now.re.n.neg self.now.re.n.mag.v self.now.re.d.v)
+                        (rat_val_raw self.now.im.n.neg self.now.im.n.mag.v self.now.im.d.v))
+                    (mk_gauss
+                        (rat_val_raw b.now.re.n.neg b.now.re.n.mag.v b.now.re.d.v)
+                        (rat_val_raw b.now.im.n.neg b.now.im.n.mag.v b.now.im.d.v))
+        }
+    {
         let re = self.re.mul(&b.re).sub(&self.im.mul(&b.im));
         let im = self.re.mul(&b.im).add(&self.im.mul(&b.re));
         Gaussian { re, im }
     }
 
-    pub(crate) fn div(&self, b: &Gaussian) -> Option<Gaussian> {
+    pub(crate) fn div(&self, b: &Gaussian) -> Option<Gaussian>
+        ensures exact {
+            elim result [
+              None ↦ ⊤
+            | Some q ↦
+                mk_gauss
+                    (rat_val_raw q.re.n.neg q.re.n.mag.v q.re.d.v)
+                    (rat_val_raw q.im.n.neg q.im.n.mag.v q.im.d.v)
+                    ≡ gauss_div
+                        (mk_gauss
+                            (rat_val_raw self.now.re.n.neg self.now.re.n.mag.v self.now.re.d.v)
+                            (rat_val_raw self.now.im.n.neg self.now.im.n.mag.v self.now.im.d.v))
+                        (mk_gauss
+                            (rat_val_raw b.now.re.n.neg b.now.re.n.mag.v b.now.re.d.v)
+                            (rat_val_raw b.now.im.n.neg b.now.im.n.mag.v b.now.im.d.v))
+            ]
+        }
+    {
         let norm = b.re.mul(&b.re).add(&b.im.mul(&b.im));
         if norm.is_zero() {
             return None;
@@ -1259,7 +1587,14 @@ impl Gaussian {
         Some(Gaussian { re, im })
     }
 
-    pub(crate) fn l1_bound(&self) -> Rat {
+    pub(crate) fn l1_bound(&self) -> Rat
+        ensures exact {
+            rat_val_raw result.n.neg result.n.mag.v result.d.v
+                ≡ gauss_l1 (mk_gauss
+                    (rat_val_raw self.now.re.n.neg self.now.re.n.mag.v self.now.re.d.v)
+                    (rat_val_raw self.now.im.n.neg self.now.im.n.mag.v self.now.im.d.v))
+        }
+    {
         self.re.abs().add(&self.im.abs())
     }
 }
@@ -1268,6 +1603,15 @@ impl Gaussian {
 /// cleared of positive denominators and dispatched through `proved_core::det_sign_from_cross`.
 pub(crate) fn exact_det_sign(a: &Gaussian, b: &Gaussian) -> u64
     ensures bound { result ≤ 2 }
+    ensures exact {
+        result ≡ rat_sign (gauss_det
+            (mk_gauss
+                (rat_val_raw a.now.re.n.neg a.now.re.n.mag.v a.now.re.d.v)
+                (rat_val_raw a.now.im.n.neg a.now.im.n.mag.v a.now.im.d.v))
+            (mk_gauss
+                (rat_val_raw b.now.re.n.neg b.now.re.n.mag.v b.now.re.d.v)
+                (rat_val_raw b.now.im.n.neg b.now.im.n.mag.v b.now.im.d.v)))
+    }
 {
     let s_ax = a.re.sign_code();
     let s_by = b.im.sign_code();

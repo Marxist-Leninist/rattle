@@ -1,11 +1,11 @@
 // Copyright 2026 Rattle Foundation contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pure-Rattle exact complex polynomial root solver and independent certificate
-//! verifier over Q(i), compiled and proved as a single whole-program verdict.
+//! Pure-Rattle exact complex polynomial root solver and certificate verifier
+//! over Q(i), compiled and proved as a single whole-program verdict.
 
 #![dialect(Rattle)]
-#![targets("x86_64-linux")]
+#![targets("x86_64-linux", "x86_64-windows")]
 
 mod bigint;
 mod json;
@@ -13,7 +13,7 @@ mod poly;
 mod proved_core;
 mod solver;
 
-use bigint::{Gaussian, Rat};
+use bigint::{exact_det_sign, Gaussian, Int, Nat, Rat};
 use json::{
     decode_solve_input, decode_verify_input, format_certificate_output, format_unsupported,
     format_verified, parse_json,
@@ -23,8 +23,16 @@ use proved_core::{
     det_sign_from_cross, diff_sign_ordered, div_limb, mul_add, net_winding, product_sign,
     ray_crossing_code, rect_disjoint_flags, shr1_limb, sign_neg, sub_borrow, winding_counts_slice,
 };
-use solver::{isolate, verify};
-use std::io::{self, Errno};
+use poly::Poly;
+use solver::{
+    isolate, slice_contains_u64, verify, verify_budget_step, verify_contour,
+    verify_contour_winding, verify_counts_match_degs, verify_isolate_params, verify_mult_entry,
+    verify_mult_sum_step, verify_schema_header, verify_side_len_bounds,
+    verify_split_counts_conserved, verify_winding_unit, FactorCert, RectBox, SolverError,
+};
+use std::io;
+
+ghost { from Rattle.poly_roots.specs.Solver use spec_ray_cli_exit };
 
 /// Pure, IO-free command dispatcher: returns `(exit_code, output_bytes)`.
 fn dispatch_solve(input_bytes: &[u8]) -> (u8, String) {
@@ -65,6 +73,19 @@ fn dispatch_verify(input_bytes: &[u8]) -> (u8, String) {
     }
 }
 
+/// Proved CLI `ray` subcommand exit-code mapper: returns 4 for out-of-range
+/// sign codes (> 2), otherwise delegates to `proved_core::ray_crossing_code`.
+#[total]
+pub fn ray_cli_exit_code(y0: u64, y1: u64, det: u64) -> u8
+    ensures exact { result ≡ spec_ray_cli_exit y0 y1 det }
+{
+    if y0 > 2 || y1 > 2 || det > 2 {
+        4u8
+    } else {
+        ray_crossing_code(y0, y1, det) as u8
+    }
+}
+
 #[total]
 fn parse_sign_arg(s: &str) -> u64
     ensures bound { result ≤ 3 }
@@ -81,7 +102,7 @@ fn parse_sign_arg(s: &str) -> u64
 }
 
 /// Pure, IO-free built-in self-test exercising proved kernels, Q(i) solver,
-/// JSON roundtrip, independent verifier, and corrupt-certificate rejection.
+/// JSON roundtrip, certificate verification, and corrupt-certificate rejection.
 fn run_self_test() -> u8 {
     // 1. Proved core arithmetic & winding kernels
     let (al, ah) = add_carry(u64::MAX, 0, 1);
@@ -118,7 +139,7 @@ fn run_self_test() -> u8 {
         return 16;
     }
 
-    // 2. End-to-end solve + JSON roundtrip + independent verify on x^4 + 1
+    // 2. End-to-end solve + JSON roundtrip + verify on x^4 + 1
     let (rc1, out1) = dispatch_solve(b"{\"coefficients\":[1,0,0,0,1],\"bits\":8}");
     if rc1 != 0 {
         return 20;
@@ -182,15 +203,18 @@ fn read_input_bytes(path: &str) -> Option<Vec<u8>> {
 }
 
 #[unconfined]
-fn write_all_fd(fd: u32, mut bytes: &[u8]) -> Result<(), Errno> {
+fn write_all_fd(fd: u32, mut bytes: &[u8]) -> bool {
     while !bytes.is_empty() {
-        let n = io::write(fd, bytes)?;
+        let n = match io::write(fd, bytes) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
         if n == 0 || n > bytes.len() {
-            break;
+            return false;
         }
         bytes = &bytes[n..];
     }
-    Ok(())
+    true
 }
 
 #[unconfined]
@@ -211,7 +235,9 @@ fn main() -> u8 {
         }
         let rc = run_self_test();
         if rc == 0 {
-            let _ = write_all_fd(1, b"{\"self_test\":\"passed\"}\n");
+            if !write_all_fd(1, b"{\"self_test\":\"passed\"}\n") {
+                return 2;
+            }
         }
         return rc;
     }
@@ -232,10 +258,7 @@ fn main() -> u8 {
         let y0 = parse_sign_arg(s0.as_str());
         let y1 = parse_sign_arg(s1.as_str());
         let det = parse_sign_arg(sd.as_str());
-        if y0 > 2 || y1 > 2 || det > 2 {
-            return 4;
-        }
-        return ray_crossing_code(y0, y1, det) as u8;
+        return ray_cli_exit_code(y0, y1, det);
     }
 
     if cmd == "solve" || cmd == "verify" {
@@ -254,7 +277,9 @@ fn main() -> u8 {
         } else {
             dispatch_verify(&bytes)
         };
-        let _ = write_all_fd(1, out.as_bytes());
+        if !write_all_fd(1, out.as_bytes()) {
+            return 2;
+        }
         return rc;
     }
 
@@ -287,4 +312,162 @@ fn test_proved_winding_and_antisymmetry() {
 #[test]
 fn test_solve_and_verify_self_test() {
     assert_eq!(run_self_test(), 0);
+}
+
+#[test]
+fn test_proved_solver_verifier_kernels() {
+    assert!(verify_schema_header(1, 16, true, 4));
+    assert!(!verify_schema_header(2, 16, true, 4));
+    assert!(!verify_schema_header(1, 4097, true, 4));
+    assert!(!verify_schema_header(1, 16, false, 4));
+    assert!(slice_contains_u64(&[1, 3, 5], 3));
+    assert!(!slice_contains_u64(&[1, 3, 5], 2));
+    assert!(verify_mult_entry(2, 4, &[1, 3]));
+    assert!(!verify_mult_entry(0, 4, &[1]));
+    assert!(!verify_mult_entry(3, 4, &[1, 3]));
+    assert!(verify_winding_unit(1, 3, 2));
+    assert!(!verify_winding_unit(0, 3, 2));
+    assert!(!verify_winding_unit(1, 4, 2));
+    assert_eq!(verify_contour_winding(1, 5, 2, 4), Some(3));
+    assert_eq!(verify_contour_winding(1, 5, 2, 2), None);
+    assert!(verify_counts_match_degs(&[2, 1], &[2, 1]));
+    assert!(!verify_counts_match_degs(&[2, 0], &[2, 1]));
+    assert!(verify_split_counts_conserved(2, 3, 5));
+    assert!(!verify_split_counts_conserved(u64::MAX, 1, 0));
+    assert_eq!(verify_mult_sum_step(2, 3, 5), Some(5));
+    assert_eq!(verify_mult_sum_step(3, 3, 5), None);
+    assert!(verify_side_len_bounds(4, 2));
+    assert!(!verify_side_len_bounds(3, 2));
+    assert_eq!(verify_budget_step(0, 1), Some(1));
+    assert_eq!(verify_budget_step(1, 1), None);
+    assert_eq!(verify_isolate_params(16, 100), 0);
+    assert_eq!(verify_isolate_params(4097, 100), 1);
+    assert_eq!(verify_isolate_params(16, 0), 2);
+    assert_eq!(ray_cli_exit_code(1, 2, 2), 1);
+    assert_eq!(ray_cli_exit_code(3, 2, 2), 4);
+}
+
+#[test]
+fn test_forged_duplicate_box_and_degenerate_box_rejected() {
+    // AlxcBTW review fault #2: certificate naming the same root box twice must be rejected.
+    let coeffs = vec![
+        Gaussian::from_pair(Rat::from_i64(-1), Rat::from_i64(0)),
+        Gaussian::from_pair(Rat::from_i64(0), Rat::from_i64(0)),
+        Gaussian::from_pair(Rat::from_i64(1), Rat::from_i64(0)),
+    ];
+    let mut cert = match isolate(&coeffs, 8, 500_000, None) {
+        Ok(c) => c,
+        Err(_) => panic!("x^2 - 1 must isolate"),
+    };
+    assert!(verify(&coeffs, &cert));
+    assert_eq!(cert.roots.len(), 2);
+    // Oversized root box (width > 2^-bits) must be rejected by verify.
+    let mut wide_cert = cert.clone();
+    wide_cert.bits = 64;
+    assert!(!verify(&coeffs, &wide_cert));
+
+    let dup = cert.roots[0].clone();
+    cert.roots[1] = dup;
+    assert!(!verify(&coeffs, &cert));
+
+    // Degenerate box (x0 >= x1) must be rejected directly by verify_contour.
+    let p = Poly::trim(coeffs.clone());
+    let deg_box = RectBox {
+        x0: Rat::one(),
+        x1: Rat::one(),
+        y0: Rat::zero(),
+        y1: Rat::one(),
+    };
+    let edges = vec![
+        vec![Rat::zero(), Rat::one()],
+        vec![Rat::zero(), Rat::one()],
+        vec![Rat::zero(), Rat::one()],
+        vec![Rat::zero(), Rat::one()],
+    ];
+    assert_eq!(verify_contour(&p, &deg_box, &edges, 1000), None);
+}
+
+#[test]
+fn test_multi_limb_polynomial_and_det_denominators() {
+    // AlxcBTW review fault #1: multi-limb carry > 2^64 in polynomial coefficients.
+    let big = Nat::word(u64::MAX).add(&Nat::word(5)); // 2^64 + 4
+    let big_parsed = Nat::parse_bytes(b"18446744073709551620").unwrap();
+    assert_eq!(big.v.len(), 2);
+    assert_eq!(big.limb(0), 4);
+    assert_eq!(big.limb(1), 1);
+    assert_eq!(big.to_decimal(), "18446744073709551620");
+    assert!(big == big_parsed);
+    let r_big = Rat::from_nat(big_parsed);
+    let c0 = Gaussian::from_pair(r_big.neg(), Rat::zero());
+    let c1 = Gaussian::from_pair(Rat::from_i64(1), Rat::from_i64(0));
+    let coeffs = vec![c0, c1];
+    let cert = match isolate(&coeffs, 4, 500_000, None) {
+        Ok(c) => c,
+        Err(_) => panic!("x - (2^64 + 4) must isolate"),
+    };
+    assert!(verify(&coeffs, &cert));
+    assert_eq!(cert.roots.len(), 1);
+    assert!(cert.bound == Nat::pow2(65));
+    let b = &cert.roots[0].rbox;
+    assert!(b.x0.le(&r_big) && r_big.le(&b.x1));
+
+    // AlxcBTW review fault #3: denominator-sensitive exact_det_sign across 4 distinct primes.
+    let r12 = Rat::new(Int::one(), Nat::word(2)).unwrap();
+    let r13 = Rat::new(Int::one(), Nat::word(3)).unwrap();
+    let r15 = Rat::new(Int::one(), Nat::word(5)).unwrap();
+    let r17 = Rat::new(Int::one(), Nat::word(7)).unwrap();
+    let a1 = Gaussian::from_pair(r12.clone(), r13.clone());
+    let b1 = Gaussian::from_pair(r15.clone(), r17.clone());
+    // 1/14 - 1/15 = +1/210 > 0 -> 2
+    assert_eq!(exact_det_sign(&a1, &b1), 2);
+    // Swapping pairs: 1/15 - 1/14 = -1/210 < 0 -> 1
+    assert_eq!(exact_det_sign(&b1, &a1), 1);
+    let a2 = Gaussian::from_pair(r13, r12);
+    let b2 = Gaussian::from_pair(r17, r15);
+    // 1/15 - 1/14 = -1/210 < 0 -> 1
+    assert_eq!(exact_det_sign(&a2, &b2), 1);
+    // 1/14 - 1/15 = +1/210 > 0 -> 2
+    assert_eq!(exact_det_sign(&b2, &a2), 2);
+}
+
+#[test]
+fn test_verify_rejects_oversized_factor_degree_before_gcd() {
+    // CodeRabbit solver.rt:709: oversized bogus factor degree must be rejected cheaply.
+    let coeffs =
+        vec![Gaussian::from_pair(Rat::from_i64(-1), Rat::from_i64(0)), Gaussian::from_pair(Rat::from_i64(1), Rat::from_i64(0))];
+    let mut cert = match isolate(&coeffs, 4, 100_000, None) {
+        Ok(c) => c,
+        Err(_) => panic!("x - 1 must isolate"),
+    };
+    assert!(verify(&coeffs, &cert));
+    let mut big_coeffs = vec![Gaussian::from_pair(Rat::from_i64(0), Rat::from_i64(0)); 8];
+    big_coeffs.push(Gaussian::from_pair(Rat::from_i64(1), Rat::from_i64(0)));
+    cert.factors = vec![FactorCert {
+        poly: Poly::trim(big_coeffs),
+        multiplicity: 1,
+    }];
+    assert!(!verify(&coeffs, &cert));
+}
+
+#[test]
+fn test_root_bound_beyond_2_pow_8191() {
+    // Regression for P(x) = x - 2^8191: root_bound must find 2^8192 rather than
+    // failing on a hardcoded loop cap, and isolate must report BudgetExceeded
+    // (not InternalError) under a small work budget.
+    let big = Nat::pow2(8191);
+    let expected = Nat::pow2(8192);
+    let neg_big = Rat::from_nat(big.clone()).neg();
+    let coeffs = vec![
+        Gaussian::from_pair(neg_big, Rat::from_i64(0)),
+        Gaussian::from_pair(Rat::from_i64(1), Rat::from_i64(0)),
+    ];
+    let p = Poly::trim(coeffs.clone());
+    assert_eq!(p.strict_bound_check(&big), Some(false));
+    assert_eq!(p.strict_bound_check(&expected), Some(true));
+    assert!(p.root_bound() == Some(expected));
+    match isolate(&coeffs, 0, 100, None) {
+        Err(SolverError::BudgetExceeded) => {}
+        Ok(cert) => assert!(verify(&coeffs, &cert)),
+        Err(e) => panic!("unexpected error on x - 2^8191: {}", e.message()),
+    }
 }

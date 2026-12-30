@@ -1,11 +1,12 @@
 // Copyright 2026 Rattle Foundation contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Complete pure-Rattle exact complex polynomial root isolator over Q(i)
-//! and independent certificate verifier.
+//! Exact arbitrary-precision complex polynomial root isolator over Q(i)
+//! and certificate verifier (never calls `isolate`, `contour`, or
+//! `squarefree_factors`, though it shares `bigint`, `poly`, and `proved_core`).
 //!
-//! Both contour certification (solver) and contour verification (independent
-//! checker) route every segment enclosure check, ray crossing, zero-exclusion
+//! Both contour certification (solver) and contour verification (certificate
+//! checker, sharing `bigint`, `poly`, and `proved_core`) route every segment enclosure check, ray crossing, zero-exclusion
 //! check, winding tally, box disjointness check, and factor degree step through
 //! the formally proved `#[total]` kernels in `proved_core`.
 
@@ -16,6 +17,179 @@ use crate::proved_core::{
     winding_counts_slice,
 };
 
+ghost {
+    from Rattle.poly_roots.specs.Arith use
+        Gauss, gauss_eqb, gauss_one, gauss_zero, list_map, mk_gauss, nat_val, poly_deriv,
+        poly_eval, q_eqb, q_frac, q_ltb, q_nat, q_neg, q_one, q_sub, q_zero, rat_val_raw,
+        seg_box_contains
+};
+ghost {
+    from Rattle.poly_roots.specs.Solver use
+        spec_counts_match, spec_edge_point_q, spec_grid_step_q, spec_header_valid, spec_rbox_corner_q, spec_isolate_params,
+        spec_mem_u64, spec_mult_entry_valid, spec_rect_disjoint_q, spec_root_box_valid_q,
+        spec_side_len_bounds, spec_split_counts_conserved, spec_winding_unit
+};
+ghost { from native.List use get_elem?, get_or };
+ghost { from std.Option use none, some };
+
+/// Proved certificate header validity check: schema == 1, bits <= 4096,
+/// nonzero Cauchy bound, and degree < 2^32.
+#[total]
+pub fn verify_schema_header(schema: u64, bits: u64, bound_nonzero: bool, deg: u64) -> bool
+    ensures exact { result ≡ spec_header_valid schema bits bound_nonzero deg }
+{
+    schema == 1 && bits <= 4096 && bound_nonzero && deg < 4294967296u64
+}
+
+/// Proved total slice membership test used to reject duplicate factor multiplicities.
+#[total]
+pub fn slice_contains_u64(xs: &[u64], target: u64) -> bool
+    ensures exact { result ≡ spec_mem_u64 target xs.now }
+{
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if xs[i] == target {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Proved factor multiplicity guard: `0 < m <= deg` and `m` not previously seen.
+#[total]
+pub fn verify_mult_entry(m: u64, deg: u64, seen: &[u64]) -> bool
+    ensures exact { result ≡ spec_mult_entry_valid m deg seen.now }
+{
+    if m == 0 || m > deg {
+        return false;
+    }
+    !slice_contains_u64(seen, m)
+}
+
+/// Proved unit-winding acceptance gate: all segments exclude zero, `down <= up`,
+/// and exact net positive-ray winding `up - down == 1`.
+#[total]
+pub fn verify_winding_unit(all_excl: u64, up: u64, down: u64) -> bool
+    ensures exact { result ≡ spec_winding_unit all_excl up down }
+{
+    all_excl == 1 && down <= up && net_winding(up, down) == 1
+}
+
+/// Proved bounded-winding gate for solver contour certification: all segments
+/// exclude zero, `down <= up`, and net winding `w = up - down <= deg`.
+#[total]
+pub fn verify_contour_winding(all_excl: u64, up: u64, down: u64, deg: u64) -> Option<u64>
+    ensures exact {
+        elim result [
+            None ↦ (all_excl ≢ 1) ⊎ (up < down) ⊎ (deg < up - down)
+          | Some w ↦ (all_excl ≡ 1) × (down ≤ up) × (up - down ≤ deg) × (w ≡ up - down)
+        ]
+    }
+{
+    if all_excl != 1 || down > up {
+        return None;
+    }
+    let w = net_winding(up, down);
+    if w > deg {
+        return None;
+    }
+    Some(w)
+}
+
+/// Proved exact equality check between per-factor observed root counts and
+/// per-factor degrees.
+#[total]
+pub fn verify_counts_match_degs(counts: &[usize], degs: &[usize]) -> bool
+    ensures exact { result ≡ spec_counts_match counts.now degs.now }
+{
+    if counts.len() != degs.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < counts.len() {
+        if counts[i] != degs[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Proved overflow-safe child winding conservation check (`c1 + c2 == parent`).
+#[total]
+pub fn verify_split_counts_conserved(c1: u64, c2: u64, parent: u64) -> bool
+    ensures exact { result ≡ spec_split_counts_conserved c1 c2 parent }
+{
+    match c1.checked_add(c2) {
+        Some(sum_c) => sum_c == parent,
+        None => false,
+    }
+}
+
+/// Proved overflow-safe multiplicity accumulation bounded by polynomial degree `limit`.
+#[total]
+pub fn verify_mult_sum_step(acc: u64, m: u64, limit: u64) -> Option<u64>
+    ensures exact {
+        elim result [
+            None ↦ limit < acc + m
+          | Some s ↦ (s ≡ acc + m) × (s ≤ limit)
+        ]
+    }
+{
+    let s = match acc.checked_add(m) {
+        Some(v) => v,
+        None => return None,
+    };
+    if s > limit {
+        return None;
+    }
+    Some(s)
+}
+
+/// Proved structural bounds for a 4-side contour edge partition (`edges == 4`, `side >= 2`).
+#[total]
+pub fn verify_side_len_bounds(edges_len: usize, side_len: usize) -> bool
+    ensures exact { result ≡ spec_side_len_bounds edges_len side_len }
+{
+    edges_len == 4 && side_len >= 2
+}
+
+/// Proved work-budget step: increments `work` iff `work + 1 <= max_work`.
+#[total]
+pub fn verify_budget_step(work: u64, max_work: u64) -> Option<u64>
+    ensures exact {
+        elim result [
+            None ↦ max_work ≤ work
+          | Some next ↦ (next ≡ work + 1) × (next ≤ max_work)
+        ]
+    }
+{
+    let next = match work.checked_add(1) {
+        Some(v) => v,
+        None => return None,
+    };
+    if next > max_work {
+        return None;
+    }
+    Some(next)
+}
+
+/// Proved solver input parameter guard: 1 = invalid bits (> 4096),
+/// 2 = invalid budget (max_work == 0), 0 = valid.
+#[total]
+pub fn verify_isolate_params(bits: u64, max_work: u64) -> u64
+    ensures exact { result ≡ spec_isolate_params bits max_work }
+{
+    if bits > 4096 {
+        1
+    } else if max_work == 0 {
+        2
+    } else {
+        0
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Drop)]
 pub(crate) struct RectBox {
     pub(crate) x0: Rat,
@@ -25,11 +199,25 @@ pub(crate) struct RectBox {
 }
 
 impl RectBox {
-    pub(crate) fn width(&self) -> Rat {
+    pub(crate) fn width(&self) -> Rat
+        ensures exact {
+            rat_val_raw result.n.neg result.n.mag.v result.d.v
+                ≡ q_sub
+                    (rat_val_raw self.now.x1.n.neg self.now.x1.n.mag.v self.now.x1.d.v)
+                    (rat_val_raw self.now.x0.n.neg self.now.x0.n.mag.v self.now.x0.d.v)
+        }
+    {
         self.x1.sub(&self.x0)
     }
 
-    pub(crate) fn height(&self) -> Rat {
+    pub(crate) fn height(&self) -> Rat
+        ensures exact {
+            rat_val_raw result.n.neg result.n.mag.v result.d.v
+                ≡ q_sub
+                    (rat_val_raw self.now.y1.n.neg self.now.y1.n.mag.v self.now.y1.d.v)
+                    (rat_val_raw self.now.y0.n.neg self.now.y0.n.mag.v self.now.y0.d.v)
+        }
+    {
         self.y1.sub(&self.y0)
     }
 
@@ -45,7 +233,19 @@ impl RectBox {
 
 /// Checks whether two root boxes have disjoint open interiors, delegating the
 /// boolean separation predicate to the formally proved `rect_disjoint_flags`.
-pub(crate) fn rect_disjoint(a: &RectBox, b: &RectBox) -> bool {
+pub(crate) fn rect_disjoint(a: &RectBox, b: &RectBox) -> bool
+    ensures exact {
+        result ≡ spec_rect_disjoint_q
+            (rat_val_raw a.now.x0.n.neg a.now.x0.n.mag.v a.now.x0.d.v)
+            (rat_val_raw a.now.x1.n.neg a.now.x1.n.mag.v a.now.x1.d.v)
+            (rat_val_raw a.now.y0.n.neg a.now.y0.n.mag.v a.now.y0.d.v)
+            (rat_val_raw a.now.y1.n.neg a.now.y1.n.mag.v a.now.y1.d.v)
+            (rat_val_raw b.now.x0.n.neg b.now.x0.n.mag.v b.now.x0.d.v)
+            (rat_val_raw b.now.x1.n.neg b.now.x1.n.mag.v b.now.x1.d.v)
+            (rat_val_raw b.now.y0.n.neg b.now.y0.n.mag.v b.now.y0.d.v)
+            (rat_val_raw b.now.y1.n.neg b.now.y1.n.mag.v b.now.y1.d.v)
+    }
+{
     let x_sep: u64 = if a.x1.le(&b.x0) || b.x1.le(&a.x0) {
         1
     } else {
@@ -59,7 +259,19 @@ pub(crate) fn rect_disjoint(a: &RectBox, b: &RectBox) -> bool {
     rect_disjoint_flags(x_sep, y_sep) == 1
 }
 
-pub(crate) fn edge_point(a: &Gaussian, b: &Gaussian, t: &Rat) -> Gaussian {
+pub(crate) fn edge_point(a: &Gaussian, b: &Gaussian, t: &Rat) -> Gaussian
+    ensures exact {
+        mk_gauss
+            (rat_val_raw result.re.n.neg result.re.n.mag.v result.re.d.v)
+            (rat_val_raw result.im.n.neg result.im.n.mag.v result.im.d.v)
+            ≡ spec_edge_point_q
+                (rat_val_raw a.now.re.n.neg a.now.re.n.mag.v a.now.re.d.v)
+                (rat_val_raw a.now.im.n.neg a.now.im.n.mag.v a.now.im.d.v)
+                (rat_val_raw b.now.re.n.neg b.now.re.n.mag.v b.now.re.d.v)
+                (rat_val_raw b.now.im.n.neg b.now.im.n.mag.v b.now.im.d.v)
+                (rat_val_raw t.now.n.neg t.now.n.mag.v t.now.d.v)
+    }
+{
     let dx = b.re.sub(&a.re);
     let dy = b.im.sub(&a.im);
     Gaussian::from_pair(a.re.add(&t.mul(&dx)), a.im.add(&t.mul(&dy)))
@@ -117,19 +329,26 @@ impl SolverError {
 struct Budget {
     max_work: u64,
     work: u64,
+    ghost bounded: { work ≤ max_work },
 }
 
 impl Budget {
-    fn tick(&mut self) -> Result<(), SolverError> {
-        let next = match self.work.checked_add(1) {
-            Some(v) => v,
-            None => return Err(SolverError::BudgetExceeded),
-        };
-        self.work = next;
-        if self.work > self.max_work {
-            return Err(SolverError::BudgetExceeded);
+    fn tick(&mut self) -> Result<(), SolverError>
+        ensures exact {
+            (self.new.max_work ≡ self.old.max_work)
+            × elim result [
+                Ok _ ↦ (self.new.work ≡ self.old.work + 1) × (self.new.work ≤ self.old.max_work)
+              | Err _ ↦ (self.old.max_work ≤ self.old.work) × (self.new.work ≡ self.old.work)
+            ]
         }
-        Ok(())
+    {
+        match verify_budget_step(self.work, self.max_work) {
+            Some(next) => {
+                self.work = next;
+                Ok(())
+            }
+            None => Err(SolverError::BudgetExceeded),
+        }
     }
 }
 
@@ -147,7 +366,9 @@ fn contour(
     rbox: &RectBox,
     budget: &mut Budget,
     max_depth: u64,
-) -> Result<ContourResult, SolverError> {
+) -> Result<ContourResult, SolverError>
+    ensures keeps_max { budget.new.max_work ≡ budget.old.max_work }
+{
     let cs = rbox.corners();
     let mut partitions: Vec<Vec<Rat>> = Vec::new();
     let mut ray_codes: Vec<u64> = Vec::new();
@@ -204,18 +425,13 @@ fn contour(
         side = next_side;
     }
 
-    if all_segments_exclude_zero(&excl_flags) != 1 {
-        return Err(SolverError::InternalError);
-    }
+    let all_excl = all_segments_exclude_zero(&excl_flags);
     let (up, down) = winding_counts_slice(&ray_codes);
-    if down > up {
-        return Err(SolverError::InternalError);
-    }
-    let winding = net_winding(up, down);
     let deg = p.degree() as u64;
-    if winding > deg {
-        return Err(SolverError::InternalError);
-    }
+    let winding = match verify_contour_winding(all_excl, up, down, deg) {
+        Some(w) => w,
+        None => return Err(SolverError::InternalError),
+    };
 
     Ok(ContourResult {
         rbox: rbox.clone(),
@@ -345,22 +561,254 @@ fn sort_roots(roots: &mut Vec<RootCert>) {
     }
 }
 
-/// Complete exact complex root isolator over Q(i).
-/// Produces a self-verified certificate (runs independent `verify` before returning).
+/// Exact complex root isolator over Q(i) (bounded by `max_work` and `max_depth_opt`).
+/// Runs `verify` on the constructed certificate before returning.
 pub(crate) fn isolate(
     raw_coeffs: &[Gaussian],
     bits: u64,
     max_work: u64,
     max_depth_opt: Option<u64>,
-) -> Result<Certificate, SolverError> {
+) -> Result<Certificate, SolverError>
+    ensures ok_meta {
+        elim result [
+            Ok c ↦
+                (c.schema ≡ 1)
+                × (c.bits ≡ bits)
+                × (c.bits ≤ 4096)
+                × (0 < nat_val c.bound.v)
+                × (c.work ≤ max_work)
+          | Err _ ↦ ⊤
+        ]
+    }
+    ensures ok_root_boxes_valid {
+        elim result [
+            Ok c ↦
+                (ri : ℕ) → ri < length c.roots →
+                    elim (get_elem? c.roots ri) [
+                        none ↦ ⊤
+                      | some rc ↦
+                          spec_root_box_valid_q
+                              (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                              (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                              (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                              (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                              (q_neg (q_nat (nat_val c.bound.v)))
+                              (q_nat (nat_val c.bound.v))
+                              (q_frac 1 (2 ^ c.bits))
+                              ≡ true
+                    ]
+          | Err _ ↦ ⊤
+        ]
+    }
+    ensures ok_pairwise_disjoint {
+        elim result [
+            Ok c ↦
+                (ri rj : ℕ) → rj < ri → ri < length c.roots →
+                    elim (get_elem? c.roots ri) [
+                        none ↦ ⊤
+                      | some a ↦ elim (get_elem? c.roots rj) [
+                            none ↦ ⊤
+                          | some b ↦
+                              spec_rect_disjoint_q
+                                  (rat_val_raw a.rbox.x0.n.neg a.rbox.x0.n.mag.v a.rbox.x0.d.v)
+                                  (rat_val_raw a.rbox.x1.n.neg a.rbox.x1.n.mag.v a.rbox.x1.d.v)
+                                  (rat_val_raw a.rbox.y0.n.neg a.rbox.y0.n.mag.v a.rbox.y0.d.v)
+                                  (rat_val_raw a.rbox.y1.n.neg a.rbox.y1.n.mag.v a.rbox.y1.d.v)
+                                  (rat_val_raw b.rbox.x0.n.neg b.rbox.x0.n.mag.v b.rbox.x0.d.v)
+                                  (rat_val_raw b.rbox.x1.n.neg b.rbox.x1.n.mag.v b.rbox.x1.d.v)
+                                  (rat_val_raw b.rbox.y0.n.neg b.rbox.y0.n.mag.v b.rbox.y0.d.v)
+                                  (rat_val_raw b.rbox.y1.n.neg b.rbox.y1.n.mag.v b.rbox.y1.d.v)
+                                  ≡ true
+                        ]
+                    ]
+          | Err _ ↦ ⊤
+        ]
+    }
+    ensures ok_roots_factors_and_contours {
+        elim result [
+            Ok c ↦
+                (ri : ℕ) → ri < length c.roots →
+                    elim (get_elem? c.roots ri) [
+                        none ↦ ⊤
+                      | some rc ↦
+                          (length rc.edges ≡ 4)
+                          × (length rc.factor_edges ≡ 4)
+                          × (rc.factor < length c.factors)
+                          × elim (get_elem? c.factors rc.factor) [
+                              none ↦ ⊥
+                            | some fc ↦
+                              (rc.multiplicity ≡ fc.multiplicity)
+                              × ((s : ℕ) → s < 4 →
+                                  elim (get_elem? rc.factor_edges s) [
+                                      none ↦ ⊥
+                                    | some ts ↦
+                                        (i : ℕ) → i + 1 < length ts →
+                                            elim (get_elem? ts i) [
+                                                none ↦ ⊤
+                                              | some tv ↦ elim (get_elem? ts (i + 1)) [
+                                                    none ↦ ⊤
+                                                  | some uv ↦
+                                                      (z : Gauss) →
+                                                          seg_box_contains
+                                                              (spec_edge_point_q
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      s).re
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      s).im
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      (s + 1)).re
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      (s + 1)).im
+                                                                  (rat_val_raw tv.n.neg tv.n.mag.v tv.d.v))
+                                                              (spec_edge_point_q
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      s).re
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      s).im
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      (s + 1)).re
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      (s + 1)).im
+                                                                  (rat_val_raw uv.n.neg uv.n.mag.v uv.d.v))
+                                                              z
+                                                          → ¬ (poly_eval
+                                                              (list_map
+                                                                  (λ c. mk_gauss
+                                                                      (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                                                      (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                                                  fc.poly.coeffs)
+                                                              z ≡ gauss_zero)
+                                                ]
+                                            ]
+                                  ])
+                          ]
+                    ]
+          | Err _ ↦ ⊤
+        ]
+    }
+    ensures ok_factors_distinct_nonconst {
+        elim result [
+            Ok c ↦
+                ((fi : ℕ) → fi < length c.factors →
+                    elim (get_elem? c.factors fi) [
+                        none ↦ ⊤
+                      | some fc ↦ (0 < fc.multiplicity) × (2 ≤ length fc.poly.coeffs)
+                    ])
+                × ((fi fj : ℕ) → fj < fi → fi < length c.factors →
+                    elim (get_elem? c.factors fi) [
+                        none ↦ ⊤
+                      | some fa ↦ elim (get_elem? c.factors fj) [
+                            none ↦ ⊤
+                          | some fb ↦ ¬ (fa.multiplicity ≡ fb.multiplicity)
+                        ]
+                    ])
+          | Err _ ↦ ⊤
+        ]
+    }
+    ensures ok_factors_monic_sqf_coprime {
+        elim result [
+            Ok c ↦
+                ((fi : ℕ) → fi < length c.factors →
+                    elim (get_elem? c.factors fi) [
+                        none ↦ ⊤
+                      | some fc ↦
+                          (gauss_eqb
+                              (get_or
+                                  (list_map
+                                      (λ c. mk_gauss
+                                          (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                          (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                      fc.poly.coeffs)
+                                  (length fc.poly.coeffs - 1)
+                                  gauss_zero)
+                              gauss_one ≡ true)
+                          × ((z : Gauss) →
+                              poly_eval
+                                  (list_map
+                                      (λ c. mk_gauss
+                                          (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                          (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                      fc.poly.coeffs)
+                                  z ≡ gauss_zero
+                              → poly_eval
+                                  (poly_deriv
+                                      (list_map
+                                          (λ c. mk_gauss
+                                              (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                              (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                          fc.poly.coeffs))
+                                  z ≡ gauss_zero
+                              → ⊥)
+                    ])
+                × ((fi fj : ℕ) → fj < fi → fi < length c.factors →
+                    elim (get_elem? c.factors fi) [
+                        none ↦ ⊤
+                      | some fa ↦ elim (get_elem? c.factors fj) [
+                            none ↦ ⊤
+                          | some fb ↦
+                              (z : Gauss) →
+                                  poly_eval
+                                      (list_map
+                                          (λ c. mk_gauss
+                                              (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                              (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                          fa.poly.coeffs)
+                                      z ≡ gauss_zero
+                                  → poly_eval
+                                      (list_map
+                                          (λ c. mk_gauss
+                                              (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                              (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                          fb.poly.coeffs)
+                                      z ≡ gauss_zero
+                                  → ⊥
+                        ]
+                    ])
+          | Err _ ↦ ⊤
+        ]
+    }
+{
     let p = Poly::trim(raw_coeffs.to_vec());
     if p.is_zero() {
         return Err(SolverError::ZeroPolynomial);
     }
-    if bits > 4096 {
+    let param_rc = verify_isolate_params(bits, max_work);
+    if param_rc == 1 {
         return Err(SolverError::InvalidBits);
     }
-    if max_work == 0 {
+    if param_rc == 2 {
         return Err(SolverError::InvalidBudget);
     }
 
@@ -529,11 +977,7 @@ pub(crate) fn isolate(
                 }
                 Err(e) => return Err(e),
             };
-            let sum_c = match c1.count.checked_add(c2.count) {
-                Some(v) => v,
-                None => return Err(SolverError::InternalError),
-            };
-            if sum_c != item.count {
+            if !verify_split_counts_conserved(c1.count, c2.count, item.count) {
                 return Err(SolverError::InternalError);
             }
             found_children = Some((c1, c2));
@@ -570,36 +1014,281 @@ pub(crate) fn isolate(
 }
 
 // =========================================================================
-// Independent Certificate Verifier
-// Never calls `isolate`, `contour`, or `squarefree_factors`.
+// Certificate Verifier
+// Shares `bigint`, `poly`, and `proved_core` with `isolate`;
+// never calls `isolate`, `contour`, or `squarefree_factors`.
 // =========================================================================
+
+/// Exact box corner helper matching `spec_rbox_corner_q` (0=BL, 1=BR, 2=TR, 3=TL, 4=BL).
+pub(crate) fn rbox_corner(rbox: &RectBox, idx: usize) -> Gaussian
+    ensures exact {
+        mk_gauss
+            (rat_val_raw result.re.n.neg result.re.n.mag.v result.re.d.v)
+            (rat_val_raw result.im.n.neg result.im.n.mag.v result.im.d.v)
+            ≡ spec_rbox_corner_q
+                (rat_val_raw rbox.now.x0.n.neg rbox.now.x0.n.mag.v rbox.now.x0.d.v)
+                (rat_val_raw rbox.now.x1.n.neg rbox.now.x1.n.mag.v rbox.now.x1.d.v)
+                (rat_val_raw rbox.now.y0.n.neg rbox.now.y0.n.mag.v rbox.now.y0.d.v)
+                (rat_val_raw rbox.now.y1.n.neg rbox.now.y1.n.mag.v rbox.now.y1.d.v)
+                idx
+    }
+{
+    if idx == 0 {
+        Gaussian::from_pair(rbox.x0.clone(), rbox.y0.clone())
+    } else if idx == 1 {
+        Gaussian::from_pair(rbox.x1.clone(), rbox.y0.clone())
+    } else if idx == 2 {
+        Gaussian::from_pair(rbox.x1.clone(), rbox.y1.clone())
+    } else if idx == 3 {
+        Gaussian::from_pair(rbox.x0.clone(), rbox.y1.clone())
+    } else {
+        Gaussian::from_pair(rbox.x0.clone(), rbox.y0.clone())
+    }
+}
+
+/// Checks via shifted-Taylor interval enclosure that `p` excludes zero across the
+/// entire bounding box `seg_box_contains(x, y)`.
+pub(crate) fn check_segment_enclosure(p: &Poly, x: &Gaussian, y: &Gaussian) -> bool
+    ensures sound {
+        result ≡ true → (z : Gauss) →
+            seg_box_contains
+                (mk_gauss
+                    (rat_val_raw x.now.re.n.neg x.now.re.n.mag.v x.now.re.d.v)
+                    (rat_val_raw x.now.im.n.neg x.now.im.n.mag.v x.now.im.d.v))
+                (mk_gauss
+                    (rat_val_raw y.now.re.n.neg y.now.re.n.mag.v y.now.re.d.v)
+                    (rat_val_raw y.now.im.n.neg y.now.im.n.mag.v y.now.im.d.v))
+                z
+            → ¬ (poly_eval
+                (list_map
+                    (λ c. mk_gauss
+                        (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                        (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                    p.now.coeffs)
+                z ≡ gauss_zero)
+    }
+{
+    match enclosure(p, x, y) {
+        Some(enc) => enc.excludes_zero_flag() == 1,
+        None => false,
+    }
+}
+
+/// Checks `gcd(a, b) == 1`, proving `a` and `b` share no Gaussian rational root.
+pub(crate) fn polys_coprime(a: &Poly, b: &Poly) -> bool
+    ensures sound {
+        result ≡ true → (z : Gauss) →
+            poly_eval
+                (list_map
+                    (λ c. mk_gauss
+                        (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                        (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                    a.now.coeffs)
+                z ≡ gauss_zero
+            → poly_eval
+                (list_map
+                    (λ c. mk_gauss
+                        (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                        (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                    b.now.coeffs)
+                z ≡ gauss_zero
+            → ⊥
+    }
+{
+    match Poly::gcd(a.clone(), b.clone()) {
+        Some(g) => g.is_one(),
+        None => false,
+    }
+}
+
+/// Checks that a contour side grid `ts` has length >= 2, starts at 0, ends at 1,
+/// and is strictly increasing within `[0, 1]`.
+pub(crate) fn verify_side_grid(ts: &[Rat]) -> bool
+    ensures sound {
+        result ≡ true →
+            (2 ≤ length ts.now)
+            × elim (get_elem? ts.now 0) [
+                none ↦ ⊥
+              | some first ↦ q_eqb (rat_val_raw first.n.neg first.n.mag.v first.d.v) q_zero ≡ true
+            ]
+            × elim (get_elem? ts.now (length ts.now - 1)) [
+                none ↦ ⊥
+              | some last ↦ q_eqb (rat_val_raw last.n.neg last.n.mag.v last.d.v) q_one ≡ true
+            ]
+            × ((i : ℕ) → i + 1 < length ts.now →
+                elim (get_elem? ts.now i) [
+                    none ↦ ⊤
+                  | some a ↦ elim (get_elem? ts.now (i + 1)) [
+                        none ↦ ⊤
+                      | some b ↦
+                          spec_grid_step_q
+                              (rat_val_raw a.n.neg a.n.mag.v a.d.v)
+                              (rat_val_raw b.n.neg b.n.mag.v b.d.v)
+                              ≡ true
+                    ]
+                ])
+    }
+{
+    if ts.len() < 2 {
+        return false;
+    }
+    if !ts[0].is_zero() || !ts[ts.len() - 1].is_one() {
+        return false;
+    }
+    let lim = ts.len() - 1;
+    let mut i: usize = 0;
+    while i < lim {
+        let t = &ts[i];
+        let u = &ts[i + 1];
+        if t.lt(&Rat::zero()) || !t.lt(u) || u.gt(&Rat::one()) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
 pub(crate) fn verify_contour(
     p: &Poly,
     rbox: &RectBox,
     edges: &[Vec<Rat>],
     max_segments: u64,
-) -> Option<u64> {
-    if edges.len() != 4 {
+) -> Option<u64>
+    ensures four_sides {
+        elim result [
+            None ↦ ⊤
+          | Some _ ↦
+              (length edges.now ≡ 4)
+              × (q_ltb
+                  (rat_val_raw rbox.now.x0.n.neg rbox.now.x0.n.mag.v rbox.now.x0.d.v)
+                  (rat_val_raw rbox.now.x1.n.neg rbox.now.x1.n.mag.v rbox.now.x1.d.v) ≡ true)
+              × (q_ltb
+                  (rat_val_raw rbox.now.y0.n.neg rbox.now.y0.n.mag.v rbox.now.y0.d.v)
+                  (rat_val_raw rbox.now.y1.n.neg rbox.now.y1.n.mag.v rbox.now.y1.d.v) ≡ true)
+              × ((s : ℕ) → s < 4 →
+                  elim (get_elem? edges.now s) [
+                      none ↦ ⊥
+                    | some ts ↦
+                        (2 ≤ length ts)
+                        × elim (get_elem? ts 0) [
+                            none ↦ ⊥
+                          | some first ↦ q_eqb (rat_val_raw first.n.neg first.n.mag.v first.d.v) q_zero ≡ true
+                        ]
+                        × elim (get_elem? ts (length ts - 1)) [
+                            none ↦ ⊥
+                          | some last ↦ q_eqb (rat_val_raw last.n.neg last.n.mag.v last.d.v) q_one ≡ true
+                        ]
+                        × ((i : ℕ) → i + 1 < length ts →
+                            elim (get_elem? ts i) [
+                                none ↦ ⊤
+                              | some a ↦ elim (get_elem? ts (i + 1)) [
+                                    none ↦ ⊤
+                                  | some b ↦
+                                      spec_grid_step_q
+                                          (rat_val_raw a.n.neg a.n.mag.v a.d.v)
+                                          (rat_val_raw b.n.neg b.n.mag.v b.d.v)
+                                          ≡ true
+                                ]
+                            ])
+                  ])
+        ]
+    }
+    ensures zero_free_segments {
+        elim result [
+            None ↦ ⊤
+          | Some _ ↦
+              (s : ℕ) → s < 4 →
+                  elim (get_elem? edges.now s) [
+                      none ↦ ⊥
+                    | some ts ↦
+                        (i : ℕ) → i + 1 < length ts →
+                            elim (get_elem? ts i) [
+                                none ↦ ⊤
+                              | some tv ↦ elim (get_elem? ts (i + 1)) [
+                                    none ↦ ⊤
+                                  | some uv ↦
+                                      (z : Gauss) →
+                                          seg_box_contains
+                                              (spec_edge_point_q
+                                                  (spec_rbox_corner_q
+                                                      (rat_val_raw rbox.now.x0.n.neg rbox.now.x0.n.mag.v rbox.now.x0.d.v)
+                                                      (rat_val_raw rbox.now.x1.n.neg rbox.now.x1.n.mag.v rbox.now.x1.d.v)
+                                                      (rat_val_raw rbox.now.y0.n.neg rbox.now.y0.n.mag.v rbox.now.y0.d.v)
+                                                      (rat_val_raw rbox.now.y1.n.neg rbox.now.y1.n.mag.v rbox.now.y1.d.v)
+                                                      s).re
+                                                  (spec_rbox_corner_q
+                                                      (rat_val_raw rbox.now.x0.n.neg rbox.now.x0.n.mag.v rbox.now.x0.d.v)
+                                                      (rat_val_raw rbox.now.x1.n.neg rbox.now.x1.n.mag.v rbox.now.x1.d.v)
+                                                      (rat_val_raw rbox.now.y0.n.neg rbox.now.y0.n.mag.v rbox.now.y0.d.v)
+                                                      (rat_val_raw rbox.now.y1.n.neg rbox.now.y1.n.mag.v rbox.now.y1.d.v)
+                                                      s).im
+                                                  (spec_rbox_corner_q
+                                                      (rat_val_raw rbox.now.x0.n.neg rbox.now.x0.n.mag.v rbox.now.x0.d.v)
+                                                      (rat_val_raw rbox.now.x1.n.neg rbox.now.x1.n.mag.v rbox.now.x1.d.v)
+                                                      (rat_val_raw rbox.now.y0.n.neg rbox.now.y0.n.mag.v rbox.now.y0.d.v)
+                                                      (rat_val_raw rbox.now.y1.n.neg rbox.now.y1.n.mag.v rbox.now.y1.d.v)
+                                                      (s + 1)).re
+                                                  (spec_rbox_corner_q
+                                                      (rat_val_raw rbox.now.x0.n.neg rbox.now.x0.n.mag.v rbox.now.x0.d.v)
+                                                      (rat_val_raw rbox.now.x1.n.neg rbox.now.x1.n.mag.v rbox.now.x1.d.v)
+                                                      (rat_val_raw rbox.now.y0.n.neg rbox.now.y0.n.mag.v rbox.now.y0.d.v)
+                                                      (rat_val_raw rbox.now.y1.n.neg rbox.now.y1.n.mag.v rbox.now.y1.d.v)
+                                                      (s + 1)).im
+                                                  (rat_val_raw tv.n.neg tv.n.mag.v tv.d.v))
+                                              (spec_edge_point_q
+                                                  (spec_rbox_corner_q
+                                                      (rat_val_raw rbox.now.x0.n.neg rbox.now.x0.n.mag.v rbox.now.x0.d.v)
+                                                      (rat_val_raw rbox.now.x1.n.neg rbox.now.x1.n.mag.v rbox.now.x1.d.v)
+                                                      (rat_val_raw rbox.now.y0.n.neg rbox.now.y0.n.mag.v rbox.now.y0.d.v)
+                                                      (rat_val_raw rbox.now.y1.n.neg rbox.now.y1.n.mag.v rbox.now.y1.d.v)
+                                                      s).re
+                                                  (spec_rbox_corner_q
+                                                      (rat_val_raw rbox.now.x0.n.neg rbox.now.x0.n.mag.v rbox.now.x0.d.v)
+                                                      (rat_val_raw rbox.now.x1.n.neg rbox.now.x1.n.mag.v rbox.now.x1.d.v)
+                                                      (rat_val_raw rbox.now.y0.n.neg rbox.now.y0.n.mag.v rbox.now.y0.d.v)
+                                                      (rat_val_raw rbox.now.y1.n.neg rbox.now.y1.n.mag.v rbox.now.y1.d.v)
+                                                      s).im
+                                                  (spec_rbox_corner_q
+                                                      (rat_val_raw rbox.now.x0.n.neg rbox.now.x0.n.mag.v rbox.now.x0.d.v)
+                                                      (rat_val_raw rbox.now.x1.n.neg rbox.now.x1.n.mag.v rbox.now.x1.d.v)
+                                                      (rat_val_raw rbox.now.y0.n.neg rbox.now.y0.n.mag.v rbox.now.y0.d.v)
+                                                      (rat_val_raw rbox.now.y1.n.neg rbox.now.y1.n.mag.v rbox.now.y1.d.v)
+                                                      (s + 1)).re
+                                                  (spec_rbox_corner_q
+                                                      (rat_val_raw rbox.now.x0.n.neg rbox.now.x0.n.mag.v rbox.now.x0.d.v)
+                                                      (rat_val_raw rbox.now.x1.n.neg rbox.now.x1.n.mag.v rbox.now.x1.d.v)
+                                                      (rat_val_raw rbox.now.y0.n.neg rbox.now.y0.n.mag.v rbox.now.y0.d.v)
+                                                      (rat_val_raw rbox.now.y1.n.neg rbox.now.y1.n.mag.v rbox.now.y1.d.v)
+                                                      (s + 1)).im
+                                                  (rat_val_raw uv.n.neg uv.n.mag.v uv.d.v))
+                                              z
+                                          → ¬ (poly_eval
+                                              (list_map
+                                                  (λ c. mk_gauss
+                                                      (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                                      (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                                  p.now.coeffs)
+                                              z ≡ gauss_zero)
+                                ]
+                            ]
+                  ]
+        ]
+    }
+{
+    if edges.len() != 4 || !rbox.x0.lt(&rbox.x1) || !rbox.y0.lt(&rbox.y1) {
         return None;
     }
-    let cs = rbox.corners();
     let mut ray_codes: Vec<u64> = Vec::new();
     let mut excl_flags: Vec<u64> = Vec::new();
     let mut total_segs: u64 = 0;
 
     let mut side: usize = 0;
     while side < 4 {
-        let a = cs.get(side)?;
-        let next_side = side.checked_add(1)?;
-        let b = cs.get(next_side)?;
-        let ts = edges.get(side)?;
-        if ts.len() < 2 {
-            return None;
-        }
-        let first = ts.get(0)?;
-        let last = ts.get(ts.len() - 1)?;
-        if !first.is_zero() || !last.is_one() {
+        let a = rbox_corner(rbox, side);
+        let next_side = side + 1;
+        let b = rbox_corner(rbox, next_side);
+        let ts = &edges[side];
+        if !verify_side_len_bounds(edges.len(), ts.len()) || !verify_side_grid(ts) {
             return None;
         }
         let segs_this = (ts.len() - 1) as u64;
@@ -610,20 +1299,18 @@ pub(crate) fn verify_contour(
         let mut i: usize = 0;
         let lim = ts.len() - 1;
         while i < lim {
-            let t = ts.get(i)?;
-            let next_i = i.checked_add(1)?;
-            let u = ts.get(next_i)?;
+            let t = &ts[i];
+            let next_i = i + 1;
+            let u = &ts[next_i];
             if t.lt(&Rat::zero()) || !t.lt(u) || u.gt(&Rat::one()) {
                 return None;
             }
-            let x = edge_point(a, b, t);
-            let y = edge_point(a, b, u);
-            let enc = enclosure(p, &x, &y)?;
-            let flag = enc.excludes_zero_flag();
-            if flag != 1 {
+            let x = edge_point(&a, &b, t);
+            let y = edge_point(&a, &b, u);
+            if !check_segment_enclosure(p, &x, &y) {
                 return None;
             }
-            excl_flags.push(flag);
+            excl_flags.push(1u64);
             let za = p.eval_at(&x);
             let zb = p.eval_at(&y);
             let code = segment_ray_code(&za, &zb);
@@ -643,17 +1330,609 @@ pub(crate) fn verify_contour(
     Some(net_winding(up, down))
 }
 
-pub(crate) fn verify(raw_coeffs: &[Gaussian], cert: &Certificate) -> bool {
+/// Checks that every root box is non-degenerate (`x0 < x1`, `y0 < y1`), lies
+/// inside `[-B, B]^2`, and meets the target width/height precision `<= 2^{-bits}`.
+pub(crate) fn verify_all_root_boxes_valid(
+    roots: &[RootCert],
+    neg_bound: &Rat,
+    bound_rat: &Rat,
+    max_width: &Rat,
+) -> bool
+    ensures sound {
+        result ≡ true → (ri : ℕ) → ri < length roots.now →
+            elim (get_elem? roots.now ri) [
+                none ↦ ⊤
+              | some rc ↦
+                  spec_root_box_valid_q
+                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                      (rat_val_raw neg_bound.now.n.neg neg_bound.now.n.mag.v neg_bound.now.d.v)
+                      (rat_val_raw bound_rat.now.n.neg bound_rat.now.n.mag.v bound_rat.now.d.v)
+                      (rat_val_raw max_width.now.n.neg max_width.now.n.mag.v max_width.now.d.v)
+                      ≡ true
+            ]
+    }
+{
+    let mut ri: usize = 0;
+    while ri < roots.len() {
+        let b = &roots[ri].rbox;
+        if b.x0.lt(neg_bound) || !b.x0.lt(&b.x1) || b.x1.gt(bound_rat) {
+            return false;
+        }
+        if b.y0.lt(neg_bound) || !b.y0.lt(&b.y1) || b.y1.gt(bound_rat) {
+            return false;
+        }
+        if b.width().gt(max_width) || b.height().gt(max_width) {
+            return false;
+        }
+        ri += 1;
+    }
+    true
+}
+
+/// Checks pairwise open-interior disjointness across all root boxes in `roots`.
+pub(crate) fn verify_all_roots_disjoint(roots: &[RootCert]) -> bool
+    ensures sound {
+        result ≡ true → (ri rj : ℕ) → rj < ri → ri < length roots.now →
+            elim (get_elem? roots.now ri) [
+                none ↦ ⊤
+              | some a ↦ elim (get_elem? roots.now rj) [
+                    none ↦ ⊤
+                  | some b ↦
+                      spec_rect_disjoint_q
+                          (rat_val_raw a.rbox.x0.n.neg a.rbox.x0.n.mag.v a.rbox.x0.d.v)
+                          (rat_val_raw a.rbox.x1.n.neg a.rbox.x1.n.mag.v a.rbox.x1.d.v)
+                          (rat_val_raw a.rbox.y0.n.neg a.rbox.y0.n.mag.v a.rbox.y0.d.v)
+                          (rat_val_raw a.rbox.y1.n.neg a.rbox.y1.n.mag.v a.rbox.y1.d.v)
+                          (rat_val_raw b.rbox.x0.n.neg b.rbox.x0.n.mag.v b.rbox.x0.d.v)
+                          (rat_val_raw b.rbox.x1.n.neg b.rbox.x1.n.mag.v b.rbox.x1.d.v)
+                          (rat_val_raw b.rbox.y0.n.neg b.rbox.y0.n.mag.v b.rbox.y0.d.v)
+                          (rat_val_raw b.rbox.y1.n.neg b.rbox.y1.n.mag.v b.rbox.y1.d.v)
+                          ≡ true
+                ]
+            ]
+    }
+{
+    let mut ri: usize = 0;
+    while ri < roots.len() {
+        let mut rj: usize = 0;
+        while rj < ri {
+            if !rect_disjoint(&roots[ri].rbox, &roots[rj].rbox) {
+                return false;
+            }
+            rj += 1;
+        }
+        ri += 1;
+    }
+    true
+}
+
+/// Checks that every factor entry has `0 < multiplicity <= n_u64`, is
+/// non-constant (`coeffs.len() >= 2`), and has a multiplicity distinct from
+/// all earlier factor entries.
+pub(crate) fn verify_factors_header_distinct(factors: &[FactorCert], n_u64: u64) -> bool
+    ensures sound {
+        result ≡ true →
+            ((fi : ℕ) → fi < length factors.now →
+                elim (get_elem? factors.now fi) [
+                    none ↦ ⊤
+                  | some fc ↦
+                      (0 < fc.multiplicity)
+                      × (fc.multiplicity ≤ n_u64)
+                      × (2 ≤ length fc.poly.coeffs)
+                ])
+            × ((fi fj : ℕ) → fj < fi → fi < length factors.now →
+                elim (get_elem? factors.now fi) [
+                    none ↦ ⊤
+                  | some fa ↦ elim (get_elem? factors.now fj) [
+                        none ↦ ⊤
+                      | some fb ↦ ¬ (fa.multiplicity ≡ fb.multiplicity)
+                    ]
+                ])
+    }
+{
+    let mut fi: usize = 0;
+    while fi < factors.len() {
+        let fc = &factors[fi];
+        if fc.multiplicity == 0 || fc.multiplicity > n_u64 || fc.poly.coeffs.len() < 2 {
+            return false;
+        }
+        let mut fj: usize = 0;
+        while fj < fi {
+            if fc.multiplicity == factors[fj].multiplicity {
+                return false;
+            }
+            fj += 1;
+        }
+        fi += 1;
+    }
+    true
+}
+
+/// Validates every factor entry (degree budget checked before GCDs, monic leading
+/// coefficient, square-free via `gcd(f, f') == 1`, pairwise coprime via
+/// `gcd(f_i, f_j) == 1`) and builds `(prod f_i^{m_i}, prod f_i)`.
+pub(crate) fn verify_factors_and_build_products(
+    factors: &[FactorCert],
+    n_u64: u64,
+) -> Option<(Poly, Poly)>
+    requires { n_u64 < 4294967296 }
+    ensures sound {
+        elim result [
+            None ↦ ⊤
+          | Some _ ↦
+              ((fi : ℕ) → fi < length factors.now →
+                  elim (get_elem? factors.now fi) [
+                      none ↦ ⊤
+                    | some fc ↦
+                        (gauss_eqb
+                            (get_or
+                                (list_map
+                                    (λ c. mk_gauss
+                                        (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                        (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                    fc.poly.coeffs)
+                                (length fc.poly.coeffs - 1)
+                                gauss_zero)
+                            gauss_one ≡ true)
+                        × ((z : Gauss) →
+                            poly_eval
+                                (list_map
+                                    (λ c. mk_gauss
+                                        (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                        (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                    fc.poly.coeffs)
+                                z ≡ gauss_zero
+                            → poly_eval
+                                (poly_deriv
+                                    (list_map
+                                        (λ c. mk_gauss
+                                            (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                            (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                        fc.poly.coeffs))
+                                z ≡ gauss_zero
+                            → ⊥)
+                  ])
+              × ((fi fj : ℕ) → fj < fi → fi < length factors.now →
+                  elim (get_elem? factors.now fi) [
+                      none ↦ ⊤
+                    | some fa ↦ elim (get_elem? factors.now fj) [
+                          none ↦ ⊤
+                        | some fb ↦
+                            (z : Gauss) →
+                                poly_eval
+                                    (list_map
+                                        (λ c. mk_gauss
+                                            (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                            (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                        fa.poly.coeffs)
+                                    z ≡ gauss_zero
+                                → poly_eval
+                                    (list_map
+                                        (λ c. mk_gauss
+                                            (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                            (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                        fb.poly.coeffs)
+                                    z ≡ gauss_zero
+                                → ⊥
+                      ]
+                  ])
+        ]
+    }
+{
+    let mut mseen: Vec<u64> = Vec::new();
+    let mut product = Poly::one();
+    let mut sf = Poly::one();
+    let mut degree_acc: u64 = 0;
+
+    let mut fi: usize = 0;
+    while fi < factors.len() {
+        let fc = &factors[fi];
+        let m = fc.multiplicity;
+        if !verify_mult_entry(m, n_u64, &mseen) {
+            return None;
+        }
+        mseen.push(m);
+
+        // Monic and non-constant; validate degree budget BEFORE expensive GCDs
+        if fc.poly.coeffs.len() < 2 {
+            return None;
+        }
+        let lead = fc.poly.leading()?;
+        if !lead.is_one() {
+            return None;
+        }
+        let f_deg = fc.poly.degree() as u64;
+        if f_deg > n_u64 || degree_acc > n_u64 {
+            return None;
+        }
+        degree_acc = cert_degree_step(degree_acc, f_deg, m, n_u64);
+        if degree_acc > n_u64 {
+            return None;
+        }
+
+        // Square-free: gcd(a, a') == 1
+        if !polys_coprime(&fc.poly, &fc.poly.deriv()) {
+            return None;
+        }
+
+        // Pairwise coprime against earlier factors
+        let mut pj: usize = 0;
+        while pj < fi {
+            if !polys_coprime(&fc.poly, &factors[pj].poly) {
+                return None;
+            }
+            pj += 1;
+        }
+        product = product.mul(&fc.poly.pow_u64(m));
+        sf = sf.mul(&fc.poly);
+
+        fi += 1;
+    }
+
+    if degree_acc != n_u64 {
+        return None;
+    }
+    Some((product, sf))
+}
+
+/// Verifies every root's factor attribution, multiplicity agreement, and both
+/// square-free and factor unit-winding contours, accumulating per-factor root
+/// counts and total multiplicity.
+pub(crate) fn verify_root_contours_and_factors(
+    sf: &Poly,
+    factors: &[FactorCert],
+    roots: &[RootCert],
+    n_u64: u64,
+    fac_counts: &mut [usize],
+) -> Option<u64>
+    ensures sound {
+        elim result [
+            None ↦ ⊤
+          | Some tot ↦
+              (tot ≤ n_u64)
+              × ((ri : ℕ) → ri < length roots.now →
+                  elim (get_elem? roots.now ri) [
+                      none ↦ ⊤
+                    | some rc ↦
+                        (length rc.edges ≡ 4)
+                        × (length rc.factor_edges ≡ 4)
+                        × (rc.factor < length factors.now)
+                        × elim (get_elem? factors.now rc.factor) [
+                            none ↦ ⊥
+                          | some fc ↦
+                              (rc.multiplicity ≡ fc.multiplicity)
+                              × ((s : ℕ) → s < 4 →
+                                  elim (get_elem? rc.factor_edges s) [
+                                      none ↦ ⊥
+                                    | some ts ↦
+                                        (i : ℕ) → i + 1 < length ts →
+                                            elim (get_elem? ts i) [
+                                                none ↦ ⊤
+                                              | some tv ↦ elim (get_elem? ts (i + 1)) [
+                                                    none ↦ ⊤
+                                                  | some uv ↦
+                                                      (z : Gauss) →
+                                                          seg_box_contains
+                                                              (spec_edge_point_q
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      s).re
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      s).im
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      (s + 1)).re
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      (s + 1)).im
+                                                                  (rat_val_raw tv.n.neg tv.n.mag.v tv.d.v))
+                                                              (spec_edge_point_q
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      s).re
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      s).im
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      (s + 1)).re
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      (s + 1)).im
+                                                                  (rat_val_raw uv.n.neg uv.n.mag.v uv.d.v))
+                                                              z
+                                                          → ¬ (poly_eval
+                                                              (list_map
+                                                                  (λ c. mk_gauss
+                                                                      (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                                                      (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                                                  fc.poly.coeffs)
+                                                              z ≡ gauss_zero)
+                                                ]
+                                            ]
+                                  ])
+                        ]
+                  ])
+        ]
+    }
+{
+    let mut total_mult: u64 = 0;
+    let mut ri: usize = 0;
+    while ri < roots.len() {
+        let root = &roots[ri];
+        let fac_idx = root.factor;
+        if fac_idx >= factors.len() {
+            return None;
+        }
+        let fc = &factors[fac_idx];
+        if root.multiplicity != fc.multiplicity {
+            return None;
+        }
+        let b = &root.rbox;
+
+        // Winding == 1 on square-free product AND on attributed factor
+        match verify_contour(sf, b, &root.edges, 3_000_000u64) {
+            Some(w) if verify_winding_unit(1, w, 0) => {}
+            _ => return None,
+        }
+        match verify_contour(&fc.poly, b, &root.factor_edges, 3_000_000u64) {
+            Some(w) if verify_winding_unit(1, w, 0) => {}
+            _ => return None,
+        }
+
+        if let Some(slot) = fac_counts.get_mut(fac_idx) {
+            *slot = (*slot).checked_add(1)?;
+        }
+        total_mult = verify_mult_sum_step(total_mult, root.multiplicity, n_u64)?;
+        ri += 1;
+    }
+    Some(total_mult)
+}
+
+pub(crate) fn verify(raw_coeffs: &[Gaussian], cert: &Certificate) -> bool
+    ensures header_ok {
+        result ≡ true →
+            (cert.now.schema ≡ 1)
+            × (cert.now.bits ≤ 4096)
+            × (0 < nat_val cert.now.bound.v)
+    }
+    ensures root_boxes_valid {
+        result ≡ true → (ri : ℕ) → ri < length cert.now.roots →
+            elim (get_elem? cert.now.roots ri) [
+                none ↦ ⊤
+              | some rc ↦
+                  spec_root_box_valid_q
+                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                      (q_neg (q_nat (nat_val cert.now.bound.v)))
+                      (q_nat (nat_val cert.now.bound.v))
+                      (q_frac 1 (2 ^ cert.now.bits))
+                      ≡ true
+            ]
+    }
+    ensures pairwise_disjoint {
+        result ≡ true → (ri rj : ℕ) → rj < ri → ri < length cert.now.roots →
+            elim (get_elem? cert.now.roots ri) [
+                none ↦ ⊤
+              | some a ↦ elim (get_elem? cert.now.roots rj) [
+                    none ↦ ⊤
+                  | some b ↦
+                      spec_rect_disjoint_q
+                          (rat_val_raw a.rbox.x0.n.neg a.rbox.x0.n.mag.v a.rbox.x0.d.v)
+                          (rat_val_raw a.rbox.x1.n.neg a.rbox.x1.n.mag.v a.rbox.x1.d.v)
+                          (rat_val_raw a.rbox.y0.n.neg a.rbox.y0.n.mag.v a.rbox.y0.d.v)
+                          (rat_val_raw a.rbox.y1.n.neg a.rbox.y1.n.mag.v a.rbox.y1.d.v)
+                          (rat_val_raw b.rbox.x0.n.neg b.rbox.x0.n.mag.v b.rbox.x0.d.v)
+                          (rat_val_raw b.rbox.x1.n.neg b.rbox.x1.n.mag.v b.rbox.x1.d.v)
+                          (rat_val_raw b.rbox.y0.n.neg b.rbox.y0.n.mag.v b.rbox.y0.d.v)
+                          (rat_val_raw b.rbox.y1.n.neg b.rbox.y1.n.mag.v b.rbox.y1.d.v)
+                          ≡ true
+                ]
+            ]
+    }
+    ensures roots_factors_and_contours {
+        result ≡ true → (ri : ℕ) → ri < length cert.now.roots →
+            elim (get_elem? cert.now.roots ri) [
+                none ↦ ⊤
+              | some rc ↦
+                  (length rc.edges ≡ 4)
+                  × (length rc.factor_edges ≡ 4)
+                  × (rc.factor < length cert.now.factors)
+                  × elim (get_elem? cert.now.factors rc.factor) [
+                      none ↦ ⊥
+                    | some fc ↦
+                              (rc.multiplicity ≡ fc.multiplicity)
+                              × ((s : ℕ) → s < 4 →
+                                  elim (get_elem? rc.factor_edges s) [
+                                      none ↦ ⊥
+                                    | some ts ↦
+                                        (i : ℕ) → i + 1 < length ts →
+                                            elim (get_elem? ts i) [
+                                                none ↦ ⊤
+                                              | some tv ↦ elim (get_elem? ts (i + 1)) [
+                                                    none ↦ ⊤
+                                                  | some uv ↦
+                                                      (z : Gauss) →
+                                                          seg_box_contains
+                                                              (spec_edge_point_q
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      s).re
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      s).im
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      (s + 1)).re
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      (s + 1)).im
+                                                                  (rat_val_raw tv.n.neg tv.n.mag.v tv.d.v))
+                                                              (spec_edge_point_q
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      s).re
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      s).im
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      (s + 1)).re
+                                                                  (spec_rbox_corner_q
+                                                                      (rat_val_raw rc.rbox.x0.n.neg rc.rbox.x0.n.mag.v rc.rbox.x0.d.v)
+                                                                      (rat_val_raw rc.rbox.x1.n.neg rc.rbox.x1.n.mag.v rc.rbox.x1.d.v)
+                                                                      (rat_val_raw rc.rbox.y0.n.neg rc.rbox.y0.n.mag.v rc.rbox.y0.d.v)
+                                                                      (rat_val_raw rc.rbox.y1.n.neg rc.rbox.y1.n.mag.v rc.rbox.y1.d.v)
+                                                                      (s + 1)).im
+                                                                  (rat_val_raw uv.n.neg uv.n.mag.v uv.d.v))
+                                                              z
+                                                          → ¬ (poly_eval
+                                                              (list_map
+                                                                  (λ c. mk_gauss
+                                                                      (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                                                      (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                                                  fc.poly.coeffs)
+                                                              z ≡ gauss_zero)
+                                                ]
+                                            ]
+                                  ])
+                  ]
+            ]
+    }
+    ensures factors_distinct_nonconst {
+        result ≡ true →
+            ((fi : ℕ) → fi < length cert.now.factors →
+                elim (get_elem? cert.now.factors fi) [
+                    none ↦ ⊤
+                  | some fc ↦ (0 < fc.multiplicity) × (2 ≤ length fc.poly.coeffs)
+                ])
+            × ((fi fj : ℕ) → fj < fi → fi < length cert.now.factors →
+                elim (get_elem? cert.now.factors fi) [
+                    none ↦ ⊤
+                  | some fa ↦ elim (get_elem? cert.now.factors fj) [
+                        none ↦ ⊤
+                      | some fb ↦ ¬ (fa.multiplicity ≡ fb.multiplicity)
+                    ]
+                ])
+    }
+    ensures factors_monic_sqf_coprime {
+        result ≡ true →
+            ((fi : ℕ) → fi < length cert.now.factors →
+                elim (get_elem? cert.now.factors fi) [
+                    none ↦ ⊤
+                  | some fc ↦
+                      (gauss_eqb
+                          (get_or
+                              (list_map
+                                  (λ c. mk_gauss
+                                      (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                      (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                  fc.poly.coeffs)
+                              (length fc.poly.coeffs - 1)
+                              gauss_zero)
+                          gauss_one ≡ true)
+                      × ((z : Gauss) →
+                          poly_eval
+                              (list_map
+                                  (λ c. mk_gauss
+                                      (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                      (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                  fc.poly.coeffs)
+                              z ≡ gauss_zero
+                          → poly_eval
+                              (poly_deriv
+                                  (list_map
+                                      (λ c. mk_gauss
+                                          (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                          (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                      fc.poly.coeffs))
+                              z ≡ gauss_zero
+                          → ⊥)
+                ])
+            × ((fi fj : ℕ) → fj < fi → fi < length cert.now.factors →
+                elim (get_elem? cert.now.factors fi) [
+                    none ↦ ⊤
+                  | some fa ↦ elim (get_elem? cert.now.factors fj) [
+                        none ↦ ⊤
+                      | some fb ↦
+                          (z : Gauss) →
+                              poly_eval
+                                  (list_map
+                                      (λ c. mk_gauss
+                                          (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                          (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                      fa.poly.coeffs)
+                                  z ≡ gauss_zero
+                              → poly_eval
+                                  (list_map
+                                      (λ c. mk_gauss
+                                          (rat_val_raw c.re.n.neg c.re.n.mag.v c.re.d.v)
+                                          (rat_val_raw c.im.n.neg c.im.n.mag.v c.im.d.v))
+                                      fb.poly.coeffs)
+                                  z ≡ gauss_zero
+                              → ⊥
+                    ]
+                ])
+    }
+{
     let p = Poly::trim(raw_coeffs.to_vec());
     if p.is_zero() {
         return false;
     }
-    if cert.schema != 1 || cert.bits > 4096 || cert.bound.is_zero() {
-        return false;
-    }
     let n = p.degree();
     let n_u64 = n as u64;
-    if n_u64 >= 4294967296u64 {
+    if !verify_schema_header(cert.schema, cert.bits, !cert.bound.is_zero(), n_u64) {
         return false;
     }
     if n == 0 {
@@ -662,96 +1941,14 @@ pub(crate) fn verify(raw_coeffs: &[Gaussian], cert: &Certificate) -> bool {
     if cert.factors.is_empty() {
         return false;
     }
-
-    let mut mseen: Vec<u64> = Vec::new();
-    let mut product = Poly::one();
-    let mut sf = Poly::one();
-    let mut degree_acc: u64 = 0;
-
-    let mut fi: usize = 0;
-    while fi < cert.factors.len() {
-        let fc = match cert.factors.get(fi) {
-            Some(v) => v,
-            None => return false,
-        };
-        let m = fc.multiplicity;
-        if m == 0 || m > n_u64 {
-            return false;
-        }
-        // Distinct multiplicities
-        let mut mi: usize = 0;
-        while mi < mseen.len() {
-            if let Some(prev_m) = mseen.get(mi) {
-                if *prev_m == m {
-                    return false;
-                }
-            }
-            mi = match mi.checked_add(1) {
-                Some(v) => v,
-                None => return false,
-            };
-        }
-        mseen.push(m);
-
-        // Monic and non-constant
-        if fc.poly.coeffs.len() < 2 {
-            return false;
-        }
-        let lead = match fc.poly.leading() {
-            Some(c) => c,
-            None => return false,
-        };
-        if !lead.is_one() {
-            return false;
-        }
-
-        // Square-free: gcd(a, a') == 1
-        let g_sqf = match Poly::gcd(fc.poly.clone(), fc.poly.deriv()) {
-            Some(g) => g,
-            None => return false,
-        };
-        if !g_sqf.is_one() {
-            return false;
-        }
-
-        // Pairwise coprime against earlier factors
-        let mut pj: usize = 0;
-        while pj < fi {
-            if let Some(prev_fc) = cert.factors.get(pj) {
-                let g_pair = match Poly::gcd(fc.poly.clone(), prev_fc.poly.clone()) {
-                    Some(g) => g,
-                    None => return false,
-                };
-                if !g_pair.is_one() {
-                    return false;
-                }
-            }
-            pj = match pj.checked_add(1) {
-                Some(v) => v,
-                None => return false,
-            };
-        }
-
-        let f_deg = fc.poly.degree() as u64;
-        if f_deg > n_u64 || degree_acc > n_u64 {
-            return false;
-        }
-        degree_acc = cert_degree_step(degree_acc, f_deg, m, n_u64);
-        if degree_acc > n_u64 {
-            return false;
-        }
-        product = product.mul(&fc.poly.pow_u64(m));
-        sf = sf.mul(&fc.poly);
-
-        fi = match fi.checked_add(1) {
-            Some(v) => v,
-            None => return false,
-        };
-    }
-
-    if degree_acc != n_u64 {
+    if !verify_factors_header_distinct(&cert.factors, n_u64) {
         return false;
     }
+
+    let (product, sf) = match verify_factors_and_build_products(&cert.factors, n_u64) {
+        Some(pair) => pair,
+        None => return false,
+    };
     let p_monic = match p.monic() {
         Some(pm) => pm,
         None => return false,
@@ -785,92 +1982,39 @@ pub(crate) fn verify(raw_coeffs: &[Gaussian], cert: &Certificate) -> bool {
         };
     }
 
-    let mut total_mult: u64 = 0;
-    let mut ri: usize = 0;
-    while ri < cert.roots.len() {
-        let root = match cert.roots.get(ri) {
-            Some(r) => r,
-            None => return false,
-        };
-        let fac_idx = root.factor;
-        let fc = match cert.factors.get(fac_idx) {
-            Some(f) => f,
-            None => return false,
-        };
-        if root.multiplicity != fc.multiplicity {
-            return false;
-        }
-        let b = &root.rbox;
-        if b.x0.lt(&neg_bound) || !b.x0.lt(&b.x1) || b.x1.gt(&bound_rat) {
-            return false;
-        }
-        if b.y0.lt(&neg_bound) || !b.y0.lt(&b.y1) || b.y1.gt(&bound_rat) {
-            return false;
-        }
-        if b.width().gt(&max_width) || b.height().gt(&max_width) {
-            return false;
-        }
-
-        // Pairwise disjointness via proved `rect_disjoint_flags`
-        let mut rj: usize = 0;
-        while rj < ri {
-            if let Some(prev_r) = cert.roots.get(rj) {
-                if !rect_disjoint(b, &prev_r.rbox) {
-                    return false;
-                }
-            }
-            rj = match rj.checked_add(1) {
-                Some(v) => v,
-                None => return false,
-            };
-        }
-
-        // Winding == 1 on square-free product AND on attributed factor
-        match verify_contour(&sf, b, &root.edges, 3_000_000u64) {
-            Some(1) => {}
-            _ => return false,
-        }
-        match verify_contour(&fc.poly, b, &root.factor_edges, 3_000_000u64) {
-            Some(1) => {}
-            _ => return false,
-        }
-
-        if let Some(slot) = fac_counts.get_mut(fac_idx) {
-            *slot = match (*slot).checked_add(1) {
-                Some(v) => v,
-                None => return false,
-            };
-        }
-        total_mult = match total_mult.checked_add(root.multiplicity) {
-            Some(v) => v,
-            None => return false,
-        };
-        ri = match ri.checked_add(1) {
-            Some(v) => v,
-            None => return false,
-        };
+    if !verify_all_root_boxes_valid(&cert.roots, &neg_bound, &bound_rat, &max_width) {
+        return false;
     }
+    if !verify_all_roots_disjoint(&cert.roots) {
+        return false;
+    }
+
+    let total_mult = match verify_root_contours_and_factors(
+        &sf,
+        &cert.factors,
+        &cert.roots,
+        n_u64,
+        &mut fac_counts,
+    ) {
+        Some(v) => v,
+        None => return false,
+    };
 
     if total_mult != n_u64 {
         return false;
     }
+    let mut fac_degs: Vec<usize> = Vec::new();
     let mut fk: usize = 0;
     while fk < cert.factors.len() {
         let fc = match cert.factors.get(fk) {
             Some(f) => f,
             None => return false,
         };
-        let cnt = match fac_counts.get(fk) {
-            Some(c) => *c,
-            None => return false,
-        };
-        if cnt != fc.poly.degree() {
-            return false;
-        }
+        fac_degs.push(fc.poly.degree());
         fk = match fk.checked_add(1) {
             Some(v) => v,
             None => return false,
         };
     }
-    true
+    verify_counts_match_degs(&fac_counts, &fac_degs)
 }

@@ -1,0 +1,822 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Zero-axiom AnTT lemmas bridging multi-limb Int/Rat/Gaussian representations
+-- to native.Int.ℤ, native.Rat.ℚ (= reals.Rational.Rat.ℚ), and Gauss.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∣◌, ◌≤◌
+from Rattle.poly_roots.crate.proofs.Arith use
+    dvd_div_mul, int_val_of_add_opp_ge, int_val_of_add_same, int_val_of_mul, int_val_of_neg,
+    int_val_of_zero, nat_lt_dec, pow2_dvd_pow2, pow2_pos, q_mul_le_of_nonneg, q_neg_anti,
+    q_neg_neg, q_sub_nonneg, q_le_of_sub_nonneg, rat_of_parts_eq_of_int, rat_of_parts_mul,
+    rat_of_parts_neg, rat_of_parts_scale, rat_of_parts_zero
+from Rattle.poly_roots.specs use
+    spec_det_sign, spec_diff_sign, spec_product_sign
+from Rattle.poly_roots.specs.Arith use
+    Gauss, IntZ, gauss_det, gauss_div, gauss_l1, gauss_mul, gauss_neg, gauss_norm, gauss_one,
+    gauss_sub, gauss_zero, int_cmp, int_sign, int_val_of, mk_gauss, nat_cmp, rat_cmp,
+    rat_of_int, rat_of_parts, rat_sign, ℚ
+from native.Bool use eqb, leb, ltb
+use native.Int as Z
+from native.Nat use mul_assoc, mul_comm, pow-add, ℕ_set
+use native.Rat as Q
+from std.Bool use Bool, Bool-set, cond, false, not, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- =========================================================================
+-- 0. Basic Helper Lemmas
+-- =========================================================================
+
+pub mul_pos_of_pos : (a b : ℕ) → 0 < a → 0 < b → 0 < a * b
+mul_pos_of_pos zero _ ha _ = absurd (omega only ha)
+mul_pos_of_pos (suc _) zero _ hb = absurd (omega only hb)
+mul_pos_of_pos (suc _) (suc _) _ _ = omega only
+
+pub bool_of_T : (b : Bool) → Q.Dec.T b → b ≡ true
+bool_of_T false f = absurd f
+bool_of_T true _ = refl
+
+pub T_of_bool : (b : Bool) → b ≡ true → Q.Dec.T b
+unfolding Q.leb Q.◌//◌
+T_of_bool false h = absurd (grind only h)
+T_of_bool true _ = Q.≤→leb Q.𝟘 Q.𝟘 (Q.≤_refl Q.𝟘)
+
+pub cond_id_bool : (b : Bool) → cond b (not false) false ≡ b
+cond_id_bool false = refl
+cond_id_bool true = refl
+
+pub xor_cancel_bool : (na nb : Bool) → cond (cond na (not nb) nb) (not nb) nb ≡ na
+xor_cancel_bool false false = refl
+xor_cancel_bool false true = refl
+xor_cancel_bool true false = refl
+xor_cancel_bool true true = refl
+
+pub q_leb_true : (x y : ℚ) → Q.◌≤◌ x y → Q.leb x y ≡ true
+q_leb_true x y h = bool_of_T (Q.leb x y) (Q.≤→leb x y h)
+
+pub q_leb_false_aux : (x y : ℚ) (b : Bool) → ¬ (Q.◌≤◌ x y) → Q.leb x y ≡ b → Q.leb x y ≡ false
+q_leb_false_aux x y false _ e = e
+q_leb_false_aux x y true h e = absurd (h (Q.leb→≤ x y (T_of_bool (Q.leb x y) e)))
+
+pub q_leb_false : (x y : ℚ) → ¬ (Q.◌≤◌ x y) → Q.leb x y ≡ false
+q_leb_false x y h = q_leb_false_aux x y (Q.leb x y) h refl
+
+pub q_eqb_true_iff_aux : (x y : ℚ) (b1 b2 : Bool)
+    → Q.leb x y ≡ b1 → Q.leb y x ≡ b2 → Q.eqb x y ≡ true → x ≡ y
+q_eqb_true_iff_aux x y true true e1 e2 _ =
+    Q.≤_antisymm x y (Q.leb→≤ x y (T_of_bool (Q.leb x y) e1)) (Q.leb→≤ y x (T_of_bool (Q.leb y x) e2))
+q_eqb_true_iff_aux x y true false e1 e2 heq = absurd (grind only (e1, e2, heq))
+q_eqb_true_iff_aux x y false _ e1 _ heq = absurd (grind only (e1, heq))
+
+pub q_eq_of_eqb : (x y : ℚ) → Q.eqb x y ≡ true → x ≡ y
+q_eq_of_eqb x y h = q_eqb_true_iff_aux x y (Q.leb x y) (Q.leb y x) refl refl h
+
+pub q_eqb_of_eq : (x y : ℚ) → x ≡ y → Q.eqb x y ≡ true
+q_eqb_of_eq x y e = rw (← e, q_leb_true x x (Q.≤_refl x)) refl
+
+pub q_eqb_false_aux : (x y : ℚ) (b : Bool) → ¬ (x ≡ y) → Q.eqb x y ≡ b → Q.eqb x y ≡ false
+q_eqb_false_aux x y false _ e = e
+q_eqb_false_aux x y true hne e = absurd (hne (q_eq_of_eqb x y e))
+
+pub q_eqb_false_of_ne : (x y : ℚ) → ¬ (x ≡ y) → Q.eqb x y ≡ false
+q_eqb_false_of_ne x y hne = q_eqb_false_aux x y (Q.eqb x y) hne refl
+
+pub q_neg_sub : (x y : ℚ) → Q.neg (Q.◌-◌ y x) ≡ Q.◌-◌ x y
+unfolding Q.computes
+q_neg_sub = Q.ind₂ (λ _ _. Q.ℚ_set _ _) (λ _ _. Q.sound (omega only))
+
+pub q_ne_of_eqb_false : (x y : ℚ) → Q.eqb x y ≡ false → ¬ (x ≡ y)
+q_ne_of_eqb_false x y hf e = grind only (hf, q_eqb_of_eq x y e)
+
+pub q_div_eq_of_mul : (a b c : ℚ) → ¬ (b ≡ Q.𝟘) → Q.◌*◌ c b ≡ a → c ≡ Q.◌/◌ a b
+q_div_eq_of_mul a b c hne hmul =
+    sym (Q.mul-one c)
+    ∙ ap (Q.◌*◌ c) (sym (Q.mul-inv b hne))
+    ∙ sym (Q.mul_assoc c b (Q.inv b))
+    ∙ ap (λ u. Q.◌*◌ u (Q.inv b)) hmul
+
+pub q_zero_div : (b : ℚ) → Q.◌/◌ Q.𝟘 b ≡ Q.𝟘
+q_zero_div b = Q.zero-mul (Q.inv b)
+
+-- =========================================================================
+-- 1. Signed Integer Sign, Comparison, and Multiplication Lemmas
+-- =========================================================================
+
+pub int_sign_of_parts : (neg : Bool) (m : ℕ)
+    → int_sign (int_val_of neg m) ≡ cond (eqb m 0) 0 (cond neg 1 2)
+unfolding Z.computes
+int_sign_of_parts false zero = refl
+int_sign_of_parts false (suc _) = refl
+int_sign_of_parts true zero = refl
+int_sign_of_parts true (suc _) = refl
+
+pub int_sub_eq_add_neg : (a b : IntZ) → Z.◌-◌ a b ≡ Z.◌+◌ a (Z.neg b)
+int_sub_eq_add_neg a b = refl
+
+pub int_val_of_mul_zero_l : (na nb : Bool) (b : ℕ) → Z.◌*◌ (int_val_of na 0) (int_val_of nb b) ≡ Z.𝟘
+int_val_of_mul_zero_l na nb b =
+    rw (int_val_of_zero na) (Z.zero-mul (int_val_of nb b))
+
+pub int_val_of_mul_zero_r : (na nb : Bool) (a : ℕ) → Z.◌*◌ (int_val_of na a) (int_val_of nb 0) ≡ Z.𝟘
+int_val_of_mul_zero_r na nb a =
+    rw (int_val_of_zero nb) (Z.mul-zero (int_val_of na a))
+
+pub bool_prod_sign_ne0 : (na nb : Bool) → ¬ (spec_product_sign (cond na 1 2) (cond nb 1 2) ≡ 0)
+bool_prod_sign_ne0 false false h = omega only h
+bool_prod_sign_ne0 false true h = omega only h
+bool_prod_sign_ne0 true false h = omega only h
+bool_prod_sign_ne0 true true h = omega only h
+
+pub bool_prod_sign_eq1 : (na nb : Bool)
+    → eqb (spec_product_sign (cond na 1 2) (cond nb 1 2)) 1 ≡ cond na (not nb) nb
+bool_prod_sign_eq1 false false = refl
+bool_prod_sign_eq1 false true = refl
+bool_prod_sign_eq1 true false = refl
+bool_prod_sign_eq1 true true = refl
+
+pub int_mul_sign_zero : (na nb : Bool) (a b : ℕ)
+    → spec_product_sign (int_sign (int_val_of na a)) (int_sign (int_val_of nb b)) ≡ 0
+    → Z.◌*◌ (int_val_of na a) (int_val_of nb b) ≡ Z.𝟘
+int_mul_sign_zero na nb a b hs =
+    elim (nat_lt_dec 0 a) [
+    | inl ha ↦
+        elim (nat_lt_dec 0 b) [
+        | inl hb ↦
+            let ea : eqb a 0 ≡ false = grind only ha in
+            let eb : eqb b 0 ≡ false = grind only hb in
+            let hs3 : spec_product_sign (cond na 1 2) (cond nb 1 2) ≡ 0 =
+              rw (int_sign_of_parts na a, int_sign_of_parts nb b, ea, eb) at hs in
+            absurd (bool_prod_sign_ne0 na nb hs3)
+        | inr hb0 ↦
+            let b0 : b ≡ 0 = omega only hb0 in
+            rw b0 (int_val_of_mul_zero_r na nb a)
+        ]
+    | inr ha0 ↦
+        let a0 : a ≡ 0 = omega only ha0 in
+        rw a0 (int_val_of_mul_zero_l na nb b)
+    ]
+
+pub int_mul_sign_nonzero : (na nb : Bool) (a b : ℕ)
+    → ¬ (spec_product_sign (int_sign (int_val_of na a)) (int_sign (int_val_of nb b)) ≡ 0)
+    → int_val_of (eqb (spec_product_sign (int_sign (int_val_of na a)) (int_sign (int_val_of nb b))) 1) (a * b)
+      ≡ Z.◌*◌ (int_val_of na a) (int_val_of nb b)
+int_mul_sign_nonzero na nb a b hne =
+    let hne2 = rw (int_sign_of_parts na a, int_sign_of_parts nb b) at hne in
+    elim (nat_lt_dec 0 a) [
+    | inl ha ↦
+        elim (nat_lt_dec 0 b) [
+        | inl hb ↦
+            let ea : eqb a 0 ≡ false = grind only ha in
+            let eb : eqb b 0 ≡ false = grind only hb in
+            let flag_eq : eqb (spec_product_sign (int_sign (int_val_of na a)) (int_sign (int_val_of nb b))) 1
+                          ≡ cond na (not nb) nb =
+              rw (int_sign_of_parts na a, int_sign_of_parts nb b, ea, eb) (bool_prod_sign_eq1 na nb) in
+            rw flag_eq (int_val_of_mul na nb a b)
+        | inr hb0 ↦
+            let eb : eqb b 0 ≡ true = grind only hb0 in
+            let h0 : spec_product_sign (cond (eqb a 0) 0 (cond na 1 2)) 0 ≡ 0 =
+              grind only in
+            absurd (hne2 (rw eb h0))
+        ]
+    | inr ha0 ↦
+        let ea : eqb a 0 ≡ true = grind only ha0 in
+        absurd (hne2 (rw ea refl))
+    ]
+
+pub int_cmp_of_parts : (na nb : Bool) (a b : ℕ)
+    → spec_diff_sign (int_sign (int_val_of na a)) (int_sign (int_val_of nb b)) (nat_cmp a b)
+      ≡ int_cmp (int_val_of na a) (int_val_of nb b)
+unfolding Z.computes
+int_cmp_of_parts false false a b = grind
+int_cmp_of_parts false true a b = grind
+int_cmp_of_parts true false a b = grind
+int_cmp_of_parts true true a b = grind
+
+-- =========================================================================
+-- 2. Exact Rational Ring, Order, Sign, and Comparison Lemmas
+-- =========================================================================
+
+pub rat_of_parts_nat : (a : ℕ) → rat_of_parts false a 1 ≡ Q.nat a
+unfolding Q.computes
+rat_of_parts_nat a = Q.sound (omega only)
+
+pub rat_of_parts_one : rat_of_parts false 1 1 ≡ Q.𝟙
+unfolding Q.computes
+rat_of_parts_one = Q.sound (omega only)
+
+pub rat_of_parts_le_zero : (neg : Bool) (a d : ℕ) → 0 < d → Q.◌≤◌ (rat_of_parts neg a d) Q.𝟘
+    → (neg ≡ true) ⊎ (a ≡ 0)
+unfolding Q.computes
+rat_of_parts_le_zero _ _ zero hd _ = absurd (omega only hd)
+rat_of_parts_le_zero false a (suc d) _ hle =
+    inr (omega only (Q.Below-of_≤ (Q.Frac.frac a 0 d) (Q.Frac.frac 0 0 0) hle))
+rat_of_parts_le_zero true _ (suc _) _ _ = inl refl
+
+pub rat_of_parts_ge_zero : (neg : Bool) (a d : ℕ) → 0 < d → Q.◌≤◌ Q.𝟘 (rat_of_parts neg a d)
+    → (neg ≡ false) ⊎ (a ≡ 0)
+unfolding Q.computes
+rat_of_parts_ge_zero _ _ zero hd _ = absurd (omega only hd)
+rat_of_parts_ge_zero false _ (suc _) _ _ = inl refl
+rat_of_parts_ge_zero true a (suc d) _ hle =
+    inr (omega only (Q.Below-of_≤ (Q.Frac.frac 0 0 0) (Q.Frac.neg (Q.Frac.frac a 0 d)) hle))
+
+pub rat_of_parts_nonneg_false : (a d : ℕ) → 0 < d → Q.◌≤◌ Q.𝟘 (rat_of_parts false a d)
+unfolding Q.computes
+rat_of_parts_nonneg_false _ zero hd = absurd (omega only hd)
+rat_of_parts_nonneg_false a (suc d) _ =
+    Q.≤_of_Below (Q.Frac.frac 0 0 0) (Q.Frac.frac a 0 d) (omega only)
+
+pub rat_of_parts_nonpos_true : (a d : ℕ) → 0 < d → Q.◌≤◌ (rat_of_parts true a d) Q.𝟘
+rat_of_parts_nonpos_true a d hd =
+    let h = q_neg_anti Q.𝟘 (rat_of_parts false a d) (rat_of_parts_nonneg_false a d hd) in
+    let nz : Q.neg Q.𝟘 ≡ Q.𝟘 = rat_of_parts_zero true 1 in
+    rw nz at h
+
+pub rat_of_parts_ne_zero : (neg : Bool) (a d : ℕ) → 0 < a → 0 < d → ¬ (rat_of_parts neg a d ≡ Q.𝟘)
+rat_of_parts_ne_zero false a d ha hd eq =
+    let hle : Q.◌≤◌ (rat_of_parts false a d) Q.𝟘 = Q.≤_of_≡ _ _ eq in
+    elim (rat_of_parts_le_zero false a d hd hle) [
+    | inl ht ↦ grind only ht
+    | inr a0 ↦ omega only (ha, a0)
+    ]
+rat_of_parts_ne_zero true a d ha hd eq =
+    let hge : Q.◌≤◌ Q.𝟘 (rat_of_parts true a d) = Q.≤_of_≡ _ _ (sym eq) in
+    elim (rat_of_parts_ge_zero true a d hd hge) [
+    | inl hf ↦ grind only hf
+    | inr a0 ↦ omega only (ha, a0)
+    ]
+
+pub rat_of_parts_eq_zero_iff : (neg : Bool) (a d : ℕ) → 0 < d
+    → Q.eqb (rat_of_parts neg a d) Q.𝟘 ≡ eqb a 0
+rat_of_parts_eq_zero_iff neg zero d _ = q_eqb_of_eq (rat_of_parts neg 0 d) Q.𝟘 (rat_of_parts_zero neg d)
+rat_of_parts_eq_zero_iff neg (suc a) d hd =
+    let ef : eqb (suc a) 0 ≡ false = grind only in
+    q_eqb_false_of_ne (rat_of_parts neg (suc a) d) Q.𝟘 (rat_of_parts_ne_zero neg (suc a) d (omega only) hd) ∙ sym ef
+
+pub rat_of_parts_eq_one_iff : (neg : Bool) (a d : ℕ) → 0 < d
+    → Q.eqb (rat_of_parts neg a d) Q.𝟙 ≡ cond neg false (eqb a d)
+unfolding Q.computes
+rat_of_parts_eq_one_iff _ _ zero hd = absurd (omega only hd)
+rat_of_parts_eq_one_iff false a (suc d) _ =
+    elim (nat_lt_dec a (suc d)) [
+    | inl hlt ↦
+        let hne : ¬ (rat_of_parts false a (suc d) ≡ Q.𝟙) = λ e.
+          let hge = Q.Below-of_≤ (Q.Frac.frac 1 0 0) (Q.Frac.frac a 0 d) (Q.≤_of_≡ _ _ (sym e)) in
+          omega only (hge, hlt) in
+        q_eqb_false_of_ne (rat_of_parts false a (suc d)) Q.𝟙 hne ∙ sym (grind only hlt)
+    | inr hge ↦
+        elim (nat_lt_dec (suc d) a) [
+        | inl hgt ↦
+            let hne : ¬ (rat_of_parts false a (suc d) ≡ Q.𝟙) = λ e.
+              let hle = Q.Below-of_≤ (Q.Frac.frac a 0 d) (Q.Frac.frac 1 0 0) (Q.≤_of_≡ _ _ e) in
+              omega only (hle, hgt) in
+            q_eqb_false_of_ne (rat_of_parts false a (suc d)) Q.𝟙 hne ∙ sym (grind only hgt)
+        | inr hle ↦
+            let aeq : a ≡ suc d = omega only (hge, hle) in
+            let req : rat_of_parts false a (suc d) ≡ Q.𝟙 = Q.sound (omega only aeq) in
+            q_eqb_of_eq (rat_of_parts false a (suc d)) Q.𝟙 req ∙ sym (grind only aeq)
+        ]
+    ]
+rat_of_parts_eq_one_iff true a (suc d) _ =
+    let hne : ¬ (rat_of_parts true a (suc d) ≡ Q.𝟙) = λ e.
+      let h1 : Q.◌≤◌ Q.𝟙 Q.𝟘 = subst (λ x. Q.◌≤◌ x Q.𝟘) e (rat_of_parts_nonpos_true a (suc d) (omega only)) in
+      omega only (Q.Below-of_≤ (Q.Frac.frac 1 0 0) (Q.Frac.frac 0 0 0) h1) in
+    q_eqb_false_of_ne (rat_of_parts true a (suc d)) Q.𝟙 hne
+
+pub rat_sign_of_parts : (neg : Bool) (a d : ℕ) → 0 < d
+    → rat_sign (rat_of_parts neg a d) ≡ int_sign (int_val_of neg a)
+rat_sign_of_parts neg zero d hd =
+    rw (rat_of_parts_eq_zero_iff neg 0 d hd, int_sign_of_parts neg 0) refl
+rat_sign_of_parts false (suc a) d hd =
+    let e0 = rat_of_parts_eq_zero_iff false (suc a) d hd in
+    let hge = q_leb_true Q.𝟘 (rat_of_parts false (suc a) d) (rat_of_parts_nonneg_false (suc a) d hd) in
+    rw (e0, hge, int_sign_of_parts false (suc a)) refl
+rat_sign_of_parts true (suc a) d hd =
+    let e0 = rat_of_parts_eq_zero_iff true (suc a) d hd in
+    let hnot : ¬ (Q.◌≤◌ Q.𝟘 (rat_of_parts true (suc a) d)) = λ h.
+      elim (rat_of_parts_ge_zero true (suc a) d hd h) [
+      | inl hf ↦ grind only hf
+      | inr z0 ↦ omega only z0
+      ] in
+    let hlt = q_leb_false Q.𝟘 (rat_of_parts true (suc a) d) hnot in
+    rw (e0, hlt, int_sign_of_parts true (suc a)) refl
+
+pub rat_of_parts_abs : (neg : Bool) (a d : ℕ) → 0 < d
+    → rat_of_parts false a d ≡ Q.abs (rat_of_parts neg a d)
+rat_of_parts_abs false a d hd =
+    let hle : Q.◌≤◌ (Q.neg (rat_of_parts false a d)) (rat_of_parts false a d) =
+      Q.≤_trans _ Q.𝟘 _ (rat_of_parts_nonpos_true a d hd) (rat_of_parts_nonneg_false a d hd) in
+    sym (Q.max-eq_left (rat_of_parts false a d) (Q.neg (rat_of_parts false a d)) hle)
+rat_of_parts_abs true a d hd =
+    let nn : Q.neg (rat_of_parts true a d) ≡ rat_of_parts false a d = q_neg_neg (rat_of_parts false a d) in
+    let hle : Q.◌≤◌ (rat_of_parts true a d) (rat_of_parts false a d) =
+      Q.≤_trans _ Q.𝟘 _ (rat_of_parts_nonpos_true a d hd) (rat_of_parts_nonneg_false a d hd) in
+    rw nn (sym (Q.max-eq_right (rat_of_parts true a d) (rat_of_parts false a d) hle))
+
+pub rat_of_parts_half_even : (neg : Bool) (a d : ℕ) → 0 < d → a % 2 ≡ 0
+    → rat_of_parts neg (a / 2) d ≡ Q.◌/◌ (rat_of_parts neg a d) (Q.nat 2)
+rat_of_parts_half_even neg a d hd hev =
+    let two_eq : rat_of_parts false 2 1 ≡ Q.nat 2 = rat_of_parts_nat 2 in
+    let two_ne : ¬ (Q.nat 2 ≡ Q.𝟘) =
+      rw (← two_eq) (rat_of_parts_ne_zero false 2 1 (omega only) (omega only)) in
+    let cflag : cond neg (not false) false ≡ neg = cond_id_bool neg in
+    let a_eq : (a / 2) * 2 ≡ a = omega only hev in
+    let d_eq : d * 1 ≡ d = omega only in
+    let hmul : Q.◌*◌ (rat_of_parts neg (a / 2) d) (Q.nat 2) ≡ rat_of_parts neg a d =
+      rw (← two_eq) (
+        sym (rw cflag at (rat_of_parts_mul neg false (a / 2) d 2 1 hd (omega only)))
+        ∙ rw (a_eq, d_eq) refl
+      ) in
+    q_div_eq_of_mul (rat_of_parts neg a d) (Q.nat 2) (rat_of_parts neg (a / 2) d) two_ne hmul
+
+pub rat_of_parts_half_odd : (neg : Bool) (a d : ℕ) → 0 < d
+    → rat_of_parts neg a (2 * d) ≡ Q.◌/◌ (rat_of_parts neg a d) (Q.nat 2)
+rat_of_parts_half_odd neg a d hd =
+    let two_eq : rat_of_parts false 2 1 ≡ Q.nat 2 = rat_of_parts_nat 2 in
+    let two_ne : ¬ (Q.nat 2 ≡ Q.𝟘) =
+      rw (← two_eq) (rat_of_parts_ne_zero false 2 1 (omega only) (omega only)) in
+    let cflag : cond neg (not false) false ≡ neg = cond_id_bool neg in
+    let d2_pos : 0 < 2 * d = mul_pos_of_pos 2 d (omega only) hd in
+    let hmul : Q.◌*◌ (rat_of_parts neg a (2 * d)) (Q.nat 2) ≡ rat_of_parts neg a d =
+      rw (← two_eq) (
+        sym (rw cflag at (rat_of_parts_mul neg false a (2 * d) 2 1 d2_pos (omega only)))
+        ∙ (let d1 : (2 * d) * 1 ≡ 2 * d = omega only in
+           rw (mul_comm a 2, d1) (rat_of_parts_scale neg 2 a d (omega only) hd))
+      ) in
+    q_div_eq_of_mul (rat_of_parts neg a d) (Q.nat 2) (rat_of_parts neg a (2 * d)) two_ne hmul
+
+pub frac_add_same : (a b d : ℕ) → 0 < d → Q.◌+◌ (Q.◌//◌ a d) (Q.◌//◌ b d) ≡ Q.◌//◌ (a + b) d
+unfolding Q.computes
+frac_add_same _ _ zero hd = absurd (omega only hd)
+frac_add_same a b (suc d) _ = Q.sound (grind)
+
+pub q_add_sub_cancel : (x y : ℚ) → Q.◌-◌ (Q.◌+◌ x y) y ≡ x
+q_add_sub_cancel x y = Q.add_assoc x y (Q.neg y) ∙ ap (Q.◌+◌ x) (Q.add-neg y) ∙ Q.add-zero x
+
+pub q_sub_eq_of_add : (a b c e : ℚ) → Q.◌+◌ a e ≡ Q.◌+◌ b c → Q.◌-◌ a b ≡ Q.◌-◌ c e
+q_sub_eq_of_add a b c e h =
+    let s1 : Q.◌+◌ (Q.◌-◌ a b) e ≡ c =
+      Q.add_assoc a (Q.neg b) e
+      ∙ ap (Q.◌+◌ a) (Q.add_comm (Q.neg b) e)
+      ∙ sym (Q.add_assoc a e (Q.neg b))
+      ∙ ap (λ u. Q.◌-◌ u b) h
+      ∙ ap (λ u. Q.◌-◌ u b) (Q.add_comm b c)
+      ∙ q_add_sub_cancel c b in
+    sym (q_add_sub_cancel (Q.◌-◌ a b) e) ∙ ap (λ u. Q.◌-◌ u e) s1
+
+pub frac_sub_eq_of_bal : (a b c e d : ℕ) → 0 < d → a + e ≡ b + c
+    → Q.◌-◌ (Q.◌//◌ a d) (Q.◌//◌ b d) ≡ Q.◌-◌ (Q.◌//◌ c d) (Q.◌//◌ e d)
+frac_sub_eq_of_bal a b c e d hd hbal =
+    let sum_eq : Q.◌+◌ (Q.◌//◌ a d) (Q.◌//◌ e d) ≡ Q.◌+◌ (Q.◌//◌ b d) (Q.◌//◌ c d) =
+      frac_add_same a e d hd ∙ ap (λ t. Q.◌//◌ t d) hbal ∙ sym (frac_add_same b c d hd) in
+    q_sub_eq_of_add (Q.◌//◌ a d) (Q.◌//◌ b d) (Q.◌//◌ c d) (Q.◌//◌ e d) sum_eq
+
+pub q_neg_add : (x y : ℚ) → Q.neg (Q.◌+◌ x y) ≡ Q.◌+◌ (Q.neg x) (Q.neg y)
+q_neg_add x y =
+    ap Q.neg (ap (Q.◌+◌ x) (sym (q_neg_neg y)))
+    ∙ q_neg_sub (Q.neg y) x
+    ∙ Q.add_comm (Q.neg y) (Q.neg x)
+
+pub q_sub_add_sub : (a b c e : ℚ) → Q.◌+◌ (Q.◌-◌ a b) (Q.◌-◌ c e) ≡ Q.◌-◌ (Q.◌+◌ a c) (Q.◌+◌ b e)
+q_sub_add_sub a b c e =
+    let s1 : Q.◌+◌ (Q.◌+◌ a (Q.neg b)) (Q.◌+◌ c (Q.neg e))
+             ≡ Q.◌+◌ a (Q.◌+◌ (Q.neg b) (Q.◌+◌ c (Q.neg e))) = Q.add_assoc a (Q.neg b) (Q.◌+◌ c (Q.neg e)) in
+    let s2 : Q.◌+◌ (Q.neg b) (Q.◌+◌ c (Q.neg e))
+             ≡ Q.◌+◌ c (Q.◌+◌ (Q.neg b) (Q.neg e)) =
+      sym (Q.add_assoc (Q.neg b) c (Q.neg e))
+      ∙ ap (λ u. Q.◌+◌ u (Q.neg e)) (Q.add_comm (Q.neg b) c)
+      ∙ Q.add_assoc c (Q.neg b) (Q.neg e) in
+    s1
+    ∙ ap (Q.◌+◌ a) s2
+    ∙ sym (Q.add_assoc a c (Q.◌+◌ (Q.neg b) (Q.neg e)))
+    ∙ ap (Q.◌+◌ (Q.◌+◌ a c)) (sym (q_neg_add b e))
+
+pub rat_of_int_add_same : (x y : IntZ) (d : ℕ) → 0 < d
+    → rat_of_int (Z.◌+◌ x y) d ≡ Q.◌+◌ (rat_of_int x d) (rat_of_int y d)
+rat_of_int_add_same x y d hd =
+    let bal : Z.up (Z.◌+◌ x y) + (Z.down x + Z.down y) ≡ Z.down (Z.◌+◌ x y) + (Z.up x + Z.up y) =
+      omega only (Z.add_parts x y) in
+    frac_sub_eq_of_bal (Z.up (Z.◌+◌ x y)) (Z.down (Z.◌+◌ x y)) (Z.up x + Z.up y) (Z.down x + Z.down y) d hd bal
+    ∙ ap (λ u. Q.◌-◌ u (Q.◌//◌ (Z.down x + Z.down y) d)) (sym (frac_add_same (Z.up x) (Z.up y) d hd))
+    ∙ ap (λ v. Q.◌-◌ (Q.◌+◌ (Q.◌//◌ (Z.up x) d) (Q.◌//◌ (Z.up y) d)) v) (sym (frac_add_same (Z.down x) (Z.down y) d hd))
+    ∙ sym (q_sub_add_sub (Q.◌//◌ (Z.up x) d) (Q.◌//◌ (Z.down x) d) (Q.◌//◌ (Z.up y) d) (Q.◌//◌ (Z.down y) d))
+
+pub rat_of_parts_add_same : (na nb : Bool) (a b d : ℕ) (nc : Bool) (c : ℕ) → 0 < d
+    → int_val_of nc c ≡ Z.◌+◌ (int_val_of na a) (int_val_of nb b)
+    → rat_of_parts nc c d ≡ Q.◌+◌ (rat_of_parts na a d) (rat_of_parts nb b d)
+rat_of_parts_add_same na nb a b d nc c hd hsum =
+    rat_of_parts_eq_of_int nc c d
+    ∙ ap (λ z. rat_of_int z d) hsum
+    ∙ rat_of_int_add_same (int_val_of na a) (int_val_of nb b) d hd
+    ∙ ap (λ q. Q.◌+◌ q (rat_of_int (int_val_of nb b) d)) (sym (rat_of_parts_eq_of_int na a d))
+    ∙ ap (λ q. Q.◌+◌ (rat_of_parts na a d) q) (sym (rat_of_parts_eq_of_int nb b d))
+
+pub rat_of_parts_add_general : (na nb : Bool) (a da b db : ℕ) (nc : Bool) (c : ℕ)
+    → 0 < da → 0 < db
+    → int_val_of nc c ≡ Z.◌+◌ (Z.◌*◌ (int_val_of na a) (Z.of_nat db)) (Z.◌*◌ (int_val_of nb b) (Z.of_nat da))
+    → rat_of_parts nc c (da * db) ≡ Q.◌+◌ (rat_of_parts na a da) (rat_of_parts nb b db)
+rat_of_parts_add_general na nb a da b db nc c hda hdb hsum =
+    let prod_pos : 0 < da * db = mul_pos_of_pos da db hda hdb in
+    let cna : cond na (not false) false ≡ na = cond_id_bool na in
+    let cnb : cond nb (not false) false ≡ nb = cond_id_bool nb in
+    let h1 : int_val_of na (a * db) ≡ Z.◌*◌ (int_val_of na a) (Z.of_nat db) =
+      rw cna at (int_val_of_mul na false a db) in
+    let h2 : int_val_of nb (b * da) ≡ Z.◌*◌ (int_val_of nb b) (Z.of_nat da) =
+      rw cnb at (int_val_of_mul nb false b da) in
+    let hsum2 : int_val_of nc c ≡ Z.◌+◌ (int_val_of na (a * db)) (int_val_of nb (b * da)) =
+      hsum ∙ ap (λ z. Z.◌+◌ z (Z.◌*◌ (int_val_of nb b) (Z.of_nat da))) (sym h1)
+           ∙ ap (λ z. Z.◌+◌ (int_val_of na (a * db)) z) (sym h2) in
+    let s1 : rat_of_parts na (a * db) (da * db) ≡ rat_of_parts na a da =
+      rw (mul_comm a db, mul_comm da db) (rat_of_parts_scale na db a da hdb hda) in
+    let s2 : rat_of_parts nb (b * da) (da * db) ≡ rat_of_parts nb b db =
+      rw (mul_comm b da) (rat_of_parts_scale nb da b db hda hdb) in
+    rat_of_parts_add_same na nb (a * db) (b * da) (da * db) nc c prod_pos hsum2
+    ∙ ap (λ q. Q.◌+◌ q (rat_of_parts nb (b * da) (da * db))) s1
+    ∙ ap (λ q. Q.◌+◌ (rat_of_parts na a da) q) s2
+
+pub rat_of_parts_add_dyadic_r : (na nb : Bool) (a b ka kb : ℕ) (nc : Bool) (c : ℕ) → kb ≤ ka
+    → int_val_of nc c ≡ Z.◌+◌ (int_val_of na a) (int_val_of nb (b * (2 ^ (ka - kb))))
+    → rat_of_parts nc c (2 ^ ka) ≡ Q.◌+◌ (rat_of_parts na a (2 ^ ka)) (rat_of_parts nb b (2 ^ kb))
+rat_of_parts_add_dyadic_r na nb a b ka kb nc c hle hsum =
+    let g = 2 ^ (ka - kb) in
+    let d_eq : g * (2 ^ kb) ≡ 2 ^ ka =
+      sym (pow-add 2 (ka - kb) kb) ∙ ap (λ e. 2 ^ e) (omega only hle) in
+    let sb : rat_of_parts nb (b * g) (2 ^ ka) ≡ rat_of_parts nb b (2 ^ kb) =
+      rw (← d_eq, mul_comm b g) (rat_of_parts_scale nb g b (2 ^ kb) (pow2_pos (ka - kb)) (pow2_pos kb)) in
+    rat_of_parts_add_same na nb a (b * g) (2 ^ ka) nc c (pow2_pos ka) hsum
+    ∙ ap (λ q. Q.◌+◌ (rat_of_parts na a (2 ^ ka)) q) sb
+
+pub rat_of_parts_add_dyadic_l : (na nb : Bool) (a b ka kb : ℕ) (nc : Bool) (c : ℕ) → ka ≤ kb
+    → int_val_of nc c ≡ Z.◌+◌ (int_val_of na (a * (2 ^ (kb - ka)))) (int_val_of nb b)
+    → rat_of_parts nc c (2 ^ kb) ≡ Q.◌+◌ (rat_of_parts na a (2 ^ ka)) (rat_of_parts nb b (2 ^ kb))
+rat_of_parts_add_dyadic_l na nb a b ka kb nc c hle hsum =
+    let g = 2 ^ (kb - ka) in
+    let d_eq : g * (2 ^ ka) ≡ 2 ^ kb =
+      sym (pow-add 2 (kb - ka) ka) ∙ ap (λ e. 2 ^ e) (omega only hle) in
+    let sa : rat_of_parts na (a * g) (2 ^ kb) ≡ rat_of_parts na a (2 ^ ka) =
+      rw (← d_eq, mul_comm a g) (rat_of_parts_scale na g a (2 ^ ka) (pow2_pos (kb - ka)) (pow2_pos ka)) in
+    rat_of_parts_add_same na nb (a * g) b (2 ^ kb) nc c (pow2_pos kb) hsum
+    ∙ ap (λ q. Q.◌+◌ q (rat_of_parts nb b (2 ^ kb))) sa
+
+pub rat_of_parts_div : (na nb : Bool) (a da b db : ℕ) → 0 < da → 0 < db → 0 < b
+    → rat_of_parts (cond na (not nb) nb) (a * db) (da * b)
+      ≡ Q.◌/◌ (rat_of_parts na a da) (rat_of_parts nb b db)
+rat_of_parts_div na nb a da b db hda hdb hb =
+    let qb = rat_of_parts nb b db in
+    let qb_ne : ¬ (qb ≡ Q.𝟘) = rat_of_parts_ne_zero nb b db hb hdb in
+    let dab_pos : 0 < da * b = mul_pos_of_pos da b hda hb in
+    let xor_back : cond (cond na (not nb) nb) (not nb) nb ≡ na = xor_cancel_bool na nb in
+    let g_pos : 0 < b * db = mul_pos_of_pos b db hb hdb in
+    let num_eq : (a * db) * b ≡ (b * db) * a =
+      mul_assoc a db b ∙ ap (λ u. a * u) (mul_comm db b) ∙ mul_comm a (b * db) in
+    let den_eq : (da * b) * db ≡ (b * db) * da =
+      mul_assoc da b db ∙ mul_comm da (b * db) in
+    let hmul : Q.◌*◌ (rat_of_parts (cond na (not nb) nb) (a * db) (da * b)) qb ≡ rat_of_parts na a da =
+      sym (rw xor_back at (rat_of_parts_mul (cond na (not nb) nb) nb (a * db) (da * b) b db dab_pos hdb))
+      ∙ rw (num_eq, den_eq) (rat_of_parts_scale na (b * db) a da g_pos hda) in
+    q_div_eq_of_mul (rat_of_parts na a da) qb (rat_of_parts (cond na (not nb) nb) (a * db) (da * b)) qb_ne hmul
+
+pub rat_cmp_bool_aux : (x y : ℚ) (b1 b2 : Bool) → Q.leb x y ≡ b1 → Q.leb y x ≡ b2
+    → (eqb (rat_cmp x y) 1 ≡ Q.ltb x y)
+      × (not (eqb (rat_cmp x y) 2) ≡ Q.leb x y)
+      × (eqb (rat_cmp x y) 2 ≡ Q.ltb y x)
+rat_cmp_bool_aux x y true true e1 e2 =
+    (rw (e1, e2) refl, rw (e1, e2) refl, rw (e1, e2) refl)
+rat_cmp_bool_aux x y true false e1 e2 =
+    (rw (e1, e2) refl, rw (e1, e2) refl, rw (e1, e2) refl)
+rat_cmp_bool_aux x y false true e1 e2 =
+    (rw (e1, e2) refl, rw (e1, e2) refl, rw (e1, e2) refl)
+rat_cmp_bool_aux x y false false e1 e2 =
+    let h1 : ¬ (Q.◌≤◌ x y) = λ h. grind only (e1, q_leb_true x y h) in
+    let h2 : Q.◌≤◌ y x = Q.total x y h1 in
+    absurd (grind only (e2, q_leb_true y x h2))
+
+pub rat_cmp_to_ltb : (x y : ℚ) → eqb (rat_cmp x y) 1 ≡ Q.ltb x y
+rat_cmp_to_ltb x y = (rat_cmp_bool_aux x y (Q.leb x y) (Q.leb y x) refl refl).0
+
+pub rat_cmp_to_leb : (x y : ℚ) → not (eqb (rat_cmp x y) 2) ≡ Q.leb x y
+rat_cmp_to_leb x y = (rat_cmp_bool_aux x y (Q.leb x y) (Q.leb y x) refl refl).1
+
+pub rat_cmp_to_gtb : (x y : ℚ) → eqb (rat_cmp x y) 2 ≡ Q.ltb y x
+rat_cmp_to_gtb x y = (rat_cmp_bool_aux x y (Q.leb x y) (Q.leb y x) refl refl).2
+
+pub q_min_cond : (x y : ℚ) → cond (Q.leb x y) x y ≡ Q.min x y
+unfolding Q.min
+q_min_cond x y = refl
+
+pub q_max_cond : (x y : ℚ) → cond (Q.leb x y) y x ≡ Q.max x y
+unfolding Q.max
+q_max_cond x y = refl
+
+pub rat_le_cross_pos : (a da b db : ℕ) → 0 < da → 0 < db
+    → (Q.◌≤◌ (rat_of_parts false a da) (rat_of_parts false b db) → a * db ≤ b * da)
+      × (a * db ≤ b * da → Q.◌≤◌ (rat_of_parts false a da) (rat_of_parts false b db))
+unfolding Q.computes
+rat_le_cross_pos _ zero _ _ hda _ = absurd (omega only hda)
+rat_le_cross_pos _ (suc _) _ zero _ hdb = absurd (omega only hdb)
+rat_le_cross_pos a (suc da) b (suc db) _ _ =
+    (λ h. omega only (Q.Below-of_≤ (Q.Frac.frac a 0 da) (Q.Frac.frac b 0 db) h),
+     λ h. Q.≤_of_Below (Q.Frac.frac a 0 da) (Q.Frac.frac b 0 db) (omega only h))
+
+pub rat_cmp_of_parts_pos : (a da b db : ℕ) → 0 < da → 0 < db
+    → nat_cmp (a * db) (b * da) ≡ rat_cmp (rat_of_parts false a da) (rat_of_parts false b db)
+rat_cmp_of_parts_pos a da b db hda hdb =
+    let xa = rat_of_parts false a da in
+    let xb = rat_of_parts false b db in
+    let c1 = rat_le_cross_pos a da b db hda hdb in
+    let c2 = rat_le_cross_pos b db a da hdb hda in
+    elim (nat_lt_dec (a * db) (b * da)) [
+    | inl hlt ↦
+        let b1 = q_leb_true xa xb (c1.1 (omega only hlt)) in
+        let b2 = q_leb_false xb xa (λ h. omega only (hlt, c2.0 h)) in
+        rw (b1, b2) (grind only hlt)
+    | inr hge ↦
+        elim (nat_lt_dec (b * da) (a * db)) [
+        | inl hgt ↦
+            let b1 = q_leb_false xa xb (λ h. omega only (hgt, c1.0 h)) in
+            let b2 = q_leb_true xb xa (c2.1 (omega only hgt)) in
+            rw (b1, b2) (grind only hgt)
+        | inr hle ↦
+            let b1 = q_leb_true xa xb (c1.1 hle) in
+            let b2 = q_leb_true xb xa (c2.1 hge) in
+            rw (b1, b2) (grind only (hge, hle))
+        ]
+    ]
+
+pub rat_cmp_neg_both : (x y : ℚ) → rat_cmp (Q.neg x) (Q.neg y) ≡ rat_cmp y x
+rat_cmp_neg_both x y =
+    let e1 : Q.leb (Q.neg x) (Q.neg y) ≡ Q.leb y x =
+      elim (Q.≤_dec y x) [
+      | inl h ↦ q_leb_true _ _ (q_neg_anti y x h) ∙ sym (q_leb_true y x h)
+      | inr h ↦ q_leb_false _ _ (λ hn. h (rw (q_neg_neg y, q_neg_neg x) at (q_neg_anti (Q.neg x) (Q.neg y) hn)))
+                ∙ sym (q_leb_false y x h)
+      ] in
+    let e2 : Q.leb (Q.neg y) (Q.neg x) ≡ Q.leb x y =
+      elim (Q.≤_dec x y) [
+      | inl h ↦ q_leb_true _ _ (q_neg_anti x y h) ∙ sym (q_leb_true x y h)
+      | inr h ↦ q_leb_false _ _ (λ hn. h (rw (q_neg_neg x, q_neg_neg y) at (q_neg_anti (Q.neg y) (Q.neg x) hn)))
+                ∙ sym (q_leb_false x y h)
+      ] in
+    rw (e1, e2) refl
+
+pub rat_cmp_of_neg_pos : (a da b db : ℕ) → 0 < a → 0 < b → 0 < da → 0 < db
+    → rat_cmp (rat_of_parts true a da) (rat_of_parts false b db) ≡ 1
+rat_cmp_of_neg_pos a da b db ha hb hda hdb =
+    let xa = rat_of_parts true a da in
+    let xb = rat_of_parts false b db in
+    let hle : Q.◌≤◌ xa xb = Q.≤_trans xa Q.𝟘 xb (rat_of_parts_nonpos_true a da hda) (rat_of_parts_nonneg_false b db hdb) in
+    let hnot : ¬ (Q.◌≤◌ xb xa) = λ h.
+      let h1 : Q.◌≤◌ xb Q.𝟘 = Q.≤_trans xb xa Q.𝟘 h (rat_of_parts_nonpos_true a da hda) in
+      elim (rat_of_parts_le_zero false b db hdb h1) [
+      | inl ht ↦ grind only ht
+      | inr b0 ↦ omega only (hb, b0)
+      ] in
+    rw (q_leb_true xa xb hle, q_leb_false xb xa hnot) refl
+
+pub rat_cmp_of_pos_neg : (a da b db : ℕ) → 0 < a → 0 < b → 0 < da → 0 < db
+    → rat_cmp (rat_of_parts false a da) (rat_of_parts true b db) ≡ 2
+rat_cmp_of_pos_neg a da b db ha hb hda hdb =
+    let xa = rat_of_parts false a da in
+    let xb = rat_of_parts true b db in
+    let hle : Q.◌≤◌ xb xa = Q.≤_trans xb Q.𝟘 xa (rat_of_parts_nonpos_true b db hdb) (rat_of_parts_nonneg_false a da hda) in
+    let hnot : ¬ (Q.◌≤◌ xa xb) = λ h.
+      let h1 : Q.◌≤◌ xa Q.𝟘 = Q.≤_trans xa xb Q.𝟘 h (rat_of_parts_nonpos_true b db hdb) in
+      elim (rat_of_parts_le_zero false a da hda h1) [
+      | inl ht ↦ grind only ht
+      | inr a0 ↦ omega only (ha, a0)
+      ] in
+    rw (q_leb_false xa xb hnot, q_leb_true xb xa hle) refl
+
+pub rat_cmp_zero_right : (neg : Bool) (a d : ℕ) → 0 < a → 0 < d
+    → rat_cmp (rat_of_parts neg a d) Q.𝟘 ≡ cond neg 1 2
+rat_cmp_zero_right false a d ha hd =
+    let x = rat_of_parts false a d in
+    let hge = rat_of_parts_nonneg_false a d hd in
+    let hnot : ¬ (Q.◌≤◌ x Q.𝟘) = λ h.
+      elim (rat_of_parts_le_zero false a d hd h) [ | inl ht ↦ grind only ht | inr z ↦ omega only (ha, z) ] in
+    rw (q_leb_false x Q.𝟘 hnot, q_leb_true Q.𝟘 x hge) refl
+rat_cmp_zero_right true a d ha hd =
+    let x = rat_of_parts true a d in
+    let hle = rat_of_parts_nonpos_true a d hd in
+    let hnot : ¬ (Q.◌≤◌ Q.𝟘 x) = λ h.
+      elim (rat_of_parts_ge_zero true a d hd h) [ | inl hf ↦ grind only hf | inr z ↦ omega only (ha, z) ] in
+    rw (q_leb_true x Q.𝟘 hle, q_leb_false Q.𝟘 x hnot) refl
+
+pub rat_cmp_zero_left : (neg : Bool) (b d : ℕ) → 0 < b → 0 < d
+    → rat_cmp Q.𝟘 (rat_of_parts neg b d) ≡ cond neg 2 1
+rat_cmp_zero_left false b d hb hd =
+    let y = rat_of_parts false b d in
+    let hge = rat_of_parts_nonneg_false b d hd in
+    let hnot : ¬ (Q.◌≤◌ y Q.𝟘) = λ h.
+      elim (rat_of_parts_le_zero false b d hd h) [ | inl ht ↦ grind only ht | inr z ↦ omega only (hb, z) ] in
+    rw (q_leb_true Q.𝟘 y hge, q_leb_false y Q.𝟘 hnot) refl
+rat_cmp_zero_left true b d hb hd =
+    let y = rat_of_parts true b d in
+    let hle = rat_of_parts_nonpos_true b d hd in
+    let hnot : ¬ (Q.◌≤◌ Q.𝟘 y) = λ h.
+      elim (rat_of_parts_ge_zero true b d hd h) [ | inl hf ↦ grind only hf | inr z ↦ omega only (hb, z) ] in
+    rw (q_leb_false Q.𝟘 y hnot, q_leb_true y Q.𝟘 hle) refl
+
+pub rat_cmp_of_parts_mc : (na nb : Bool) (a da b db mc : ℕ) → 0 < da → 0 < db
+    → (rat_sign (rat_of_parts na a da) ≡ rat_sign (rat_of_parts nb b db) → mc ≡ nat_cmp (a * db) (b * da))
+    → spec_diff_sign (rat_sign (rat_of_parts na a da)) (rat_sign (rat_of_parts nb b db)) mc
+      ≡ rat_cmp (rat_of_parts na a da) (rat_of_parts nb b db)
+rat_cmp_of_parts_mc na nb a da b db mc hda hdb hmc =
+    let sa = rat_sign_of_parts na a da hda ∙ int_sign_of_parts na a in
+    let sb = rat_sign_of_parts nb b db hdb ∙ int_sign_of_parts nb b in
+    elim (nat_lt_dec 0 a) [
+    | inl ha ↦
+        let ea : eqb a 0 ≡ false = grind only ha in
+        elim (nat_lt_dec 0 b) [
+        | inl hb ↦
+            let eb : eqb b 0 ≡ false = grind only hb in
+            let sa2 : rat_sign (rat_of_parts na a da) ≡ cond na 1 2 = sa ∙ rw ea refl in
+            let sb2 : rat_sign (rat_of_parts nb b db) ≡ cond nb 1 2 = sb ∙ rw eb refl in
+            elim na as (λ k1. na ≡ k1 → spec_diff_sign (rat_sign (rat_of_parts na a da)) (rat_sign (rat_of_parts nb b db)) mc ≡ rat_cmp (rat_of_parts na a da) (rat_of_parts nb b db)) [
+            | false ↦ λ hna.
+                elim nb as (λ k2. nb ≡ k2 → spec_diff_sign (rat_sign (rat_of_parts na a da)) (rat_sign (rat_of_parts nb b db)) mc ≡ rat_cmp (rat_of_parts na a da) (rat_of_parts nb b db)) [
+                | false ↦ λ hnb.
+                    let sa_f = rw hna at sa2 in
+                    let sb_f = rw hnb at sb2 in
+                    let eq_s : rat_sign (rat_of_parts na a da) ≡ rat_sign (rat_of_parts nb b db) =
+                      sa2 ∙ ap (λ k. cond k 1 2) hna ∙ sym (ap (λ k. cond k 1 2) hnb) ∙ sym sb2 in
+                    let meq = hmc eq_s in
+                    let id_cmp : spec_diff_sign 2 2 (nat_cmp (a * db) (b * da)) ≡ nat_cmp (a * db) (b * da) = grind in
+                    rw (hna, hnb, sa_f, sb_f, meq) (id_cmp ∙ rat_cmp_of_parts_pos a da b db hda hdb)
+                | true ↦ λ hnb.
+                    let sa_f = rw hna at sa2 in
+                    let sb_t = rw hnb at sb2 in
+                    rw (hna, hnb, sa_f, sb_t) (sym (rat_cmp_of_pos_neg a da b db ha hb hda hdb))
+                ] refl
+            | true ↦ λ hna.
+                elim nb as (λ k2. nb ≡ k2 → spec_diff_sign (rat_sign (rat_of_parts na a da)) (rat_sign (rat_of_parts nb b db)) mc ≡ rat_cmp (rat_of_parts na a da) (rat_of_parts nb b db)) [
+                | false ↦ λ hnb.
+                    let sa_t = rw hna at sa2 in
+                    let sb_f = rw hnb at sb2 in
+                    rw (hna, hnb, sa_t, sb_f) (sym (rat_cmp_of_neg_pos a da b db ha hb hda hdb))
+                | true ↦ λ hnb.
+                    let sa_t = rw hna at sa2 in
+                    let sb_t = rw hnb at sb2 in
+                    let eq_s : rat_sign (rat_of_parts na a da) ≡ rat_sign (rat_of_parts nb b db) =
+                      sa2 ∙ ap (λ k. cond k 1 2) hna ∙ sym (ap (λ k. cond k 1 2) hnb) ∙ sym sb2 in
+                    let meq = hmc eq_s in
+                    let neg_eq = rat_cmp_neg_both (rat_of_parts false a da) (rat_of_parts false b db) in
+                    let pos_eq = sym (rat_cmp_of_parts_pos b db a da hdb hda) in
+                    let flip_cmp : spec_diff_sign 1 1 (nat_cmp (a * db) (b * da)) ≡ nat_cmp (b * da) (a * db) =
+                      grind in
+                    rw (hna, hnb, sa_t, sb_t, meq) (flip_cmp ∙ sym pos_eq ∙ sym neg_eq)
+                ] refl
+            ] refl
+        | inr hb0 ↦
+            let b0 : b ≡ 0 = omega only hb0 in
+            let sa2 : rat_sign (rat_of_parts na a da) ≡ cond na 1 2 = sa ∙ rw ea refl in
+            let sb2 : rat_sign (rat_of_parts nb b db) ≡ 0 = sb ∙ rw b0 refl in
+            let z_eq : rat_of_parts nb b db ≡ Q.𝟘 = rw b0 (rat_of_parts_zero nb db) in
+            rw (sa2, sb2, z_eq, rat_cmp_zero_right na a da ha hda)
+              (elim na as (λ k. spec_diff_sign (cond k 1 2) 0 mc ≡ cond k 1 2) [ false ↦ refl | true ↦ refl ])
+        ]
+    | inr ha0 ↦
+        let a0 : a ≡ 0 = omega only ha0 in
+        let sa2 : rat_sign (rat_of_parts na a da) ≡ 0 = sa ∙ rw a0 refl in
+        let z_a : rat_of_parts na a da ≡ Q.𝟘 = rw a0 (rat_of_parts_zero na da) in
+        elim (nat_lt_dec 0 b) [
+        | inl hb ↦
+            let eb : eqb b 0 ≡ false = grind only hb in
+            let sb2 : rat_sign (rat_of_parts nb b db) ≡ cond nb 1 2 = sb ∙ rw eb refl in
+            rw (sa2, sb2, z_a, rat_cmp_zero_left nb b db hb hdb)
+              (elim nb as (λ k. spec_diff_sign 0 (cond k 1 2) mc ≡ cond k 2 1) [ false ↦ refl | true ↦ refl ])
+        | inr hb0 ↦
+            let b0 : b ≡ 0 = omega only hb0 in
+            let sb2 : rat_sign (rat_of_parts nb b db) ≡ 0 = sb ∙ rw b0 refl in
+            let z_b : rat_of_parts nb b db ≡ Q.𝟘 = rw b0 (rat_of_parts_zero nb db) in
+            rw (sa2, sb2, z_a, z_b, q_leb_true Q.𝟘 Q.𝟘 (Q.≤_refl Q.𝟘)) refl
+        ]
+    ]
+
+pub rat_cmp_ne_sign : (na nb : Bool) (a da b db : ℕ) → 0 < da → 0 < db
+    → ¬ (rat_sign (rat_of_parts na a da) ≡ rat_sign (rat_of_parts nb b db))
+    → spec_diff_sign (rat_sign (rat_of_parts na a da)) (rat_sign (rat_of_parts nb b db)) 0
+      ≡ rat_cmp (rat_of_parts na a da) (rat_of_parts nb b db)
+rat_cmp_ne_sign na nb a da b db hda hdb hne =
+    rat_cmp_of_parts_mc na nb a da b db 0 hda hdb (λ e. absurd (hne e))
+
+pub rat_cmp_of_parts : (na nb : Bool) (a da b db : ℕ) → 0 < da → 0 < db
+    → spec_diff_sign (rat_sign (rat_of_parts na a da)) (rat_sign (rat_of_parts nb b db))
+        (nat_cmp (a * db) (b * da))
+      ≡ rat_cmp (rat_of_parts na a da) (rat_of_parts nb b db)
+rat_cmp_of_parts na nb a da b db hda hdb =
+    rat_cmp_of_parts_mc na nb a da b db (nat_cmp (a * db) (b * da)) hda hdb (λ _. refl)
+
+-- =========================================================================
+-- 3. Exact 2x2 Determinant Sign Soundness (AlxcBTW Fault #3 Proof!)
+-- =========================================================================
+
+pub rat_sign_mul_parts : (na nb : Bool) (a da b db : ℕ) → 0 < da → 0 < db
+    → spec_product_sign (rat_sign (rat_of_parts na a da)) (rat_sign (rat_of_parts nb b db))
+      ≡ rat_sign (rat_of_parts (cond na (not nb) nb) (a * b) (da * db))
+rat_sign_mul_parts na nb a da b db hda hdb =
+    let p_pos = mul_pos_of_pos da db hda hdb in
+    let sa = rat_sign_of_parts na a da hda ∙ int_sign_of_parts na a in
+    let sb = rat_sign_of_parts nb b db hdb ∙ int_sign_of_parts nb b in
+    let sp = rat_sign_of_parts (cond na (not nb) nb) (a * b) (da * db) p_pos
+             ∙ int_sign_of_parts (cond na (not nb) nb) (a * b) in
+    elim (nat_lt_dec 0 a) [
+    | inl ha ↦
+        elim (nat_lt_dec 0 b) [
+        | inl hb ↦
+            let ea : eqb a 0 ≡ false = grind only ha in
+            let eb : eqb b 0 ≡ false = grind only hb in
+            let eab : eqb (a * b) 0 ≡ false = grind only (mul_pos_of_pos a b ha hb) in
+            rw (sa, sb, sp, ea, eb, eab)
+              (elim na as (λ k1. spec_product_sign (cond k1 1 2) (cond nb 1 2) ≡ cond (cond k1 (not nb) nb) 1 2) [
+              | false ↦ elim nb as (λ k2. spec_product_sign 2 (cond k2 1 2) ≡ cond k2 1 2) [ false ↦ refl | true ↦ refl ]
+              | true ↦ elim nb as (λ k2. spec_product_sign 1 (cond k2 1 2) ≡ cond (not k2) 1 2) [ false ↦ refl | true ↦ refl ]
+              ])
+        | inr hb0 ↦
+            let b0 : b ≡ 0 = omega only hb0 in
+            let ab0 : a * b ≡ 0 = rw b0 (omega only) in
+            rw (sa, sb, sp, ab0, b0) grind
+        ]
+    | inr ha0 ↦
+        let a0 : a ≡ 0 = omega only ha0 in
+        let ab0 : a * b ≡ 0 = rw a0 (omega only) in
+        rw (sa, sb, sp, ab0, a0) refl
+    ]
+
+pub rat_cmp_eq_sub_sign : (x y : ℚ) → rat_cmp x y ≡ rat_sign (Q.◌-◌ x y)
+rat_cmp_eq_sub_sign x y =
+    let e1 : Q.leb x y ≡ Q.leb (Q.◌-◌ x y) Q.𝟘 =
+      elim (Q.≤_dec x y) [
+      | inl h ↦
+          let hsub : Q.◌≤◌ (Q.◌-◌ x y) Q.𝟘 =
+            let h0 = q_sub_nonneg x y h in
+            let hneg = q_neg_anti Q.𝟘 (Q.◌-◌ y x) h0 in
+            let nz : Q.neg Q.𝟘 ≡ Q.𝟘 = rat_of_parts_zero true 1 in
+            let flip : Q.neg (Q.◌-◌ y x) ≡ Q.◌-◌ x y = q_neg_sub x y in
+            rw (nz, flip) at hneg in
+          q_leb_true x y h ∙ sym (q_leb_true (Q.◌-◌ x y) Q.𝟘 hsub)
+      | inr h ↦
+          let hnot : ¬ (Q.◌≤◌ (Q.◌-◌ x y) Q.𝟘) = λ hsub.
+            let hneg = q_neg_anti (Q.◌-◌ x y) Q.𝟘 hsub in
+            let nz : Q.neg Q.𝟘 ≡ Q.𝟘 = rat_of_parts_zero true 1 in
+            let flip : Q.neg (Q.◌-◌ x y) ≡ Q.◌-◌ y x = q_neg_sub y x in
+            h (q_le_of_sub_nonneg x y (rw (nz, flip) at hneg)) in
+          q_leb_false x y h ∙ sym (q_leb_false (Q.◌-◌ x y) Q.𝟘 hnot)
+      ] in
+    let e2 : Q.leb y x ≡ Q.leb Q.𝟘 (Q.◌-◌ x y) =
+      elim (Q.≤_dec y x) [
+      | inl h ↦ q_leb_true y x h ∙ sym (q_leb_true Q.𝟘 (Q.◌-◌ x y) (q_sub_nonneg y x h))
+      | inr h ↦ q_leb_false y x h ∙ sym (q_leb_false Q.𝟘 (Q.◌-◌ x y) (λ hs. h (q_le_of_sub_nonneg y x hs)))
+      ] in
+    rw (e1, e2) refl
+
+pub exact_det_sign_sound : (n1 n2 n3 n4 : Bool) (a1 d1 a2 d2 a3 d3 a4 d4 : ℕ)
+    → 0 < d1 → 0 < d2 → 0 < d3 → 0 < d4
+    → spec_det_sign
+        (rat_sign (rat_of_parts n1 a1 d1))
+        (rat_sign (rat_of_parts n2 a2 d2))
+        (rat_sign (rat_of_parts n3 a3 d3))
+        (rat_sign (rat_of_parts n4 a4 d4))
+        (nat_cmp (((a1 * a2) * d3) * d4) (((a3 * a4) * d1) * d2))
+      ≡ rat_sign (gauss_det
+          (mk_gauss (rat_of_parts n1 a1 d1) (rat_of_parts n3 a3 d3))
+          (mk_gauss (rat_of_parts n4 a4 d4) (rat_of_parts n2 a2 d2)))
+exact_det_sign_sound n1 n2 n3 n4 a1 d1 a2 d2 a3 d3 a4 d4 hd1 hd2 hd3 hd4 =
+    let q1 = rat_of_parts n1 a1 d1 in
+    let q2 = rat_of_parts n2 a2 d2 in
+    let q3 = rat_of_parts n3 a3 d3 in
+    let q4 = rat_of_parts n4 a4 d4 in
+    let p_mul : rat_of_parts (cond n1 (not n2) n2) (a1 * a2) (d1 * d2) ≡ Q.◌*◌ q1 q2 =
+      rat_of_parts_mul n1 n2 a1 d1 a2 d2 hd1 hd2 in
+    let r_mul : rat_of_parts (cond n3 (not n4) n4) (a3 * a4) (d3 * d4) ≡ Q.◌*◌ q3 q4 =
+      rat_of_parts_mul n3 n4 a3 d3 a4 d4 hd3 hd4 in
+    let p12 : 0 < d1 * d2 = mul_pos_of_pos d1 d2 hd1 hd2 in
+    let p34 : 0 < d3 * d4 = mul_pos_of_pos d3 d4 hd3 hd4 in
+    let lhs_eq : ((a1 * a2) * d3) * d4 ≡ (a1 * a2) * (d3 * d4) = mul_assoc (a1 * a2) d3 d4 in
+    let rhs_eq : ((a3 * a4) * d1) * d2 ≡ (a3 * a4) * (d1 * d2) = mul_assoc (a3 * a4) d1 d2 in
+    let s12 = rat_sign_mul_parts n1 n2 a1 d1 a2 d2 hd1 hd2 in
+    let s34 = rat_sign_mul_parts n3 n4 a3 d3 a4 d4 hd3 hd4 in
+    rw (s12, s34, lhs_eq, rhs_eq) (
+      rat_cmp_of_parts (cond n1 (not n2) n2) (cond n3 (not n4) n4)
+        (a1 * a2) (d1 * d2) (a3 * a4) (d3 * d4) p12 p34
+      ∙ ap (λ x. rat_cmp x (rat_of_parts (cond n3 (not n4) n4) (a3 * a4) (d3 * d4))) p_mul
+      ∙ ap (λ y. rat_cmp (Q.◌*◌ q1 q2) y) r_mul
+      ∙ rat_cmp_eq_sub_sign (Q.◌*◌ q1 q2) (Q.◌*◌ q3 q4)
+    )
+
+pub rat_div_sign_flag : (na nb : Bool) (a da b db : ℕ) → 0 < a → 0 < da → 0 < b → 0 < db
+    → eqb (spec_product_sign (rat_sign (rat_of_parts na a da)) (rat_sign (rat_of_parts nb b db))) 1
+      ≡ cond na (not nb) nb
+rat_div_sign_flag na nb a da b db ha hda hb hdb =
+    let ea : eqb a 0 ≡ false = grind only ha in
+    let eb : eqb b 0 ≡ false = grind only hb in
+    let sa : rat_sign (rat_of_parts na a da) ≡ cond na 1 2 =
+      rat_sign_of_parts na a da hda ∙ int_sign_of_parts na a ∙ rw ea refl in
+    let sb : rat_sign (rat_of_parts nb b db) ≡ cond nb 1 2 =
+      rat_sign_of_parts nb b db hdb ∙ int_sign_of_parts nb b ∙ rw eb refl in
+    rw (sa, sb) (bool_prod_sign_eq1 na nb)
+
+pub rat_mag_pos_of_ne_zero : (neg : Bool) (a d : ℕ) → ¬ (rat_of_parts neg a d ≡ Q.𝟘) → 0 < a
+rat_mag_pos_of_ne_zero neg zero d hne = absurd (hne (rat_of_parts_zero neg d))
+rat_mag_pos_of_ne_zero neg (suc _) _ _ = omega only

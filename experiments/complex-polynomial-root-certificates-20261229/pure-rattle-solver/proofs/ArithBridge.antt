@@ -1,0 +1,277 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Zero-axiom glue theorems connecting the `.rt`-enforced rational/Gaussian
+-- semantics (`specs/Arith.antt` and `specs/Solver.antt`) directly to the
+-- complex-analytic theorems in `proofs/MathBridge.antt` over both exact
+-- rationals ℚ and Dedekind complex numbers ℂ = ℝ × ℝ.
+
+from Prim.Native.Nat use suc, zero, ℕ
+use Rattle.poly_roots.specs.Arith as A
+use Rattle.poly_roots.specs.MathBridge as M
+from Rattle.poly_roots.specs.Solver use
+    box_corner, spec_edge_point_q, spec_grid_step_q, spec_rbox_corner_q, spec_rect_disjoint_q, spec_root_box_valid_q
+from Rattle.poly_roots.crate.proofs.MathBridge use
+    emb_lt, emb_mono, q_cauchy_l1_bound_no_complex_root,
+    q_cauchy_roots_inside_open_square, rbox_disjoint_sound
+from Rattle.poly_roots.crate.proofs.RatArith use T_of_bool, q_eq_of_eqb, q_leb_true
+from Rattle.poly_roots.crate.proofs.PolyArith use gauss_add_zero_r, gauss_mul_zero_r, gauss_one_ne_zero
+from native.Bool use eqb
+from native.List use get_or, length
+use native.Rat as Q
+from native.Rat use ℚ
+from reals.Dedekind use ℝ
+from reals.Field.FieldLaws use algebra
+from reals.Rational.RatLaws use ℚ_algebra
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌≡◌, ◌∙◌
+
+abbrev pub gauss_to_c : A.Gauss → M.C ℚ_algebra
+gauss_to_c g = (g.re, g.im)
+
+abbrev pub poly_to_c : List A.Gauss → List (M.C ℚ_algebra)
+poly_to_c [] = []
+poly_to_c (c ∷ cs) = gauss_to_c c ∷ poly_to_c cs
+
+pub gauss_to_c_zero : gauss_to_c A.gauss_zero ≡ M.c_zero ℚ_algebra
+gauss_to_c_zero = refl
+
+pub gauss_to_c_one : gauss_to_c A.gauss_one ≡ M.c_one ℚ_algebra
+gauss_to_c_one = refl
+
+pub gauss_to_c_add : (a b : A.Gauss) → gauss_to_c (A.gauss_add a b) ≡ M.c_add ℚ_algebra (gauss_to_c a) (gauss_to_c b)
+gauss_to_c_add a b = refl
+
+pub gauss_to_c_mul : (a b : A.Gauss) → gauss_to_c (A.gauss_mul a b) ≡ M.c_mul ℚ_algebra (gauss_to_c a) (gauss_to_c b)
+gauss_to_c_mul a b = refl
+
+pub gauss_to_c_det : (a b : A.Gauss) → A.gauss_det a b ≡ M.c_det ℚ_algebra (gauss_to_c a) (gauss_to_c b)
+gauss_to_c_det a b = refl
+
+pub spec_edge_point_q_eq_lerp :
+    (ax ay bx by t : ℚ)
+    → gauss_to_c (spec_edge_point_q ax ay bx by t)
+      ≡ M.c_lerp ℚ_algebra (ax, ay) (bx, by) t
+spec_edge_point_q_eq_lerp ax ay bx by t = refl
+
+pub poly_to_c_eval : (p : List A.Gauss) (z : A.Gauss)
+    → gauss_to_c (A.poly_eval p z) ≡ M.c_eval ℚ_algebra (poly_to_c p) (gauss_to_c z)
+poly_to_c_eval [] z = refl
+poly_to_c_eval (c ∷ cs) z =
+    ap (λ w. M.c_add ℚ_algebra (gauss_to_c c) (M.c_mul ℚ_algebra (gauss_to_c z) w)) (poly_to_c_eval cs z)
+
+pub poly_to_c_app : (p q : List A.Gauss) → poly_to_c (p ++ q) ≡ poly_to_c p ++ poly_to_c q
+poly_to_c_app [] q = refl
+poly_to_c_app (c ∷ cs) q = ap (λ tl. gauss_to_c c ∷ tl) (poly_to_c_app cs q)
+
+-- Rational boolean-order reflection helpers for solver contracts.
+pub q_le_of_leb_true : (x y : ℚ) → Q.leb x y ≡ true → Q.◌≤◌ x y
+q_le_of_leb_true x y h = Q.leb→≤ x y (T_of_bool (Q.leb x y) h)
+
+pub q_lt_of_ltb_true_aux : (x y : ℚ) (b : Bool) → Q.leb y x ≡ b → Q.ltb x y ≡ true → M.◌<◌ ℚ_algebra x y
+unfolding Q.ltb
+q_lt_of_ltb_true_aux x y false eb _ hle = grind only (eb, q_leb_true y x hle)
+q_lt_of_ltb_true_aux x y true eb hlt _ = grind only (eb, hlt)
+
+pub q_lt_of_ltb_true : (x y : ℚ) → Q.ltb x y ≡ true → M.◌<◌ ℚ_algebra x y
+q_lt_of_ltb_true x y h = q_lt_of_ltb_true_aux x y (Q.leb y x) refl h
+
+pub q_le_of_ltb_false_aux : (x y : ℚ) (b : Bool) → Q.leb y x ≡ b → Q.ltb x y ≡ false → Q.◌≤◌ y x
+unfolding Q.ltb
+q_le_of_ltb_false_aux x y true eb _ = q_le_of_leb_true y x eb
+q_le_of_ltb_false_aux x y false eb hf = absurd (grind only (eb, hf))
+
+pub q_le_of_ltb_false : (x y : ℚ) → Q.ltb x y ≡ false → Q.◌≤◌ y x
+q_le_of_ltb_false x y h = q_le_of_ltb_false_aux x y (Q.leb y x) refl h
+
+-- Bridge 1: `solver::rect_disjoint` contract implies `M.RBoxDisjoint ℚ_algebra`
+-- AND implies NO complex number z ∈ ℂ = ℝ × ℝ lies in both open interiors!
+pub spec_rect_disjoint_q_to_prop_aux :
+    (ax0 ax1 ay0 ay1 bx0 bx1 by0 by1 : ℚ)
+    (b1 b2 b3 b4 : Bool)
+    → Q.leb ax1 bx0 ≡ b1 → Q.leb bx1 ax0 ≡ b2 → Q.leb ay1 by0 ≡ b3 → Q.leb by1 ay0 ≡ b4
+    → spec_rect_disjoint_q ax0 ax1 ay0 ay1 bx0 bx1 by0 by1 ≡ true
+    → M.RBoxDisjoint ℚ_algebra (ax0, ax1, ay0, ay1) (bx0, bx1, by0, by1)
+spec_rect_disjoint_q_to_prop_aux ax0 ax1 ay0 ay1 bx0 bx1 by0 by1 true _ _ _ e1 _ _ _ _ =
+    inl (q_le_of_leb_true ax1 bx0 e1)
+spec_rect_disjoint_q_to_prop_aux ax0 ax1 ay0 ay1 bx0 bx1 by0 by1 false true _ _ _ e2 _ _ _ =
+    inr (inl (q_le_of_leb_true bx1 ax0 e2))
+spec_rect_disjoint_q_to_prop_aux ax0 ax1 ay0 ay1 bx0 bx1 by0 by1 false false true _ _ _ e3 _ _ =
+    inr (inr (inl (q_le_of_leb_true ay1 by0 e3)))
+spec_rect_disjoint_q_to_prop_aux ax0 ax1 ay0 ay1 bx0 bx1 by0 by1 false false false true _ _ _ e4 _ =
+    inr (inr (inr (q_le_of_leb_true by1 ay0 e4)))
+spec_rect_disjoint_q_to_prop_aux ax0 ax1 ay0 ay1 bx0 bx1 by0 by1 false false false false e1 e2 e3 e4 h =
+    absurd (grind only (e1, e2, e3, e4, h))
+
+pub spec_rect_disjoint_q_to_prop :
+    (ax0 ax1 ay0 ay1 bx0 bx1 by0 by1 : ℚ)
+    → spec_rect_disjoint_q ax0 ax1 ay0 ay1 bx0 bx1 by0 by1 ≡ true
+    → M.RBoxDisjoint ℚ_algebra (ax0, ax1, ay0, ay1) (bx0, bx1, by0, by1)
+spec_rect_disjoint_q_to_prop ax0 ax1 ay0 ay1 bx0 bx1 by0 by1 h =
+    spec_rect_disjoint_q_to_prop_aux ax0 ax1 ay0 ay1 bx0 bx1 by0 by1
+        (Q.leb ax1 bx0) (Q.leb bx1 ax0) (Q.leb ay1 by0) (Q.leb by1 ay0)
+        refl refl refl refl h
+
+pub embed_rbox_disjoint :
+    (a b : M.RBox ℚ_algebra)
+    → M.RBoxDisjoint ℚ_algebra a b
+    → M.RBoxDisjoint M.𝓡ℝ_spec (M.embed_rbox a) (M.embed_rbox b)
+embed_rbox_disjoint a b (inl h) = inl (emb_mono a.1 b.0 h)
+embed_rbox_disjoint a b (inr (inl h)) = inr (inl (emb_mono b.1 a.0 h))
+embed_rbox_disjoint a b (inr (inr (inl h))) = inr (inr (inl (emb_mono a.3 b.2 h)))
+embed_rbox_disjoint a b (inr (inr (inr h))) = inr (inr (inr (emb_mono b.3 a.2 h)))
+
+-- Master complex-analytic disjointness corollary directly from the `.rt` verifier contract:
+-- whenever `verify` / `verify_all_roots_disjoint` accepts two root boxes, NO complex number
+-- `z ∈ ℂ = ℝ × ℝ` belongs to the open interior of both embedded boxes.
+pub spec_rect_disjoint_q_complex_sound :
+    (ax0 ax1 ay0 ay1 bx0 bx1 by0 by1 : ℚ)
+    (z : M.C M.𝓡ℝ_spec)
+    → spec_rect_disjoint_q ax0 ax1 ay0 ay1 bx0 bx1 by0 by1 ≡ true
+    → M.InOpenRBox M.𝓡ℝ_spec z (M.embed_rbox (ax0, ax1, ay0, ay1))
+    → M.InOpenRBox M.𝓡ℝ_spec z (M.embed_rbox (bx0, bx1, by0, by1))
+    → ⊥
+spec_rect_disjoint_q_complex_sound ax0 ax1 ay0 ay1 bx0 bx1 by0 by1 z h in_a in_b =
+    rbox_disjoint_sound M.𝓡ℝ_spec
+        (M.embed_rbox (ax0, ax1, ay0, ay1))
+        (M.embed_rbox (bx0, bx1, by0, by1))
+        z
+        (embed_rbox_disjoint (ax0, ax1, ay0, ay1) (bx0, bx1, by0, by1)
+            (spec_rect_disjoint_q_to_prop ax0 ax1 ay0 ay1 bx0 bx1 by0 by1 h))
+        in_a
+        in_b
+
+-- Bridge 2: `solver::verify_all_root_boxes_valid` contract implies non-degenerate valid boxes
+-- inside `[-B, B]^2` with width and height `<= max_w`, over both ℚ and Dedekind ℝ/ℂ.
+pub spec_root_box_valid_q_sound_aux :
+    (x0 x1 y0 y1 neg_b b max_w : ℚ)
+    (c1 c2 c3 c4 c5 c6 c7 c8 : Bool)
+    → Q.ltb x0 neg_b ≡ c1 → Q.ltb x0 x1 ≡ c2 → Q.ltb b x1 ≡ c3
+    → Q.ltb y0 neg_b ≡ c4 → Q.ltb y0 y1 ≡ c5 → Q.ltb b y1 ≡ c6
+    → Q.ltb max_w (Q.◌-◌ x1 x0) ≡ c7 → Q.ltb max_w (Q.◌-◌ y1 y0) ≡ c8
+    → spec_root_box_valid_q x0 x1 y0 y1 neg_b b max_w ≡ true
+    → M.ValidRBox ℚ_algebra (x0, x1, y0, y1)
+      × (Q.◌≤◌ neg_b x0) × (Q.◌≤◌ x1 b)
+      × (Q.◌≤◌ neg_b y0) × (Q.◌≤◌ y1 b)
+      × (Q.◌≤◌ (Q.◌-◌ x1 x0) max_w) × (Q.◌≤◌ (Q.◌-◌ y1 y0) max_w)
+spec_root_box_valid_q_sound_aux x0 x1 y0 y1 neg_b b max_w
+    false true false false true false false false e1 e2 e3 e4 e5 e6 e7 e8 _ =
+    ((q_lt_of_ltb_true x0 x1 e2, q_lt_of_ltb_true y0 y1 e5),
+     q_le_of_ltb_false x0 neg_b e1,
+     q_le_of_ltb_false b x1 e3,
+     q_le_of_ltb_false y0 neg_b e4,
+     q_le_of_ltb_false b y1 e6,
+     q_le_of_ltb_false max_w (Q.◌-◌ x1 x0) e7,
+     q_le_of_ltb_false max_w (Q.◌-◌ y1 y0) e8)
+spec_root_box_valid_q_sound_aux x0 x1 y0 y1 neg_b b max_w
+    c1 c2 c3 c4 c5 c6 c7 c8 e1 e2 e3 e4 e5 e6 e7 e8 h =
+    absurd (grind only (e1, e2, e3, e4, e5, e6, e7, e8, h))
+
+pub spec_root_box_valid_q_sound :
+    (x0 x1 y0 y1 neg_b b max_w : ℚ)
+    → spec_root_box_valid_q x0 x1 y0 y1 neg_b b max_w ≡ true
+    → M.ValidRBox ℚ_algebra (x0, x1, y0, y1)
+      × (Q.◌≤◌ neg_b x0) × (Q.◌≤◌ x1 b)
+      × (Q.◌≤◌ neg_b y0) × (Q.◌≤◌ y1 b)
+      × (Q.◌≤◌ (Q.◌-◌ x1 x0) max_w) × (Q.◌≤◌ (Q.◌-◌ y1 y0) max_w)
+spec_root_box_valid_q_sound x0 x1 y0 y1 neg_b b max_w h =
+    spec_root_box_valid_q_sound_aux x0 x1 y0 y1 neg_b b max_w
+        (Q.ltb x0 neg_b) (Q.ltb x0 x1) (Q.ltb b x1)
+        (Q.ltb y0 neg_b) (Q.ltb y0 y1) (Q.ltb b y1)
+        (Q.ltb max_w (Q.◌-◌ x1 x0)) (Q.ltb max_w (Q.◌-◌ y1 y0))
+        refl refl refl refl refl refl refl refl h
+
+pub spec_root_box_valid_q_complex_valid :
+    (x0 x1 y0 y1 neg_b b max_w : ℚ)
+    → spec_root_box_valid_q x0 x1 y0 y1 neg_b b max_w ≡ true
+    → M.ValidRBox M.𝓡ℝ_spec (M.embed_rbox (x0, x1, y0, y1))
+spec_root_box_valid_q_complex_valid x0 x1 y0 y1 neg_b b max_w h =
+    let s = spec_root_box_valid_q_sound x0 x1 y0 y1 neg_b b max_w h in
+    (emb_lt x0 x1 s.0.0, emb_lt y0 y1 s.0.1)
+
+-- Bridge 3: `specs/Arith.antt` Cauchy L1 sum equals `specs/MathBridge.antt` `c_cauchy_sum`,
+-- directly connecting `A.cauchy_l1_strict` to Dedekind complex root containment in `(-B, B)^2`.
+pub poly_l1_sum_init_eq_c_cauchy_sum :
+    (init : List A.Gauss) (lead : A.Gauss) (b b_pow : ℚ)
+    → A.poly_l1_sum_init (init ++ (lead ∷ [])) b b_pow
+      ≡ M.c_cauchy_sum ℚ_algebra (poly_to_c init) b b_pow
+poly_l1_sum_init_eq_c_cauchy_sum [] lead b b_pow = refl
+poly_l1_sum_init_eq_c_cauchy_sum (x ∷ []) lead b b_pow =
+    ap (λ r. Q.◌+◌ (Q.◌*◌ (A.gauss_l1 x) b_pow) r) refl
+poly_l1_sum_init_eq_c_cauchy_sum (x ∷ y ∷ rest) lead b b_pow =
+    ap (λ r. Q.◌+◌ (Q.◌*◌ (A.gauss_l1 x) b_pow) r)
+        (poly_l1_sum_init_eq_c_cauchy_sum (y ∷ rest) lead b (Q.◌*◌ b_pow b))
+
+-- Bridge 4: `solver::verify_side_grid` contract implies `0 <= t < u <= 1`
+-- over both exact rationals ℚ and Dedekind reals ℝ.
+pub spec_grid_step_q_sound_aux :
+    (t u : ℚ) (c1 c2 c3 : Bool)
+    → Q.ltb t Q.𝟘 ≡ c1 → Q.ltb t u ≡ c2 → Q.ltb Q.𝟙 u ≡ c3
+    → spec_grid_step_q t u ≡ true
+    → (Q.◌≤◌ Q.𝟘 t) × (M.◌<◌ ℚ_algebra t u) × (Q.◌≤◌ u Q.𝟙)
+spec_grid_step_q_sound_aux t u false true false e1 e2 e3 _ =
+    (q_le_of_ltb_false t Q.𝟘 e1, q_lt_of_ltb_true t u e2, q_le_of_ltb_false Q.𝟙 u e3)
+spec_grid_step_q_sound_aux t u c1 c2 c3 e1 e2 e3 h =
+    absurd (grind only (e1, e2, e3, h))
+
+pub spec_grid_step_q_sound :
+    (t u : ℚ)
+    → spec_grid_step_q t u ≡ true
+    → (Q.◌≤◌ Q.𝟘 t) × (M.◌<◌ ℚ_algebra t u) × (Q.◌≤◌ u Q.𝟙)
+spec_grid_step_q_sound t u h =
+    spec_grid_step_q_sound_aux t u (Q.ltb t Q.𝟘) (Q.ltb t u) (Q.ltb Q.𝟙 u) refl refl refl h
+
+pub spec_grid_step_q_real_sound :
+    (t u : ℚ)
+    → spec_grid_step_q t u ≡ true
+    → (M.𝓡ℝ_spec.◌≤◌ (M.embed_q Q.𝟘) (M.embed_q t))
+      × (M.◌<◌ M.𝓡ℝ_spec (M.embed_q t) (M.embed_q u))
+      × (M.𝓡ℝ_spec.◌≤◌ (M.embed_q u) (M.embed_q Q.𝟙))
+spec_grid_step_q_real_sound t u h =
+    let s = spec_grid_step_q_sound t u h in
+    (emb_mono Q.𝟘 t s.0, emb_lt t u s.1, emb_mono u Q.𝟙 s.2)
+
+-- Bridge 5: `spec_rbox_corner_q` matches `specs/Solver.antt`'s `box_corner`.
+pub spec_rbox_corner_q_eq :
+    (x0 x1 y0 y1 : ℚ) (idx : ℕ)
+    → gauss_to_c (spec_rbox_corner_q x0 x1 y0 y1 idx)
+      ≡ box_corner (x0, x1, y0, y1) idx
+spec_rbox_corner_q_eq x0 x1 y0 y1 zero = refl
+spec_rbox_corner_q_eq x0 x1 y0 y1 (suc zero) = refl
+spec_rbox_corner_q_eq x0 x1 y0 y1 (suc (suc zero)) = refl
+spec_rbox_corner_q_eq x0 x1 y0 y1 (suc (suc (suc zero))) = refl
+spec_rbox_corner_q_eq x0 x1 y0 y1 (suc (suc (suc (suc _)))) = refl
+
+-- Bridge 6: zero-exclusion + box-containment implies non-zero evaluation.
+pub box_zero_free_of_excl :
+    (r0 r1 i0 i1 : ℚ) (w : A.Gauss)
+    → A.box_contains r0 r1 i0 i1 w
+    → A.box_excludes_zero_pred r0 r1 i0 i1
+    → w ≡ A.gauss_zero → ⊥
+box_zero_free_of_excl r0 r1 i0 i1 w hin hexcl heq =
+    hexcl (subst (λ g. A.box_contains r0 r1 i0 i1 g) heq hin)
+
+-- Bridge 7: if `Poly::is_one` returns true, the polynomial evaluates to `gauss_one != gauss_zero` everywhere.
+pub gauss_eq_of_eqb_aux :
+    (a b : A.Gauss) (b1 b2 : Bool)
+    → Q.eqb a.re b.re ≡ b1 → Q.eqb a.im b.im ≡ b2
+    → A.gauss_eqb a b ≡ true → a ≡ b
+gauss_eq_of_eqb_aux a b true true e1 e2 _ =
+    ap₂ A.mk_gauss (q_eq_of_eqb a.re b.re e1) (q_eq_of_eqb a.im b.im e2)
+gauss_eq_of_eqb_aux a b c1 c2 e1 e2 h =
+    absurd (grind only (e1, e2, h))
+
+pub poly_is_one_eval_ne_zero :
+    (cs : List A.Gauss) (z : A.Gauss)
+    → cond (eqb (length cs) 1) (A.gauss_eqb (get_or cs 0 A.gauss_zero) A.gauss_one) false ≡ true
+    → A.poly_eval cs z ≡ A.gauss_zero → ⊥
+poly_is_one_eval_ne_zero [] z h _ = absurd (grind only (h))
+poly_is_one_eval_ne_zero (c ∷ []) z h hz =
+    let hc : c ≡ A.gauss_one =
+        gauss_eq_of_eqb_aux c A.gauss_one (Q.eqb c.re Q.𝟙) (Q.eqb c.im Q.𝟘) refl refl h in
+    let hev : A.poly_eval (c ∷ []) z ≡ A.gauss_one =
+        ap (A.gauss_add c) (gauss_mul_zero_r z) ∙ gauss_add_zero_r c ∙ hc in
+    gauss_one_ne_zero (sym hev ∙ hz)
+poly_is_one_eval_ne_zero (c ∷ d ∷ rest) z h _ = absurd (grind only (h))

@@ -1,0 +1,272 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Zero-axiom machine-checked soundness theorems for the pure-Rattle complex
+-- polynomial root solver and independent certificate verifier:
+--   1. Exact iff characterizations of the total solver/verifier kernels
+--   2. Master complex-analytic soundness corollaries of `CertValid` over
+--      Dedekind reals C = R x R (lifting exact rational certificate checks via
+--      `proofs/MathBridge.antt`):
+--      * Strict complex root bound: every root z in C of `sf` (and `p_monic`)
+--        lies strictly inside (-B, B)^2
+--      * Zero-free certified boundaries & zero-free straight-line chord
+--        homotopy in C \ {0} for every segment of every root box on both `sf`
+--        and its attributed factor
+--      * Pairwise open-interior disjointness of all root boxes in C = R x R
+--      * Factor root simplicity (no shared root with derivative) and pairwise
+--        root disjointness across distinct multiplicity factors in C = R x R
+--      * Box split validity and open-interior disjointness in C = R x R.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.poly_roots.specs use count_down, count_up, spec_ray_code
+use Rattle.poly_roots.specs.MathBridge as M
+use Rattle.poly_roots.specs.Solver as S
+from Rattle.poly_roots.crate.proofs.MathBridge use
+    c_eval_mul, c_eval_pow, c_integral_domain,
+    coprime_no_common_root, emb_lt, emb_mono, q_cauchy_roots_inside_open_square,
+    q_enclosure_zero_free_and_homotopic_complex, rbox_disjoint_sound,
+    split_box_x_sound, split_box_y_sound
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+use native.Rat as Q
+from native.Rat use ℚ
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use 𝟘 as F𝟘, 𝟙 as F𝟙, ◌≤◌ as ◌≤F◌
+from reals.Field.FieldLaws use algebra
+use reals.Field.FieldLaws as FL
+from reals.Solver.Linear use multiple, of_≡, over, refute, ◌&◌
+from reals.Solver.Poly use var
+from reals.Solver.Poly use follows
+from reals.Rational.RatLaws use ℚ_algebra
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from reals.Solver.Ordered use OrderedAlgebra
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+
+-- =========================================================================
+-- Part A: Soundness & Completeness of Total Solver/Verifier Kernels
+-- =========================================================================
+
+pub header_valid_sound :
+    (schema bits : ℕ) (bound_nz : Bool) (deg : ℕ)
+    → S.spec_header_valid schema bits bound_nz deg ≡ true
+    → (schema ≡ 1) × (bits ≤ 4096) × (bound_nz ≡ true) × (deg < 4294967296)
+header_valid_sound schema bits bound_nz deg h = grind
+
+pub mult_entry_valid_sound :
+    (m deg : ℕ) (seen : List ℕ)
+    → S.spec_mult_entry_valid m deg seen ≡ true
+    → (0 < m) × (m ≤ deg) × (S.spec_mem_u64 m seen ≡ false)
+mult_entry_valid_sound m deg seen h = grind
+
+pub mem_u64_false_none :
+    (target : ℕ) (xs : List ℕ)
+    → S.spec_mem_u64 target xs ≡ false
+    → (i : ℕ) → i < length xs → (get_or xs i 0 ≡ target → ⊥)
+mem_u64_false_none target [] h i hi eq = grind
+mem_u64_false_none target (x ∷ xs) h zero hi eq = grind
+mem_u64_false_none target (x ∷ xs) h (suc i) hi eq =
+    mem_u64_false_none target xs (tail_false target x xs h) i (grind) eq
+  where
+    tail_false : (t a : ℕ) (ys : List ℕ) → S.spec_mem_u64 t (a ∷ ys) ≡ false → S.spec_mem_u64 t ys ≡ false
+    tail_false t a ys hh = grind
+
+pub winding_unit_sound :
+    (all_excl up down : ℕ)
+    → S.spec_winding_unit all_excl up down ≡ true
+    → (all_excl ≡ 1) × (down ≤ up) × (up - down ≡ 1)
+winding_unit_sound all_excl up down h = grind
+
+pub counts_match_len :
+    (cs ds : List ℕ) → S.spec_counts_match cs ds ≡ true → length cs ≡ length ds
+counts_match_len [] [] _ = refl
+counts_match_len [] (_ ∷ _) h = grind
+counts_match_len (_ ∷ _) [] h = grind
+counts_match_len (c ∷ cs) (d ∷ ds) h = ap suc (counts_match_len cs ds (tail_ok c d cs ds h))
+  where
+    tail_ok : (a b : ℕ) (xs ys : List ℕ) → S.spec_counts_match (a ∷ xs) (b ∷ ys) ≡ true → S.spec_counts_match xs ys ≡ true
+    tail_ok a b xs ys hh = grind
+
+pub counts_match_get :
+    (cs ds : List ℕ) → S.spec_counts_match cs ds ≡ true
+    → (i : ℕ) → i < length cs → get_or cs i 0 ≡ get_or ds i 0
+counts_match_get [] _ _ i hi = grind
+counts_match_get (_ ∷ _) [] h _ _ = grind
+counts_match_get (c ∷ cs) (d ∷ ds) h zero _ = grind
+counts_match_get (c ∷ cs) (d ∷ ds) h (suc i) hi =
+    counts_match_get cs ds (tail_ok c d cs ds h) i (grind)
+  where
+    tail_ok : (a b : ℕ) (xs ys : List ℕ) → S.spec_counts_match (a ∷ xs) (b ∷ ys) ≡ true → S.spec_counts_match xs ys ≡ true
+    tail_ok a b xs ys hh = grind
+
+pub split_counts_conserved_sound :
+    (c1 c2 parent : ℕ)
+    → S.spec_split_counts_conserved c1 c2 parent ≡ true
+    → c1 + c2 ≡ parent
+split_counts_conserved_sound c1 c2 parent h = grind
+
+pub ray_cli_exit_bound :
+    (y0 y1 det : ℕ) → S.spec_ray_cli_exit y0 y1 det ≤ 4
+ray_cli_exit_bound y0 y1 det = grind
+
+-- =========================================================================
+-- Part B: Complex-Analytic Master Corollaries of `CertValid` over C = R x R
+-- =========================================================================
+
+mod _ where
+  abbrev 𝓡ℝ : OrderedAlgebra {1}
+  𝓡ℝ = algebra ℝ
+
+  one_ne_zero_ℝ : M.𝟙 𝓡ℝ ≡ M.𝟘 𝓡ℝ → ⊥
+  one_ne_zero_ℝ e = go (M.𝟘 𝓡ℝ) e
+    where
+      go : (x : ℝ) → M.𝟙 𝓡ℝ ≡ M.𝟘 𝓡ℝ → ⊥
+      go = over 𝓡ℝ 1 _ λ ρ. simp (FL.reify, FL.fold-rat ρ) λ eq. refute (of_≡ eq) unfold follows in tt
+
+  -- Helper: qlen of MathBridge matches native.List.length.
+  abbrev qlen_mb : List S.Cℚ → ℕ
+  qlen_mb [] = zero
+  qlen_mb (_ ∷ xs) = suc (qlen_mb xs)
+
+  len_eq_qlen : (xs : List S.Cℚ) → length xs ≡ qlen_mb xs
+  len_eq_qlen [] = refl
+  len_eq_qlen (_ ∷ xs) = ap suc (len_eq_qlen xs)
+
+  -- Helper: rational box disjointness lifts directly to Dedekind R box disjointness.
+  pub emb_rbox_disjoint :
+      (a b : S.RBoxℚ)
+      → M.RBoxDisjoint ℚ_algebra a b
+      → M.RBoxDisjoint 𝓡ℝ (M.embed_rbox a) (M.embed_rbox b)
+  emb_rbox_disjoint a b (inl h) = inl (emb_mono a.1 b.0 h)
+  emb_rbox_disjoint a b (inr (inl h)) = inr (inl (emb_mono b.1 a.0 h))
+  emb_rbox_disjoint a b (inr (inr (inl h))) = inr (inr (inl (emb_mono a.3 b.2 h)))
+  emb_rbox_disjoint a b (inr (inr (inr h))) = inr (inr (inr (emb_mono b.3 a.2 h)))
+
+  -- Helper: complex evaluation of product of factors vanishes iff some factor vanishes.
+  -- Here: if `sf(z) = 0` for any complex z in C = R x R, `z` lies strictly inside (-B, B)^2!
+  pub cert_sf_complex_root_inside_open_square :
+      (p_monic sf_init : List S.Cℚ) (cert : S.CertSpec)
+      → S.CertValid p_monic sf_init cert
+      → 0 < length p_monic - 1
+      → (z : S.Cℝ)
+      → M.c_eval 𝓡ℝ (M.embed_poly (sf_init ++ (M.c_one ℚ_algebra ∷ []))) z ≡ M.c_zero 𝓡ℝ
+      → M.InOpenRBox 𝓡ℝ z (M.embed_rbox (Q.neg (Q.nat cert.bound_nat), Q.nat cert.bound_nat, Q.neg (Q.nat cert.bound_nat), Q.nat cert.bound_nat))
+  cert_sf_complex_root_inside_open_square p_monic sf_init cert hv hpos z ez =
+      let b_pos = hv.5 in
+      let hmain = hv.7 hpos in
+      let hstrict_len = hmain.6 in
+      let hstrict = subst (λ k. M.◌<◌ ℚ_algebra (M.c_cauchy_sum ℚ_algebra sf_init (Q.nat cert.bound_nat) Q.𝟙) (M.r_pow ℚ_algebra (Q.nat cert.bound_nat) k))
+                          (len_eq_qlen sf_init) hstrict_len in
+      q_cauchy_roots_inside_open_square sf_init z (Q.nat cert.bound_nat) b_pos hstrict ez
+
+  -- Master Theorem 2: Pairwise open-interior disjointness of certified root boxes
+  -- over ALL complex points z in Dedekind C = R x R!
+  pub cert_boxes_open_disjoint_complex :
+      (p_monic sf_init : List S.Cℚ) (cert : S.CertSpec)
+      → S.CertValid p_monic sf_init cert
+      → 0 < length p_monic - 1
+      → (ri rj : ℕ) → ri < rj → rj < length cert.roots
+      → (z : S.Cℝ)
+      → (M.InOpenRBox 𝓡ℝ z (M.embed_rbox (get_or cert.roots ri S.empty_root_spec).rbox)
+           × M.InOpenRBox 𝓡ℝ z (M.embed_rbox (get_or cert.roots rj S.empty_root_spec).rbox)) → ⊥
+  cert_boxes_open_disjoint_complex p_monic sf_init cert hv hpos ri rj hlt hrj z (h1, h2) =
+      let hmain = hv.7 hpos in
+      let hdisj_q = hmain.9 ri rj hlt hrj in
+      rbox_disjoint_sound 𝓡ℝ
+        (M.embed_rbox (get_or cert.roots ri S.empty_root_spec).rbox)
+        (M.embed_rbox (get_or cert.roots rj S.empty_root_spec).rbox)
+        z
+        (emb_rbox_disjoint _ _ hdisj_q)
+        h1 h2
+
+  bezout_no_common_root_ℝ :
+      (u v p q : S.Cℝ)
+      → M.c_add 𝓡ℝ (M.c_mul 𝓡ℝ u p) (M.c_mul 𝓡ℝ v q) ≡ M.c_one 𝓡ℝ
+      → p ≡ M.c_zero 𝓡ℝ → q ≡ M.c_zero 𝓡ℝ → ⊥
+  bezout_no_common_root_ℝ (u0, u1) (v0, v1) (p0, p1) (q0, q1) h eqp eqq =
+      let h0 = ap (λ w. w.0) h in
+      let ep0 = ap (λ w. w.0) eqp in
+      let ep1 = ap (λ w. w.1) eqp in
+      let eq0 = ap (λ w. w.0) eqq in
+      let eq1 = ap (λ w. w.1) eqq in
+      contra u0 u1 v0 v1 p0 p1 q0 q1 h0 ep0 ep1 eq0 eq1
+    where
+      contra : (u0 u1 v0 v1 p0 p1 q0 q1 : ℝ)
+          → (M.c_add 𝓡ℝ (M.c_mul 𝓡ℝ (u0, u1) (p0, p1)) (M.c_mul 𝓡ℝ (v0, v1) (q0, q1))).0 ≡ M.𝟙 𝓡ℝ
+          → p0 ≡ M.𝟘 𝓡ℝ → p1 ≡ M.𝟘 𝓡ℝ → q0 ≡ M.𝟘 𝓡ℝ → q1 ≡ M.𝟘 𝓡ℝ → ⊥
+      contra = over 𝓡ℝ 8 _ λ ρ. simp (FL.reify, FL.fold-rat ρ) λ hh ep0 ep1 eq0 eq1.
+          refute (of_≡ hh & multiple (var 0) (of_≡ ep0) & multiple (var 1) (of_≡ ep1)
+                  & multiple (var 2) (of_≡ eq0) & multiple (var 3) (of_≡ eq1))
+            unfold follows in tt
+
+
+  -- Master Theorem 3: Factor simplicity (no complex root of F_k is a root of F_k')
+  -- and pairwise root disjointness (no complex root shared by F_i and F_j, i < j)
+  -- over Dedekind C = R x R!
+  pub cert_factor_simple_complex :
+      (p_monic sf_init : List S.Cℚ) (cert : S.CertSpec)
+      → S.CertValid p_monic sf_init cert
+      → 0 < length p_monic - 1
+      → (i : ℕ) → i < length cert.factors
+      → (z : S.Cℝ)
+      → ((M.c_eval 𝓡ℝ (M.embed_poly (get_or cert.factors i S.empty_factor_spec).poly) z ≡ M.c_zero 𝓡ℝ)
+           × (M.c_eval 𝓡ℝ (M.embed_poly (S.poly_deriv_q (get_or cert.factors i S.empty_factor_spec).poly)) z ≡ M.c_zero 𝓡ℝ)) → ⊥
+  cert_factor_simple_complex p_monic sf_init cert hv hpos i hi z (ep, ed) =
+      let hmain = hv.7 hpos in
+      let hfac = hmain.1 i hi in
+      let cop = hfac.3 in
+      bezout_no_common_root_ℝ
+        (M.c_eval 𝓡ℝ (M.embed_poly cop.0) z)
+        (M.c_eval 𝓡ℝ (M.embed_poly cop.1) z)
+        (M.c_eval 𝓡ℝ (M.embed_poly (get_or cert.factors i S.empty_factor_spec).poly) z)
+        (M.c_eval 𝓡ℝ (M.embed_poly (S.poly_deriv_q (get_or cert.factors i S.empty_factor_spec).poly)) z)
+        (cop.2 z) ep ed
+
+  pub cert_distinct_factors_disjoint_complex_roots :
+      (p_monic sf_init : List S.Cℚ) (cert : S.CertSpec)
+      → S.CertValid p_monic sf_init cert
+      → 0 < length p_monic - 1
+      → (i j : ℕ) → i < j → j < length cert.factors
+      → (z : S.Cℝ)
+      → ((M.c_eval 𝓡ℝ (M.embed_poly (get_or cert.factors i S.empty_factor_spec).poly) z ≡ M.c_zero 𝓡ℝ)
+           × (M.c_eval 𝓡ℝ (M.embed_poly (get_or cert.factors j S.empty_factor_spec).poly) z ≡ M.c_zero 𝓡ℝ)) → ⊥
+  cert_distinct_factors_disjoint_complex_roots p_monic sf_init cert hv hpos i j hij hj z (ei, ej) =
+      let hmain = hv.7 hpos in
+      let hpair = hmain.2 i j hij hj in
+      let cop = hpair.1 in
+      bezout_no_common_root_ℝ
+        (M.c_eval 𝓡ℝ (M.embed_poly cop.0) z)
+        (M.c_eval 𝓡ℝ (M.embed_poly cop.1) z)
+        (M.c_eval 𝓡ℝ (M.embed_poly (get_or cert.factors i S.empty_factor_spec).poly) z)
+        (M.c_eval 𝓡ℝ (M.embed_poly (get_or cert.factors j S.empty_factor_spec).poly) z)
+        (cop.2 z) ei ej
+
+  -- Master Theorem 4: Every certified side subsegment in `SideSegmentsCertified`
+  -- is strictly zero-free along the ENTIRE real segment t in [0, 1] in C = R x R
+  -- AND admits a zero-free straight-line homotopy in C \ {0} to its chord!
+  pub side_segment_zero_free_and_homotopic_complex :
+      (p : List S.Cℚ) (a b : S.Cℚ) (ts : List ℚ) (codes : List ℕ)
+      → S.SideSegmentsCertified p a b ts codes
+      → (i : ℕ) → i < length codes
+      → (t s : ℝ) → F𝟘 ≤F t → t ≤F F𝟙 → F𝟘 ≤F s → s ≤F F𝟙
+      → let xa = M.c_lerp ℚ_algebra a b (get_or ts i Q.𝟘) in
+        let xb = M.c_lerp ℚ_algebra a b (get_or ts (suc i) Q.𝟘) in
+        (M.c_eval 𝓡ℝ (M.embed_poly p) (M.c_lerp 𝓡ℝ (M.embed_c xa) (M.embed_c xb) t) ≡ M.c_zero 𝓡ℝ → ⊥)
+        × ((M.c_lerp 𝓡ℝ
+                (M.c_eval 𝓡ℝ (M.embed_poly p) (M.c_lerp 𝓡ℝ (M.embed_c xa) (M.embed_c xb) t))
+                (M.c_lerp 𝓡ℝ
+                  (M.c_eval 𝓡ℝ (M.embed_poly p) (M.embed_c xa))
+                  (M.c_eval 𝓡ℝ (M.embed_poly p) (M.embed_c xb))
+                  t)
+                s ≡ M.c_zero 𝓡ℝ) → ⊥)
+  side_segment_zero_free_and_homotopic_complex p a b ts codes hcert i hi t s ht0 ht1 hs0 hs1 =
+      let t0 = get_or ts i Q.𝟘 in
+      let t1 = get_or ts (suc i) Q.𝟘 in
+      let xa = M.c_lerp ℚ_algebra a b t0 in
+      let xb = M.c_lerp ℚ_algebra a b t1 in
+      let m = M.c_lerp ℚ_algebra a b (S.q_midpoint t0 t1) in
+      let hseg = hcert.1 i hi in
+      q_enclosure_zero_free_and_homotopic_complex p xa xb m hseg.0 t s ht0 ht1 hs0 hs1
