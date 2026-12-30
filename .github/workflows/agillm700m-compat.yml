@@ -1,0 +1,52 @@
+name: AGILLM-3 700M Rattle cross-platform compatibility
+on:
+  push:
+    branches: [ci-agillm700m-mac-linux-20261230]
+    paths:
+      - .github/workflows/agillm700m-compat.yml
+      - rattle/experiments/agillm700m-compat/smoke.py
+permissions:
+  contents: read
+jobs:
+  compatibility:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+          - runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    env:
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+      TOKENIZERS_PARALLELISM: "false"
+      CUDA_VISIBLE_DEVICES: ""
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: rattle/experiments/agillm700m-compat
+          fetch-depth: 1
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+          check-latest: false
+      - name: Device and disk preflight
+        run: |
+          uname -a
+          df -h .
+          python3 --version
+      - name: Install pinned CPU model runtime in isolated venv
+        run: |
+          python3 -m venv "$RUNNER_TEMP/agillm-venv"
+          if [ "$(uname -s)" = Linux ]; then
+            "$RUNNER_TEMP/agillm-venv/bin/python" -m pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu torch==2.14.1
+          else
+            "$RUNNER_TEMP/agillm-venv/bin/python" -m pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: torch==2.14.1
+          fi
+          "$RUNNER_TEMP/agillm-venv/bin/python" -m pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: tokenizers==0.22.1
+      - name: Real 700M checkpoint reload and matched decoding
+        run: |
+          "$RUNNER_TEMP/agillm-venv/bin/python" -u rattle/experiments/agillm700m-compat/smoke.py

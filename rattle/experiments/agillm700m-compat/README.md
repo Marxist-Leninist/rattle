@@ -1,0 +1,6 @@
+# 700M decoder cross-platform compatibility smoke
+This bounded CI tests the already-published AGILLM-3 v21 Mix25 Simplex v2 model and its Rattle speculative decoder. Both runners use the exact same Hugging Face checkpoint and source pins; the x86 Linux job uses the actual published native Rattle ELF with checked gate tests. The Mac ARM job uses the same PyTorch model and Python speculative reference, not a native Rattle executable. The existing Rattle shared-library artifact is Linux-only; a Darwin ABI port is future work.
+
+The job runs two short public prompts with K=1/2, at most 32 generated tokens each path, compares greedy IDs and stop reasons within each backend, checks cold reload prefix and finite probe logits, reports actual platform, timings, and peak process RSS. Cross-platform floating-point differences may remain. No training or model artifact publication. No HF token or secrets are required; checkpoint and source are fetched by pinned public revision and exact byte/hash validation. The model card has no license tag; this is the owner's own published model used for the requested compatibility test, not redistribution. No scheduled or continuous computation.
+
+Run only on the named isolated branch and standard public GitHub Actions runners, with 12-minute per-job cap. No changes to default branch or other workflows.
