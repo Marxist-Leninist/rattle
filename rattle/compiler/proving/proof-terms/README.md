@@ -242,6 +242,7 @@ A call *opens* a `dyn` if it needs the hidden type: the method is `final`, takes
 - Passing a struct through a pointer or a `dyn`, if the function uses its fields and one has a lifetime only by a bound. A raw pointer to it or a repeat of it counts too. Declare the bound on the struct, as in `Parser<'a, I: Iterator<Item = &'a u8>>`.
 - Passing a generic struct with a field like `T::Item` as `Copy`, if no variable or slice parameter holds one.
 - Copying another crate's generic struct, if a private field holds one with a field like `T::Item`.
+- A cross-crate value of a generic struct with a private field of associated type `T::Item` and a conditional `Copy` impl may also fail at generated-proof checking even when ordinary native compilation succeeds ([#1795](https://github.com/anthropics/rattle/issues/1795)). An associated-type `Copy` bound changes the trait contract; if non-Copy implementations must remain possible, a borrow boundary or a direct field type parameter with a format marker is an alternative. See the [cross-crate Copy repro and replay](../../../tools/cross-crate-copy/README.md) for tested variants and migration limitations.
 - Using a field like `T::Item` in a function that opens a `dyn`.
 - A public field of another crate's struct that also has private ones, if it recurs or has a model.
 - An `impl Trait` beside a value of its real type, if a bound fixes an associated type in that. An example is an `Iter<N::Data>` that is hidden and an `Iter<D>`, under `N: Holds<Data = D>`. Move one to another function.
