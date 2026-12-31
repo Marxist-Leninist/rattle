@@ -43,3 +43,7 @@ ids, loss_weights = route(step, ids, loss_weights)
 Apply the adapter once after mixing the sequences and before transferring a batch to the accelerator. Pin the recipe and activation step for checkpoint recovery. The input layout assumes supplemental sequences at rows 3 and 7. Evaluate the effect on held-out data before switching an existing run.
 
 The proofs concern integer and Boolean decisions. They depend on the Rattle toolchain, logic and proof kit. They do not certify model quality, GPU kernels, a network connection or the Python integration. The fixed-point calculations use millionths and are separate from floating-point device arithmetic.
+
+## Repeated passes through the same data
+
+A fixed placement pattern can repeat on the same row IDs each epoch. The [optional row cycle](row_cycle/README.md) gives each supplemental row one deeper exit per four visits when the table length is a multiple of 16. It keeps all supplemental IDs within the same eight-step block. Run python3 -B row_cycle/audit_cycle.py for the exhaustive check. The paired training trial used the earlier exchange alone. The row cycle still needs a separate training comparison.
