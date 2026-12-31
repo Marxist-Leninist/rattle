@@ -13,7 +13,8 @@ Each line is one event, with its words split by single spaces:
     leave THREAD
     end CODE                    The process has ended by itself, with this code
 
-`HEX` has two digits for each byte, or is `00*COUNT` for that many zeros. A line that starts with `#` is a comment. -/
+`HEX` has two digits for each byte, or is `00*COUNT` for that many zeros. The zeros that a file writes this way are at most
+`maxZeros` together. A line that starts with `#` is a comment. -/
 
 open WinUser
 
@@ -49,6 +50,16 @@ def hex (text : String) : Option (List Nat) :=
     | a :: b :: rest, done => do go rest (done.push (16 * (← digit a) + (← digit b)))
     | _, _ => none
   go text.toList #[]
+
+/-- Each zero that `00*COUNT` stands for is made in memory, so a file may not ask for more than this. -/
+def maxZeros : Nat := 1 <<< 24
+
+/-- How many zeros the words of a line ask for. -/
+def zeros (line : String) : Nat :=
+  (line.splitOn " ").foldl (init := 0) fun n word =>
+    match word.splitOn "00*" with
+    | [_, count] => n + count.toNat?.getD 0
+    | _ => n
 
 def readArg (word : String) : Option Arg :=
   match word.splitOn ":" with
@@ -142,6 +153,7 @@ def main (args : List String) : IO UInt32 := do
   let mut seen : List String := []
   let mut number := 0
   let mut events := 0
+  let mut zeroed := 0
   for line in ← IO.FS.lines file do
     number := number + 1
     let line := line.trimAsciiEnd.toString
@@ -151,6 +163,9 @@ def main (args : List String) : IO UInt32 := do
       unless mayEndWith state code do
         IO.println s!"{file}:{number}: not allowed (no call ends the process with this): {line.take 300}"; return 1
       continue
+    zeroed := zeroed + zeros line
+    if zeroed > maxZeros then
+      IO.eprintln s!"{file}:{number}: can't read: more than {maxZeros} zeros written as `00*`"; return 2
     let some event := readEvent line | IO.eprintln s!"{file}:{number}: can't read: {line.take 200}"; return 2
     if let .start _ api _ := event then
       let name := ((reprStr api).splitOn ".").getLast!

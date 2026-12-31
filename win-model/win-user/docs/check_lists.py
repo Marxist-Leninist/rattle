@@ -18,28 +18,40 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
 BACKEND = HERE.parent.parent / "rattle/compiler/backend/windows/src"
-KNOWN = HERE.parent.parent / "rattle/compiler/backend/abi/ffi/foreign/src/windows/known_imports.rt"
 DLLS = {
     "kernel32.dll": "kernel32", "api-ms-win-core-synch-l1-2-0.dll": "synch", "ws2_32.dll": "ws2_32",
     "iphlpapi.dll": "iphlpapi", "bcryptprimitives.dll": "bcryptprimitives",
 }  # fmt: skip
 
 # Functions that the backend lists but the model does not cover, with the reason. The model cannot represent
-# a callback that Windows runs in the process, a thread that Windows itself starts, thread-local storage, or a
-# thread's exit code. See `docs/COVERAGE.md`.
+# a callback that Windows runs in the process, a thread that Windows itself starts, thread-local storage, a
+# thread's exit code, or a view of a file. See `docs/COVERAGE.md`.
 NOT_COVERED = {
-    "CopyFileExW": "copies a whole file inside the call and can call the program back; the model has no callback",
+    "CreateProcessW": "starts, watches or ends another process; the model has one process",
+    "DeleteProcThreadAttributeList": "the attribute list of a new process; the model has one process",
+    "GetExitCodeProcess": "starts, watches or ends another process; the model has one process",
+    "GetWindowsDirectoryW": "gives a folder of the system; the model does not say what a path means",
+    "InitializeProcThreadAttributeList": "the attribute list of a new process; the model has one process",
+    "PeekNamedPipe": "asks how much a pipe holds; the model does not say what a pipe holds",
+    "UpdateProcThreadAttribute": "the attribute list of a new process; the model has one process",
     "EnumSystemLocalesEx": "calls a program callback inside the call; the model has no callback",
+    "FreeAddrInfoW": "frees the answer of a name lookup; the model does not say what a name means",
     "GenerateConsoleCtrlEvent": "sends a console control event; the model does not cover console control",
+    "GetAddrInfoW": "looks up a name; the model does not say what a name means",
     "GetExitCodeThread": "gives a thread's exit code; the model does not keep exit codes",
-    "GetProcAddress": "gives a function of a library by its name; the model has no loader",
-    "LoadLibraryExW": "loads a library, whose start code runs inside the call; the model has no loader",
     "SetConsoleCtrlHandler": "registers a program callback that Windows runs on a thread it starts; no callback, no such thread",
-    "SetStdHandle": "changes what GetStdHandle gives; in the model that answer stays the same",
     "TlsAlloc": "thread-local storage; the model has no TLS",
     "TlsGetValue": "thread-local storage; the model has no TLS",
     "TlsSetValue": "thread-local storage; the model has no TLS",
-    "WSADuplicateSocketW": "describes a socket for a second WSASocketW to open; the model does not tie the two calls",
+    "CopyFileExW": "copies one named file to another; the model does not say what a name means or what a file holds",
+    "CreateFileMappingW": "makes a section of a file; the model has no kind of handle for it",
+    "GetDiskFreeSpaceExW": "gives the free room of a disk; the model does not say what a path means",
+    "GetVolumeInformationByHandleW": "gives the flags and names of a volume; the model does not say what a volume is",
+    "MapViewOfFile": "gives memory that shows a file, which others can change; the model has no such region",
+    "SetStdHandle": "changes what `GetStdHandle` gives, which the model takes to stay the same",
+    "VirtualQuery": "asks about the page after a range, which may be another's; the model speaks only of the program's own regions",
+    "WSADuplicateSocketW": "describes a socket for another process; the model has one process",
+    "VirtualQuery": "asks about the page after a range, which may be another's; the model speaks only of the program's own regions",
 }
 
 
@@ -55,7 +67,7 @@ def quoted(text, start):
 
 
 def reachable():
-    known = quoted(read(KNOWN), "pub const KNOWN_IMPORTS")
+    known = quoted(read(BACKEND / "known_imports.rt"), "pub const KNOWN_IMPORTS")
     found = {name: DLLS[dll] for dll, name in zip(known[::2], known[1::2])}
     routines = read(BACKEND / "routines.rt")
     for start, dll in (("pub const IMPORTS", "kernel32"), ("pub const SYNCH_IMPORTS", "synch")):

@@ -1,0 +1,332 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Bridges Rattle's proved PE writer (`rattle/compiler/backend/pe/mapped_image` + `windows/src/image.rt`)
+-- to `WinLoad.Parse` and `WinLoad.Proofs`.
+-- Proves both general structural invariants of Rattle's five-section PE32+ layout
+-- (`.ptrs`, `.rdata`, `.text`, `.data`, `.idata`) and full `WinLoad.Parse.parse` acceptance,
+-- `Checked` loader invariants, `Documented` initial code-byte visibility, and planted-fault
+-- refusal on a complete five-section Rattle executable importing both `api-ms-win-core-synch-l1-2-0.dll`
+-- and `kernel32.dll`.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from WinLoad.Bytes use File, Piece, every, fileOf, inPieces, nth, roundUp, uint
+from WinLoad.Image use Image, Section, inTable, mayExecute, mayRead, mayWrite, sectionAt, sectionByte, within
+from WinLoad.Loading use HasByte
+from WinLoad.Parse use
+    Reason, Result, absent, adjacent, andThen, areAligned, areInOrder, between, check, demand,
+    demandAll, directoryAt, directorySize, endOf, field, fieldHolds, fixed, hasBuildId,
+    hasKnownFlags, imageByte, imageChecks, imageOf, inFileOrder, isAbsent, isCode, isData,
+    isInFile, isInTable, isNumber, isPaged, isWritableCode, isStack, name, namesAt, need,
+    noRelocations, number, parse, placeInFile, readDlls, readImage, readSections, readSlots, text
+from WinLoad.Proofs use
+    Checked, byte_at_start, example, example_assumed, example_documented,
+    parse_checked
+from std.Bool use false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use refl, ◌≡◌
+
+-- ## General invariants of Rattle's five-section PE32+ layout (`mapped_image` / `image.rt`)
+
+-- The three section flag words written by `mapped_image`.
+abbrev pub FLAGS_CONSTANTS : ℕ
+FLAGS_CONSTANTS = 0x40000040
+
+abbrev pub FLAGS_CODE : ℕ
+FLAGS_CODE = 0x60000020
+
+abbrev pub FLAGS_VARIABLES : ℕ
+FLAGS_VARIABLES = 0xC0000040
+
+-- Five-section layout built by `windows/src/image.rt` (`write_pe`):
+-- `.ptrs` (R), `.rdata` (R), `.text` (RX), `.data` (RW), `.idata` (R).
+unfoldable pub rattleSections :
+    (ptrsMem ptrsRaw rdataMem rdataRaw textMem textRaw dataMem dataRaw idataRaw : ℕ)
+    → List Section
+rattleSections ptrsMem ptrsRaw rdataMem rdataRaw textMem textRaw dataMem dataRaw idataRaw =
+    let rva0 : ℕ = 4096 in
+    let off0 : ℕ = 4096 in
+    let rva1 : ℕ = rva0 + roundUp 4096 ptrsMem in
+    let off1 : ℕ = off0 + ptrsRaw in
+    let rva2 : ℕ = rva1 + roundUp 4096 rdataMem in
+    let off2 : ℕ = off1 + rdataRaw in
+    let rva3 : ℕ = rva2 + roundUp 4096 textMem in
+    let off3 : ℕ = off2 + textRaw in
+    let rva4 : ℕ = rva3 + roundUp 4096 dataMem in
+    let off4 : ℕ = off3 + dataRaw in
+    [
+      record { rva = rva0; memory = ptrsMem; offset = off0; raw = ptrsRaw; flags = FLAGS_CONSTANTS },
+      record { rva = rva1; memory = rdataMem; offset = off1; raw = rdataRaw; flags = FLAGS_CONSTANTS },
+      record { rva = rva2; memory = textMem; offset = off2; raw = textRaw; flags = FLAGS_CODE },
+      record { rva = rva3; memory = dataMem; offset = off3; raw = dataRaw; flags = FLAGS_VARIABLES },
+      record { rva = rva4; memory = idataRaw; offset = off4; raw = idataRaw; flags = FLAGS_CONSTANTS },
+    ]
+
+-- W^X holds universally for every five-section Rattle PE layout, regardless of sizes.
+pub rattle_five_section_no_writable_code :
+    (pm pr rm rr tm tr dm dr ir : ℕ)
+    → every (λ s. not (isWritableCode s)) (rattleSections pm pr rm rr tm tr dm dr ir) ≡ true
+unfolding rattleSections every isWritableCode mayWrite mayExecute
+rattle_five_section_no_writable_code _ _ _ _ _ _ _ _ _ = refl
+
+-- Every section in Rattle's five-section layout uses one of WinLoad's three known flag words.
+pub rattle_five_section_known_flags :
+    (pm pr rm rr tm tr dm dr ir : ℕ)
+    → every hasKnownFlags (rattleSections pm pr rm rr tm tr dm dr ir) ≡ true
+unfolding rattleSections every hasKnownFlags
+rattle_five_section_known_flags _ _ _ _ _ _ _ _ _ = refl
+
+-- Sections in Rattle's five-section layout are universally adjacent in virtual memory from RVA 4096.
+pub rattle_five_section_adjacent :
+    (pm pr rm rr tm tr dm dr ir : ℕ)
+    → adjacent 4096 (rattleSections pm pr rm rr tm tr dm dr ir) ≡ true
+unfolding rattleSections adjacent
+rattle_five_section_adjacent pm pr rm rr tm tr dm dr ir = grind_qf
+
+-- Sections in Rattle's five-section layout are universally adjacent in file order from offset 4096.
+pub rattle_five_section_in_file_order :
+    (pm pr rm rr tm tr dm dr ir : ℕ)
+    → inFileOrder 4096 (rattleSections pm pr rm rr tm tr dm dr ir) ≡ true
+unfolding rattleSections inFileOrder
+rattle_five_section_in_file_order pm pr rm rr tm tr dm dr ir = grind_qf
+
+-- `mapped_image::write_headers` sets `SizeOfStackReserve = stack_bytes` and
+-- `SizeOfStackCommit = stack_bytes - 8192` (two 4 KiB guard pages) under `8192 < stack_bytes < 2 GiB`.
+-- Prove this universally satisfies `WinLoad.Parse.isStack`.
+pub rattle_stack_fits :
+    (stack_bytes : ℕ)
+    → stack_bytes % 65536 ≡ 0
+    → 8192 < stack_bytes
+    → stack_bytes < 0x80000000
+    → isStack stack_bytes (stack_bytes - 8192) ≡ true
+unfolding isStack
+rattle_stack_fits stack_bytes gran gt lt = grind_qf (gran, gt, lt)
+
+-- ## Complete five-section Rattle PE32+ executable (`write_pe` + `mapped_image::tables` + `seal`)
+
+unfoldable pub le : (width n : ℕ) → List ℕ
+le zero _ = []
+le (suc width) n = n % 256 ∷ le width (n / 256)
+
+unfoldable pub piece : ℕ → List ℕ → Piece
+piece at bytes = record { at = at; bytes = bytes }
+
+unfoldable pub sectionRow : List ℕ → (memory rva raw offset flags : ℕ) → List ℕ
+sectionRow tag memory rva raw offset flags =
+    tag ++ le 4 memory ++ le 4 rva ++ le 4 raw ++ le 4 offset ++ le 12 0 ++ le 4 flags
+
+unfoldable pub synchDll : List ℕ
+synchDll = [ 97, 112, 105, 45, 109, 115, 45, 119, 105, 110, 45, 99, 111, 114, 101, 45, 115, 121, 110, 99, 104, 45, 108, 49, 45, 50, 45, 48, 46, 100, 108, 108 ]
+
+unfoldable pub kernel32Dll : List ℕ
+kernel32Dll = [ 107, 101, 114, 110, 101, 108, 51, 50, 46, 100, 108, 108 ]
+
+unfoldable pub fnWaitOnAddress : List ℕ
+fnWaitOnAddress = [ 87, 97, 105, 116, 79, 110, 65, 100, 100, 114, 101, 115, 115 ]
+
+unfoldable pub fnTerminateProcess : List ℕ
+fnTerminateProcess = [ 84, 101, 114, 109, 105, 110, 97, 116, 101, 80, 114, 111, 99, 101, 115, 115 ]
+
+unfoldable pub fnGetStdHandle : List ℕ
+fnGetStdHandle = [ 71, 101, 116, 83, 116, 100, 72, 97, 110, 100, 108, 101 ]
+
+unfoldable pub fnWriteFile : List ℕ
+fnWriteFile = [ 87, 114, 105, 116, 101, 70, 105, 108, 101 ]
+
+unfoldable pub fnSetErrorMode : List ℕ
+fnSetErrorMode = [ 83, 101, 116, 69, 114, 114, 111, 114, 77, 111, 100, 101 ]
+
+unfoldable pub fnCreateFileW : List ℕ
+fnCreateFileW = [ 67, 114, 101, 97, 116, 101, 70, 105, 108, 101, 87 ]
+
+unfoldable pub fnReadFile : List ℕ
+fnReadFile = [ 82, 101, 97, 100, 70, 105, 108, 101 ]
+
+unfoldable pub fnCloseHandle : List ℕ
+fnCloseHandle = [ 67, 108, 111, 115, 101, 72, 97, 110, 100, 108, 101 ]
+
+-- Exact five-section image written by `write_pe`:
+--   headers: [0, 4096)
+--   .ptrs:   rva 4096,  mem 64,   raw 4096, off 4096,  0x40000040
+--   .rdata:  rva 8192,  mem 64,   raw 4096, off 8192,  0x40000040
+--   .text:   rva 12288, mem 64,   raw 4096, off 12288, 0x60000020 (entry = 12288: `and rsp,-16; sub rsp,32; ret`)
+--   .data:   rva 16384, mem 5000, raw 4096, off 16384, 0xC0000040 (2 pages in memory, 1 in file)
+--   .idata:  rva 24576, mem 4096, raw 4096, off 20480, 0x40000040 (`mapped_image::tables`, sealed)
+-- Total image size = 28672; file size = 24576.
+unfoldable pub rattlePieces : List Piece
+rattlePieces =
+    piece 0 [ 77, 90 ]
+    ∷ piece 60 (le 4 128)
+    ∷ piece 128 (80 ∷ 69 ∷ 0 ∷ 0 ∷ le 2 0x8664 ++ le 2 5)
+    ∷ piece 148 (le 2 240 ++ le 2 0x22 ++ le 2 0x20B)
+    ∷ piece 168 (le 4 12288 ++ le 4 12288 ++ le 8 0x140000000 ++ le 4 4096 ++ le 4 4096)
+    ∷ piece 192 (le 4 6 ++ le 4 0 ++ le 4 6 ++ le 4 0 ++ le 4 28672 ++ le 4 4096)
+    ∷ piece 220 (le 2 3 ++ le 2 0x160 ++ le 8 0x800000 ++ le 8 0x7FE000)
+    ∷ piece 240 (le 8 0x100000 ++ le 8 4096 ++ le 4 0 ++ le 4 16)
+    -- Directory 1 (Import Table): rva = 24656, size = 60
+    ∷ piece 272 (le 4 24656 ++ le 4 60)
+    -- Directory 5 (Base Relocations): rva = 24964, size = 12; Directory 6 (Debug): rva = 24976, size = 28
+    ∷ piece 304 (le 4 24964 ++ le 4 12 ++ le 4 24976 ++ le 4 28)
+    -- Directory 12 (IAT): rva = 24576, size = 80
+    ∷ piece 360 (le 4 24576 ++ le 4 80)
+    -- Five section headers matching `image.rt`:
+    ∷ piece 392 (sectionRow [ 46, 112, 116, 114, 115, 0, 0, 0 ] 64 4096 4096 4096 0x40000040)
+    ∷ piece 432 (sectionRow [ 46, 114, 100, 97, 116, 97, 0, 0 ] 64 8192 4096 8192 0x40000040)
+    ∷ piece 472 (sectionRow [ 46, 116, 101, 120, 116, 0, 0, 0 ] 64 12288 4096 12288 0x60000020)
+    ∷ piece 512 (sectionRow [ 46, 100, 97, 116, 97, 0, 0, 0 ] 5000 16384 4096 16384 0xC0000040)
+    ∷ piece 552 (sectionRow [ 46, 105, 100, 97, 116, 97, 0, 0 ] 4096 24576 4096 20480 0x40000040)
+    -- `.text` at file offset 12288: `and rsp, -16` (48 83 E4 F0), `sub rsp, 32` (48 83 EC 20), `ret` (C3)
+    ∷ piece 12288 [ 0x48, 0x83, 0xE4, 0xF0, 0x48, 0x83, 0xEC, 0x20, 0xC3 ]
+    -- `.idata` at file offset 20480 (RVA 24576):
+    -- IAT (80 bytes, RVA 24576..24656): synch [24796, 0], kernel32 [24812, 24832, 24848, 24860, 24876, 24890, 24902, 0]
+    ∷ piece 20480 (
+        le 8 24796 ++ le 8 0
+        ++ le 8 24812 ++ le 8 24832 ++ le 8 24848 ++ le 8 24860
+        ++ le 8 24876 ++ le 8 24890 ++ le 8 24902 ++ le 8 0)
+    -- Import Directory Table (60 bytes, RVA 24656..24716, file 20560..20620)
+    ∷ piece 20560 (le 4 24716 ++ le 8 0 ++ le 4 24916 ++ le 4 24576)
+    ∷ piece 20580 (le 4 24732 ++ le 8 0 ++ le 4 24949 ++ le 4 24592)
+    -- Import Lookup Table (80 bytes, RVA 24716..24796, file 20620..20700)
+    ∷ piece 20620 (
+        le 8 24796 ++ le 8 0
+        ++ le 8 24812 ++ le 8 24832 ++ le 8 24848 ++ le 8 24860
+        ++ le 8 24876 ++ le 8 24890 ++ le 8 24902 ++ le 8 0)
+    -- Hint/Name table (2-byte zero hint precedes each ASCII name)
+    ∷ piece 20702 fnWaitOnAddress
+    ∷ piece 20718 fnTerminateProcess
+    ∷ piece 20738 fnGetStdHandle
+    ∷ piece 20754 fnWriteFile
+    ∷ piece 20766 fnSetErrorMode
+    ∷ piece 20782 fnCreateFileW
+    ∷ piece 20796 fnReadFile
+    ∷ piece 20808 fnCloseHandle
+    -- DLL names (RVA 24916, 24949 -> file 20820, 20853)
+    ∷ piece 20820 synchDll
+    ∷ piece 20853 kernel32Dll
+    -- Base relocation block (12 bytes, RVA 24964, file 20868): page 0, size 12, two ABSOLUTE entries
+    ∷ piece 20868 (le 4 0 ++ le 4 12)
+    -- Debug directory (28 bytes, RVA 24976, file 20880; type=16 at +12, size=36 at +16, rva=25004 at +20, ptr=20908 at +24)
+    -- followed by sealed 36-byte build-id payload (length=32 at file 20908)
+    ∷ piece 20892 (le 4 16 ++ le 4 36 ++ le 4 25004 ++ le 4 20908 ++ le 4 32)
+    ∷ []
+
+unfoldable pub rattleSample : File
+rattleSample = fileOf 24576 rattlePieces
+
+unfoldable pub rattleSampleImage : Image
+rattleSampleImage = record {
+  entry = 12288;
+  size = 28672;
+  stackReserve = 0x800000;
+  stackCommit = 0x7FE000;
+  sections = rattleSections 64 4096 64 4096 64 4096 5000 4096 4096;
+  tableAt = 24576;
+  tableSize = 80;
+  slots = [
+    record { rva = 24576; dll = synchDll; function = fnWaitOnAddress },
+    record { rva = 24592; dll = kernel32Dll; function = fnTerminateProcess },
+    record { rva = 24600; dll = kernel32Dll; function = fnGetStdHandle },
+    record { rva = 24608; dll = kernel32Dll; function = fnWriteFile },
+    record { rva = 24616; dll = kernel32Dll; function = fnSetErrorMode },
+    record { rva = 24624; dll = kernel32Dll; function = fnCreateFileW },
+    record { rva = 24632; dll = kernel32Dll; function = fnReadFile },
+    record { rva = 24640; dll = kernel32Dll; function = fnCloseHandle },
+  ];
+}
+
+-- Theorem 1: `WinLoad.Parse.parse` accepts Rattle's five-section mapped PE32+ executable
+-- with its exact two-DLL import table, section permissions, and sealed debug directory.
+pub rattle_pe_parses : parse rattleSample ≡ Result.accepted rattleSampleImage
+unfolding rattleSample rattleSampleImage rattleSections rattlePieces piece sectionRow le
+    synchDll kernel32Dll fnWaitOnAddress fnTerminateProcess fnGetStdHandle fnWriteFile
+    fnSetErrorMode fnCreateFileW fnReadFile fnCloseHandle
+    fileOf inPieces nth uint roundUp every within inTable mayExecute mayRead mayWrite
+    sectionAt sectionByte absent adjacent andThen demand directoryAt directorySize endOf field
+    fieldHolds fixed hasBuildId hasKnownFlags imageByte imageChecks imageOf isAbsent isCode
+    isInFile isInTable isNumber isPaged isWritableCode name need check demandAll isStack
+    noRelocations number between namesAt areAligned areInOrder isData placeInFile inFileOrder
+    parse readDlls readImage readSections readSlots text
+rattle_pe_parses = refl
+
+-- Theorem 2: All `WinLoad.Proofs.Checked` loader invariants hold for `rattleSample`.
+pub rattle_pe_checked : Checked rattleSample rattleSampleImage
+rattle_pe_checked = parse_checked rattleSample rattleSampleImage rattle_pe_parses
+
+-- Theorem 3: At process start, the first byte of `_start` (`0x48`, REX.W of `and rsp, -16`)
+-- is mapped readable, executable, and NOT writable in the loaded Windows process.
+pub rattle_entry_byte_at_start :
+    (headers : ℕ → ℕ)
+    → let p = example headers false rattleSample rattleSampleImage in
+      (p.memory.byte (p.base + 12288) ≡ 0x48)
+      × (p.memory.readable (p.base + 12288) ≡ true)
+      × (p.memory.writable (p.base + 12288) ≡ false)
+      × (p.memory.executable (p.base + 12288) ≡ true)
+unfolding rattleSample rattleSampleImage rattleSections rattlePieces piece sectionRow le
+    synchDll kernel32Dll fnWaitOnAddress fnTerminateProcess fnGetStdHandle fnWriteFile
+    fnSetErrorMode fnCreateFileW fnReadFile fnCloseHandle fileOf inPieces nth roundUp
+    inTable mayExecute mayRead mayWrite sectionByte within
+rattle_entry_byte_at_start headers =
+    let p = example headers false rattleSample rattleSampleImage in
+    let doc = example_documented headers false rattleSample rattleSampleImage rattle_pe_parses in
+    let asm = example_assumed 4096 headers false rattleSample rattleSampleImage rattle_pe_parses omega in
+    let codeSec : Section = record { rva = 12288; memory = 64; offset = 12288; raw = 4096; flags = 0x60000020 } in
+    let hb : HasByte rattleSample rattleSampleImage p (p.base + 12288)
+        (record { may_write = false; may_execute = true }) 0x48 = record {
+      part = codeSec;
+      offset = 0;
+      is_listed = inr (inr (inl refl));
+      is_inside = omega;
+      is_at = refl;
+      is_outside_table = refl;
+      is_readable = refl;
+      has_rights = (refl, refl);
+      is_byte = refl;
+    } in
+    byte_at_start 4096 rattleSample rattleSampleImage p (p.base + 12288)
+      (record { may_write = false; may_execute = true }) 0x48 rattle_pe_parses doc asm hb
+
+-- ## Planted negative controls on the five-section Rattle PE layout
+
+unfoldable pub planted : (at : ℕ) → List ℕ → File
+planted at bytes = fileOf 24576 (piece at bytes ∷ rattlePieces)
+
+pub record RattleFault : Type 0 where
+  pub why : Reason
+  pub file : File
+
+unfoldable pub rattleFaults : List RattleFault
+rattleFaults =
+    -- 1. Writable `.text` section (W^X violation: 0xE0000020)
+    record { why = Reason.writableCode; file = planted 508 (le 4 0xE0000020) }
+    -- 2. Stack with zero guard pages (`stackCommit = stackReserve`)
+    ∷ record { why = Reason.stackSize; file = planted 232 (le 8 0x800000) }
+    -- 3. Stack with only one guard page (`stackCommit = stackReserve - 4096`)
+    ∷ record { why = Reason.stackSize; file = planted 232 (le 8 0x7FF000) }
+    -- 4. Entry point placed inside `.data` instead of `.text`
+    ∷ record { why = Reason.entryPoint; file = planted 168 (le 4 16384) }
+    -- 5. ILT/IAT mismatch on `CreateFileW` slot
+    ∷ record { why = Reason.imports; file = planted 20528 (le 8 24890) }
+    -- 6. Unsealed build ID (`PointerToRawData = 0`)
+    ∷ record { why = Reason.buildId; file = planted 20904 (le 4 0) }
+    ∷ []
+
+unfoldable pub rattleFaultVerdicts : List RattleFault → List (Result Image)
+rattleFaultVerdicts [] = []
+rattleFaultVerdicts (f ∷ rest) = parse f.file ∷ rattleFaultVerdicts rest
+
+unfoldable pub rattleFaultExpected : List RattleFault → List (Result Image)
+rattleFaultExpected [] = []
+rattleFaultExpected (f ∷ rest) = Result.refused f.why ∷ rattleFaultExpected rest
+
+-- Theorem 4: All six planted PE bugs in Rattle's five-section image are refused with exact reasons.
+pub rattle_faults_refused : rattleFaultVerdicts rattleFaults ≡ rattleFaultExpected rattleFaults
+unfolding rattleSample rattlePieces piece sectionRow le synchDll kernel32Dll
+    fnWaitOnAddress fnTerminateProcess fnGetStdHandle fnWriteFile fnSetErrorMode
+    fnCreateFileW fnReadFile fnCloseHandle planted rattleFaults rattleFaultVerdicts
+    rattleFaultExpected fileOf inPieces nth uint roundUp every within inTable
+    mayExecute mayRead mayWrite sectionAt sectionByte absent adjacent andThen demand
+    directoryAt directorySize endOf field fieldHolds fixed hasBuildId hasKnownFlags
+    imageByte imageChecks imageOf isAbsent isCode isInFile isInTable isNumber isPaged
+    isWritableCode name need check demandAll isStack noRelocations number between
+    namesAt areAligned areInOrder isData placeInFile inFileOrder parse readDlls
+    readImage readSections readSlots text
+rattle_faults_refused = refl

@@ -205,6 +205,9 @@ def copy_results(bin_dir, out):
     pre = os.path.join(out, "prebuilt")
     for name in ("checked_logic", "checked_linux_logic"):
         copy_tree(os.path.join(bin_dir, "bazel", name), os.path.join(pre, name))
+    win_logic = os.path.join(bin_dir, "bazel", "checked_windows_logic")
+    if os.path.isdir(win_logic):
+        copy_tree(win_logic, os.path.join(pre, "checked_windows_logic"))
     for crate in LIBRARY:
         for ext in KEPT:
             name = "%s/%s.%s" % (crate, crate, ext)
@@ -271,6 +274,9 @@ def main():
     # The logic's hash lists are made by Bazel, and are inputs of the logic steps.
     for name in ("logic.hashes", "linux_logic.hashes"):
         copy_file(os.path.join(root, BIN + "bazel", name), os.path.join(out, name))
+    win_hashes = os.path.join(root, BIN + "bazel", "windows_logic.hashes")
+    if os.path.isfile(win_hashes):
+        copy_file(win_hashes, os.path.join(out, "windows_logic.hashes"))
 
     copy_results(os.path.join(root, BIN), out)
 

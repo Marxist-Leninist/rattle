@@ -174,7 +174,11 @@ def main():
         why = said.split(": not ", 1)[-1][:60] if caught else f"MISSED at line {at + 1}: {said[-300:]}"
         print(f"{case}, {plant.__name__}: {why}")
     print(f"{len(PLANTS) - missed} of {len(PLANTS)} changes were caught")
-    return 1 if missed else 0
+    # A short line may not make the reader use a lot of memory.
+    code, said = run(sys.argv[1], ["start 0 WriteFile 4 bytes:00*200000000 200000000 room:4 null"])
+    refused = code == 2
+    print("200000000 zeros on one line: refused" if refused else f"200000000 zeros on one line: TAKEN: {said[-300:]}")
+    return 1 if missed or not refused else 0
 
 
 if __name__ == "__main__":
