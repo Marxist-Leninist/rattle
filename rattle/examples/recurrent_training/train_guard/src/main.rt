@@ -1,0 +1,168 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+// Integer decisions only. Floating-point kernels and observations are checked separately.
+#![targets("x86_64-linux")]
+
+#[total]
+pub fn depth(even: bool, slot: u8) -> u8
+    ensures first { slot ≡ 0 → result ≡ 1 }
+    ensures odd_second { slot ≡ 1 → even ≡ false → result ≡ 1 }
+    ensures even_second { slot ≡ 1 → even ≡ true → result ≡ 2 }
+    ensures third { slot ≡ 2 → result ≡ 2 }
+    ensures odd_last { slot ≡ 3 → even ≡ false → result ≡ 4 }
+    ensures even_last { slot ≡ 3 → even ≡ true → result ≡ 6 }
+    ensures invalid { 4 ≤ slot → result ≡ 0 }
+{
+    if slot == 0 { return 1; }
+    if slot == 1 { if even { return 2; } return 1; }
+    if slot == 2 { return 2; }
+    if slot == 3 { if even { return 6; } return 4; }
+    0
+}
+
+#[total]
+pub fn first_grad(k: u8) -> u8
+    ensures { result ≡ k - 2 }
+{
+    if k <= 2 { 0 } else { k - 2 }
+}
+
+#[total]
+pub fn token_at(batch: u8, row: u8, column: u16) -> u16
+    requires { batch < 4 }
+    requires { row < 4 }
+    requires { column < 512 }
+    ensures index { result ≡ 2048 * batch + 512 * row + column }
+    ensures bound { result < 8192 }
+{
+    (batch as u16 * 4 + row as u16) * 512 + column
+}
+
+#[total]
+pub fn progress(step: u32) -> u64
+    ensures { result ≡ step * 8192 }
+{
+    step as u64 * 8192
+}
+
+// Fixed-point cross-entropy in millionths. The margin is 0.03.
+// The wide sum and saturating subtraction avoid wrap at either end.
+#[total]
+pub fn penalty(nll: u32, reference: u32) -> u64
+    ensures { result ≡ nll + 30000 - reference }
+{
+    let fine = nll as u64 + 30000;
+    if fine <= reference as u64 { 0 } else { fine - reference as u64 }
+}
+
+#[total]
+pub fn gate(millionths: u32) -> u32
+    ensures low { millionths < 60000 → result ≡ 60000 }
+    ensures middle { 60000 ≤ millionths → millionths ≤ 650000 → result ≡ millionths }
+    ensures high { 650000 < millionths → result ≡ 650000 }
+    ensures floor { 60000 ≤ result }
+    ensures ceiling { result ≤ 650000 }
+{
+    if millionths < 60000 { return 60000; }
+    if millionths > 650000 { return 650000; }
+    millionths
+}
+
+// An update references an issued bridge newer than its base and no newer than now.
+#[total]
+pub fn fresh(base: u32, bridge: u32, step: u32) -> bool
+    ensures base_order { result ≡ true → base < bridge }
+    ensures future { result ≡ true → bridge ≤ step }
+    ensures age { result ≡ true → step ≤ bridge + 64 }
+    ensures horizon { result ≡ true → step ≤ base + 160 }
+    ensures complete { base < bridge → bridge ≤ step → step ≤ bridge + 64 → step ≤ base + 160 → result ≡ true }
+{
+    if bridge <= base { return false; }
+    if step < bridge { return false; }
+    if step - bridge > 64 { return false; }
+    if step - base > 160 { return false; }
+    true
+}
+
+// An available prior model can serve while a fresh set of weights is staged.
+#[total]
+pub fn warming(transfer: bool, ready: bool) -> bool
+    ensures ready_ok { ready ≡ true → result ≡ false }
+    ensures quiet { transfer ≡ false → result ≡ false }
+    ensures pending { transfer ≡ true → ready ≡ false → result ≡ true }
+{
+    if ready { false } else { transfer }
+}
+
+// Recovery actions may be considered only after both a count and an elapsed-time threshold.
+#[total]
+pub fn retry(healthy: bool, activating: bool, failures: u16, seconds: u32) -> bool
+    ensures online { healthy ≡ true → result ≡ false }
+    ensures transition { activating ≡ true → result ≡ false }
+    ensures count { result ≡ true → 3 ≤ failures }
+    ensures time { result ≡ true → 45 ≤ seconds }
+    ensures due { healthy ≡ false → activating ≡ false → 3 ≤ failures → 45 ≤ seconds → result ≡ true }
+{
+    if healthy { return false; }
+    if activating { return false; }
+    if failures < 3 { return false; }
+    seconds >= 45
+}
+
+// 0 = hold, 1 = primary, 2 = secondary. Nothing can nominate an unknown profile.
+#[total]
+pub fn select(allowed: bool, primary: bool, secondary: bool) -> u8
+    ensures hold { allowed ≡ false → result ≡ 0 }
+    ensures first { allowed ≡ true → primary ≡ true → result ≡ 1 }
+    ensures second { allowed ≡ true → primary ≡ false → secondary ≡ true → result ≡ 2 }
+    ensures none { primary ≡ false → secondary ≡ false → result ≡ 0 }
+    ensures primary_only { result ≡ 1 → primary ≡ true }
+    ensures secondary_only { result ≡ 2 → secondary ≡ true }
+    ensures range { result ≤ 2 }
+{
+    if !allowed { return 0; }
+    if primary { return 1; }
+    if secondary { 2 } else { 0 }
+}
+
+// Only this console (I/O and decimal parsing) is outside the pure contracts.
+#[unconfined]
+fn main() {
+    let mut args = std::env::args();
+    let _program = args.next();
+    if let Some(mode) = args.next() {
+        let Some(first) = args.next() else { return; };
+        let Some(second) = args.next() else { return; };
+        let Some(third) = args.next() else { return; };
+        let Ok(a) = first.parse::<u32>() else { return; };
+        let Ok(b) = second.parse::<u32>() else { return; };
+        let Ok(c) = third.parse::<u32>() else { return; };
+        if mode.as_str() == "fresh" {
+            if args.next().is_none() {
+                println!("{}", fresh(a,b,c));
+            }
+        } else if mode.as_str() == "wifi" {
+            let Some(fourth) = args.next() else { return; };
+            let Some(fifth) = args.next() else { return; };
+            let Some(sixth) = args.next() else { return; };
+            let Ok(elapsed) = fourth.parse::<u32>() else { return; };
+            let Ok(w) = fifth.parse::<u32>() else { return; };
+            let Ok(alt) = sixth.parse::<u32>() else { return; };
+            if a <= 1 && b <= 1 && c <= 65535 && w <= 1 && alt <= 1 && args.next().is_none() {
+                let allowed = retry(a == 1,b == 1,c as u16,elapsed);
+                println!("{}", select(allowed,w == 1,alt == 1));
+            }
+        }
+        return;
+    }
+    println!("odd {} {} {} {}", depth(false,0),depth(false,1),depth(false,2),depth(false,3));
+    println!("even {} {} {} {}", depth(true,0),depth(true,1),depth(true,2),depth(true,3));
+    println!("first_grad {} {} {} {}", first_grad(1),first_grad(2),first_grad(4),first_grad(6));
+    println!("positions {} {}",token_at(3,3,511),progress(1));
+    println!("penalty {} {} {}",penalty(0,30001),penalty(0,30000),penalty(0,29999));
+    println!("gate {} {}",gate(0),gate(1000000));
+    println!("age {} {} {} {}",fresh(0,96,160),fresh(0,96,161),fresh(0,97,161),fresh(0,0,0));
+    println!("warming {} {} {} {}",warming(false,false),warming(false,true),warming(true,false),warming(true,true));
+    println!("wifi {} {} {} {}",retry(false,false,3,45),retry(false,true,3,45),retry(true,false,3,45),retry(true,true,3,45));
+    println!("profiles {} {} {} {}",select(true,false,false),select(true,false,true),select(true,true,false),select(true,true,true));
+}
