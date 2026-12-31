@@ -1,0 +1,78 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- PTXModel v2 Memory: 32-bit aligned scalar + 128-bit (16-byte aligned) 4-lane vector global memory.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub Memory : Type 0
+Memory = List ℕ
+
+loadCell : ℕ → Memory → Option ℕ
+loadCell zero (x ∷ _) = some x
+loadCell (suc n) (_ ∷ rest) = loadCell n rest
+loadCell _ [] = none
+
+storeCell : ℕ → ℕ → Memory → Option Memory
+storeCell zero value (_ ∷ rest) = some (value ∷ rest)
+storeCell zero _ [] = none
+storeCell (suc n) value (x ∷ rest) = elim (storeCell n value rest) [
+  | none ↦ none
+  | some tail ↦ some (x ∷ tail)
+]
+storeCell _ _ [] = none
+
+byteIndex : ℕ → Option ℕ
+byteIndex address = cond (eqb (address % 4) zero) (some (address / 4)) none
+
+-- Strict 16-byte alignment check required by PTX `ld.global.v4.f32` and `st.global.v4.f32`.
+byteIndex16 : ℕ → Option ℕ
+byteIndex16 address = cond (eqb (address % 16) zero) (some (address / 4)) none
+
+pub loadF32 : Memory → ℕ → Option ℕ
+loadF32 mem address = elim (byteIndex address) [ none ↦ none | some index ↦ loadCell index mem ]
+
+pub storeF32 : Memory → ℕ → ℕ → Option Memory
+storeF32 mem address value = elim (byteIndex address) [
+  | none ↦ none
+  | some index ↦ storeCell index value mem
+]
+
+pub loadV4F32 : Memory → ℕ → Option (ℕ × (ℕ × (ℕ × ℕ)))
+loadV4F32 mem address = elim (byteIndex16 address) [
+  | none ↦ none
+  | some idx ↦ elim (loadCell idx mem) [
+    | none ↦ none
+    | some x0 ↦ elim (loadCell (idx + 1) mem) [
+      | none ↦ none
+      | some x1 ↦ elim (loadCell (idx + 2) mem) [
+        | none ↦ none
+        | some x2 ↦ elim (loadCell (idx + 3) mem) [
+          | none ↦ none
+          | some x3 ↦ some (x0, (x1, (x2, x3)))
+        ]
+      ]
+    ]
+  ]
+]
+
+pub storeV4F32 : Memory → ℕ → ℕ → ℕ → ℕ → ℕ → Option Memory
+storeV4F32 mem address x0 x1 x2 x3 = elim (byteIndex16 address) [
+  | none ↦ none
+  | some idx ↦ elim (storeCell idx x0 mem) [
+    | none ↦ none
+    | some m1 ↦ elim (storeCell (idx + 1) x1 m1) [
+      | none ↦ none
+      | some m2 ↦ elim (storeCell (idx + 2) x2 m2) [
+        | none ↦ none
+        | some m3 ↦ storeCell (idx + 3) x3 m3
+      ]
+    ]
+  ]
+]
+
+pub unfolding MemoryComputes =
+    (loadCell, storeCell, byteIndex, byteIndex16, loadF32, storeF32, loadV4F32, storeV4F32)

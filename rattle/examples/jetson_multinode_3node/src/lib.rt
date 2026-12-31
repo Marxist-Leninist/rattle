@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rattle-PTX SM87 3-Node Coupled Sakana DiffusionBlocks Kernels (Jetson AGX Orin + MSI RTX 2060 + Vast GTX 1660S)
+#[target(sm_87)]
+#[vec(8, int4)]
+gpu fn rattle_clb_int4_stats_sm87(out_dot: *mut f32, out_sq_m: *mut f32, out_sq_j: *mut f32, q_packed: *const u32, master: *const f32, anchor: *const f32, scale: f32, n: u32)
+requires { aligned16(master,anchor) && n % 8 == 0 && n <= 268435456 }
+ensures { out_dot == sum(i < n, (scale * int4(q_packed,i)) * (master[i] - anchor[i])) }
+{ int4_stats8_warp(out_dot, out_sq_m, out_sq_j, q_packed, master, anchor, scale, n); }
+
+#[target(sm_87)]
+#[vec(8, int4)]
+gpu fn rattle_clb_int4_merge_bf16_sm87(master: *mut f32, weight: *mut bf16, q_packed: *const u32, alpha_scale: f32, n: u32)
+requires { aligned16(master,weight) && n % 8 == 0 && n <= 268435456 }
+ensures { forall i < n: master[i] == fma(int4(q_packed,i), alpha_scale, old(master[i])) && weight[i] == bf16_rn(master[i]) }
+{ int4_merge_bf16x8(master, weight, q_packed, alpha_scale, n); }
+
+#[target(sm_87)]
+#[vec(8, bf16)]
+gpu fn rattle_clb_pack_bf16_to_fp16_sm87(out_fp16: *mut f16, in_bf16: *const bf16, n: u32)
+requires { aligned16(out_fp16,in_bf16) && n % 8 == 0 && n <= 268435456 }
+ensures { forall i < n: out_fp16[i] == f16_rn(f32(in_bf16[i])) }
+{ bf16_to_fp16x8(out_fp16, in_bf16, n); }
+
+#[target(sm_87)]
+#[vec(8, int4)]
+gpu fn rattle_clb_int4_peer_dot_sm87(out_dot12: *mut f32, out_sq1: *mut f32, out_sq2: *mut f32, q1: *const u32, q2: *const u32, sc1: f32, sc2: f32, n: u32)
+requires { n % 8 == 0 && n <= 268435456 }
+ensures { out_dot12 == sum(i < n, (sc1 * int4(q1,i)) * (sc2 * int4(q2,i))) }
+{ int4_peer_dot8_warp(out_dot12, out_sq1, out_sq2, q1, q2, sc1, sc2, n); }
+
+#[target(sm_87)]
+#[vec(8, int4)]
+gpu fn rattle_clb_int4_dual_merge_bf16_sm87(master: *mut f32, weight: *mut bf16, q1: *const u32, q2: *const u32, a1: f32, a2: f32, n: u32)
+requires { aligned16(master,weight) && n % 8 == 0 && n <= 268435456 }
+ensures { forall i < n: master[i] == fma(int4(q2,i), a2, fma(int4(q1,i), a1, old(master[i]))) && weight[i] == bf16_rn(master[i]) }
+{ int4_dual_merge_bf16x8(master, weight, q1, q2, a1, a2, n); }

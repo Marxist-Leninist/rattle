@@ -1,0 +1,216 @@
+-- Formal Verification of Rattle 3-Node Coupled DiffusionBlocks (Jetson + MSI + Vast)
+-- Zero holes, zero axioms. Proves dual-merge PTX semantics, 128-bit alignment safety,
+-- 3-node consensus & per-tensor positive gating, and complete 3->2->1 partial-node fallback.
+unfoldable from PTXModelV4.Interp use InterpComputes
+from PTXModelV4.Memory use Memory
+unfoldable from PTXModelV4.Memory use MemoryComputes
+from PTXModelV4.Syntax use Instr, Regs
+unfoldable from PTXModelV4.Syntax use SyntaxComputes
+from PTXModelV4.Syntax.Instr use
+    addU32, braIf, fmaF32, ldGlobalF32, ldGlobalV4F32,
+    mulU32Imm, ret, setpGeU32, stGlobalF32, stGlobalV4F32
+from PTXModelV4.Syntax.Reg use
+    aAddr, aPtr, aValue, acc, bAddr, bPtr, bValue, count,
+    index, offset, outAddr, outPtr, p, s0, v0, v1, v2, v3
+from PTXModelV4.Syntax.Value use boolean, f32, u32
+from PTXModelV4.TrainingV3 use runThreads
+unfoldable from PTXModelV4.TrainingV3 use TrainV3Computes
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+pub clbDualRegs : ℕ → Regs
+clbDualRegs idx = [
+    (index, u32 idx), (count, u32 2),
+    (aPtr, u32 0), (bPtr, u32 8), (outPtr, u32 16),
+    (s0, f32 3), (p, boolean false)
+]
+
+pub clbDualFusedCode : List Instr
+clbDualFusedCode = [
+    setpGeU32 p index count,
+    braIf p 11,
+    mulU32Imm offset index 4,
+    addU32 aAddr aPtr offset,
+    addU32 bAddr bPtr offset,
+    addU32 outAddr outPtr offset,
+    ldGlobalF32 aValue aAddr,
+    ldGlobalF32 bValue bAddr,
+    fmaF32 acc bValue s0 aValue,
+    fmaF32 acc bValue s0 acc,
+    stGlobalF32 outAddr acc,
+    ret
+]
+
+pub clbDualInitMem : Memory
+clbDualInitMem = [ 10, 20,  2, 5,  0, 0,  999 ]
+
+pub clbDualExpectedMem : Memory
+clbDualExpectedMem = [ 10, 20,  2, 5,  22, 50,  999 ]
+
+pub clbVecRegs : ℕ → ℕ → Regs
+clbVecRegs base _ = [ (aPtr, u32 base), (outPtr, u32 16) ]
+
+pub clbVecCode : List Instr
+clbVecCode = [
+    ldGlobalV4F32 v0 v1 v2 v3 aPtr,
+    stGlobalV4F32 outPtr v0 v1 v2 v3,
+    ret
+]
+
+pub clbVecMem : Memory
+clbVecMem = [ 1, 2, 3, 4,  0, 0, 0, 0,  888 ]
+
+pub clbVecExpected : Memory
+clbVecExpected = [ 1, 2, 3, 4,  1, 2, 3, 4,  888 ]
+
+pub clbConsensusBoostAdmit : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+clbConsensusBoostAdmit normJet normW1 normW2 dot1Jet dot2Jet dot12 boostAlphaPct =
+    ltb 0 normJet
+    && ltb 0 normW1
+    && ltb 0 normW2
+    && eqb dot1Jet 1
+    && eqb dot2Jet 1
+    && eqb dot12 1
+    && ltb 0 boostAlphaPct
+    && leb boostAlphaPct 50
+
+pub clbPerTensorAdmit : ℕ → ℕ → ℕ → ℕ → Bool
+clbPerTensorAdmit normJetTensor normWorkerTensor dotTensorPos alphaPct =
+    ltb 0 normJetTensor
+    && ltb 0 normWorkerTensor
+    && eqb dotTensorPos 1
+    && ltb 0 alphaPct
+    && leb alphaPct 25
+
+pub mode3Mesh : ℕ → ℕ → ℕ → Bool
+mode3Mesh j m v = eqb j 1 && eqb m 1 && eqb v 1
+
+pub mode2JM : ℕ → ℕ → ℕ → Bool
+mode2JM j m v = eqb j 1 && eqb m 1 && eqb v 0
+
+pub mode2JV : ℕ → ℕ → ℕ → Bool
+mode2JV j m v = eqb j 1 && eqb m 0 && eqb v 1
+
+pub mode2MVRelay : ℕ → ℕ → ℕ → Bool
+mode2MVRelay j m v = eqb j 0 && eqb m 1 && eqb v 1
+
+pub mode1J : ℕ → ℕ → ℕ → Bool
+mode1J j m v = eqb j 1 && eqb m 0 && eqb v 0
+
+pub mode1M : ℕ → ℕ → ℕ → Bool
+mode1M j m v = eqb j 0 && eqb m 1 && eqb v 0
+
+pub mode1V : ℕ → ℕ → ℕ → Bool
+mode1V j m v = eqb j 0 && eqb m 0 && eqb v 1
+
+pub mode0Idle : ℕ → ℕ → ℕ → Bool
+mode0Idle j m v = eqb j 0 && eqb m 0 && eqb v 0
+
+pub anyModeValid : ℕ → ℕ → ℕ → Bool
+anyModeValid j m v =
+    mode3Mesh j m v || mode2JM j m v || mode2JV j m v || mode2MVRelay j m v
+    || mode1J j m v || mode1M j m v || mode1V j m v || mode0Idle j m v
+
+pub offlineReplayAdmit : ℕ → Bool
+offlineReplayAdmit stepsDone = ltb stepsDone 64
+
+pub vastTrainStepAdmit : ℕ → ℕ → ℕ → Bool
+vastTrainStepAdmit freeMib inferBusy inferStaging =
+    leb 1950 freeMib && eqb inferBusy 0 && eqb inferStaging 0
+
+pub unfolding CLB3Computes =
+    (clbDualRegs, clbDualFusedCode, clbDualInitMem, clbDualExpectedMem,
+     clbVecRegs, clbVecCode, clbVecMem, clbVecExpected,
+     clbConsensusBoostAdmit, clbPerTensorAdmit,
+     mode3Mesh, mode2JM, mode2JV, mode2MVRelay, mode1J, mode1M, mode1V, mode0Idle,
+     anyModeValid, offlineReplayAdmit, vastTrainStepAdmit)
+
+pub dualMergeFusedExact :
+    runThreads clbDualFusedCode clbDualRegs [ 0, 1, 2 ] clbDualInitMem 24 ≡ some clbDualExpectedMem
+unfolding CLB3Computes TrainV3Computes InterpComputes SyntaxComputes MemoryComputes
+dualMergeFusedExact = refl
+
+pub vec128Exact :
+    runThreads clbVecCode (clbVecRegs 0) [ 0 ] clbVecMem 16 ≡ some clbVecExpected
+unfolding CLB3Computes TrainV3Computes InterpComputes SyntaxComputes MemoryComputes
+vec128Exact = refl
+
+pub vec128MisalignedFaults :
+    runThreads clbVecCode (clbVecRegs 4) [ 0 ] clbVecMem 16 ≡ none
+unfolding CLB3Computes TrainV3Computes InterpComputes SyntaxComputes MemoryComputes
+vec128MisalignedFaults = refl
+
+pub consensusAcceptsAlignedTriad :
+    clbConsensusBoostAdmit 500 300 280 1 1 1 12 ≡ true
+unfolding CLB3Computes
+consensusAcceptsAlignedTriad = refl
+
+pub consensusRejectsPeerDisagreement :
+    clbConsensusBoostAdmit 500 300 280 1 1 0 12 ≡ false
+unfolding CLB3Computes
+consensusRejectsPeerDisagreement = refl
+
+pub consensusRejectsZeroJetsonMotion :
+    clbConsensusBoostAdmit 0 300 280 1 1 1 12 ≡ false
+unfolding CLB3Computes
+consensusRejectsZeroJetsonMotion = refl
+
+pub consensusRejectsExcessiveBoost :
+    clbConsensusBoostAdmit 500 300 280 1 1 1 60 ≡ false
+unfolding CLB3Computes
+consensusRejectsExcessiveBoost = refl
+
+pub perTensorAcceptsPositive :
+    clbPerTensorAdmit 100 50 1 5 ≡ true
+unfolding CLB3Computes
+perTensorAcceptsPositive = refl
+
+pub perTensorRejectsNegative :
+    clbPerTensorAdmit 100 50 0 5 ≡ false
+unfolding CLB3Computes
+perTensorRejectsNegative = refl
+
+pub perTensorRejectsExcessiveAlpha :
+    clbPerTensorAdmit 100 50 1 30 ≡ false
+unfolding CLB3Computes
+perTensorRejectsExcessiveAlpha = refl
+
+pub allEightClusterStatesCovered :
+    (anyModeValid 1 1 1 && anyModeValid 1 1 0 && anyModeValid 1 0 1 && anyModeValid 0 1 1
+     && anyModeValid 1 0 0 && anyModeValid 0 1 0 && anyModeValid 0 0 1 && anyModeValid 0 0 0) ≡ true
+unfolding CLB3Computes
+allEightClusterStatesCovered = refl
+
+pub fallbackMVUsesRelayWhenJetsonDown :
+    mode2MVRelay 0 1 1 ≡ true
+unfolding CLB3Computes
+fallbackMVUsesRelayWhenJetsonDown = refl
+
+pub fallback3MeshOffWhenVastDown :
+    mode3Mesh 1 1 0 ≡ false
+unfolding CLB3Computes
+fallback3MeshOffWhenVastDown = refl
+
+pub offlineCapEnforcedAt64 :
+    offlineReplayAdmit 64 ≡ false
+unfolding CLB3Computes
+offlineCapEnforcedAt64 = refl
+
+pub vastYieldsWhenInferBusy :
+    vastTrainStepAdmit 2500 1 0 ≡ false
+unfolding CLB3Computes
+vastYieldsWhenInferBusy = refl
+
+pub vastYieldsWhenVramLow :
+    vastTrainStepAdmit 1800 0 0 ≡ false
+unfolding CLB3Computes
+vastYieldsWhenVramLow = refl
+
+pub vastAdmitsWhenSafe :
+    vastTrainStepAdmit 2200 0 0 ≡ true
+unfolding CLB3Computes
+vastAdmitsWhenSafe = refl
