@@ -6,7 +6,7 @@
 
 ## Run the example
 
-Use a checkout containing `win-model`, `antt/lib` and `x86-model/x86/antt`. Install Python 3.11 or later and the [AnTT executable](https://github.com/rattle-foundation/rattle/releases/tag/v0.1.0-preview.4). The build below uses Rattle's Windows preview with its optimized standard library. The commands start at the repository root.
+Use a full checkout. A sparse checkout also needs `win-model/`, `antt/lib/`, `antt/third_party/*/lib/`, `x86-model/x86/antt/` and `x86-model/third_party/*/x86/antt/`. Windows Git may store symlinks as one-line files. The checker resolves only matching module paths under those third-party folders and copies the contents into its own evidence directory. Install Python 3.11 or later and the [AnTT executable](https://github.com/rattle-foundation/rattle/releases/tag/v0.1.0-preview.4). The build below uses Rattle's Windows preview with its optimized standard library. The commands start at the repository root.
 
 ```powershell
 py -3 -m venv .proof-env

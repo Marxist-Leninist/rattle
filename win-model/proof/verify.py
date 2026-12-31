@@ -31,7 +31,7 @@ from abi import prove_calls
 from bounded import reciprocal
 from captions import ORIGINAL, original_proofs
 from entries import RELEASE, manifest
-from machine import Image, require, sha
+from machine import Image, Refused, require, sha
 from scalar import Parser, prove_scalar
 from witness import REPO, run_antt, decode_project, loader_project, write
 
@@ -103,6 +103,40 @@ def input_map(image, source, layout):
     )
 
 
+def model_bytes(source, root):
+    """Read a real AnTT file or its checked-in third-party link.
+
+    Git on Windows may materialise a link as a one-line regular file. Permit
+    only the repository's mirrored module path, never an arbitrary pointer.
+    The receipt identifies the actual module bytes used by AnTT.
+    """
+    here = source.relative_to(root)
+    if source.is_symlink():
+        raw = source.readlink().as_posix().encode("utf-8")
+    else:
+        raw = source.read_bytes()
+        if not raw.startswith(b"../"):
+            return raw
+    require(here.suffix == ".antt" and here.parts[0] in ("antt", "x86-model"), "unexpected model link")
+    family = here.parts[0]
+    mirrored = Path(*here.parts[1:])
+    groups = {"antt": ("batteries", "cubical", "lean4", "mathlib", "redtt"), "x86-model": ("lean4", "xed")}
+    for group in groups[family]:
+        expected = "../" * (len(here.parts) - 2) + "third_party/" + group + "/" + mirrored.as_posix()
+        if raw != expected.encode("utf-8"):
+            continue
+        target = root / family / "third_party" / group / mirrored
+        require(
+            target.resolve().is_relative_to(root.resolve()) and not target.is_symlink(),
+            "model source escaped the checkout",
+        )
+        require(target.is_file(), "missing third-party proof source: " + str(target.relative_to(root)))
+        data = target.read_bytes()
+        require(not data.startswith(b"../"), "nested text link")
+        return data
+    raise Refused("nonmatching model link: " + here.as_posix())
+
+
 def prepare_models(path):
     # Only private copies are needed, even on Windows without symlink privileges.
     # Remap the two X86 library paths to the repository's actual AnTT library.
@@ -121,7 +155,7 @@ def prepare_models(path):
                 continue
             dest = path / p.relative_to(REPO)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(p, dest)
+            dest.write_bytes(model_bytes(p, REPO))
     config = path / "x86-model/x86/antt/antt-project.json"
     cfg = json.loads(config.read_bytes(), object_pairs_hook=strict)
     require(cfg["mounts"] == {"std": "../../antt.lib", "native": "../../antt.lib/native"}, "new x86 mounts")

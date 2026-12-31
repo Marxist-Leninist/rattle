@@ -27,6 +27,38 @@ class Rules(unittest.TestCase):
         with self.assertRaisesRegex(Refused, "inexact"):
             reciprocal(0xCCCCCCCCCCCCCCCC, 3, (1 << 64) - 1)
 
+    def test_windows_checkout_without_symlink_permissions(self):
+        from verify import model_bytes
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            a = root / "antt/lib/src/Bool.antt"
+            a.parent.mkdir(parents=True)
+            b = root / "antt/third_party/lean4/lib/src/Bool.antt"
+            b.parent.mkdir(parents=True)
+            b.write_bytes(b"-- a module")
+            a.write_bytes(b"../../third_party/lean4/lib/src/Bool.antt")
+            self.assertEqual(model_bytes(a, root), b.read_bytes())
+            for invalid in (
+                b"../../third_party/lean4/lib/src/Another.antt",
+                b"../../../outside",
+                b"../../third_party/lean4/lib/../unexpected",
+            ):
+                a.write_bytes(invalid)
+                with self.assertRaises(Refused):
+                    model_bytes(a, root)
+
+    def test_x86_placeholder_missing_target(self):
+        from verify import model_bytes
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            a = root / "x86-model/x86/antt/X86/Init.antt"
+            a.parent.mkdir(parents=True)
+            a.write_bytes(b"../../../third_party/lean4/x86/antt/X86/Init.antt")
+            with self.assertRaisesRegex(Refused, "missing third-party"):
+                model_bytes(a, root)
+
     def test_parser_rejects_unsupported_syntax(self):
         accepted = "#[total] pub fn f(x: u64) -> u64 ensures { result ≡ x } { x }"
         for bad in (
