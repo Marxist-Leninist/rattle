@@ -47,7 +47,11 @@ def check(folder):
         path = other / "manifest.json"
         require(digest(path) == pin, f"mismatched {name} example")
         manifest = read(path)
-        if name == "jetson":
+        if name == "jetson_multinode_3node":
+            require(len(manifest["files"]) == 16, "incomplete three-node release")
+            check_files(other, manifest["files"])
+            result["three_node_files"] = len(manifest["files"])
+        elif name == "jetson":
             check_files(other, manifest["files"])
             result["backend"] = "portable"
             if (root / "rattle/compiler/backend/ptx").exists() or (root / "rattle/compiler/cli/emit_ptx").exists():

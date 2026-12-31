@@ -47,3 +47,23 @@ The proofs concern integer and Boolean decisions. They depend on the Rattle tool
 ## Repeated passes through the same data
 
 A fixed placement pattern can repeat on the same row IDs each epoch. The [optional row cycle](row_cycle/README.md) gives each supplemental row one deeper exit per four visits when the table length is a multiple of 16. It keeps all supplemental IDs within the same eight-step block. Run python3 -B row_cycle/audit_cycle.py for the exhaustive check. The paired training trial used the earlier exchange alone. The row cycle still needs a separate training comparison.
+
+## Recurrent training and distributed inference
+
+The [three-node example](../jetson_multinode_3node/README.md) covers hub and worker kernels. Its proof models specific arithmetic and admission rules. The release check binds those files to the other Jetson examples. It checks integrity and expected targets. It cannot establish that a particular device runs faster or always remains available.
+
+Three small, independent programs exercise the boundaries around these kernels.
+
+- [Delta transfer](delta16/README.md) reconstructs equal-length weight files without rounding their values.
+- [Loss row indexing](loss_rows/README.md) checks when dense writes correspond to the sparse target selection.
+- [Loop routing](loop_route/README.md) compares random and difficulty-aware placement with a fixed visit count.
+
+From this directory, the following checks use generated inputs. The transfer example needs NumPy. No checkpoint, network connection or GPU is required.
+
+~~~sh
+python3 -B delta16/test_delta.py
+python3 -B loss_rows/check_rows.py
+python3 -B loop_route/loop_route.py
+~~~
+
+Each directory contains its Rattle project and the corresponding proof receipt. Run the controls in a temporary copy if you want to reproduce the Linux proofs. The Python examples are independent implementations checked on test cases. The proof of the integer functions does not extend to Python, compression libraries, numerical training or accuracy.

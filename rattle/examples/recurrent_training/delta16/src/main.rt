@@ -1,0 +1,76 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+// Arithmetic on unsigned 16-bit words. Bytes are never interpreted as floating point.
+#![targets("x86_64-linux")]
+
+#[total]
+pub fn difference(old: u32, new: u32) -> u32
+    requires { old < 65536 }
+    requires { new < 65536 }
+    ensures range { result < 65536 }
+    ensures above { old ≤ new → old + result ≡ new }
+    ensures below { new < old → old + result ≡ new + 65536 }
+{
+    if old <= new { new - old } else { new + 65536 - old }
+}
+
+#[total]
+pub fn restore(old: u32, step: u32) -> u32
+    requires { old < 65536 }
+    requires { step < 65536 }
+    ensures range { result < 65536 }
+    ensures plain { old + step < 65536 → result ≡ old + step }
+    ensures wrap { 65536 ≤ old + step → result + 65536 ≡ old + step }
+{
+    let value = old + step;
+    if value < 65536 { value } else { value - 65536 }
+}
+
+#[total]
+pub fn magnitude(step: u32) -> u32
+    requires { step < 65536 }
+    ensures range { result < 32768 }
+    ensures low { step < 32768 → result ≡ step }
+    ensures high { 32768 ≤ step → result + step ≡ 65535 }
+{
+    if step < 32768 { step } else { 65535 - step }
+}
+
+#[total]
+pub fn code(step: u32) -> u32
+    requires { step < 65536 }
+    ensures range { result < 65536 }
+    ensures even { step < 32768 → result ≡ 2 * step }
+    ensures odd { 32768 ≤ step → result + 2 * step ≡ 131071 }
+{
+    let half = magnitude(step);
+    if step < 32768 { 2 * half } else { 2 * half + 1 }
+}
+
+#[total]
+pub fn unpack(half: u32, sign: bool) -> u32
+    requires { half < 32768 }
+    ensures low { sign ≡ false → result ≡ half }
+    ensures high { sign ≡ true → result + half ≡ 65535 }
+    ensures range { result < 65536 }
+{
+    if sign { 65535 - half } else { half }
+}
+
+#[total]
+pub fn roundtrip(old: u32, new: u32) -> u32
+    requires { old < 65536 }
+    requires { new < 65536 }
+    ensures exact { result ≡ new }
+{
+    let d = difference(old,new);
+    let mag = magnitude(d);
+    let inv = unpack(mag,d >= 32768);
+    restore(old,inv)
+}
+
+#[unconfined]
+fn main() {
+    println!("{} {} {} {}", code(0), code(32767), code(32768), code(65535));
+    println!("{} {} {} {}", roundtrip(0,65535),roundtrip(65535,0),roundtrip(9,9),roundtrip(32769,1));
+}

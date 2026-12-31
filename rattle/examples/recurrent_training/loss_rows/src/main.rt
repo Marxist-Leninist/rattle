@@ -1,0 +1,75 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+// Total decisions for a 512-row loss chunk with 128815 classes.
+// A masked target is represented by valid=false and an arbitrary u32 payload.
+// The floating-point kernels, timing and driver are checked separately.
+#![targets("x86_64-linux")]
+
+#[total]
+pub fn column(valid: bool, target: u32) -> u32
+    requires { valid ≡ true → target < 128815 }
+    ensures bound { result < 128815 }
+    ensures keep { valid ≡ true → result ≡ target }
+    ensures drop { valid ≡ false → result ≡ 0 }
+{
+    if valid { target } else { 0 }
+}
+
+#[total]
+pub fn amount(valid: bool) -> u8
+    ensures keep { valid ≡ true → result ≡ 1 }
+    ensures skip { valid ≡ false → result ≡ 0 }
+{
+    if valid { 1 } else { 0 }
+}
+
+#[total]
+pub fn subtract(valid: bool, target: u32, at: u32) -> u8
+    requires { valid ≡ true → target < 128815 }
+    requires { at < 128815 }
+    ensures skip { valid ≡ false → result ≡ 0 }
+    ensures exact { valid ≡ true → target ≡ at → result ≡ 1 }
+    ensures untouched { target ≢ at → result ≡ 0 }
+{
+    let col = column(valid,target);
+    if at == col { amount(valid) } else { 0 }
+}
+
+#[total]
+pub fn index(row: u32, col: u32) -> u32
+    requires { row < 512 }
+    requires { col < 128815 }
+    ensures exact { result ≡ row * 128815 + col }
+    ensures bound { result < 65953280 }
+{
+    row * 128815 + col
+}
+
+#[total]
+pub fn separate(first: u32, second: u32, a: u32, b: u32) -> bool
+    requires { first < second }
+    requires { second < 512 }
+    requires { a < 128815 }
+    requires { b < 128815 }
+    ensures { result ≡ true }
+{
+    index(first,a) < index(second,b)
+}
+
+#[total]
+pub fn gate_slot(k: u8, pass: u8) -> u8
+    requires { k ≤ 6 }
+    requires { 1 ≤ pass }
+    requires { pass + 2 < k }
+    ensures original { result + 1 ≡ pass }
+    ensures prefix { result + 3 < k }
+    ensures bound { result < 3 }
+{
+    pass - 1
+}
+
+#[unconfined]
+fn main() {
+    println!("{} {} {} {}", column(false,4294967295), column(true,128814), subtract(false,0,0), subtract(true,0,0));
+    println!("{} {} {} {}", index(511,128814), separate(1,2,128814,0), gate_slot(4,1), gate_slot(6,3));
+}
