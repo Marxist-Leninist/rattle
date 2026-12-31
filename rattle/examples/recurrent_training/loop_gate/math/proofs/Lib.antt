@@ -1,0 +1,50 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use ℕ, ◌*◌, ◌-◌, ◌+◌, ◌≤◌, ◌≡◌, min, max
+from Rattle.loop_gate.crate.needs use
+    weighted_sum-returns-clause-minimum-goal, weighted_sum-returns-clause-maximum-goal
+from native.Nat use
+    add-le-add, le-max_left, le-max_right, min-le_left, min-le_right,
+    mul-add, mul-le-mul_left, mul-le-mul_right, mul_comm, sub-add_cancel
+from std.Path use ap, sym, ◌∙◌
+
+from Rattle.core.specs.Lemmas.Auto use auto
+
+-- A common nonnegative weight preserves the sign of the total derivative.
+pub common-weight : (a b extra : ℕ) → a ≤ b →
+    1000 * a + extra * a ≤ 1000 * b + extra * b
+common-weight a b extra order =
+    add-le-add (mul-le-mul_left 1000 order) (mul-le-mul_left extra order)
+
+pub ruleset default_tactic = (auto, common-weight)
+
+-- The complementary coefficients always add to the full scale, even at zero.
+pub split-mass : (x g : ℕ) → g ≤ 1000000 →
+    1000000 * x ≡ x * (1000000 - g) + x * g
+split-mass x g bound =
+  mul_comm 1000000 x ∙ ap (λ n. x * n) (sym (sub-add_cancel bound)) ∙ mul-add x (1000000 - g) g
+
+pub lower-bound : (a b g : ℕ) → g ≤ 1000000 →
+    1000000 * min a b ≤ a * (1000000 - g) + b * g
+lower-bound a b g bound =
+  rw (split-mass (min a b) g bound)
+    (add-le-add (mul-le-mul_right (1000000 - g) (min-le_left a b))
+                (mul-le-mul_right g (min-le_right a b)))
+
+pub upper-bound : (a b g : ℕ) → g ≤ 1000000 →
+    a * (1000000 - g) + b * g ≤ 1000000 * max a b
+upper-bound a b g bound =
+  rw (split-mass (max a b) g bound)
+    (add-le-add (mul-le-mul_right (1000000 - g) (le-max_left a b))
+                (mul-le-mul_right g (le-max_right a b)))
+
+pub weighted_sum-returns-clause-minimum {𝓁} : weighted_sum-returns-clause-minimum-goal {𝓁}
+weighted_sum-returns-clause-minimum known =
+  lower-bound known.args.prior known.args.fresh known.args.gate known.requires
+
+pub weighted_sum-returns-clause-maximum {𝓁} : weighted_sum-returns-clause-maximum-goal {𝓁}
+weighted_sum-returns-clause-maximum known =
+  upper-bound known.args.prior known.args.fresh known.args.gate known.requires

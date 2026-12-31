@@ -1,0 +1,141 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+// Gate fractions have one million ticks. No floating point is used here.
+#![targets("x86_64-linux")]
+
+/// Exact numerator for (1 - gate) * prior + gate * fresh.
+/// Both states use the same origin and units, so biased signed states also work.
+#[total]
+pub fn weighted_sum(prior: u16, fresh: u16, gate: u32) -> u64
+    requires { gate ≤ 1000000 }
+    ensures value { result ≡ prior * (1000000 - gate) + fresh * gate }
+    ensures minimum { 1000000 * min prior fresh ≤ result }
+    ensures maximum { result ≤ 1000000 * max prior fresh }
+    ensures shut { gate ≡ 0 → result ≡ 1000000 * prior }
+    ensures open { gate ≡ 1000000 → result ≡ 1000000 * fresh }
+{
+    prior as u64 * (1000000 - gate) as u64 + fresh as u64 * gate as u64
+}
+
+/// Round to nearest, with half ticks rounded toward the larger encoded value.
+#[total]
+pub fn blend(prior: u16, fresh: u16, gate: u32) -> u16
+    requires { gate ≤ 1000000 }
+    ensures minimum { min prior fresh ≤ result }
+    ensures maximum { result ≤ max prior fresh }
+    ensures lower { 1000000 * result ≤ prior * (1000000 - gate) + fresh * gate + 500000 }
+    ensures upper { prior * (1000000 - gate) + fresh * gate < 1000000 * result + 500000 }
+    ensures fixed { prior ≡ fresh → result ≡ prior }
+{
+    let numerator = weighted_sum(prior, fresh, gate);
+    ((numerator + 500000) / 1000000) as u16
+}
+
+/// Outward rounding for the direct carry coefficient in a chain of residuals.
+/// Call with the lower endpoint and round_up=false, then the upper and true.
+#[total]
+pub fn retain(mass: u32, gate: u32, round_up: bool) -> u32
+    requires { mass ≤ 1000000 }
+    requires { gate ≤ 1000000 }
+    ensures nonincreasing { result ≤ mass }
+    ensures down_left { round_up ≡ false → 1000000 * result ≤ mass * (1000000 - gate) }
+    ensures down_right { round_up ≡ false → mass * (1000000 - gate) < 1000000 * result + 1000000 }
+    ensures up_left { round_up ≡ true → mass * (1000000 - gate) ≤ 1000000 * result }
+    ensures up_right { round_up ≡ true → 1000000 * result < mass * (1000000 - gate) + 1000000 }
+{
+    let n = mass as u64 * (1000000 - gate) as u64;
+    if round_up {
+        ((n + 999999) / 1000000) as u32
+    } else {
+        (n / 1000000) as u32
+    }
+}
+
+/// Slot zero admits pass two. A zero window means full backpropagation.
+#[total]
+pub fn trained(slot: u8, depth: u8, window: u8) -> bool
+    ensures visited { result ≡ true → slot + 2 ≤ depth }
+    ensures recent { result ≡ true → 0 < window → depth < slot + 2 + window }
+    ensures full { slot + 2 ≤ depth → window ≡ 0 → result ≡ true }
+    ensures suffix { slot + 2 ≤ depth → depth < slot + 2 + window → result ≡ true }
+{
+    let pass = slot as u16 + 2;
+    if (depth as u16) < pass { return false; }
+    if window == 0 { return true; }
+    (depth as u16) - pass < window as u16
+}
+
+/// Count successive exposed steps whose proposed update crossed the floor.
+/// An unobserved slot supplies no new evidence, even if Adam momentum moves it.
+#[total]
+pub fn streak(prior: u32, exposed: bool, clipped: bool) -> u32
+    ensures missing { exposed ≡ false → result ≡ prior }
+    ensures reset { exposed ≡ true → clipped ≡ false → result ≡ 0 }
+    ensures advance { exposed ≡ true → clipped ≡ true → prior < 4294967295 → result ≡ prior + 1 }
+    ensures saturated { exposed ≡ true → clipped ≡ true → prior ≡ 4294967295 → result ≡ prior }
+{
+    if !exposed { return prior; }
+    if !clipped { return 0; }
+    if prior == 4294967295 { prior } else { prior + 1 }
+}
+
+/// Clear only stale outward first-moment pressure at the active lower bound.
+/// For gradient descent an inward gradient is negative and an outward moment positive.
+#[total]
+pub fn release(exposed: bool, at_floor: bool, clipped: bool, inward: bool, outward_moment: bool) -> bool
+    ensures sampled { result ≡ true → exposed ≡ true }
+    ensures boundary { result ≡ true → at_floor ≡ true }
+    ensures pressed { result ≡ true → clipped ≡ true }
+    ensures recovery { result ≡ true → inward ≡ true }
+    ensures opposing { result ≡ true → outward_moment ≡ true }
+    ensures complete { exposed ≡ true → at_floor ≡ true → clipped ≡ true → inward ≡ true → outward_moment ≡ true → result ≡ true }
+{
+    if !exposed { return false; }
+    if !at_floor { return false; }
+    if !clipped { return false; }
+    if !inward { return false; }
+    outward_moment
+}
+
+/// Test whether extra weight on selected tokens reverses a strictly opening
+/// descent direction. The extra weight is in thousandths of the base weight.
+#[total]
+pub fn reverses(opening: u32, closing: u32, selected_open: u32, selected_close: u32, extra: u16) -> bool
+    requires { selected_open ≤ opening }
+    requires { selected_close ≤ closing }
+    ensures original { result ≡ true → closing < opening }
+    ensures weighted { result ≡ true → 1000 * opening + extra * selected_open < 1000 * closing + extra * selected_close }
+    ensures converse { closing < opening → 1000 * opening + extra * selected_open < 1000 * closing + extra * selected_close → result ≡ true }
+    ensures baseline { extra ≡ 0 → result ≡ false }
+    ensures uniform { selected_open ≡ opening → selected_close ≡ closing → result ≡ false }
+{
+    if opening <= closing { return false; }
+    let up = 1000 * opening as u64 + extra as u64 * selected_open as u64;
+    let down = 1000 * closing as u64 + extra as u64 * selected_close as u64;
+    up < down
+}
+
+/// Project a proposed gate displacement onto a closed interval without
+/// computing an overflowing sum or a negative intermediate. Units are ppm.
+#[total]
+pub fn project_gate(current: u32, low: u32, high: u32, ticks: u32, increase: bool) -> u32
+    requires { low ≤ current }
+    requires { current ≤ high }
+    requires { high ≤ 1000000 }
+    ensures floor { low ≤ result }
+    ensures ceiling { result ≤ high }
+    ensures upward { increase ≡ true → current + ticks ≤ high → result ≡ current + ticks }
+    ensures upper_stop { increase ≡ true → high < current + ticks → result ≡ high }
+    ensures downward { increase ≡ false → low + ticks ≤ current → result ≡ current - ticks }
+    ensures lower_stop { increase ≡ false → current < low + ticks → result ≡ low }
+    ensures recover_low { increase ≡ true → 0 < ticks → current < high → current < result }
+    ensures recover_high { increase ≡ false → 0 < ticks → low < current → result < current }
+{
+    if increase {
+        if ticks > high - current { return high; }
+        current + ticks
+    } else {
+        if ticks > current - low { return low; }
+        current - ticks
+    }
+}

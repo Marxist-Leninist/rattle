@@ -2,11 +2,13 @@
 
 This example upgrades Rattle's PTX backend, zero-axiom AnTT proof library (`ptx-model/antt/src/LoopGateMath.antt`), and pure-Rattle SM 8.7 / SM 7.5 GPU kernels to natively model and prevent **recurrent loop-gate collapse** in looped transformers.
 
-## Why Hard Clamping Alone Still Collapses
+## Diagnosing gate collapse
 
-1. **Hard-clamp dead zone & boundary latch**: `clamp(tanh(z), g_min, g_max)` zeroes `dg/dz` at `g_min` while AdamW momentum keeps pushing `z` further negative.
-2. **Per-token monotonic hinge sign flip**: `ReLU(L_k(t) - L_1(t) + margin)` evaluated per token clips negative-tail tokens (where deeper loops already helped) and retains positive-tail noise tokens, flipping `E[dL/dgamma]` from negative to positive and driving every loop gate into the floor.
-3. **Unbounded cumulative depth overshoot**: high per-loop gates (`g = 0.30`) improve `K=2` (`sum = 0.30`) but overshoot at `K=6` (`sum = 1.50 > 1.0`).
+Use the [portable gate library and trace reader](../recurrent_training/loop_gate/README.md) to check the arithmetic behind three distinct effects.
+
+1. **Projection and momentum.** A clamp in the forward path can have a zero derivative outside its interval. At an endpoint the derivative depends on the implementation. Projecting the optimiser state after a step is different. Its first moment can keep proposing steps out of range even when a fresh gradient points back in.
+2. **Selection by the loss.** A per-token hinge adds weight only where it is active. This can reverse the sign of the net gradient. Compute the two signed sums on the same examples to test whether it actually happened.
+3. **Repeated residuals.** Five gates of 0.30 sum to 1.50, yet the coefficient on the direct old-state path is 0.70⁵ = 0.16807. The sum measures a chosen depth budget. The full Jacobian also depends on the recurrent proposals, so a budget violation alone cannot establish overshoot.
 
 ## Compiler PTX Builtins Added (`rattle/compiler/backend/ptx/src/builtins.rt`)
 
@@ -23,9 +25,9 @@ Checked via `antt check --no-cache` (`56` declarations admitted, `0` rejected, `
 
 1. **Smooth affine-sigmoid interiority & non-vanishing derivative**: `gMin <= gateGuarded <= gMax`, `NaN -> gMin`, strict interior ceiling `gateAffine < gMax`, and `dg/dz > 0` for all `0 < s < 1000`.
 2. **Singularity-free logit-space log-barrier anti-collapse equilibrium**: universally proves that for every finite downward gradient bound `M` and `lambda_b > 0`, whenever `m * delta * s + 2 * lambda_b * s < lambda_b * 1000`, upward log-barrier restoration strictly dominates collapse pressure, while `|dB/dz| <= lambda_b` everywhere (no `1 / (g - g_min)` pole).
-3. **Per-token hinge sign-flip counterexample vs universal sequence-mean sign preservation** (plus exact `ignore_index = -100` zeroing).
+3. **Per-token hinge reversal and sign preservation under a common sequence weight** (plus exact `ignore_index = -100` zeroing).
 4. **Projected AdamW boundary-momentum anti-latch**: clears into-boundary latch momentum while preserving escape and interior momentum.
-5. **Cumulative depth-budget spectral stability**: proves `sum_{j=0}^{4} g'_j <= B_max` universally for rescaled 5-slot gates while leaving within-budget gates unchanged.
+5. **Bound on the sum of gate fractions**: proves `sum_{j=0}^{4} g'_j <= B_max` universally for rescaled 5-slot gates while leaving within-budget gates unchanged.
 6. **Forever-training adaptive gate-LR governor bounds**.
 
 ## Pure-Rattle GPU Kernels & Physical Jetson AGX Orin (SM 8.7) Qualification

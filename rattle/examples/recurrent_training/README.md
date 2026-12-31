@@ -67,3 +67,7 @@ python3 -B loop_route/loop_route.py
 ~~~
 
 Each directory contains its Rattle project and the corresponding proof receipt. Run the controls in a temporary copy if you want to reproduce the Linux proofs. The Python examples are independent implementations checked on test cases. The proof of the integer functions does not extend to Python, compression libraries, numerical training or accuracy.
+
+## Gate arithmetic and training
+
+[Recurrent gate arithmetic](loop_gate/README.md) checks the residual mix, bounds the contribution of the direct path and distinguishes a clipped update from a slot outside the backward window. Run `python3 -B loop_gate/test_gate.py` for the offline checks or `python3 -B loop_gate/test_training.py` for the PyTorch tests.
