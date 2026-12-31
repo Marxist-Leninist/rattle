@@ -33,6 +33,7 @@ Paths are under `antt/WinCall/`. The files in `lean/WinCall/` have the same name
 | FileArguments | Synchronous ReadFile and WriteFile calls, including the count and the null fifth argument. Only in AnTT |
 | Proofs | The theorems below |
 | Example | A call of `WriteFile`, with five arguments, from start to return. Only in AnTT |
+| AbiBridge | Bridges `WinLoad.MappedImage` to `WinCall`, `X86`, and `WinUser`: Win64 stack alignment (`_start` and `FRAME_BYTES = 40`), no-red-zone, nonvolatile preservation (`rdi`/`rsi` included), sequential composition, `SetErrorMode`, 7-arg `CreateFileW`, and negative controls |
 | Faults | Wrong calls and wrong functions that the statement refuses. Five of the nine are only in AnTT |
 
 ## What is proved

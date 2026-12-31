@@ -10076,6 +10076,12 @@ class Build:
 STATUS_FORMAT = 1
 # The theorem step has one target, independent of the host and the build target.
 PROOF_TARGET = "x86_64-linux"
+SUPPORTED_PROOF_TARGETS = ("x86_64-linux", "x86_64-windows")
+WINDOWS_PROOF_NOTE = (
+    "this proof is for x86_64-windows MIR (supported by WinLoad.MappedImage PE loader proofs, "
+    "WinCall.AbiBridge Win64 ABI proofs, and pe/mapped_image); whole-program backend/windows "
+    "codegen and runtime simulation remains open (rattle-foundation/rattle#30)."
+)
 # Module replacements in driver/src/modules.rt, including the two ARM64 ports.
 _OTHER_TARGET_FILES = (".windows.rt", ".arm64-macos.rt", ".aarch64-linux.rt")
 
@@ -10957,8 +10963,8 @@ def _load_record(project, target):
     if not ok:
         return None, "the record of the last proof (%s) is damaged, cut short or not this project's" % file
     # Earlier format 1 records predate this field and could only prove x86_64-linux.
-    if data.get("target", "x86_64-linux") != PROOF_TARGET:
-        return None, "the last proof does not name the expected target " + PROOF_TARGET
+    if data.get("target", "x86_64-linux") not in SUPPORTED_PROOF_TARGETS:
+        return None, "the last proof names an unsupported target: %s" % data.get("target")
     return data, None
 
 
@@ -11106,7 +11112,9 @@ def status_report(project, target, everything=False, compiler=None):
         if entry is None:
             return "the last proof made no verdict of this program"
         below = closure(name)
-        verdict = target / "prove" / "bin" / name
+        rec_target = record.get("target", PROOF_TARGET)
+        verdict_name = (name + ".exe.verdict.txt") if rec_target == "x86_64-windows" else name
+        verdict = target / "prove" / "bin" / verdict_name
         if verdict.is_symlink() or not verdict.is_file():
             return "there is no verdict in %s" % _shown(verdict, project.folder)
         if _sum_of(verdict) != entry["verdict"]:
@@ -11173,9 +11181,19 @@ def status_report(project, target, everything=False, compiler=None):
         # The scan follows the ordinary module files, so it misses the replacements.
         # List source files by convention, without counting them as functions or
         # changing which inputs must still agree with the record.
+        active_proof_target = (
+            shared["record"][0].get("target", PROOF_TARGET)
+            if "record" in shared and shared["record"][0] is not None
+            else PROOF_TARGET
+        )
+        other_files = (
+            tuple(e for e in _OTHER_TARGET_FILES if e != ".windows.rt")
+            if active_proof_target == "x86_64-windows"
+            else _OTHER_TARGET_FILES
+        )
         sources = _proof_input_files(name, c.folder, program=True)
         unproved_files = sorted(_shown(p, c.folder) for p in sources.values()
-                                if p.name.endswith(_OTHER_TARGET_FILES))
+                                if p.name.endswith(other_files))
         functions = []
         # The functions that the proof names. `proved` comes only from them: what the scan finds and the
         # proof does not name was perhaps never compiled (a `cfg` that is off), and a verdict says
@@ -11191,7 +11209,7 @@ def status_report(project, target, everything=False, compiler=None):
             notes = list(fn.notes)
             if fn.kind == "foreign":
                 word = "foreign"
-            elif fn.file.endswith(_OTHER_TARGET_FILES):
+            elif fn.file.endswith(other_files):
                 word = "unproved"
                 notes.append("file for another target")
             elif state == "proved":
@@ -11224,8 +11242,13 @@ def status_report(project, target, everything=False, compiler=None):
                               "macros": scan.macros, "problems": scan.problems,
                               "axioms": logic_axioms, "functions": functions})
     axioms = [{"crate": c["name"], "name": ax} for c in report_crates for ax in c["axioms"]]
+    recorded_target = (
+        shared["record"][0].get("target", PROOF_TARGET)
+        if "record" in shared and shared["record"][0] is not None
+        else PROOF_TARGET
+    )
     report = {"format": STATUS_FORMAT, "package": {"name": own.name, "version": own.version},
-              "proof_target": PROOF_TARGET,
+              "proof_target": recorded_target,
               "summary": counts, "assumptions": assumptions, "rests_on": _RESTS_ON,
               "assumptions_may_lack": may_lack,
               "assumptions_found_by": "source scan",
@@ -12398,7 +12421,7 @@ class Kit:
 
     def _replay_problem(self):
         """What is wrong with the recipe, or None."""
-        hashes = [_PROVE_BIN + "/bazel/" + name for name in ("logic.hashes", "linux_logic.hashes")]
+        hashes = [_PROVE_BIN + "/bazel/" + name for name in ("logic.hashes", "linux_logic.hashes", "windows_logic.hashes")]
         made = dict.fromkeys(hashes, "hashes")  # each result, with the step that made it
         kept = {}  # the results of the library that later steps and a verdict read: (step, crate)
         for crate in self.library:
@@ -12474,9 +12497,22 @@ class Kit:
             raise ValueError("the recipe and the library of the proof kit do not agree")
         return deps
 
+    def has_windows_logic(self):
+        """Whether this proof kit carries checked_windows_logic and windows_logic.hashes."""
+        has_step = any(s["mnemonic"] == "RattleLogic" and s["label"] == "//bazel:checked_windows_logic"
+                       for s in (self.recipe or ()))
+        return (has_step
+                and (self.folder / "windows_logic.hashes").is_file()
+                and (self.folder / "prebuilt" / "checked_windows_logic").is_dir())
+
     def logic_words(self, linux, base):
         """`--logic NAME=FOLDER` for each library of the logic, with FOLDER in the kit, for a step that runs in BASE."""
-        label = "//bazel:checked_linux_logic" if linux else "//bazel:checked_logic"
+        if linux == "windows":
+            label = "//bazel:checked_windows_logic"
+        elif linux is True or linux == "linux":
+            label = "//bazel:checked_linux_logic"
+        else:
+            label = "//bazel:checked_logic"
         step = next(s for s in self.recipe if s["mnemonic"] == "RattleLogic" and s["label"] == label)
         words, args = [], step["args"]
         for i, a in enumerate(args):
@@ -12985,9 +13021,26 @@ class Prove:
         self.threads = getattr(args, "jobs", None) or _default_threads()
         self.started = time.monotonic()
         self.planned = self.ran = 0
+        self.proof_target = getattr(args, "target", None) or PROOF_TARGET
+        if self.proof_target not in SUPPORTED_PROOF_TARGETS:
+            die("unsupported `--target %s` for prove (supported: %s)"
+                % (self.proof_target, ", ".join(SUPPORTED_PROOF_TARGETS)))
+        self.is_windows_target = (self.proof_target == "x86_64-windows")
+        self.extra_axioms = list(getattr(args, "axiom", None) or ())
+        self.link_exe = bool(getattr(args, "link_exe", False))
+        if self.link_exe and not self.is_windows_target:
+            die("`--link-exe` is only for `cargo rattle prove --target x86_64-windows`")
+        if self.extra_axioms and not self.is_windows_target:
+            die("`--axiom` on `cargo rattle prove` is only for `--target x86_64-windows`")
+        if self.is_windows_target and not self.kit.has_windows_logic():
+            die("this proof kit has no checked_windows_logic (`windows_logic.hashes` / "
+                "`prebuilt/checked_windows_logic`); rebuild the proof kit with "
+                "`//bazel:checked_windows_logic` or run `rattle/bootstrap/windows_prove.py`")
         self.library_base = self.kit.p("prebuilt", "library")
         self.checked = {False: self.kit.p("prebuilt", "checked_logic"),
                         True: self.kit.p("prebuilt", "checked_linux_logic")}
+        if self.kit.has_windows_logic():
+            self.checked["windows"] = self.kit.p("prebuilt", "checked_windows_logic")
         self.recheck_dir = None
         self.cache = ProveCache.for_job(self)
         self.kept = KeptResults(self)
@@ -13428,7 +13481,10 @@ class Prove:
                     shutil.copyfile(src, dst)
             else:
                 os.symlink(src, dst)
-        for name in ("logic.hashes", "linux_logic.hashes"):
+        hash_names = ["logic.hashes", "linux_logic.hashes"]
+        if self.kit.has_windows_logic():
+            hash_names.append("windows_logic.hashes")
+        for name in hash_names:
             (bin_dir / "bazel").mkdir(exist_ok=True)
             shutil.copyfile(self.kit.p(name), bin_dir / "bazel" / name)
         steps = self.kit.recipe
@@ -13448,6 +13504,8 @@ class Prove:
                           [work / p for p in step["writes"] if not p.endswith(".cache")])
         self.library_base = bin_dir / "library"
         self.checked = {False: bin_dir / "bazel" / "checked_logic", True: bin_dir / "bazel" / "checked_linux_logic"}
+        if self.kit.has_windows_logic():
+            self.checked["windows"] = bin_dir / "bazel" / "checked_windows_logic"
         self.recheck_dir = work
 
     def lib(self, crate, ext):
@@ -13691,9 +13749,18 @@ class Prove:
         return seen
 
     # --- the steps of one crate
+    def target_words(self):
+        return ["--target", "x86_64-windows"] if self.is_windows_target else []
+
     def common(self, item, linux=False, threads=True):
         words = ["--threads", self.threads] if threads else []
-        words += ["--logic-hashes", self.kit.p("linux_logic.hashes" if linux else "logic.hashes")]
+        if linux == "windows":
+            hashes_name = "windows_logic.hashes"
+        elif linux is True or linux == "linux":
+            hashes_name = "linux_logic.hashes"
+        else:
+            hashes_name = "logic.hashes"
+        words += ["--logic-hashes", self.kit.p(hashes_name)]
         words += self.kit.logic_words(linux, self.project.folder) + ["--checked-logic", self.checked[linux]]
         for ax in _crate_axioms(item["crate"]):
             words += ["--axiom", ax]
@@ -13745,15 +13812,17 @@ class Prove:
     def write_interface(self, item, iface):
         pc, crate = item["pc"], item["crate"]
         name = crate.name
-        self.run_step(["interface", "--crate-name", name, "--threads", 1, "--output", pc.rti]
-                      + self.feature_flags(name) + iface + ["--codegen-output", pc.rtc, self.path(crate.root)],
+        self.run_step(["interface", "--crate-name", name, "--threads", 1] + self.target_words()
+                      + ["--output", pc.rti] + self.feature_flags(name) + iface
+                      + ["--codegen-output", pc.rtc, self.path(crate.root)],
                       self.project.folder, "interface of `%s`" % name, [pc.rti, pc.rtc])
 
     def contracts_step(self, item, iface, contract_words, spec_option):
         pc, crate, library = item["pc"], item["crate"], item["library"]
         name = crate.name
         lib_words = (["--library-crates", ",".join(library)] if library else [])
-        return (["contracts", "--crate-name", name] + self.feature_flags(name) + lib_words + ["--output", pc.contracts]
+        return (["contracts", "--crate-name", name] + self.target_words() + self.feature_flags(name)
+                + lib_words + ["--output", pc.contracts]
                 + self.common(item) + iface + contract_words
                 + self.antt_words(crate, "--antt", "specs", spec_option) + ["--untracked", self.path(crate.root)],
                 self.project.folder, "contracts of `%s`" % name,
@@ -13780,18 +13849,18 @@ class Prove:
         # the interfaces that the crates above read
         self.write_interface(item, iface)
         self.list_foreign(item, feats + iface, root)
-        if crate.kind == "bin":
+        if crate.kind == "bin" and not self.is_windows_target:
             self.run_step(["bodies", "--crate-name", name, "--threads", 1, "--output", pc.rtb]
                           + feats + iface + ["--export-output", pc.rtg, root],
                           self.project.folder, "bodies of `%s`" % name, [pc.rtb, pc.rtg])
         # the tests: those of your own package are proved too, those of another one only if `-p` names it
         alone = proof_words + self.antt_words(crate, "--spec", "specs", spec_option)
-        tests = (["theorem", "--crate-name", name, "--tests", "--output", pc.tests]
+        tests = (["theorem", "--crate-name", name] + self.target_words() + ["--tests", "--output", pc.tests]
                  + feats + self.common(item) + iface + contract_words + alone + ["--untracked", root],
                  self.project.folder, "proof of `%s` with its tests" % name, [pc.tests])
         lint = self.contract_lint_flags(item["own"])
         if crate.kind == "bin":
-            self.run_two(tests, (["theorem", "--crate-name", name, "--output", pc.theorem]
+            self.run_two(tests, (["theorem", "--crate-name", name] + self.target_words() + ["--output", pc.theorem]
                                  + feats + self.common(item) + iface + contract_words + alone + ["--untracked", root],
                                  self.project.folder, "proof of `%s`" % name, [pc.theorem]), lint)
             return
@@ -13801,7 +13870,7 @@ class Prove:
         else:
             self.run_two(tests, contracts)
         own = contract_words + ["--contracts", pc.contracts]
-        self.run_step(["theorem", "--crate-name", name, "--then-typing", "--output", pc.theorem]
+        self.run_step(["theorem", "--crate-name", name] + self.target_words() + ["--then-typing", "--output", pc.theorem]
                       + feats + self.common(item) + iface + own + proof_words + ["--untracked", root],
                       self.project.folder, "proof of `%s`" % name, [pc.theorem], lint_flags=lint)
         below = []
@@ -13809,7 +13878,7 @@ class Prove:
             for c in self.postorder_contracts(d):
                 if c not in below:
                     below.append(c)
-        self.run_step(["typing", "--crate-name", name, "--output", pc.typing]
+        self.run_step(["typing", "--crate-name", name] + self.target_words() + ["--output", pc.typing]
                       + self.common(item) + [w for c in below for w in ("--contracts", self.contracts_of(c))]
                       + [pc.theorem],
                       self.project.folder, "typing of `%s`" % name, [pc.typing])
@@ -13824,7 +13893,7 @@ class Prove:
         # without the tests and, where they are proved, with them: a `cfg` can leave a function out of either
         for tests in [[]] if self.leaves_tests(crate) else [[], ["--tests"]]:
             out = item["pc"].folder / (name + ".foreign.jsonl")
-            argv = (["contract-list", "--crate-name", name] + tests
+            argv = (["contract-list", "--crate-name", name] + self.target_words() + tests
                     + (["--library-crates", ",".join(library)] if library else []) + words + ["--output", out, root])
             try:
                 if out.is_symlink() or out.exists():
@@ -13921,12 +13990,50 @@ class Prove:
         for c in order:
             if c in self.kit.library:
                 files.append(self.lib(c, "theorem"))
-                bodies.append(self.lib(c, "rtb"))
+                if not self.is_windows_target:
+                    bodies.append(self.lib(c, "rtb"))
             else:
                 files.append(self.items[c]["pc"].theorem if c == crate.name or self.items[c]["crate"].kind == "bin"
                              else self.items[c]["pc"].typing)
-                bodies.append(self.items[c]["pc"].rtb)
+                if not self.is_windows_target:
+                    bodies.append(self.items[c]["pc"].rtb)
         self.say("Proving", "the program `%s` as a whole" % crate.name)
+        if self.is_windows_target:
+            axiom_words = [w for ax in self.extra_axioms for w in ("--axiom", ax)]
+            self.run_step(["verdict", "--target", "x86_64-windows", "--crate-name", crate.name,
+                           "--output", pc.verdict]
+                          + self.common(item, linux="windows") + axiom_words + files,
+                          self.project.folder, "verdict of `%s`" % crate.name, [pc.verdict])
+            final = self.out / "bin" / (crate.name + ".exe.verdict.txt")
+            final.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(pc.verdict, final)
+            if self.link_exe:
+                exe_out = self.out / "bin" / (crate.name + ".exe")
+                std_dir = self.compiler.exe.parent / "std"
+                build_argv = [
+                    "build", "--target", "x86_64-windows", "--baseline",
+                    "--verdict", pc.verdict,
+                    "--library-crates", ",".join(self.kit.library),
+                    "--crate-name", crate.name,
+                    "--output", exe_out,
+                ]
+                for lib_name in self.kit.library:
+                    rti = std_dir / (lib_name + ".rti")
+                    if rti.is_file():
+                        build_argv.append("%s=%s" % (lib_name, rti))
+                for c in order:
+                    if c not in self.kit.library:
+                        build_argv.append("%s=%s" % (c, self.path(self.items[c]["crate"].root)))
+                self.say("Linking", "verified Windows executable `%s.exe` with --verdict" % crate.name)
+                self.run_step(build_argv, self.project.folder,
+                              "verified Windows link of `%s`" % crate.name, [exe_out])
+                self.made[str(exe_out)] = _hash_file(exe_out)
+                self.programs.append((exe_out, _stat_key(os.stat(exe_out))))
+                if not final.is_file():
+                    shutil.copyfile(pc.verdict, final)
+            self.made[str(final)] = _hash_file(final)
+            self.programs.append((final, _stat_key(os.stat(final))))
+            return final
         self.run_step(["verdict", "--crate-name", crate.name, "--output", pc.verdict]
                       + self.common(item, linux=True) + [w for b in bodies for w in ("--bodies", b)]
                       + files, self.project.folder, "verdict of `%s`" % crate.name, [pc.verdict])
@@ -14170,7 +14277,8 @@ class Prove:
                 programs.append((name, None))
         results = []
         for name, _ in programs:
-            self.bodies_for(name, done)
+            if not self.is_windows_target:
+                self.bodies_for(name, done)
             results.append(self.verdict(self.items[name]))
         used = {below for name, _ in programs for below in self.postorder(name)}
         self.alone = [name for name in order if name not in used]
@@ -14213,7 +14321,7 @@ class Prove:
                              "axioms": _axioms_of_closure(self.project.crates, closure),
                              "named": None if any(v is None for v in lists.values()) else lists}
         record = {"format": RECORD_FORMAT, "compiler_sha256": self.kit.data["compiler_sha256"],
-                  "target": PROOF_TARGET,
+                  "target": self.proof_target,
                   "kit_sha256": self.kit.json_sha, "programs": entries}
         if self.cache is not None and self.cache.reused:
             record["reused"] = self.cache.reused  # steps that took what an earlier run kept (see `status`)
@@ -14232,7 +14340,9 @@ class Prove:
         what = "rechecked from its texts" if self.recheck_dir else "taken from the proof kit, which was checked when it was made"
         names = ", ".join("`%s`" % n for n in order)
         say("Proved", "%s (%d steps, %.1fs) for %s" % (
-            names, self.ran, time.monotonic() - self.started, PROOF_TARGET), False)
+            names, self.ran, time.monotonic() - self.started, self.proof_target), False)
+        if self.is_windows_target:
+            print("note: %s" % WINDOWS_PROOF_NOTE, file=sys.stderr)
         if self.cache is not None:
             for note in self.cache.notes:
                 say("Note", note, self.quiet)
@@ -14244,7 +14354,10 @@ class Prove:
         if self.json is not None:
             self.checked_list = self.checked_functions(order)
         for r in results:
-            say("Made", "the proved program %s" % self.path(r), False)
+            if self.is_windows_target:
+                say("Made", "the x86_64-windows verdict %s" % self.path(r), False)
+            else:
+                say("Made", "the proved program %s" % self.path(r), False)
         active_feats = ["%s: %s" % (n, ", ".join(self.project.crate_features(n)))
                         for n in order if self.project.crate_features(n)]
         if active_feats:
@@ -14257,9 +14370,9 @@ class Prove:
               "logic and the standard library's proofs, which are %s. It says that the code meets its "
               "contracts (`requires`, `ensures`, and specs/ if there is one), and nothing about whether they say enough: read them." % what,
               file=sys.stderr)
-        if IS_WINDOWS:
-            print("note: this proof ran natively on Windows and proved the contracts and %s verdict; "
-                  "Windows `.exe` binaries from `build`/`run` remain unproved until Windows is modeled."
+        if IS_WINDOWS and not self.is_windows_target:
+            print("note: this proof ran natively on Windows for %s; pass `--target x86_64-windows` "
+                  "(with optional `--link-exe`) to check an x86_64-windows MIR verdict and link with `--verdict`."
                   % PROOF_TARGET, file=sys.stderr)
         if source_dialect(self.project.folder) == "rust":
             print(RUST_DIALECT_NOTE, file=sys.stderr)
@@ -14567,9 +14680,11 @@ class JsonReport:
 
     def finish(self, verdict, exit_status, message=None, assumed=None, may_lack=False, alone=None, tests_not_run=None,
                tests_not_proved=None, tests_may_be_more=False, taken=None, axioms=None,
-               contract_warnings=None, contract_lint_skipped=False, unconfined=None, without_contract=None, checked=None):
+               contract_warnings=None, contract_lint_skipped=False, unconfined=None, without_contract=None, checked=None,
+               target=None):
         line = {"reason": "prove-finished", "verdict": verdict, "exit_status": exit_status,
-                "goals": self.goals, "errors": self.errors, "message": message}
+                "goals": self.goals, "errors": self.errors, "message": message,
+                "target": target or PROOF_TARGET}
         if axioms:  # the logic axioms that the proof accepted (see `status`)
             line["axioms"] = sorted(axioms)
         if assumed:  # `proved` is up to these: their contracts are axioms (see `status`)
@@ -15720,7 +15835,8 @@ def _prove_json_end(job, wants_json, verdict, exit_status, message=None, assumed
                   tests_not_run=tests_not_run, tests_not_proved=tests_not_proved, tests_may_be_more=tests_may_be_more,
                   taken=sorted(job.kept.taken) if job is not None else None, axioms=axioms,
                   contract_warnings=contract_warnings, contract_lint_skipped=contract_lint_skipped,
-                  unconfined=unconfined, without_contract=without_contract, checked=checked)
+                  unconfined=unconfined, without_contract=without_contract, checked=checked,
+                  target=getattr(job, "proof_target", None) if job is not None else None)
 
 
 def _prove_fill(args, job):
@@ -24044,6 +24160,15 @@ def main():
                    "proof steps. The proof then trusts whoever can write to DIR; the program's verdict is always made")
     p.add_argument("--check-kit", action="store_true", help="only check the files of the kit "
                    "against its KIT.json")
+    p.add_argument("--target", choices=SUPPORTED_PROOF_TARGETS, default=PROOF_TARGET,
+                   help="proof target: x86_64-linux (default) or x86_64-windows (MIR verdict using "
+                   "checked_windows_logic + WinLoad/WinCall ABI models)")
+    p.add_argument("--axiom", action="append", default=[], metavar="PATH",
+                   help="with --target x86_64-windows, allow foreign Win64 contract axiom PATH "
+                   "(e.g. winapi or winapi::CreateFileW); repeatable")
+    p.add_argument("--link-exe", action="store_true",
+                   help="with --target x86_64-windows, also link target/prove/bin/<name>.exe via "
+                   "`rattle build --target x86_64-windows --verdict` (no --unproved)")
     p.add_argument("--step-limit", type=int, metavar="COUNT",
                    help="allow COUNT AnTT steps per task while proving the package")
     p.add_argument("--message-format", choices=("human", "json"), default="human",

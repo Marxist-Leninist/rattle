@@ -36,7 +36,7 @@ fn run(words: &[String]) -> Result<(), String> {
     let arguments = Arguments::parse(words)?;
     if !matches!(arguments.step, Step::Link) || !arguments.platform.is_windows() {
         return Err(String::from(
-            "error: this program does one step, `link --unproved --target x86_64-windows`",
+            "error: this program does one step, `link --target x86_64-windows` (with `--verdict FILE` or `--unproved`)",
         ));
     }
     disk::remove_old_output(arguments.output)?;
@@ -50,6 +50,10 @@ fn run(words: &[String]) -> Result<(), String> {
 /// `main` reaches afterwards: `std` for Windows declares all of its imports, and most of them are not the program's.
 #[unconfined]
 fn link(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
+    let verdict_text = match arguments.verdict {
+        Some(path) => Some(disk::read_windows_verdict(path, arguments.crate_name)?),
+        None => None,
+    };
     let image = match arguments.image {
         Some(path) => Some(read_image(path)?),
         None => None,
@@ -64,7 +68,13 @@ fn link(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
 
     let outcome = disk::write_executable(arguments.output, &program);
     parallel::leave(pool, program.into_runs());
-    outcome
+    outcome?;
+    if let Some(text) = verdict_text {
+        let sidecar = disk::verdict_beside(arguments.output);
+        let combined = disk::format_windows_exe_verdict(arguments.output, &text);
+        disk::write(&sidecar, combined.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// The DLL at `path`. A file that is not an x86-64 DLL, or that has a broken export table, is an error with a message.

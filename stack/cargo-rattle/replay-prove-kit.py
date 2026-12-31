@@ -61,7 +61,9 @@ def check_commit(compiler, commit, unstamped):
 
 def copy_texts(kit, data, new):
     """Copies what the steps read of the kit KIT to NEW, and only then checks it: from here on nothing outside can change it."""
-    names = ("logic.hashes", "linux_logic.hashes", "recipe.json")
+    names = ["logic.hashes", "linux_logic.hashes", "recipe.json"]
+    if (kit / "windows_logic.hashes").is_file():
+        names.append("windows_logic.hashes")
     texts = {rel: entry for rel, entry in data["files"].items() if rel in names or rel.startswith("source/")}
     for rel in texts:
         if not cargo_rattle._kit_path_ok(rel) or rel.casefold().startswith("source/" + packer.BIN.split("/")[0]):
@@ -172,12 +174,15 @@ def main(argv=None):
         work, new = Path(folder) / "root", Path(folder) / "kit"
         kit = copy_texts(source, data, new)
         shutil.copytree(new / "source", work)
-        for name in ("logic.hashes", "linux_logic.hashes"):
+        replay_hashes = ["logic.hashes", "linux_logic.hashes"]
+        if (new / "windows_logic.hashes").is_file():
+            replay_hashes.append("windows_logic.hashes")
+        for name in replay_hashes:
             packer.copy_file(new / name, work / BIN / "bazel" / name)
         held = replay(compiler, work, kit.recipe, args.jobs)
         kit.verify()
         held.update({path.name: hashes(path) for path in (new / "source").iterdir()})
-        held.update({"%s/bazel/%s" % (BIN, name): hashes(new / name) for name in ("logic.hashes", "linux_logic.hashes")})
+        held.update({"%s/bazel/%s" % (BIN, name): hashes(new / name) for name in replay_hashes})
         packer.copy_results(work / BIN, new)
         for path, was in held.items():
             if hashes(work / path) != was:

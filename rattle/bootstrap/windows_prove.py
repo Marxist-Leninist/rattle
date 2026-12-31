@@ -688,6 +688,10 @@ def main() -> None:
     p_prove.add_argument("--axiom", action="append", default=[],
                          help="Allowed foreign axiom path (e.g. winapi or winapi::CreateFileW)")
     p_prove.add_argument("--output", type=Path, help="Output verdict file path (default: <work-dir>/out/<name>.verdict)")
+    p_prove.add_argument("--link-exe", type=Path, help="Also link a verified Windows .exe with `rattle build --target x86_64-windows --verdict` (no --unproved)")
+    p_prove.add_argument("--std-dir", type=Path, help="Prebuilt std/ folder beside rattle.exe for --link-exe (default: <rattle-dir>/std)")
+    p_prove.add_argument("--check-pe", action="store_true", help="With --link-exe, verify the built .exe headers/imports against WinLoad.Parse via check_image.py + antt")
+    p_prove.add_argument("--antt", type=Path, help="Path to antt executable for --check-pe (default: antt beside --rattle or on PATH)")
 
     args = ap.parse_args()
     rattle_exe = args.rattle.resolve()
@@ -724,6 +728,51 @@ def main() -> None:
         run_verdict(rattle_exe, mname, theorems, args.axiom, verdict_out, h, libs, chk, args.threads, check=True)
         print(f"\n=== VERDICT WRITTEN TO {verdict_out} ===")
         print(verdict_out.read_text(encoding="utf-8"))
+        if args.link_exe:
+            exe_out = args.link_exe.resolve()
+            exe_out.parent.mkdir(parents=True, exist_ok=True)
+            std_dir = (args.std_dir.resolve() if args.std_dir else (rattle_exe.parent / "std"))
+            build_cmd = [
+                str(rattle_exe), "build", "--target", "x86_64-windows", "--baseline",
+                "--verdict", str(verdict_out),
+                "--library-crates", "core,os,access,heap,global,alloc,std",
+                "--crate-name", mname,
+                "--output", str(exe_out),
+            ]
+            for std_name in ("core", "os", "access", "heap", "global", "alloc", "std"):
+                rti = std_dir / f"{std_name}.rti"
+                if rti.is_file():
+                    build_cmd.append(f"{std_name}={rti}")
+            for dname, ddir in args.dep:
+                dep_root = ddir / "src/lib.rt"
+                build_cmd.append(f"{dname}={dep_root}")
+            main_root = mdir / "src/main.rt"
+            build_cmd.append(f"{mname}={main_root}")
+            print(f"[prove] linking verified Windows executable `{exe_out}` with --verdict (no --unproved)...", flush=True)
+            res = subprocess.run(build_cmd, capture_output=True, text=True)
+            if res.stdout:
+                print(res.stdout, end="", flush=True)
+            if res.stderr:
+                print(res.stderr, end="", file=sys.stderr, flush=True)
+            if res.returncode != 0:
+                sys.exit(f"error: verified Windows link failed (exit {res.returncode})")
+            if args.check_pe:
+                check_py = rattle_dir.parent / "win-model/win-load/trace/check_image.py"
+                antt_bin = args.antt.resolve() if args.antt else (rattle_exe.parent / ("antt.exe" if os.name == "nt" else "antt"))
+                if not antt_bin.is_file():
+                    found_antt = shutil.which("antt")
+                    antt_bin = Path(found_antt) if found_antt else antt_bin
+                if not check_py.is_file():
+                    sys.exit(f"error: --check-pe requested but {check_py} not found")
+                if not antt_bin.is_file():
+                    sys.exit(f"error: --check-pe requested but antt executable not found at {antt_bin}")
+                pe_dir = out_dir / "pe-check"
+                if pe_dir.exists():
+                    shutil.rmtree(pe_dir)
+                print(f"[prove] checking real PE bytes of `{exe_out}` with WinLoad.Parse...", flush=True)
+                subprocess.run([sys.executable, str(check_py), str(exe_out), str(pe_dir)], check=True)
+                subprocess.run([str(antt_bin), "check", "-j", str(args.threads), str(pe_dir / "src")], check=True)
+                print(f"[prove] PASS: `{exe_out}` accepted by machine-checked WinLoad.Parse!", flush=True)
 
 
 if __name__ == "__main__":

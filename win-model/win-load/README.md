@@ -23,6 +23,7 @@ Paths are under `antt/WinLoad/`. The files in `lean/WinLoad/` have the same name
 | Parse | The parser |
 | Loading | The process, `Documented`, `Assumed` and `WhenLoaded` |
 | Proofs | What `docs/CLAIM.md` lists as proved |
+| MappedImage | Bridges Rattle's five-section `mapped_image` PE32+ layout (`.ptrs`, `.rdata`, `.text`, `.data`, `.idata`) to `parse`, `Checked`, `byte_at_start`, and 6 planted faults |
 | Tests | A small file that is accepted, 42 faults that are refused, each for its reason, and 3 claims that the model must not make |
 
 To trust the model, read the files before `Proofs`.
