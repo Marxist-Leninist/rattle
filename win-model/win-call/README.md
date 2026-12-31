@@ -30,6 +30,7 @@ Paths are under `antt/WinCall/`. The files in `lean/WinCall/` have the same name
 | During | What may happen to memory in the call, `LeftAlone`, and `Starts` |
 | After | The registers at the return, and `KeepsMode` |
 | Call | `Returns` and `InProcess` |
+| FileArguments | Synchronous ReadFile and WriteFile calls, including the count and the null fifth argument. Only in AnTT |
 | Proofs | The theorems below |
 | Example | A call of `WriteFile`, with five arguments, from start to return. Only in AnTT |
 | Faults | Wrong calls and wrong functions that the statement refuses. Five of the nine are only in AnTT |
@@ -40,6 +41,7 @@ In AnTT:
 
 - **`word_kept`, `rbx_kept`**: after the call, a word of the caller's frame above the shadow space and the arguments reads as before, and so does `rbx`. The word must not lie in a buffer that the call writes, and must be left alone by others (`LeftAlone`): no other thread writes it, or has a store to it in its buffer.
 - **`fifth_argument`**: the fifth argument lies at `rsp + 32` at the call.
+- **`read_arguments`, `write_arguments`** establish the `Before.arguments` field for arbitrary synchronous transfers with a four-byte count cell. The caller still has to establish buffer validity, the stack layout, processor mode and separation. **`read_count`, `write_count`, `read_sync` and `write_sync`** recover the low 32-bit count and the null fifth argument from that field. **`read_result` and `write_result`** check the width of the return value against the two API rows.
 - **`starts`, `returns`, `in_process`**: the example meets the statement, so the statement can be met.
 - **`refuses_changed_rdi`, `refuses_unaligned`, `refuses_misaligned`, `refuses_forgotten`, `refuses_unreadable`, `refuses_stray_store`**: no call fits the statement if the function changes `rdi`, if `rsp` is off by 8, if the fifth argument is missing, if the program can't read the buffer that the function is to read, or if the function stores a byte in the caller's frame.
 - **`refuses_made_thread`, `refuses_another_call`**: `WriteFile` can't have made a thread, and a call can't return with the reply of a later call of the same thread. `allows_child` says that a thread which the call makes may begin before the call returns.

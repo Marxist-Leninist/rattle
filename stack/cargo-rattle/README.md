@@ -1,5 +1,7 @@
 # cargo rattle (command side)
 
+> This fork adds [`cargo-rattle prove-windows`](../../win-model/proof/README.md) for named x86-64 Windows machine-code contracts. Use the script in this checkout. Its scoped receipt is separate from the compiler's Linux verdict. The ordinary Windows build has no whole-program guarantee.
+
 The command half of [Rattle's package design](../../rfcs/0000-packages.md)
 (RFC `0000-packages.md`). AlxcBTW's `rattle/bazel/crates.bzl` is the fetch
 half: Bazel reads a package's manifest as data, checks the archive's sha256,

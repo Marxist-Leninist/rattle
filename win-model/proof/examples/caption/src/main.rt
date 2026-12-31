@@ -1,0 +1,621 @@
+// Audio and caption decisions for a line-oriented Windows worker.
+// Ten original contracts, plus checked helpers for bounded sample access.
+// Verify the final image independently of the source proof.
+#[inline(never)]
+#[total]
+pub fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64
+    requires { lo ≤ hi }
+    ensures {
+        (lo ≤ result) ×
+        (result ≤ hi) ×
+        (((lo ≤ x) × (x ≤ hi)) → result ≡ x) ×
+        ((x < lo) → result ≡ lo) ×
+        ((hi < x) → result ≡ hi)
+    }
+{
+    if x < lo { lo }
+    else if x > hi { hi }
+    else { x }
+}
+
+#[inline(never)]
+#[total]
+pub fn fir21_kaiser_decimate_u16(
+    s0: u64, s1: u64, s2: u64, s3: u64, s4: u64,
+    s5: u64, s6: u64, s7: u64, s8: u64, s9: u64,
+    s10: u64,
+    s11: u64, s12: u64, s13: u64, s14: u64, s15: u64,
+    s16: u64, s17: u64, s18: u64, s19: u64, s20: u64,
+) -> u64
+    requires {
+        (s0 ≤ 65535) × (s1 ≤ 65535) × (s2 ≤ 65535) × (s3 ≤ 65535) × (s4 ≤ 65535) ×
+        (s5 ≤ 65535) × (s6 ≤ 65535) × (s7 ≤ 65535) × (s8 ≤ 65535) × (s9 ≤ 65535) ×
+        (s10 ≤ 65535) ×
+        (s11 ≤ 65535) × (s12 ≤ 65535) × (s13 ≤ 65535) × (s14 ≤ 65535) × (s15 ≤ 65535) ×
+        (s16 ≤ 65535) × (s17 ≤ 65535) × (s18 ≤ 65535) × (s19 ≤ 65535) × (s20 ≤ 65535)
+    }
+    ensures {
+        (result ≤ 65535)
+    }
+{
+    let pos: u64 =
+        25 * (s0 + s20)
+        + 96 * (s1 + s19)
+        + 108 * (s2 + s18)
+        + 1561 * (s7 + s13)
+        + 4713 * (s8 + s12)
+        + 7673 * (s9 + s11)
+        + 8892 * s10;
+    let neg: u64 =
+        130 * (s3 + s17)
+        + 641 * (s4 + s16)
+        + 1008 * (s5 + s15)
+        + 459 * (s6 + s14);
+    let num: u64 = pos + 536887296 - neg;
+    let q: u64 = num / 32768;
+    if q <= 16384 {
+        0
+    } else if q >= 81919 {
+        65535
+    } else {
+        q - 16384
+    }
+}
+
+#[inline(never)]
+#[total]
+pub fn fir21_dc_identity(c: u64) -> u64
+    requires { c ≤ 65535 }
+    ensures { result ≡ c }
+{
+    let pos: u64 = 37244 * c;
+    let neg: u64 = 4476 * c;
+    let num: u64 = pos + 536887296 - neg;
+    let q: u64 = num / 32768;
+    if q <= 16384 {
+        0
+    } else if q >= 81919 {
+        65535
+    } else {
+        q - 16384
+    }
+}
+
+#[inline(never)]
+#[total]
+pub fn vad_update_noise_floor(noise_q16: u64, frame_rms_q16: u64, is_speech: bool) -> u64
+    requires {
+        (60 ≤ noise_q16) × (noise_q16 ≤ 4500) ×
+        (frame_rms_q16 ≤ 65535)
+    }
+    ensures {
+        (60 ≤ result) ×
+        (result ≤ 4500) ×
+        ((is_speech ≡ true) → result ≡ noise_q16)
+    }
+{
+    if is_speech {
+        noise_q16
+    } else {
+        let next: u64 = (15 * noise_q16 + frame_rms_q16) / 16;
+        clamp_u64(next, 60, 4500)
+    }
+}
+
+#[inline(never)]
+#[total]
+pub fn vad_onset_thresh(noise_q16: u64, base_thresh_q16: u64) -> u64
+    requires {
+        (60 ≤ noise_q16) × (noise_q16 ≤ 4500) ×
+        (40 ≤ base_thresh_q16) × (base_thresh_q16 ≤ 10000)
+    }
+    ensures {
+        (base_thresh_q16 ≤ result) ×
+        ((noise_q16 * 22) / 10 ≤ result) ×
+        (result ≤ 10000)
+    }
+{
+    let n_th: u64 = (noise_q16 * 22) / 10;
+    if n_th > base_thresh_q16 { n_th } else { base_thresh_q16 }
+}
+
+#[inline(never)]
+#[total]
+pub fn vad_sustain_thresh(noise_q16: u64, base_thresh_q16: u64) -> u64
+    requires {
+        (60 ≤ noise_q16) × (noise_q16 ≤ 4500) ×
+        (40 ≤ base_thresh_q16) × (base_thresh_q16 ≤ 10000)
+    }
+    ensures {
+        ((base_thresh_q16 * 7) / 10 ≤ result) ×
+        ((noise_q16 * 15) / 10 ≤ result) ×
+        (result ≤ 10000)
+    }
+{
+    let b_s: u64 = (base_thresh_q16 * 7) / 10;
+    let n_s: u64 = (noise_q16 * 15) / 10;
+    if n_s > b_s { n_s } else { b_s }
+}
+
+#[inline(never)]
+#[total]
+pub fn vad_classify_frame(
+    rms_q16: u64,
+    noise_q16: u64,
+    base_thresh_q16: u64,
+    prev_speech: bool,
+) -> bool
+    requires {
+        (rms_q16 ≤ 65535) ×
+        (60 ≤ noise_q16) × (noise_q16 ≤ 4500) ×
+        (40 ≤ base_thresh_q16) × (base_thresh_q16 ≤ 10000)
+    }
+    ensures {
+        (((prev_speech ≡ false) × (base_thresh_q16 ≤ rms_q16) × ((noise_q16 * 22) / 10 ≤ rms_q16)) → result ≡ true) ×
+        (((prev_speech ≡ true) × ((base_thresh_q16 * 7) / 10 ≤ rms_q16) × ((noise_q16 * 15) / 10 ≤ rms_q16)) → result ≡ true) ×
+        ((rms_q16 < (base_thresh_q16 * 7) / 10) → result ≡ false) ×
+        ((rms_q16 < (noise_q16 * 15) / 10) → result ≡ false)
+    }
+{
+    let n_on: u64 = (noise_q16 * 22) / 10;
+    let onset: u64 = if n_on > base_thresh_q16 { n_on } else { base_thresh_q16 };
+    let b_s: u64 = (base_thresh_q16 * 7) / 10;
+    let n_s: u64 = (noise_q16 * 15) / 10;
+    let sustain: u64 = if n_s > b_s { n_s } else { b_s };
+    if prev_speech {
+        rms_q16 >= sustain
+    } else {
+        rms_q16 >= onset
+    }
+}
+
+#[inline(never)]
+#[total]
+pub fn segment_action(
+    speech_frames: u64,
+    silent_frames: u64,
+    total_frames: u64,
+    min_speech_frames: u64,
+    final_silence_frames: u64,
+    soft_max_frames: u64,
+    hard_max_frames: u64,
+    dip_silence_frames: u64,
+) -> u64
+    requires {
+        (speech_frames ≤ 2000) ×
+        (silent_frames ≤ 2000) ×
+        (total_frames ≤ 2000) ×
+        (1 ≤ min_speech_frames) × (min_speech_frames ≤ 200) ×
+        (1 ≤ final_silence_frames) × (final_silence_frames ≤ 200) ×
+        (1 ≤ dip_silence_frames) × (dip_silence_frames ≤ final_silence_frames) ×
+        (min_speech_frames ≤ soft_max_frames) × (soft_max_frames ≤ hard_max_frames) × (hard_max_frames ≤ 1000)
+    }
+    ensures {
+        (result ≤ 4) ×
+        ((speech_frames < min_speech_frames) → ((result ≢ 1) × (result ≢ 2) × (result ≢ 3))) ×
+        (((min_speech_frames ≤ speech_frames) × (hard_max_frames ≤ total_frames)) → ((1 ≤ result) × (result ≤ 3))) ×
+        (((min_speech_frames ≤ speech_frames) × (final_silence_frames ≤ silent_frames)) → result ≡ 1)
+    }
+{
+    if speech_frames < min_speech_frames {
+        if silent_frames >= final_silence_frames { 4 } else { 0 }
+    } else if silent_frames >= final_silence_frames {
+        1
+    } else if total_frames >= soft_max_frames && silent_frames >= dip_silence_frames {
+        2
+    } else if total_frames >= hard_max_frames {
+        3
+    } else {
+        0
+    }
+}
+
+#[inline(never)]
+#[total]
+pub fn lang_hysteresis_step(
+    pinned_lang: u64,
+    cur_lang: u64,
+    det_lang: u64,
+    det_prob_pct: u64,
+    streak: u64,
+) -> u64
+    requires {
+        (pinned_lang ≤ 4) ×
+        (1 ≤ cur_lang) × (cur_lang ≤ 4) ×
+        (det_lang ≤ 9) ×
+        (det_prob_pct ≤ 100) ×
+        (streak ≤ 100)
+    }
+    ensures {
+        (1 ≤ result) × (result ≤ 4) ×
+        ((pinned_lang ≢ 0) → result ≡ pinned_lang) ×
+        (((pinned_lang ≡ 0) × (det_lang ≡ 0)) → result ≡ cur_lang) ×
+        (((pinned_lang ≡ 0) × (5 ≤ det_lang)) → result ≡ cur_lang)
+    }
+{
+    if pinned_lang != 0 {
+        pinned_lang
+    } else if det_lang == 0 || det_lang >= 5 {
+        cur_lang
+    } else if det_lang == cur_lang {
+        cur_lang
+    } else if det_prob_pct >= 88 {
+        det_lang
+    } else if streak >= 2 && det_prob_pct >= 72 {
+        det_lang
+    } else {
+        cur_lang
+    }
+}
+
+#[inline(never)]
+#[total]
+pub fn caption_guard_verdict(
+    char_count: u64,
+    audio_ms: u64,
+    avg_logprob_neg_milli: u64,
+    no_speech_pct: u64,
+    compression_x100: u64,
+    target_script_pct: u64,
+    require_target_script: bool,
+    is_known_hallucination: bool,
+    is_repeat_loop: bool,
+) -> u64
+    requires {
+        (char_count ≤ 10000) ×
+        (audio_ms ≤ 60000) ×
+        (avg_logprob_neg_milli ≤ 10000) ×
+        (no_speech_pct ≤ 100) ×
+        (compression_x100 ≤ 10000) ×
+        (target_script_pct ≤ 100)
+    }
+    ensures {
+        (result ≤ 8) ×
+        ((char_count ≡ 0) → result ≡ 1) ×
+        ((is_known_hallucination ≡ true) → result ≢ 0) ×
+        ((is_repeat_loop ≡ true) → result ≢ 0) ×
+        ((78 ≤ no_speech_pct) → result ≢ 0) ×
+        ((1150 ≤ avg_logprob_neg_milli) → result ≢ 0) ×
+        ((240 ≤ compression_x100) → result ≢ 0) ×
+        (((500 ≤ audio_ms) × (audio_ms * 45 < char_count * 1000)) → result ≢ 0) ×
+        (((require_target_script ≡ true) × (4 ≤ char_count) × (target_script_pct < 25)) → result ≢ 0)
+    }
+{
+    if char_count == 0 {
+        1
+    } else if is_known_hallucination {
+        2
+    } else if is_repeat_loop {
+        3
+    } else if no_speech_pct >= 78 {
+        4
+    } else if avg_logprob_neg_milli >= 1150 {
+        5
+    } else if compression_x100 >= 240 {
+        6
+    } else if audio_ms >= 500 && char_count * 1000 > audio_ms * 45 {
+        7
+    } else if require_target_script && char_count >= 4 && target_script_pct < 25 {
+        8
+    } else {
+        0
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Unconfined runtime I/O shell (persistent stdio worker + self-test)
+// Every DSP sample, VAD update, segment boundary, language switch, and guard
+// verdict executes the formally proved #[total] functions above.
+// -----------------------------------------------------------------------------
+
+#[unconfined]
+fn hex_nibble(b: u8) -> u64 {
+    if b >= 48 && b <= 57 { (b - 48) as u64 }
+    else if b >= 97 && b <= 102 { (b - 87) as u64 }
+    else if b >= 65 && b <= 70 { (b - 55) as u64 }
+    else { 0 }
+}
+
+#[unconfined]
+fn hex_char(v: u64) -> u8 {
+    let n = (v & 15) as u8;
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+#[unconfined]
+fn parse_u64_slice(bs: &[u8], start: usize, end: usize) -> u64 {
+    let mut val: u64 = 0;
+    let mut i: usize = start;
+    while i < end && i < bs.len() {
+        let b = bs[i];
+        if b >= 48 && b <= 57 {
+            let digit = (b - 48) as u64;
+            if val > 1844674407370955161 { return 18446744073709551615; }
+            if val == 1844674407370955161 && digit > 5 { return 18446744073709551615; }
+            val = val * 10 + digit;
+        }
+        i = i + 1;
+    }
+    val
+}
+
+#[unconfined]
+fn isqrt_u64(n: u64) -> u64 {
+    if n == 0 { return 0; }
+    let mut x: u64 = n;
+    let mut y: u64 = x / 2 + x % 2;
+    while y > 0 && y < x {
+        x = y;
+        let other = n / x;
+        y = x / 2 + other / 2 + (x % 2 + other % 2) / 2;
+    }
+    x
+}
+
+#[unconfined]
+fn split_tokens(bs: &[u8]) -> Vec<(usize, usize)> {
+    let mut toks: Vec<(usize, usize)> = Vec::new();
+    let n = bs.len();
+    let mut i: usize = 0;
+    while i < n {
+        while i < n && (bs[i] == 32 || bs[i] == 9 || bs[i] == 10 || bs[i] == 13) {
+            i = i + 1;
+        }
+        if i >= n { break; }
+        let st = i;
+        while i < n && bs[i] != 32 && bs[i] != 9 && bs[i] != 10 && bs[i] != 13 {
+            i = i + 1;
+        }
+        toks.push((st, i));
+    }
+    toks
+}
+
+#[total]
+fn sample(values: &[u64], idx: usize) -> u64
+    ensures { result ≤ 65535 }
+{
+    if idx >= values.len() { return 32768; }
+    let v = values[idx];
+    if v > 65535 { 65535 } else { v }
+}
+
+#[unconfined]
+fn put_sample(values: &mut [u64], idx: usize, v: u64) {
+    if idx < values.len() { values[idx] = v; }
+}
+
+#[unconfined]
+fn run_self_test() {
+    let dc = fir21_dc_identity(32768);
+    let dc_hi = fir21_dc_identity(50000);
+    if vad_onset_thresh(200, 180) != 440 || vad_sustain_thresh(200, 180) != 300 {
+        println!("ERR thresholds");
+        return;
+    }
+    let nf = vad_update_noise_floor(200, 120, false);
+    let sp_on = vad_classify_frame(600, 200, 180, false);
+    let sp_off = vad_classify_frame(100, 200, 180, true);
+    let seg = segment_action(6, 5, 11, 4, 5, 50, 80, 2);
+    let lang = lang_hysteresis_step(1, 1, 9, 99, 5);
+    let gd_ok = caption_guard_verdict(18, 2500, 320, 12, 130, 85, true, false, false);
+    let gd_ko = caption_guard_verdict(10, 2000, 400, 10, 120, 0, true, false, false);
+    let gd_hal = caption_guard_verdict(9, 2000, 300, 10, 120, 90, false, true, false);
+    println!("RATTLE_KERNEL_OK dc={} dc_hi={} nf={} sp_on={} sp_off={} seg={} lang={} gd_ok={} gd_ko={} gd_hal={}",
+        dc, dc_hi, nf, sp_on, sp_off, seg, lang, gd_ok, gd_ko, gd_hal);
+}
+
+#[unconfined]
+fn run_worker() {
+    let mut ring: Vec<u64> = Vec::new();
+    let mut k: usize = 0;
+    while k < 20 {
+        ring.push(32768);
+        k = k + 1;
+    }
+    let mut noise_q16: u64 = 120;
+    let mut prev_speech: bool = false;
+    let mut in_utt: bool = false;
+    let mut speech_frames: u64 = 0;
+    let mut silent_frames: u64 = 0;
+    let mut total_frames: u64 = 0;
+    let mut out_hex: Vec<u8> = Vec::new();
+    let mut buf: Vec<u64> = Vec::new();
+
+    println!("READY rattle_caption_core v1 proved_funcs=10");
+
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read_res = std::io::stdin().read_line(&mut line);
+        let n_read = match read_res {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if n_read == 0 {
+            break;
+        }
+        let bs = line.as_bytes();
+        let toks = split_tokens(bs);
+        if toks.len() == 0 {
+            continue;
+        }
+        let (t0s, t0e) = toks[0];
+        if t0s > t0e || t0e > bs.len() { println!("ERR command"); continue; }
+        let cmd_len = t0e - t0s;
+
+        // QUIT
+        if cmd_len == 4 && bs[t0s] == 81 && bs[t0s + 1] == 85 {
+            println!("BYE");
+            break;
+        }
+
+        // RESET
+        if cmd_len == 5 && bs[t0s] == 82 && bs[t0s + 1] == 69 {
+            let mut r: usize = 0;
+            while r < 20 {
+                put_sample(&mut ring, r, 32768);
+                r = r + 1;
+            }
+            noise_q16 = 120;
+            prev_speech = false;
+            in_utt = false;
+            speech_frames = 0;
+            silent_frames = 0;
+            total_frames = 0;
+            println!("OK_RESET");
+            continue;
+        }
+
+        // GUARD pinned cur det prob streak chars ms lp_neg ns_pct comp_x100 script_pct req_script is_hal is_rep
+        if cmd_len == 5 && bs[t0s] == 71 && bs[t0s + 1] == 85 && toks.len() >= 15 {
+            let pinned = clamp_u64(parse_u64_slice(bs, toks[1].0, toks[1].1), 0, 4);
+            let cur = clamp_u64(parse_u64_slice(bs, toks[2].0, toks[2].1), 1, 4);
+            let det = clamp_u64(parse_u64_slice(bs, toks[3].0, toks[3].1), 0, 9);
+            let prob = clamp_u64(parse_u64_slice(bs, toks[4].0, toks[4].1), 0, 100);
+            let streak = clamp_u64(parse_u64_slice(bs, toks[5].0, toks[5].1), 0, 100);
+            let chars = clamp_u64(parse_u64_slice(bs, toks[6].0, toks[6].1), 0, 10000);
+            let ms = clamp_u64(parse_u64_slice(bs, toks[7].0, toks[7].1), 0, 60000);
+            let lp_neg = clamp_u64(parse_u64_slice(bs, toks[8].0, toks[8].1), 0, 10000);
+            let ns_pct = clamp_u64(parse_u64_slice(bs, toks[9].0, toks[9].1), 0, 100);
+            let comp = clamp_u64(parse_u64_slice(bs, toks[10].0, toks[10].1), 0, 10000);
+            let script_pct = clamp_u64(parse_u64_slice(bs, toks[11].0, toks[11].1), 0, 100);
+            let req_script = parse_u64_slice(bs, toks[12].0, toks[12].1) != 0;
+            let is_hal = parse_u64_slice(bs, toks[13].0, toks[13].1) != 0;
+            let is_rep = parse_u64_slice(bs, toks[14].0, toks[14].1) != 0;
+
+            let r_lang = lang_hysteresis_step(pinned, cur, det, prob, streak);
+            let verdict = caption_guard_verdict(
+                chars, ms, lp_neg, ns_pct, comp, script_pct, req_script, is_hal, is_rep
+            );
+            println!("GOK {} {}", r_lang, verdict);
+            continue;
+        }
+
+        // DSP base_thresh min_sp fin_sil soft_max hard_max dip_sil hex_u16_samples
+        if cmd_len == 3 && bs[t0s] == 68 && bs[t0s + 1] == 83 && bs[t0s + 2] == 80 && toks.len() >= 8 {
+            let base_th = clamp_u64(parse_u64_slice(bs, toks[1].0, toks[1].1), 40, 10000);
+            let min_sp = clamp_u64(parse_u64_slice(bs, toks[2].0, toks[2].1), 1, 200);
+            let fin_sil = clamp_u64(parse_u64_slice(bs, toks[3].0, toks[3].1), 1, 200);
+            let soft_max_raw = clamp_u64(parse_u64_slice(bs, toks[4].0, toks[4].1), min_sp, 1000);
+            let hard_max = clamp_u64(parse_u64_slice(bs, toks[5].0, toks[5].1), soft_max_raw, 1000);
+            let dip_sil = clamp_u64(parse_u64_slice(bs, toks[6].0, toks[6].1), 1, fin_sil);
+            let (hs, he) = toks[7];
+            if hs > he || he > bs.len() { println!("ERR frame"); continue; }
+            let n_hex = he - hs;
+            if n_hex % 4 != 0 { println!("ERR frame"); continue; }
+            let n_in = n_hex / 4;
+
+            buf.clear();
+            let mut r: usize = 0;
+            while r < 20 {
+                buf.push(sample(&ring, r));
+                r = r + 1;
+            }
+            let mut idx: usize = 0;
+            while idx < n_in {
+                let p = hs + idx * 4;
+                if p + 3 >= bs.len() { return; }
+                let v = (hex_nibble(bs[p]) << 12)
+                    | (hex_nibble(bs[p + 1]) << 8)
+                    | (hex_nibble(bs[p + 2]) << 4)
+                    | hex_nibble(bs[p + 3]);
+                buf.push(clamp_u64(v, 0, 65535));
+                idx = idx + 1;
+            }
+
+            // Update 20-sample overlap ring from tail of buf
+            let total_b = buf.len();
+            if total_b >= 20 {
+                let mut u: usize = 0;
+                while u < 20 {
+                    put_sample(&mut ring, u, sample(&buf, total_b - 20 + u));
+                    u = u + 1;
+                }
+            }
+
+            // 3:1 anti-aliased decimation via proved 21-tap Q15 Kaiser FIR
+            out_hex.clear();
+            let n_out = n_in / 3;
+            let mut sum_sq: u64 = 0;
+            let mut o: usize = 0;
+            while o < n_out {
+                let c = o * 3;
+                let y = fir21_kaiser_decimate_u16(
+                    sample(&buf, c), sample(&buf, c + 1), sample(&buf, c + 2), sample(&buf, c + 3), sample(&buf, c + 4),
+                    sample(&buf, c + 5), sample(&buf, c + 6), sample(&buf, c + 7), sample(&buf, c + 8), sample(&buf, c + 9),
+                    sample(&buf, c + 10),
+                    sample(&buf, c + 11), sample(&buf, c + 12), sample(&buf, c + 13), sample(&buf, c + 14), sample(&buf, c + 15),
+                    sample(&buf, c + 16), sample(&buf, c + 17), sample(&buf, c + 18), sample(&buf, c + 19), sample(&buf, c + 20),
+                );
+                let diff = if y >= 32768 { y - 32768 } else { 32768 - y };
+                let sq = diff * diff;
+                if sum_sq > 18446744073709551615 - sq { return; }
+                sum_sq = sum_sq + sq;
+                out_hex.push(hex_char(y >> 12));
+                out_hex.push(hex_char(y >> 8));
+                out_hex.push(hex_char(y >> 4));
+                out_hex.push(hex_char(y));
+                o = o + 1;
+            }
+
+            // Compute RMS in Q16 scale (0..65535 where 1.0 full-scale = 65535; diff is in 0..32768 so *2)
+            let rms_raw = if n_out > 0 { clamp_u64(isqrt_u64(sum_sq / (n_out as u64)), 0, 32768) * 2 } else { 0 };
+            let rms_q16 = clamp_u64(rms_raw, 0, 65535);
+
+            // Proved hysteresis VAD + adaptive noise floor
+            if noise_q16 < 60 || noise_q16 > 4500 { return; }
+            let is_sp = vad_classify_frame(rms_q16, noise_q16, base_th, prev_speech);
+            noise_q16 = vad_update_noise_floor(noise_q16, rms_q16, is_sp);
+            prev_speech = is_sp;
+
+            if is_sp {
+                in_utt = true;
+                if speech_frames < 2000 { speech_frames = speech_frames + 1; }
+                if total_frames < 2000 { total_frames = total_frames + 1; }
+                silent_frames = 0;
+            } else if in_utt {
+                if silent_frames < 2000 { silent_frames = silent_frames + 1; }
+                if total_frames < 2000 { total_frames = total_frames + 1; }
+            }
+
+            if speech_frames > 2000 || silent_frames > 2000 || total_frames > 2000 { return; }
+            let action = if in_utt {
+                segment_action(
+                    speech_frames, silent_frames, total_frames,
+                    min_sp, fin_sil, soft_max_raw, hard_max, dip_sil
+                )
+            } else {
+                0
+            };
+
+            if action != 0 {
+                in_utt = false;
+                speech_frames = 0;
+                silent_frames = 0;
+                total_frames = 0;
+                prev_speech = false;
+            }
+
+            let sp_i: u64 = if is_sp { 1 } else { 0 };
+            let hex_str = match String::from_utf8(out_hex.clone()) {
+                Ok(s) => s,
+                Err(_) => String::new(),
+            };
+            println!("DOK {} {} {} {} {}", rms_q16, noise_q16, sp_i, action, hex_str);
+            continue;
+        }
+
+        println!("ERR unknown");
+    }
+}
+
+#[unconfined]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 2 && args[1] == "--worker" {
+        run_worker();
+    } else {
+        run_self_test();
+    }
+}

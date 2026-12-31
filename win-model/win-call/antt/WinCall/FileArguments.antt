@@ -1,0 +1,88 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- The synchronous cases. The caller supplies a four-byte count cell
+-- and passes null as the fifth argument. The amount of room offered to
+-- Windows and the number of bytes to write are the same count as in r8.
+-- These lemmas establish Before.arguments. Buffer ownership, overlap,
+-- the stack and the processor mode are separate fields of Before.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌
+from WinCall.Before use ArgumentsAt, argumentWord
+from WinCall.Machine use bytesAt, gpr, wordAt
+from WinCall.Proofs use fifth_argument
+from WinCall.Widths use bitsFor, paramBits, resultBits
+from WinUser.Api use Api
+from WinUser.Rows use row
+from WinUser.Signature use Arg
+from X86.State.Regs use Gpr, UserRegs
+from native.List use length
+from std.List use List, [], ◌∷◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub readArgs : (handle count : ℕ) → List Arg
+readArgs h n = [ Arg.num h, Arg.room n, Arg.num n, Arg.room 4, Arg.null ]
+
+abbrev pub writeArgs : (handle : ℕ) (bytes : List ℕ) → List Arg
+writeArgs h bs = [ Arg.num h, Arg.bytes bs, Arg.num (length bs), Arg.room 4, Arg.null ]
+
+-- rsp is the register at the import, after the return address was pushed.
+abbrev pub lastWord : (see : ℕ → ℕ) (u : UserRegs) → ℕ
+lastWord see u = wordAt see ((gpr u Gpr.rsp + 8) + 32)
+
+pub read_arguments :
+    (see : ℕ → ℕ) (u : UserRegs) (h n : ℕ) →
+    gpr u Gpr.rcx % 2 ^ 64 ≡ h →
+    gpr u Gpr.r8 % 2 ^ 32 ≡ n →
+    lastWord see u ≡ 0 →
+    ArgumentsAt Api.ReadFile see u 0 (row Api.ReadFile).params (readArgs h n)
+unfolding row paramBits bitsFor argumentWord
+read_arguments see u h n handle count sync =
+    (handle, (tt, (count, (tt, (fifth_argument see u ∙ sync, tt)))))
+
+pub write_arguments :
+    (see : ℕ → ℕ) (u : UserRegs) (h : ℕ) (bs : List ℕ) →
+    gpr u Gpr.rcx % 2 ^ 64 ≡ h →
+    bytesAt see (gpr u Gpr.rdx) (length bs) ≡ bs →
+    gpr u Gpr.r8 % 2 ^ 32 ≡ length bs →
+    lastWord see u ≡ 0 →
+    ArgumentsAt Api.WriteFile see u 0 (row Api.WriteFile).params (writeArgs h bs)
+unfolding row paramBits bitsFor argumentWord
+write_arguments see u h bs handle contents count sync =
+    (handle, (contents, (count, (tt, (fifth_argument see u ∙ sync, tt)))))
+
+-- The converse rules exclude a non-null overlapped pointer and any
+-- disagreement between the count in r8d and the requested transfer.
+pub read_count :
+    (see : ℕ → ℕ) (u : UserRegs) (h n : ℕ) →
+    ArgumentsAt Api.ReadFile see u 0 (row Api.ReadFile).params (readArgs h n) →
+    gpr u Gpr.r8 % 2 ^ 32 ≡ n
+unfolding row paramBits bitsFor argumentWord
+read_count see u h n a = a.1.1.0
+
+pub write_count :
+    (see : ℕ → ℕ) (u : UserRegs) (h : ℕ) (bs : List ℕ) →
+    ArgumentsAt Api.WriteFile see u 0 (row Api.WriteFile).params (writeArgs h bs) →
+    gpr u Gpr.r8 % 2 ^ 32 ≡ length bs
+unfolding row paramBits bitsFor argumentWord
+write_count see u h bs a = a.1.1.0
+
+pub read_result : resultBits (row Api.ReadFile).returns ≡ 32
+unfolding row resultBits bitsFor
+read_result = refl
+
+pub write_result : resultBits (row Api.WriteFile).returns ≡ 32
+unfolding row resultBits bitsFor
+write_result = refl
+
+pub read_sync :
+    (see : ℕ → ℕ) (u : UserRegs) (h n : ℕ) →
+    ArgumentsAt Api.ReadFile see u 0 (row Api.ReadFile).params (readArgs h n) →
+    lastWord see u ≡ 0
+unfolding row paramBits bitsFor argumentWord
+read_sync see u h n a = sym (fifth_argument see u) ∙ a.1.1.1.1.0
+
+pub write_sync :
+    (see : ℕ → ℕ) (u : UserRegs) (h : ℕ) (bs : List ℕ) →
+    ArgumentsAt Api.WriteFile see u 0 (row Api.WriteFile).params (writeArgs h bs) →
+    lastWord see u ≡ 0
+unfolding row paramBits bitsFor argumentWord
+write_sync see u h bs a = sym (fifth_argument see u) ∙ a.1.1.1.1.0

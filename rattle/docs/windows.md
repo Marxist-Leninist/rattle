@@ -1,5 +1,7 @@
 # Rattle on Windows
 
+> This fork adds [`cargo-rattle prove-windows`](../../win-model/proof/README.md) for named x86-64 Windows machine-code contracts. Use the script in this checkout. Its scoped receipt is separate from the compiler's Linux verdict. The ordinary Windows build has no whole-program guarantee.
+
 > **Fork status (`Marxist-Leninist/rattle`, release `v2026.12.29-win-mir-verdict-gpu`):**
 > - **Prebuilt Windows x86-64 bundle available** via `.\tools\fetch-prebuilt.ps1` (`-O3 --profile` `rattle.exe`, native MSVC `/Brepro` `rattle_host.dll`, `emit_ptx.exe`, `gpu.exe`, `cargo-rattle.exe`, `windows_prove.py`, `std/`, `lib/`).
 > - **Native Windows MIR Verdicts (`rattle verdict --target x86_64-windows`)**: Enabled natively on Windows 11 (zero WSL, zero Bazel) via `rattle/logic/windows/{calls,host}` (`RattleWindows`, `RattleWindowsHost`) and [`rattle/bootstrap/windows_prove.py`](../bootstrap/windows_prove.py). Supports both `extern "win64"` programs with explicit `--axiom` contracts (e.g. `tests/windows/proved/sum`, matching `sum.verdict.txt` byte-for-byte) and 0-axiom pure-Rattle programs (e.g. `examples/transformer-v2/proved_core`).

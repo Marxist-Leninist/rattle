@@ -18,6 +18,7 @@ the index, by name (`cargo rattle add http`, rfcs/0000-packages.md, step 5).
                                 --image FILE: link against a Windows DLL or foreign image)
   cargo rattle run [-- ARGS]    build the program and run it (--image FILE supported)
   cargo rattle ptx              compile `#[kernel]` functions to NVIDIA PTX via `emit_ptx`
+  cargo rattle prove-windows FILE.exe   check named Windows machine-code contracts from this checkout
   cargo rattle prove            prove the package with the compiler package's proof kit
   cargo rattle antt-lsp         edit handwritten proofs with the crate's generated modules (Linux only)
   cargo rattle check            check the package and make no program
@@ -23426,12 +23427,44 @@ class _Parser(argparse.ArgumentParser):
         super().error(message)
 
 
+def cmd_prove_windows(args):
+    """Run the narrow PE checker from this checkout. Never run the target or any project script."""
+    here = Path(__file__).resolve().parent
+    if here.name != "cargo-rattle" or here.parent.name != "stack":
+        die("prove-windows needs the checkout's stack/cargo-rattle/cargo-rattle and win-model/proof")
+    helper = here.parent.parent / "win-model" / "proof" / "verify.py"
+    if not helper.is_file():
+        die("prove-windows needs win-model/proof/verify.py next to this checkout's stack/")
+    command = [sys.executable, "-I", "-B", str(helper)]
+    for field in ("source", "layout", "antt", "out"):
+        value = getattr(args, field)
+        if value is not None:
+            command.append("--" + field + "=" + value)
+    if args.json:
+        command.append("--json")
+    command.extend(["--", args.image])
+    sys.exit(subprocess.call(command))
+
+
 def main():
     ap = _Parser(prog="cargo rattle", description=__doc__.split("\n")[0])
     # Python 3.15 suggests commands after the usage by default. _Parser gives the hint first.
     ap.suggest_on_error = False
     ap.add_argument("--version", action="version", version="cargo rattle " + VERSION)
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser(
+        "prove-windows", help="check named x86-64 Windows machine-code contracts (checkout only)",
+        description="Check the given PE image against reviewed function boundaries and contracts. "
+                    "This command does not run the .exe, change a compiler verdict or certify a whole program. "
+                    "See win-model/proof/README.md for dependencies and assumptions.")
+    p.add_argument("image", metavar="FILE.exe", help="Windows x86-64 executable")
+    p.add_argument("--source", metavar="FILE.rt", help="standalone scalar contracts for a new build")
+    p.add_argument("--layout", metavar="MAP.json", help="reviewed entry points for exactly this source and image")
+    p.add_argument("--antt", metavar="FILE", help="AnTT executable, default: antt on PATH")
+    p.add_argument("--out", metavar="DIR", help="a new directory for the receipt, AnTT witnesses and solver queries")
+    p.add_argument("--json", action="store_true", help="print the scoped receipt as JSON")
+    p.set_defaults(fn=cmd_prove_windows)
 
     p = sub.add_parser("pack", help="make NAME-VERSION.zip from a folder; print its sha256")
     p.add_argument("folder", nargs="?", help="the package folder (default: .)")
