@@ -1,0 +1,334 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Formal zero-axiom mathematical theory of recurrent looped-transformer loop gates and
+-- anti-collapse invariants for Rattle PTX (`rattle_gpu_loop_gate_f32`,
+-- `rattle_gpu_loop_barrier_grad_f32`, `seq_mean_hinge_weights_f32`,
+-- `loop_gate_adamw_projected_f32`, and `depth_budget_rescale_f32`).
+--
+-- Proves six foundational properties over exact scaled natural arithmetic (1000 = 1.0):
+--   1. Smooth affine-sigmoid gate interiority, NaN->floor sanitization, and non-vanishing
+--      interior derivative (dg/dz > 0 everywhere on 0 < s < 1000; no hard-clamp dead zone).
+--   2. Singularity-free logit-space log-barrier anti-collapse equilibrium theorem:
+--      for EVERY finite loss-gradient bound M and EVERY lambda_b > 0, whenever
+--      m * delta * s + 2 * lambda_b * s < lambda_b * 1000, upward barrier restoration
+--      strictly dominates downward collapse pressure, while |dB/dz| <= lambda_b everywhere.
+--   3. Per-token monotonic hinge sign-flip collapse counterexample vs universal
+--      sequence-mean hinge sign preservation (plus ignore_index=-100 exact masking).
+--   4. Projected AdamW boundary-momentum anti-latch theorem (clears into-boundary latch,
+--      preserves escape momentum and interior momentum).
+--   5. Cumulative depth-budget spectral stability: rescaling guarantees sum g'_j <= B_max
+--      for ALL nonnegative gate vectors while leaving within-budget gates unchanged.
+--   6. Forever-training adaptive gate-LR governor bounds.
+--
+-- Zero axioms, zero holes, zero warnings.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Nat use mul-pos, mul-le-mul_left, mul-lt-mul_of_pos_left, mul-lt-mul_of_pos_right, div-mul-le_self, div-lt_iff_lt-mul, div-le_of_le-mul, le-div_iff_mul-le, lt_of_mul-lt-mul_left, mul-add, add-mul, mul_comm
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, true, cond
+from std.Path use refl, ◌≡◌
+
+pub le_trans : {a b c : ℕ} → a ≤ b → b ≤ c → a ≤ c
+le_trans h1 h2 = grind
+
+pub le_lt_trans : {a b c : ℕ} → a ≤ b → b < c → a < c
+le_lt_trans h1 h2 = grind
+
+pub sum_div_le : (a b s : ℕ) → 0 < s → a / s + b / s ≤ (a + b) / s
+sum_div_le a b s hs =
+  let h1 : a / s * s ≤ a = div-mul-le_self a s in
+  let h2 : b / s * s ≤ b = div-mul-le_self b s in
+  let h3 : (a / s + b / s) * s ≡ a / s * s + b / s * s = add-mul (a / s) (b / s) s in
+  let h4 : (a / s + b / s) * s ≤ a + b = grind in
+  (le-div_iff_mul-le hs).1 h4
+
+-- ============================================================================
+-- 1. Smooth Affine-Sigmoid Loop Gate (milli-units, S = 1000 = 1.0)
+-- ============================================================================
+
+pub clampNat : ℕ → ℕ → ℕ → ℕ
+clampNat x lo hi = cond (ltb x lo) lo (cond (ltb hi x) hi x)
+
+pub gateAffine : ℕ → ℕ → ℕ → ℕ
+gateAffine s gMin gMax = gMin + ((gMax - gMin) * s) / 1000
+
+pub gateGuarded : Bool → ℕ → ℕ → ℕ → ℕ
+gateGuarded isNan s gMin gMax = cond isNan gMin (clampNat (gateAffine s gMin gMax) gMin gMax)
+
+pub gateDerivNum : ℕ → ℕ → ℕ → ℕ
+gateDerivNum s gMin gMax = (gMax - gMin) * s * (1000 - s)
+
+pub unfolding GateComputes = (clampNat, gateAffine, gateGuarded, gateDerivNum)
+
+pub gate_guarded_ge_floor : (isNan : Bool) (s gMin gMax : ℕ) →
+    gMin ≤ gMax → gMin ≤ gateGuarded isNan s gMin gMax
+unfolding GateComputes
+gate_guarded_ge_floor isNan s gMin gMax h = grind
+
+pub gate_guarded_le_ceil : (isNan : Bool) (s gMin gMax : ℕ) →
+    gMin ≤ gMax → gateGuarded isNan s gMin gMax ≤ gMax
+unfolding GateComputes
+gate_guarded_le_ceil isNan s gMin gMax h = grind
+
+pub gate_guarded_nan_sanitizes : (s gMin gMax : ℕ) →
+    gateGuarded true s gMin gMax ≡ gMin
+unfolding GateComputes
+gate_guarded_nan_sanitizes s gMin gMax = refl
+
+pub gate_guarded_nonzero_floor : (isNan : Bool) (s gMin gMax : ℕ) →
+    0 < gMin → gMin ≤ gMax → 0 < gateGuarded isNan s gMin gMax
+unfolding GateComputes
+gate_guarded_nonzero_floor isNan s gMin gMax hpos hord = grind
+
+pub gate_guarded_strict_convex : (isNan : Bool) (s gMin gMax : ℕ) →
+    gMin ≤ gMax → gMax < 1000 → 0 < 1000 - gateGuarded isNan s gMin gMax
+unfolding GateComputes
+gate_guarded_strict_convex isNan s gMin gMax hord hlt = grind
+
+pub gate_affine_strict_lt_ceil : (s gMin gMax : ℕ) →
+    s < 1000 → gMin < gMax → gateAffine s gMin gMax < gMax
+unfolding GateComputes
+gate_affine_strict_lt_ceil s gMin gMax hs hlt =
+  let hd : 0 < gMax - gMin = grind in
+  let hmul : (gMax - gMin) * s < (gMax - gMin) * 1000 = mul-lt-mul_of_pos_left hs hd in
+  let h1000 : 0 < 1000 = grind in
+  let hdiv : ((gMax - gMin) * s) / 1000 < gMax - gMin = (div-lt_iff_lt-mul h1000).1 hmul in
+  grind
+
+pub gate_deriv_strictly_positive : (s gMin gMax : ℕ) →
+    0 < s → s < 1000 → gMin < gMax → 0 < gateDerivNum s gMin gMax
+unfolding GateComputes
+gate_deriv_strictly_positive s gMin gMax hs0 hs1 hord =
+  let h1 : 0 < gMax - gMin = grind in
+  let h2 : 0 < (gMax - gMin) * s = mul-pos h1 hs0 in
+  let h3 : 0 < 1000 - s = grind in
+  mul-pos h2 h3
+
+pub gate_midpoint_concrete : gateAffine 500 60 650 ≡ 355
+unfolding GateComputes
+gate_midpoint_concrete = refl
+
+pub gate_nan_revived_concrete : gateGuarded true 0 60 650 ≡ 60
+unfolding GateComputes
+gate_nan_revived_concrete = refl
+
+-- ============================================================================
+-- 2. Singularity-Free Logit-Space Log-Barrier Anti-Collapse Equilibrium Theorem
+-- ============================================================================
+
+pub collapseForce : ℕ → ℕ → ℕ → ℕ
+collapseForce m delta s = m * delta * s * (1000 - s)
+
+pub barrierRestore : ℕ → ℕ → ℕ
+barrierRestore lam s = lam * 1000 * (1000 - 2 * s)
+
+pub barrierAbsScaled : Bool → ℕ → ℕ → ℕ
+barrierAbsScaled isNan lam s =
+  cond isNan lam
+    (cond (ltb s 500)
+      ((lam * (1000 - 2 * s)) / 1000)
+      ((lam * (2 * s - 1000)) / 1000))
+
+pub unfolding BarrierComputes = (collapseForce, barrierRestore, barrierAbsScaled)
+
+pub anti_collapse_equilibrium : (m delta lam s : ℕ) →
+    m * delta * s + 2 * lam * s < lam * 1000 →
+    collapseForce m delta s < barrierRestore lam s
+unfolding BarrierComputes
+anti_collapse_equilibrium m delta lam s h =
+  let h2c : lam * (2 * s) ≡ 2 * lam * s = grind in
+  let h2lt : lam * (2 * s) < lam * 1000 = grind in
+  let h2s : 2 * s < 1000 = lt_of_mul-lt-mul_left lam h2lt in
+  let hdist : lam * ((1000 - 2 * s) + 2 * s) ≡ lam * (1000 - 2 * s) + lam * (2 * s) =
+    mul-add lam (1000 - 2 * s) (2 * s) in
+  let hsum : (1000 - 2 * s) + 2 * s ≡ 1000 = grind in
+  let hsub : lam * (1000 - 2 * s) + lam * (2 * s) ≡ lam * 1000 = grind in
+  let hlt : m * delta * s < lam * (1000 - 2 * s) = grind in
+  let hrem : 1000 - s ≤ 1000 = grind in
+  let hstep1 : m * delta * s * (1000 - s) ≤ m * delta * s * 1000 =
+    mul-le-mul_left (m * delta * s) hrem in
+  let h1000 : 0 < 1000 = grind in
+  let hstep2 : m * delta * s * 1000 < lam * (1000 - 2 * s) * 1000 =
+    mul-lt-mul_of_pos_right hlt h1000 in
+  let hcomm : lam * (1000 - 2 * s) * 1000 ≡ lam * 1000 * (1000 - 2 * s) = grind in
+  le_lt_trans hstep1 grind
+
+pub barrier_grad_bounded : (isNan : Bool) (lam s : ℕ) →
+    s ≤ 1000 → barrierAbsScaled isNan lam s ≤ lam
+unfolding BarrierComputes
+barrier_grad_bounded false lam s hs =
+  let ha1 : 1000 - 2 * s ≤ 1000 = grind in
+  let ha2 : lam * (1000 - 2 * s) ≤ lam * 1000 = mul-le-mul_left lam ha1 in
+  let ha3 : lam * 1000 ≡ 1000 * lam = mul_comm lam 1000 in
+  let ha4 : lam * (1000 - 2 * s) ≤ 1000 * lam = grind in
+  let ha : (lam * (1000 - 2 * s)) / 1000 ≤ lam = div-le_of_le-mul 1000 ha4 in
+  let hb1 : 2 * s - 1000 ≤ 1000 = grind in
+  let hb2 : lam * (2 * s - 1000) ≤ lam * 1000 = mul-le-mul_left lam hb1 in
+  let hb4 : lam * (2 * s - 1000) ≤ 1000 * lam = grind in
+  let hb : (lam * (2 * s - 1000)) / 1000 ≤ lam = div-le_of_le-mul 1000 hb4 in
+  grind
+barrier_grad_bounded true lam s hs = grind
+
+pub barrier_zero_at_midpoint : (lam : ℕ) → barrierAbsScaled false lam 500 ≡ 0
+unfolding BarrierComputes
+barrier_zero_at_midpoint lam = grind
+
+pub barrier_nan_self_revives : (lam s : ℕ) → barrierAbsScaled true lam s ≡ lam
+unfolding BarrierComputes
+barrier_nan_self_revives lam s = refl
+
+pub smartfast_equilibrium_concrete : collapseForce 1 590 30 < barrierRestore 20 30
+unfolding BarrierComputes
+smartfast_equilibrium_concrete = grind
+
+-- ============================================================================
+-- 3. Per-Token Monotonic Hinge Sign-Flip Collapse vs Sequence-Mean Sign Preservation
+-- ============================================================================
+
+pub tokMaskedNeg : Bool → ℕ → Bool → ℕ → Bool → ℕ → Bool → ℕ → ℕ
+tokMaskedNeg a0 n0 a1 n1 a2 n2 a3 n3 =
+  (cond a0 n0 0) + (cond a1 n1 0) + (cond a2 n2 0) + (cond a3 n3 0)
+
+pub tokMaskedPos : Bool → ℕ → Bool → ℕ → Bool → ℕ → Bool → ℕ → ℕ
+tokMaskedPos a0 p0 a1 p1 a2 p2 a3 p3 =
+  (cond a0 p0 0) + (cond a1 p1 0) + (cond a2 p2 0) + (cond a3 p3 0)
+
+pub seqHingeNeg : Bool → ℕ → ℕ
+seqHingeNeg act neg = cond act neg 0
+
+pub seqHingePos : Bool → ℕ → ℕ
+seqHingePos act pos = cond act pos 0
+
+pub ignoreIndexMask : ℕ → ℕ → ℕ
+ignoreIndexMask target weight = cond (eqb target 100) 0 weight
+
+pub unfolding HingeComputes = (tokMaskedNeg, tokMaskedPos, seqHingeNeg, seqHingePos, ignoreIndexMask)
+
+pub per_token_hinge_true_mean_is_negative : (0 + 0 + 2 + 3) < (4 + 4 + 0 + 0)
+per_token_hinge_true_mean_is_negative = grind
+
+pub per_token_hinge_sign_flip_counterexample :
+    tokMaskedNeg false 4 false 4 true 0 true 0 <
+    tokMaskedPos false 0 false 0 true 2 true 3
+unfolding HingeComputes
+per_token_hinge_sign_flip_counterexample = grind
+
+pub seq_hinge_never_flips_sign : (act : Bool) (neg pos : ℕ) →
+    pos < neg → seqHingePos act pos ≤ seqHingeNeg act neg
+unfolding HingeComputes
+seq_hinge_never_flips_sign act neg pos h = grind
+
+pub seq_hinge_active_preserves_strict_sign : (neg pos : ℕ) →
+    pos < neg → seqHingePos true pos < seqHingeNeg true neg
+unfolding HingeComputes
+seq_hinge_active_preserves_strict_sign neg pos h = grind
+
+pub seq_hinge_ignore_index_zero : (w : ℕ) → ignoreIndexMask 100 w ≡ 0
+unfolding HingeComputes
+seq_hinge_ignore_index_zero w = refl
+
+-- ============================================================================
+-- 4. Projected AdamW Boundary-Momentum Anti-Latch Theorem
+-- ============================================================================
+
+pub projectMomentumDir : ℕ → ℕ → ℕ
+projectMomentumDir boundary mDir =
+  cond (eqb boundary 1) (cond (eqb mDir 1) 0 mDir)
+    (cond (eqb boundary 2) (cond (eqb mDir 2) 0 mDir) mDir)
+
+pub unfolding MomentumComputes = (projectMomentumDir)
+
+pub floor_clears_downward_latch : projectMomentumDir 1 1 ≡ 0
+unfolding MomentumComputes
+floor_clears_downward_latch = refl
+
+pub floor_preserves_upward_escape : projectMomentumDir 1 2 ≡ 2
+unfolding MomentumComputes
+floor_preserves_upward_escape = refl
+
+pub ceil_clears_upward_latch : projectMomentumDir 2 2 ≡ 0
+unfolding MomentumComputes
+ceil_clears_upward_latch = refl
+
+pub ceil_preserves_downward_escape : projectMomentumDir 2 1 ≡ 1
+unfolding MomentumComputes
+ceil_preserves_downward_escape = refl
+
+pub interior_preserves_momentum : (mDir : ℕ) → projectMomentumDir 0 mDir ≡ mDir
+unfolding MomentumComputes
+interior_preserves_momentum mDir = refl
+
+-- ============================================================================
+-- 5. Cumulative Depth-Budget Spectral Stability Theorem (5 recurrent slots)
+-- ============================================================================
+
+pub budgetScale : ℕ → ℕ → ℕ → ℕ
+budgetScale g sSum bMax = cond (leb sSum bMax) g ((g * bMax) / sSum)
+
+pub budgetSum5 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+budgetSum5 g0 g1 g2 g3 g4 bMax =
+  let s = g0 + g1 + g2 + g3 + g4 in
+  budgetScale g0 s bMax + budgetScale g1 s bMax + budgetScale g2 s bMax +
+  budgetScale g3 s bMax + budgetScale g4 s bMax
+
+pub unfolding BudgetComputes = (budgetScale, budgetSum5)
+
+pub budget_identity_when_within : (g sSum bMax : ℕ) →
+    sSum ≤ bMax → budgetScale g sSum bMax ≡ g
+unfolding BudgetComputes
+budget_identity_when_within g sSum bMax h = grind
+
+pub budget_sum5_bounded : (g0 g1 g2 g3 g4 bMax : ℕ) →
+    0 < g0 + g1 + g2 + g3 + g4 →
+    budgetSum5 g0 g1 g2 g3 g4 bMax ≤ bMax
+unfolding BudgetComputes
+budget_sum5_bounded g0 g1 g2 g3 g4 bMax hs =
+  let s = g0 + g1 + g2 + g3 + g4 in
+  let p01 : (g0 * bMax) / s + (g1 * bMax) / s ≤ (g0 * bMax + g1 * bMax) / s =
+    sum_div_le (g0 * bMax) (g1 * bMax) s hs in
+  let p012 : (g0 * bMax + g1 * bMax) / s + (g2 * bMax) / s ≤ (g0 * bMax + g1 * bMax + g2 * bMax) / s =
+    sum_div_le (g0 * bMax + g1 * bMax) (g2 * bMax) s hs in
+  let p0123 : (g0 * bMax + g1 * bMax + g2 * bMax) / s + (g3 * bMax) / s ≤ (g0 * bMax + g1 * bMax + g2 * bMax + g3 * bMax) / s =
+    sum_div_le (g0 * bMax + g1 * bMax + g2 * bMax) (g3 * bMax) s hs in
+  let p01234 : (g0 * bMax + g1 * bMax + g2 * bMax + g3 * bMax) / s + (g4 * bMax) / s ≤ (g0 * bMax + g1 * bMax + g2 * bMax + g3 * bMax + g4 * bMax) / s =
+    sum_div_le (g0 * bMax + g1 * bMax + g2 * bMax + g3 * bMax) (g4 * bMax) s hs in
+  let e01 : (g0 + g1) * bMax ≡ g0 * bMax + g1 * bMax = add-mul g0 g1 bMax in
+  let e012 : (g0 + g1 + g2) * bMax ≡ (g0 + g1) * bMax + g2 * bMax = add-mul (g0 + g1) g2 bMax in
+  let e0123 : (g0 + g1 + g2 + g3) * bMax ≡ (g0 + g1 + g2) * bMax + g3 * bMax = add-mul (g0 + g1 + g2) g3 bMax in
+  let e01234 : s * bMax ≡ (g0 + g1 + g2 + g3) * bMax + g4 * bMax = add-mul (g0 + g1 + g2 + g3) g4 bMax in
+  let hle : s * bMax ≤ s * bMax = grind in
+  let hdiv : (s * bMax) / s ≤ bMax = div-le_of_le-mul s hle in
+  grind
+
+pub orin_k6_overshoot_damped : budgetScale 300 1500 500 ≡ 100
+unfolding BudgetComputes
+orin_k6_overshoot_damped = refl
+
+pub orin_k6_budget_sum_exact : budgetSum5 300 300 300 300 300 500 ≡ 500
+unfolding BudgetComputes
+orin_k6_budget_sum_exact = refl
+
+-- ============================================================================
+-- 6. Forever-Training Adaptive Gate-LR Governor Bounds
+-- ============================================================================
+
+pub governedGateLr : ℕ → ℕ → ℕ → ℕ → ℕ
+governedGateLr baseLr multPct lrMin lrMax = clampNat ((baseLr * multPct) / 100) lrMin lrMax
+
+pub unfolding GovComputes = (clampNat, governedGateLr)
+
+pub governed_lr_ge_min : (baseLr multPct lrMin lrMax : ℕ) →
+    lrMin ≤ lrMax → lrMin ≤ governedGateLr baseLr multPct lrMin lrMax
+unfolding GovComputes
+governed_lr_ge_min baseLr multPct lrMin lrMax h = grind
+
+pub governed_lr_le_max : (baseLr multPct lrMin lrMax : ℕ) →
+    lrMin ≤ lrMax → governedGateLr baseLr multPct lrMin lrMax ≤ lrMax
+unfolding GovComputes
+governed_lr_le_max baseLr multPct lrMin lrMax h = grind
+
+pub governed_lr_nonzero : (baseLr multPct lrMin lrMax : ℕ) →
+    0 < lrMin → lrMin ≤ lrMax → 0 < governedGateLr baseLr multPct lrMin lrMax
+unfolding GovComputes
+governed_lr_nonzero baseLr multPct lrMin lrMax hpos hord = grind

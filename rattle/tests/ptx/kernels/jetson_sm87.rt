@@ -29,6 +29,14 @@ unsafe extern "C" {
     safe fn rattle_gpu_min_f32(a: f32, b: f32) -> f32;
     safe fn rattle_gpu_max_f32(a: f32, b: f32) -> f32;
     safe fn rattle_gpu_clamp_f32(x: f32, lo: f32, hi: f32) -> f32;
+    safe fn rattle_gpu_abs_f32(x: f32) -> f32;
+    safe fn rattle_gpu_sqrt_approx_f32(x: f32) -> f32;
+    safe fn rattle_gpu_rcp_approx_f32(x: f32) -> f32;
+    safe fn rattle_gpu_lg2_approx_f32(x: f32) -> f32;
+    safe fn rattle_gpu_tanh_approx_f32(x: f32) -> f32;
+    safe fn rattle_gpu_sigmoid_approx_f32(x: f32) -> f32;
+    safe fn rattle_gpu_loop_gate_f32(z: f32, g_min: f32, g_max: f32) -> f32;
+    safe fn rattle_gpu_loop_barrier_grad_f32(z: f32, lambda_b: f32) -> f32;
 }
 
 #[inline]
@@ -147,5 +155,36 @@ pub unsafe fn sm87_clamp_minmax(
         *out_min.add(i) = rattle_gpu_min_f32(v, hi);
         *out_max.add(i) = rattle_gpu_max_f32(v, lo);
         *out_clamp.add(i) = rattle_gpu_clamp_f32(v, lo, hi);
+    }
+}
+
+/// # Safety
+///
+/// `z`, `out_gate`, `out_bgrad`, and `out_aux` each hold at least `n` `f32` elements (`out_aux` holds `4 * n`).
+#[kernel]
+pub unsafe fn sm87_loopgate_math(
+    z: *const f32,
+    g_min: f32,
+    g_max: f32,
+    lambda_b: f32,
+    out_gate: *mut f32,
+    out_bgrad: *mut f32,
+    out_aux: *mut f32,
+    n: u32,
+) {
+    let i = index();
+    if i >= n as usize {
+        return;
+    }
+    unsafe {
+        let v = rattle_gpu_ld_global_nc_f32(z.add(i));
+        let g = rattle_gpu_loop_gate_f32(v, g_min, g_max);
+        let bg = rattle_gpu_loop_barrier_grad_f32(v, lambda_b);
+        *out_gate.add(i) = g;
+        *out_bgrad.add(i) = bg;
+        *out_aux.add(4 * i) = rattle_gpu_abs_f32(v);
+        *out_aux.add(4 * i + 1) = rattle_gpu_sqrt_approx_f32(g);
+        *out_aux.add(4 * i + 2) = rattle_gpu_rcp_approx_f32(g);
+        *out_aux.add(4 * i + 3) = rattle_gpu_lg2_approx_f32(rattle_gpu_sigmoid_approx_f32(rattle_gpu_tanh_approx_f32(v)));
     }
 }

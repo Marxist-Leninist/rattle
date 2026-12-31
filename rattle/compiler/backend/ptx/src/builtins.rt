@@ -75,6 +75,24 @@ pub enum Builtin {
     MaxF32,
     /// `rattle_gpu_clamp_f32(x: f32, lo: f32, hi: f32) -> f32`, NaN-sanitizing hardware clamp (`max.f32` then `min.f32`).
     ClampF32,
+    /// `rattle_gpu_abs_f32(x: f32) -> f32`, branchless IEEE-754 floating-point magnitude (`abs.f32`).
+    AbsF32,
+    /// `rattle_gpu_sqrt_approx_f32(x: f32) -> f32`, fast approximate square root (`sqrt.approx.f32`).
+    SqrtApproxF32,
+    /// `rattle_gpu_rcp_approx_f32(x: f32) -> f32`, fast approximate reciprocal (`rcp.approx.f32`).
+    RcpApproxF32,
+    /// `rattle_gpu_lg2_approx_f32(x: f32) -> f32`, fast approximate base-2 logarithm (`lg2.approx.f32`).
+    Lg2ApproxF32,
+    /// `rattle_gpu_tanh_approx_f32(x: f32) -> f32`, hardware SFU hyperbolic tangent (`tanh.approx.f32`, requires `sm_75`+).
+    TanhApproxF32,
+    /// `rattle_gpu_sigmoid_approx_f32(x: f32) -> f32`, overflow-free `0.5 * tanh(0.5 * x) + 0.5` (requires `sm_75`+).
+    SigmoidApproxF32,
+    /// `rattle_gpu_loop_gate_f32(z: f32, g_min: f32, g_max: f32) -> f32`, NaN-sanitizing smooth affine-sigmoid
+    /// recurrent loop gate `clamp(g_min + (g_max - g_min) * sigmoid(z), g_min, g_max)` (requires `sm_75`+).
+    LoopGateF32,
+    /// `rattle_gpu_loop_barrier_grad_f32(z: f32, lambda_b: f32) -> f32`, singularity-free exact logit-space
+    /// log-barrier gradient `lambda_b * clamp(tanh(z / 2), -1, 1)` (maps `NaN` to `-lambda_b`, requires `sm_75`+).
+    LoopBarrierGradF32,
     /// `rattle_gpu_prmt_b32(a: u32, b: u32, sel: u32) -> u32`, 32-bit byte permute (`prmt.b32`).
     PrmtB32,
     /// `rattle_gpu_f32_from_bits(bits: u32) -> f32`, raw 32-bit register reinterpretation (`mov.b32`).
@@ -120,6 +138,14 @@ impl Builtin {
             "rattle_gpu_min_f32" => Some(Builtin::MinF32),
             "rattle_gpu_max_f32" => Some(Builtin::MaxF32),
             "rattle_gpu_clamp_f32" => Some(Builtin::ClampF32),
+            "rattle_gpu_abs_f32" => Some(Builtin::AbsF32),
+            "rattle_gpu_sqrt_approx_f32" => Some(Builtin::SqrtApproxF32),
+            "rattle_gpu_rcp_approx_f32" => Some(Builtin::RcpApproxF32),
+            "rattle_gpu_lg2_approx_f32" => Some(Builtin::Lg2ApproxF32),
+            "rattle_gpu_tanh_approx_f32" => Some(Builtin::TanhApproxF32),
+            "rattle_gpu_sigmoid_approx_f32" => Some(Builtin::SigmoidApproxF32),
+            "rattle_gpu_loop_gate_f32" => Some(Builtin::LoopGateF32),
+            "rattle_gpu_loop_barrier_grad_f32" => Some(Builtin::LoopBarrierGradF32),
             "rattle_gpu_prmt_b32" => Some(Builtin::PrmtB32),
             "rattle_gpu_f32_from_bits" => Some(Builtin::F32FromBits),
             "rattle_gpu_f32_to_bits" => Some(Builtin::F32ToBits),
@@ -372,6 +398,87 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
                 let lower = self.fresh(Class::Float(Format::Binary32));
                 self.instruction(&format!("max.f32 {lower}, {}, {}", values[0].text, values[1].text));
                 self.instruction(&format!("min.f32 {to}, {lower}, {}", values[2].text));
+            }
+            (Builtin::AbsF32, Some((to, Class::Float(Format::Binary32))))
+                if given.len() == 1 && given[0] == Class::Float(Format::Binary32) =>
+            {
+                self.instruction(&format!("abs.f32 {to}, {}", values[0].text));
+            }
+            (Builtin::SqrtApproxF32, Some((to, Class::Float(Format::Binary32))))
+                if given.len() == 1 && given[0] == Class::Float(Format::Binary32) =>
+            {
+                self.instruction(&format!("sqrt.approx.f32 {to}, {}", values[0].text));
+            }
+            (Builtin::RcpApproxF32, Some((to, Class::Float(Format::Binary32))))
+                if given.len() == 1 && given[0] == Class::Float(Format::Binary32) =>
+            {
+                self.instruction(&format!("rcp.approx.f32 {to}, {}", values[0].text));
+            }
+            (Builtin::Lg2ApproxF32, Some((to, Class::Float(Format::Binary32))))
+                if given.len() == 1 && given[0] == Class::Float(Format::Binary32) =>
+            {
+                self.instruction(&format!("lg2.approx.f32 {to}, {}", values[0].text));
+            }
+            (Builtin::TanhApproxF32, Some((to, Class::Float(Format::Binary32))))
+                if given.len() == 1 && given[0] == Class::Float(Format::Binary32) =>
+            {
+                if matches!(self.module.target, Target::Sm70) {
+                    return Err(String::from("tanh.approx.f32 requires sm_75 or newer. Use --target sm_75, sm_80, sm_87 (Jetson Orin), or sm_90 for those GPUs."));
+                }
+                self.instruction(&format!("tanh.approx.f32 {to}, {}", values[0].text));
+            }
+            (Builtin::SigmoidApproxF32, Some((to, Class::Float(Format::Binary32))))
+                if given.len() == 1 && given[0] == Class::Float(Format::Binary32) =>
+            {
+                if matches!(self.module.target, Target::Sm70) {
+                    return Err(String::from("tanh.approx.f32 requires sm_75 or newer. Use --target sm_75, sm_80, sm_87 (Jetson Orin), or sm_90 for those GPUs."));
+                }
+                let half_x = self.fresh(Class::Float(Format::Binary32));
+                let t = self.fresh(Class::Float(Format::Binary32));
+                self.instruction(&format!("mul.rn.f32 {half_x}, {}, 0f3F000000", values[0].text));
+                self.instruction(&format!("tanh.approx.f32 {t}, {half_x}"));
+                self.instruction(&format!("fma.rn.f32 {to}, {t}, 0f3F000000, 0f3F000000"));
+            }
+            (Builtin::LoopGateF32, Some((to, Class::Float(Format::Binary32))))
+                if given.len() == 3
+                    && given[0] == Class::Float(Format::Binary32)
+                    && given[1] == Class::Float(Format::Binary32)
+                    && given[2] == Class::Float(Format::Binary32) =>
+            {
+                if matches!(self.module.target, Target::Sm70) {
+                    return Err(String::from("tanh.approx.f32 requires sm_75 or newer. Use --target sm_75, sm_80, sm_87 (Jetson Orin), or sm_90 for those GPUs."));
+                }
+                let half_z = self.fresh(Class::Float(Format::Binary32));
+                let t = self.fresh(Class::Float(Format::Binary32));
+                let s = self.fresh(Class::Float(Format::Binary32));
+                let span = self.fresh(Class::Float(Format::Binary32));
+                let raw = self.fresh(Class::Float(Format::Binary32));
+                let floored = self.fresh(Class::Float(Format::Binary32));
+                self.instruction(&format!("mul.rn.f32 {half_z}, {}, 0f3F000000", values[0].text));
+                self.instruction(&format!("tanh.approx.f32 {t}, {half_z}"));
+                self.instruction(&format!("fma.rn.f32 {s}, {t}, 0f3F000000, 0f3F000000"));
+                self.instruction(&format!("sub.rn.f32 {span}, {}, {}", values[2].text, values[1].text));
+                self.instruction(&format!("fma.rn.f32 {raw}, {span}, {s}, {}", values[1].text));
+                self.instruction(&format!("max.f32 {floored}, {raw}, {}", values[1].text));
+                self.instruction(&format!("min.f32 {to}, {floored}, {}", values[2].text));
+            }
+            (Builtin::LoopBarrierGradF32, Some((to, Class::Float(Format::Binary32))))
+                if given.len() == 2
+                    && given[0] == Class::Float(Format::Binary32)
+                    && given[1] == Class::Float(Format::Binary32) =>
+            {
+                if matches!(self.module.target, Target::Sm70) {
+                    return Err(String::from("tanh.approx.f32 requires sm_75 or newer. Use --target sm_75, sm_80, sm_87 (Jetson Orin), or sm_90 for those GPUs."));
+                }
+                let half_z = self.fresh(Class::Float(Format::Binary32));
+                let t = self.fresh(Class::Float(Format::Binary32));
+                let t_lo = self.fresh(Class::Float(Format::Binary32));
+                let t_clamped = self.fresh(Class::Float(Format::Binary32));
+                self.instruction(&format!("mul.rn.f32 {half_z}, {}, 0f3F000000", values[0].text));
+                self.instruction(&format!("tanh.approx.f32 {t}, {half_z}"));
+                self.instruction(&format!("max.f32 {t_lo}, {t}, 0fBF800000"));
+                self.instruction(&format!("min.f32 {t_clamped}, {t_lo}, 0f3F800000"));
+                self.instruction(&format!("mul.rn.f32 {to}, {t_clamped}, {}", values[1].text));
             }
             (Builtin::PrmtB32, Some((to, Class::Int(IntTy::U32))))
                 if given.len() == 3

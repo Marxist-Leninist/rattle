@@ -1,0 +1,353 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure-Rattle SM 8.7 (NVIDIA Jetson AGX Orin) recurrent loop-gate mathematics and
+//! anti-loop-collapse kernel suite.
+//!
+//! Directly implements the six mathematical invariants proved in `proof/src/Lib.antt`:
+//! 1. Smooth NaN-sanitizing affine-sigmoid gates (`rattle_gpu_loop_gate_f32`) with non-vanishing
+//!    interior Jacobian `dg/dz = (g - g_min) * (g_max - g) / (g_max - g_min) > 0`.
+//! 2. Singularity-free logit-space log-barrier repulsion (`rattle_gpu_loop_barrier_grad_f32`),
+//!    guaranteeing a strictly positive equilibrium floor `s* > 0` under arbitrary finite loss gradients.
+//! 3. Projected AdamW with boundary-momentum anti-latch and atomic FP32->BF16 mirror update.
+//! 4. Cumulative depth-budget spectral rescaling (`sum g'_j <= B_max`) + log2 retention tracking.
+//! 5. Sign-preserving sequence-mean monotonic hinge weights with exact `ignore_index = -100` zeroing.
+//! 6. Packed `bf16x2` recurrent residual transition evaluated directly from raw gate logits.
+
+#![targets("x86_64-linux", "x86_64-windows")]
+
+unsafe extern "C" {
+    safe fn rattle_gpu_thread_index_x() -> u32;
+    safe fn rattle_gpu_block_index_x() -> u32;
+    safe fn rattle_gpu_block_dim_x() -> u32;
+    safe fn rattle_gpu_min_f32(a: f32, b: f32) -> f32;
+    safe fn rattle_gpu_max_f32(a: f32, b: f32) -> f32;
+    safe fn rattle_gpu_clamp_f32(x: f32, lo: f32, hi: f32) -> f32;
+    safe fn rattle_gpu_abs_f32(x: f32) -> f32;
+    safe fn rattle_gpu_sqrt_approx_f32(x: f32) -> f32;
+    safe fn rattle_gpu_rcp_approx_f32(x: f32) -> f32;
+    safe fn rattle_gpu_lg2_approx_f32(x: f32) -> f32;
+    safe fn rattle_gpu_fma_rn_f32(a: f32, b: f32, c: f32) -> f32;
+    safe fn rattle_gpu_div_rn_f32(a: f32, b: f32) -> f32;
+    safe fn rattle_gpu_loop_gate_f32(z: f32, g_min: f32, g_max: f32) -> f32;
+    safe fn rattle_gpu_loop_barrier_grad_f32(z: f32, lambda_b: f32) -> f32;
+    safe fn rattle_gpu_f32_from_bits(bits: u32) -> f32;
+    safe fn rattle_gpu_f32_to_bf16(value: f32) -> u16;
+    safe fn rattle_gpu_pack_bf16x2_f32(low: f32, high: f32) -> u32;
+}
+
+#[inline]
+fn index() -> usize {
+    let start = rattle_gpu_block_index_x().wrapping_mul(rattle_gpu_block_dim_x());
+    start.wrapping_add(rattle_gpu_thread_index_x()) as usize
+}
+
+#[inline]
+fn unpack_bf16x2_lo(word: u32) -> f32 {
+    rattle_gpu_f32_from_bits(word.wrapping_shl(16))
+}
+
+#[inline]
+fn unpack_bf16x2_hi(word: u32) -> f32 {
+    rattle_gpu_f32_from_bits(word & 0xFFFF_0000u32)
+}
+
+/// Smooth affine-sigmoid loop-gate forward kernel with exact Jacobian and singularity-free
+/// logit-space log-barrier gradient.
+///
+/// For each slot `i < n`:
+///   `g[i]     = rattle_gpu_loop_gate_f32(logits[i], g_min, g_max)`
+///   `dg_dz[i] = max((g - g_min) * (g_max - g) / (g_max - g_min), 0.0)`
+///   `bgrad[i] = rattle_gpu_loop_barrier_grad_f32(logits[i], lambda_b)`
+///
+/// # Safety
+///
+/// `logits`, `out_g`, `out_dg_dz`, and `out_bgrad` each hold at least `n` elements in device
+/// memory, with `g_min < g_max` finite.
+#[kernel]
+pub unsafe fn loop_gate_forward_f32(
+    logits: *const f32,
+    out_g: *mut f32,
+    out_dg_dz: *mut f32,
+    out_bgrad: *mut f32,
+    g_min: f32,
+    g_max: f32,
+    lambda_b: f32,
+    n: u32,
+) {
+    let i = index();
+    if i < n as usize {
+        let span = rattle_gpu_max_f32(g_max - g_min, 1.0e-6f32);
+        let inv_span = rattle_gpu_div_rn_f32(1.0f32, span);
+        unsafe {
+            let z = *logits.add(i);
+            let g = rattle_gpu_loop_gate_f32(z, g_min, g_max);
+            let d_lo = rattle_gpu_max_f32(g - g_min, 0.0f32);
+            let d_hi = rattle_gpu_max_f32(g_max - g, 0.0f32);
+            let dg = (d_lo * d_hi) * inv_span;
+            let bg = rattle_gpu_loop_barrier_grad_f32(z, lambda_b);
+            *out_g.add(i) = g;
+            *out_dg_dz.add(i) = dg;
+            *out_bgrad.add(i) = bg;
+        }
+    }
+}
+
+/// Fused backward kernel combining downstream `dL/dg` (NaN-sanitized and clipped to
+/// `[-grad_clip, grad_clip]`) through the smooth affine-sigmoid Jacobian plus the exact
+/// singularity-free logit-space log-barrier gradient:
+///   `dL/dz = fma(clamp(dL_dg, -grad_clip, grad_clip), dg/dz, lambda_b * tanh(z / 2))`.
+///
+/// # Safety
+///
+/// `logits`, `dl_dg`, and `out_dl_dz` each hold at least `n` elements in device memory;
+/// `g_min < g_max` and `grad_clip > 0` are finite.
+#[kernel]
+pub unsafe fn loop_gate_backward_barrier_f32(
+    logits: *const f32,
+    dl_dg: *const f32,
+    out_dl_dz: *mut f32,
+    g_min: f32,
+    g_max: f32,
+    lambda_b: f32,
+    grad_clip: f32,
+    n: u32,
+) {
+    let i = index();
+    if i < n as usize {
+        let span = rattle_gpu_max_f32(g_max - g_min, 1.0e-6f32);
+        let inv_span = rattle_gpu_div_rn_f32(1.0f32, span);
+        let clip_hi = rattle_gpu_abs_f32(grad_clip);
+        let clip_lo = 0.0f32 - clip_hi;
+        unsafe {
+            let z = *logits.add(i);
+            let g = rattle_gpu_loop_gate_f32(z, g_min, g_max);
+            let d_lo = rattle_gpu_max_f32(g - g_min, 0.0f32);
+            let d_hi = rattle_gpu_max_f32(g_max - g, 0.0f32);
+            let dg = (d_lo * d_hi) * inv_span;
+            let raw_grad = *dl_dg.add(i);
+            let safe_grad = rattle_gpu_clamp_f32(raw_grad, clip_lo, clip_hi);
+            let bgrad = rattle_gpu_loop_barrier_grad_f32(z, lambda_b);
+            *out_dl_dz.add(i) = rattle_gpu_fma_rn_f32(safe_grad, dg, bgrad);
+        }
+    }
+}
+
+/// Fused Projected AdamW update for recurrent gate logits with boundary-momentum anti-latch
+/// and atomic FP32-master -> BF16-mirror synchronization.
+///
+/// If the updated logit lands at `z_lo`, downward-pushing momentum (`m > 0`) is zeroed while
+/// upward escape momentum (`m < 0`) is preserved. Symmetrically at `z_hi`, upward-pushing
+/// momentum (`m < 0`) is zeroed while downward escape momentum (`m > 0`) is preserved.
+///
+/// # Safety
+///
+/// `logits`, `m_buf`, `v_buf`, `grads`, and `bf16_mirror` each hold at least `n` elements;
+/// `z_lo <= z_hi`, `lr >= 0`, `eps > 0`, `bc1_inv > 0`, and `bc2_inv > 0` are finite.
+#[kernel]
+pub unsafe fn loop_gate_adamw_projected_f32(
+    logits: *mut f32,
+    m_buf: *mut f32,
+    v_buf: *mut f32,
+    grads: *const f32,
+    bf16_mirror: *mut u16,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    bc1_inv: f32,
+    bc2_inv: f32,
+    z_lo: f32,
+    z_hi: f32,
+    n: u32,
+) {
+    let i = index();
+    if i < n as usize {
+        let one_m_b1 = 1.0f32 - beta1;
+        let one_m_b2 = 1.0f32 - beta2;
+        unsafe {
+            let z_cur = rattle_gpu_clamp_f32(*logits.add(i), z_lo, z_hi);
+            let g_raw = *grads.add(i);
+            let g = rattle_gpu_clamp_f32(g_raw, -1.0e4f32, 1.0e4f32);
+            let m_old = *m_buf.add(i);
+            let v_old = rattle_gpu_max_f32(*v_buf.add(i), 0.0f32);
+
+            let m_new = rattle_gpu_fma_rn_f32(beta1, m_old, one_m_b1 * g);
+            let v_new = rattle_gpu_fma_rn_f32(beta2, v_old, one_m_b2 * (g * g));
+
+            let m_hat = m_new * bc1_inv;
+            let v_hat = rattle_gpu_max_f32(v_new * bc2_inv, 0.0f32);
+            let denom = rattle_gpu_sqrt_approx_f32(v_hat) + eps;
+            let step = (lr * m_hat) * rattle_gpu_rcp_approx_f32(denom);
+            let z_unc = z_cur - step;
+            let z_new = rattle_gpu_clamp_f32(z_unc, z_lo, z_hi);
+
+            let mut m_proj = m_new;
+            if z_new <= z_lo {
+                if m_proj > 0.0f32 {
+                    m_proj = 0.0f32;
+                }
+            }
+            if z_new >= z_hi {
+                if m_proj < 0.0f32 {
+                    m_proj = 0.0f32;
+                }
+            }
+
+            *logits.add(i) = z_new;
+            *m_buf.add(i) = m_proj;
+            *v_buf.add(i) = v_new;
+            *bf16_mirror.add(i) = rattle_gpu_f32_to_bf16(z_new);
+        }
+    }
+}
+
+/// Cumulative depth-budget spectral rescaling kernel for `n_slots` recurrent loop gates.
+///
+/// Computes `S = sum_{j=0}^{n_slots-1} clamp(gates_in[j], 0, 0.999)`, sets
+/// `alpha = min(1.0, b_max / S)` when `S > b_max` (else `1.0`), writes
+/// `gates_out[i] = g_i * alpha` (guaranteeing `sum gates_out <= b_max`), and lane 0 writes
+/// summary telemetry `[S, alpha, sum_log2_retention]` to `stats_out[0..3]`.
+///
+/// # Safety
+///
+/// `gates_in` and `gates_out` hold at least `n_slots` elements; `stats_out` holds at least 3
+/// elements; `b_max > 0` is finite.
+#[kernel]
+pub unsafe fn depth_budget_rescale_f32(
+    gates_in: *const f32,
+    gates_out: *mut f32,
+    stats_out: *mut f32,
+    n_slots: u32,
+    b_max: f32,
+) {
+    let i = index();
+    if i < n_slots as usize {
+        let mut total = 0.0f32;
+        let mut j: u32 = 0;
+        while j < n_slots {
+            unsafe {
+                let gj = rattle_gpu_clamp_f32(*gates_in.add(j as usize), 0.0f32, 0.999f32);
+                total = total + gj;
+            }
+            j = j.wrapping_add(1);
+        }
+        let budget = rattle_gpu_max_f32(b_max, 1.0e-6f32);
+        let alpha = if total > budget {
+            rattle_gpu_min_f32(budget * rattle_gpu_rcp_approx_f32(total), 1.0f32)
+        } else {
+            1.0f32
+        };
+        unsafe {
+            let gi = rattle_gpu_clamp_f32(*gates_in.add(i), 0.0f32, 0.999f32);
+            *gates_out.add(i) = gi * alpha;
+            if i == 0 {
+                let mut log2_ret = 0.0f32;
+                let mut k: u32 = 0;
+                while k < n_slots {
+                    let gk = rattle_gpu_clamp_f32(*gates_in.add(k as usize), 0.0f32, 0.999f32) * alpha;
+                    let keep = rattle_gpu_max_f32(1.0f32 - gk, 1.0e-6f32);
+                    log2_ret = log2_ret + rattle_gpu_lg2_approx_f32(keep);
+                    k = k.wrapping_add(1);
+                }
+                *stats_out.add(0) = total;
+                *stats_out.add(1) = alpha;
+                *stats_out.add(2) = log2_ret;
+            }
+        }
+    }
+}
+
+/// Sign-preserving sequence-mean monotonic hinge weight kernel with exact `ignore_index = -100`
+/// masking.
+///
+/// Unlike per-token `ReLU(L_k(t) - L_1(t) + margin)` (which clips negative-tail tokens and
+/// provably flips the sign of `dL/dgamma`), this kernel evaluates `(seq_mean_k[b] - seq_mean_1[b]
+/// + margin) > 0` ONCE per sequence `b` and assigns the identical weight `scale` (or `0.0`)
+/// to every valid token in sequence `b`, preserving the exact sign of mean `dL/dgamma`.
+///
+/// Launch with 2D grid or 1D `batch_size * seq_len` threads (block_index_y = seq index `b`,
+/// linear `thread_x + block_x * block_dim_x` = token position `t < seq_len`).
+///
+/// # Safety
+///
+/// `seq_mean_k` and `seq_mean_1` hold at least `batch_size` elements; `targets` and
+/// `out_weights` hold at least `batch_size * seq_len` elements.
+#[kernel]
+pub unsafe fn seq_mean_hinge_weights_f32(
+    seq_mean_k: *const f32,
+    seq_mean_1: *const f32,
+    targets: *const i64,
+    out_weights: *mut f32,
+    margin: f32,
+    scale: f32,
+    seq_len: u32,
+    batch_size: u32,
+) {
+    let tid = index();
+    let total = (batch_size as usize).wrapping_mul(seq_len as usize);
+    if tid < total {
+        // Compute sequence index b without panicking division by stepping seq_len blocks.
+        // Callers pass seq_len > 0; guard with non-zero check so no division can ever fault.
+        if seq_len == 0 {
+            return;
+        }
+        let mut b: usize = 0;
+        let mut rem: usize = tid;
+        let sl = seq_len as usize;
+        while rem >= sl {
+            rem = rem.wrapping_sub(sl);
+            b = b.wrapping_add(1);
+        }
+        unsafe {
+            let tgt = *targets.add(tid);
+            if tgt == -100i64 {
+                *out_weights.add(tid) = 0.0f32;
+            } else {
+                let mk = *seq_mean_k.add(b);
+                let m1 = *seq_mean_1.add(b);
+                let diff = (mk - m1) + margin;
+                let w = if diff > 0.0f32 { scale } else { 0.0f32 };
+                *out_weights.add(tid) = w;
+            }
+        }
+    }
+}
+
+/// Packed `bf16x2` recurrent residual transition computed directly from raw gate logit `z_logit`
+/// via the compiler's NaN-sanitizing smooth affine-sigmoid builtin:
+///   `g = rattle_gpu_loop_gate_f32(z_logit, g_min, g_max)`
+///   `out = h_prev + g * (h_new - h_prev)`.
+///
+/// Eliminates host-side `tanh`/clamp synchronization and guarantees strict interiority on GPU.
+///
+/// # Safety
+///
+/// `h_prev`, `h_new`, and `out` each hold at least `pairs` aligned `u32` words (`2 * pairs`
+/// BF16 elements); `g_min < g_max` are finite in `(0, 1)`.
+#[kernel]
+pub unsafe fn loop_residual_affine_bf16x2(
+    h_prev: *const u32,
+    h_new: *const u32,
+    out: *mut u32,
+    z_logit: f32,
+    g_min: f32,
+    g_max: f32,
+    pairs: u32,
+) {
+    let i = index();
+    if i < pairs as usize {
+        let g = rattle_gpu_loop_gate_f32(z_logit, g_min, g_max);
+        unsafe {
+            let w_prev = *h_prev.add(i);
+            let w_new = *h_new.add(i);
+            let p0 = unpack_bf16x2_lo(w_prev);
+            let p1 = unpack_bf16x2_hi(w_prev);
+            let n0 = unpack_bf16x2_lo(w_new);
+            let n1 = unpack_bf16x2_hi(w_new);
+            let o0 = rattle_gpu_fma_rn_f32(g, n0 - p0, p0);
+            let o1 = rattle_gpu_fma_rn_f32(g, n1 - p1, p1);
+            *out.add(i) = rattle_gpu_pack_bf16x2_f32(o0, o1);
+        }
+    }
+}

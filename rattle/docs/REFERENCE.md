@@ -140,6 +140,8 @@ A thread learns its place in a launch from foreign functions that the crate decl
 
 The atomic operations are PTX's defaults: relaxed, and seen by all blocks. So they order nothing else.
 
+Recurrent loop-gate and anti-collapse math builtins are available on PTX targets: `rattle_gpu_abs_f32(x: f32) -> f32` (`abs.f32`), `rattle_gpu_sqrt_approx_f32(x: f32) -> f32` (`sqrt.approx.f32`), `rattle_gpu_rcp_approx_f32(x: f32) -> f32` (`rcp.approx.f32`), and `rattle_gpu_lg2_approx_f32(x: f32) -> f32` (`lg2.approx.f32`) work on all targets; `rattle_gpu_tanh_approx_f32(x: f32) -> f32` (`tanh.approx.f32`), overflow-free `rattle_gpu_sigmoid_approx_f32(x: f32) -> f32` (`0.5 * tanh(0.5 * x) + 0.5`), NaN-sanitizing smooth affine-sigmoid `rattle_gpu_loop_gate_f32(z: f32, g_min: f32, g_max: f32) -> f32`, and singularity-free logit-space log-barrier gradient `rattle_gpu_loop_barrier_grad_f32(z: f32, lambda_b: f32) -> f32` (`lambda_b * clamp(tanh(z / 2), -1, 1)`, mapping `NaN` to `-lambda_b`) require `sm_75` or newer (see `examples/jetson_loopgate_math/`).
+
 Additional low-level PTX builtins for Ampere/Jetson (`sm_80`/`sm_87`) and Turing+ kernels include `rattle_gpu_fma_rn_f32`, `rattle_gpu_div_rn_f32`, `rattle_gpu_prmt_b32`, `rattle_gpu_f32_from_bits`, `rattle_gpu_f32_to_bits`, and read-only texture-cache loads `rattle_gpu_ld_global_nc_{u8,u16,u32,u64,f32}` (see `tests/ptx/kernels/jetson_sm87.rt` and `tests/ptx/jetson_sm87.py`).
 
 On sm_80 and newer, `rattle_gpu_pack_bf16x2_f32(low: f32, high: f32) -> u32` rounds each value to BF16 using round-to-nearest-even. The low value occupies bits 0 through 15. See [the Orin kernels and tests](../examples/jetson/README.md) for a complete example, the shared `ptx::compile_for` interface and the offline check.

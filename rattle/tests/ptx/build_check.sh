@@ -176,3 +176,45 @@ for target in sm_70 sm_75; do
     grep -Fq 'BF16 requires sm_80' loopgain.err
     [[ ! -e jetson_loopgain.ptx ]]
 done
+
+# Recurrent loop-gate math and anti-loop-collapse builtins (sm_75+ tanh/sigmoid/loop_gate/log-barrier).
+"$rattle" bodies "${options[@]}" --crate-name loopgate_sm75 --output loopgate_sm75.bodies "$here/kernels/loopgate_sm75.rt"
+for target in sm_75 sm_80 sm_87 sm_90; do
+    "$emit_ptx" --target "$target" --crate-name loopgate_sm75 --output loopgate_probe.ptx loopgate_sm75.bodies core.bodies
+    grep -Fxq ".target $target" loopgate_probe.ptx
+    grep -Fq 'tanh.approx.f32 ' loopgate_probe.ptx
+done
+cp kernels.ptx loopgate_probe.ptx
+if "$emit_ptx" --target sm_70 --crate-name loopgate_sm75 --output loopgate_probe.ptx loopgate_sm75.bodies core.bodies 2>loopgate_sm70.err; then
+    echo 'tanh.approx.f32 accepted on sm_70'
+    exit 1
+fi
+grep -Fq 'tanh.approx.f32 requires sm_75 or newer' loopgate_sm70.err
+[[ ! -e loopgate_probe.ptx ]]
+
+for bad in bad_loop_gate bad_tanh; do
+    "$rattle" bodies "${options[@]}" --crate-name "$bad" --output "${bad}.bodies" "$here/refused/${bad}.rt"
+    if "$emit_ptx" --target sm_87 --crate-name "$bad" --output "${bad}.ptx" "${bad}.bodies" core.bodies 2>"${bad}.err"; then
+        echo "$bad signature accepted"
+        exit 1
+    fi
+    grep -q 'with types other than its own' "${bad}.err"
+    [[ ! -e "${bad}.ptx" ]]
+done
+
+"$rattle" bodies "${options[@]}" --crate-name jetson_loopgate_math --output jetson_loopgate_math.bodies \
+    "$here/../../examples/jetson_loopgate_math/src/lib.rt"
+for target in sm_80 sm_87 sm_90; do
+    "$emit_ptx" --target "$target" --crate-name jetson_loopgate_math --output jetson_loopgate_math.ptx jetson_loopgate_math.bodies core.bodies
+    grep -Fxq ".target $target" jetson_loopgate_math.ptx
+    grep -Fq 'tanh.approx.f32 ' jetson_loopgate_math.ptx
+    grep -Fq 'cvt.rn.bf16x2.f32 ' jetson_loopgate_math.ptx
+    if [[ "$target" == sm_87 ]]; then
+        cmp "$here/../../examples/jetson_loopgate_math/sm_87.ptx" jetson_loopgate_math.ptx
+    fi
+done
+
+"$rattle" bodies "${options[@]}" --crate-name jetson_loopgate_math_sm75 --output jetson_loopgate_math_sm75.bodies \
+    "$here/../../examples/jetson_loopgate_math/src/sm75.rt"
+"$emit_ptx" --target sm_75 --crate-name jetson_loopgate_math_sm75 --output jetson_loopgate_math_sm75.ptx jetson_loopgate_math_sm75.bodies core.bodies
+cmp "$here/../../examples/jetson_loopgate_math/sm_75.ptx" jetson_loopgate_math_sm75.ptx

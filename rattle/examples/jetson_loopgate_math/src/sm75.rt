@@ -1,0 +1,235 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure-Rattle SM 7.5 (Turing RTX 2060 / GTX 1660S / T4) FP32 recurrent loop-gate
+//! mathematics and anti-loop-collapse kernel suite.
+//!
+//! Uses `tanh.approx.f32`-backed `rattle_gpu_loop_gate_f32` and `rattle_gpu_loop_barrier_grad_f32`
+//! (available on `sm_75` and newer, refused on `sm_70`) without Ampere-only BF16 instructions.
+
+#![targets("x86_64-linux", "x86_64-windows")]
+
+unsafe extern "C" {
+    safe fn rattle_gpu_thread_index_x() -> u32;
+    safe fn rattle_gpu_block_index_x() -> u32;
+    safe fn rattle_gpu_block_dim_x() -> u32;
+    safe fn rattle_gpu_min_f32(a: f32, b: f32) -> f32;
+    safe fn rattle_gpu_max_f32(a: f32, b: f32) -> f32;
+    safe fn rattle_gpu_clamp_f32(x: f32, lo: f32, hi: f32) -> f32;
+    safe fn rattle_gpu_abs_f32(x: f32) -> f32;
+    safe fn rattle_gpu_sqrt_approx_f32(x: f32) -> f32;
+    safe fn rattle_gpu_rcp_approx_f32(x: f32) -> f32;
+    safe fn rattle_gpu_lg2_approx_f32(x: f32) -> f32;
+    safe fn rattle_gpu_fma_rn_f32(a: f32, b: f32, c: f32) -> f32;
+    safe fn rattle_gpu_div_rn_f32(a: f32, b: f32) -> f32;
+    safe fn rattle_gpu_loop_gate_f32(z: f32, g_min: f32, g_max: f32) -> f32;
+    safe fn rattle_gpu_loop_barrier_grad_f32(z: f32, lambda_b: f32) -> f32;
+}
+
+#[inline]
+fn index() -> usize {
+    let start = rattle_gpu_block_index_x().wrapping_mul(rattle_gpu_block_dim_x());
+    start.wrapping_add(rattle_gpu_thread_index_x()) as usize
+}
+
+/// # Safety
+///
+/// `logits`, `out_g`, `out_dg_dz`, and `out_bgrad` each hold at least `n` elements.
+#[kernel]
+pub unsafe fn loop_gate_forward_f32(
+    logits: *const f32,
+    out_g: *mut f32,
+    out_dg_dz: *mut f32,
+    out_bgrad: *mut f32,
+    g_min: f32,
+    g_max: f32,
+    lambda_b: f32,
+    n: u32,
+) {
+    let i = index();
+    if i < n as usize {
+        let span = rattle_gpu_max_f32(g_max - g_min, 1.0e-6f32);
+        let inv_span = rattle_gpu_div_rn_f32(1.0f32, span);
+        unsafe {
+            let z = *logits.add(i);
+            let g = rattle_gpu_loop_gate_f32(z, g_min, g_max);
+            let d_lo = rattle_gpu_max_f32(g - g_min, 0.0f32);
+            let d_hi = rattle_gpu_max_f32(g_max - g, 0.0f32);
+            *out_g.add(i) = g;
+            *out_dg_dz.add(i) = (d_lo * d_hi) * inv_span;
+            *out_bgrad.add(i) = rattle_gpu_loop_barrier_grad_f32(z, lambda_b);
+        }
+    }
+}
+
+/// # Safety
+///
+/// `logits`, `dl_dg`, and `out_dl_dz` each hold at least `n` elements.
+#[kernel]
+pub unsafe fn loop_gate_backward_barrier_f32(
+    logits: *const f32,
+    dl_dg: *const f32,
+    out_dl_dz: *mut f32,
+    g_min: f32,
+    g_max: f32,
+    lambda_b: f32,
+    grad_clip: f32,
+    n: u32,
+) {
+    let i = index();
+    if i < n as usize {
+        let span = rattle_gpu_max_f32(g_max - g_min, 1.0e-6f32);
+        let inv_span = rattle_gpu_div_rn_f32(1.0f32, span);
+        let clip_hi = rattle_gpu_abs_f32(grad_clip);
+        let clip_lo = 0.0f32 - clip_hi;
+        unsafe {
+            let z = *logits.add(i);
+            let g = rattle_gpu_loop_gate_f32(z, g_min, g_max);
+            let d_lo = rattle_gpu_max_f32(g - g_min, 0.0f32);
+            let d_hi = rattle_gpu_max_f32(g_max - g, 0.0f32);
+            let dg = (d_lo * d_hi) * inv_span;
+            let safe_grad = rattle_gpu_clamp_f32(*dl_dg.add(i), clip_lo, clip_hi);
+            let bgrad = rattle_gpu_loop_barrier_grad_f32(z, lambda_b);
+            *out_dl_dz.add(i) = rattle_gpu_fma_rn_f32(safe_grad, dg, bgrad);
+        }
+    }
+}
+
+/// # Safety
+///
+/// `logits`, `m_buf`, `v_buf`, and `grads` each hold at least `n` elements.
+#[kernel]
+pub unsafe fn loop_gate_adamw_projected_f32(
+    logits: *mut f32,
+    m_buf: *mut f32,
+    v_buf: *mut f32,
+    grads: *const f32,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    bc1_inv: f32,
+    bc2_inv: f32,
+    z_lo: f32,
+    z_hi: f32,
+    n: u32,
+) {
+    let i = index();
+    if i < n as usize {
+        let one_m_b1 = 1.0f32 - beta1;
+        let one_m_b2 = 1.0f32 - beta2;
+        unsafe {
+            let z_cur = rattle_gpu_clamp_f32(*logits.add(i), z_lo, z_hi);
+            let g = rattle_gpu_clamp_f32(*grads.add(i), -1.0e4f32, 1.0e4f32);
+            let m_old = *m_buf.add(i);
+            let v_old = rattle_gpu_max_f32(*v_buf.add(i), 0.0f32);
+            let m_new = rattle_gpu_fma_rn_f32(beta1, m_old, one_m_b1 * g);
+            let v_new = rattle_gpu_fma_rn_f32(beta2, v_old, one_m_b2 * (g * g));
+            let m_hat = m_new * bc1_inv;
+            let v_hat = rattle_gpu_max_f32(v_new * bc2_inv, 0.0f32);
+            let denom = rattle_gpu_sqrt_approx_f32(v_hat) + eps;
+            let z_new = rattle_gpu_clamp_f32(z_cur - (lr * m_hat) * rattle_gpu_rcp_approx_f32(denom), z_lo, z_hi);
+            let mut m_proj = m_new;
+            if z_new <= z_lo {
+                if m_proj > 0.0f32 {
+                    m_proj = 0.0f32;
+                }
+            }
+            if z_new >= z_hi {
+                if m_proj < 0.0f32 {
+                    m_proj = 0.0f32;
+                }
+            }
+            *logits.add(i) = z_new;
+            *m_buf.add(i) = m_proj;
+            *v_buf.add(i) = v_new;
+        }
+    }
+}
+
+/// # Safety
+///
+/// `gates_in` and `gates_out` hold at least `n_slots` elements; `stats_out` holds at least 3.
+#[kernel]
+pub unsafe fn depth_budget_rescale_f32(
+    gates_in: *const f32,
+    gates_out: *mut f32,
+    stats_out: *mut f32,
+    n_slots: u32,
+    b_max: f32,
+) {
+    let i = index();
+    if i < n_slots as usize {
+        let mut total = 0.0f32;
+        let mut j: u32 = 0;
+        while j < n_slots {
+            unsafe {
+                let gj = rattle_gpu_clamp_f32(*gates_in.add(j as usize), 0.0f32, 0.999f32);
+                total = total + gj;
+            }
+            j = j.wrapping_add(1);
+        }
+        let budget = rattle_gpu_max_f32(b_max, 1.0e-6f32);
+        let alpha = if total > budget {
+            rattle_gpu_min_f32(budget * rattle_gpu_rcp_approx_f32(total), 1.0f32)
+        } else {
+            1.0f32
+        };
+        unsafe {
+            let gi = rattle_gpu_clamp_f32(*gates_in.add(i), 0.0f32, 0.999f32);
+            *gates_out.add(i) = gi * alpha;
+            if i == 0 {
+                let mut log2_ret = 0.0f32;
+                let mut k: u32 = 0;
+                while k < n_slots {
+                    let gk = rattle_gpu_clamp_f32(*gates_in.add(k as usize), 0.0f32, 0.999f32) * alpha;
+                    let keep = rattle_gpu_max_f32(1.0f32 - gk, 1.0e-6f32);
+                    log2_ret = log2_ret + rattle_gpu_lg2_approx_f32(keep);
+                    k = k.wrapping_add(1);
+                }
+                *stats_out.add(0) = total;
+                *stats_out.add(1) = alpha;
+                *stats_out.add(2) = log2_ret;
+            }
+        }
+    }
+}
+
+/// # Safety
+///
+/// `seq_mean_k`, `seq_mean_1` hold `batch_size`; `targets`, `out_weights` hold `batch_size * seq_len`.
+#[kernel]
+pub unsafe fn seq_mean_hinge_weights_f32(
+    seq_mean_k: *const f32,
+    seq_mean_1: *const f32,
+    targets: *const i64,
+    out_weights: *mut f32,
+    margin: f32,
+    scale: f32,
+    seq_len: u32,
+    batch_size: u32,
+) {
+    let tid = index();
+    let total = (batch_size as usize).wrapping_mul(seq_len as usize);
+    if tid < total {
+        if seq_len == 0 {
+            return;
+        }
+        let mut b: usize = 0;
+        let mut rem: usize = tid;
+        let sl = seq_len as usize;
+        while rem >= sl {
+            rem = rem.wrapping_sub(sl);
+            b = b.wrapping_add(1);
+        }
+        unsafe {
+            let tgt = *targets.add(tid);
+            if tgt == -100i64 {
+                *out_weights.add(tid) = 0.0f32;
+            } else {
+                let diff = (*seq_mean_k.add(b) - *seq_mean_1.add(b)) + margin;
+                *out_weights.add(tid) = if diff > 0.0f32 { scale } else { 0.0f32 };
+            }
+        }
+    }
+}
