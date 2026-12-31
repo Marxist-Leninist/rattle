@@ -144,3 +144,35 @@ if "$emit_ptx" --target sm_87 --crate-name bad_pack --output bad_pack.ptx bad_pa
 fi
 grep -q 'with types other than its own' pack.err
 [[ ! -e bad_pack.ptx ]]
+
+"$rattle" bodies "${options[@]}" --crate-name bad_clamp --output bad_clamp.bodies "$here/refused/bad_clamp.rt"
+if "$emit_ptx" --target sm_87 --crate-name bad_clamp --output bad_clamp.ptx bad_clamp.bodies core.bodies 2>clamp.err; then
+    echo 'bad clamp signature accepted'
+    exit 1
+fi
+grep -q 'with types other than its own' clamp.err
+[[ ! -e bad_clamp.ptx ]]
+
+# Recurrent looped-transformer LoopGain kernels (hardware NaN-sanitizing clamp + packed bf16x2 + monotonic hinge).
+"$rattle" bodies "${options[@]}" --crate-name jetson_loopgain --output jetson_loopgain.bodies \
+    "$here/../../examples/jetson_loopgain/src/lib.rt"
+loopgain=(--crate-name jetson_loopgain --output jetson_loopgain.ptx jetson_loopgain.bodies core.bodies)
+for target in sm_80 sm_87 sm_90; do
+    "$emit_ptx" --target "$target" "${loopgain[@]}"
+    grep -Fxq ".target $target" jetson_loopgain.ptx
+    grep -Fq 'cvt.rn.bf16x2.f32 ' jetson_loopgain.ptx
+    grep -Fq 'max.f32 ' jetson_loopgain.ptx
+    grep -Fq 'min.f32 ' jetson_loopgain.ptx
+    if [[ "$target" == sm_87 ]]; then
+        cmp "$here/../../examples/jetson_loopgain/sm_87.ptx" jetson_loopgain.ptx
+    fi
+done
+for target in sm_70 sm_75; do
+    cp kernels.ptx jetson_loopgain.ptx
+    if "$emit_ptx" --target "$target" "${loopgain[@]}" 2>loopgain.err; then
+        echo "jetson_loopgain packed BF16 on $target"
+        exit 1
+    fi
+    grep -Fq 'BF16 requires sm_80' loopgain.err
+    [[ ! -e jetson_loopgain.ptx ]]
+done

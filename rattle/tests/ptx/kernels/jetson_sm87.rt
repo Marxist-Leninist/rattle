@@ -26,6 +26,9 @@ unsafe extern "C" {
     safe fn rattle_gpu_fma_bf16(a: u16, b: u16, c: u16) -> u16;
     safe fn rattle_gpu_rsqrt_approx_f32(x: f32) -> f32;
     safe fn rattle_gpu_ex2_approx_f32(x: f32) -> f32;
+    safe fn rattle_gpu_min_f32(a: f32, b: f32) -> f32;
+    safe fn rattle_gpu_max_f32(a: f32, b: f32) -> f32;
+    safe fn rattle_gpu_clamp_f32(x: f32, lo: f32, hi: f32) -> f32;
 }
 
 #[inline]
@@ -119,5 +122,30 @@ pub unsafe fn sm87_bf16_sfu(
         *out_bf16.add(i) = rattle_gpu_f32_to_bf16(wide);
         *out_sfu.add(2 * i) = rattle_gpu_rsqrt_approx_f32(rattle_gpu_bf16_to_f32(bx));
         *out_sfu.add(2 * i + 1) = rattle_gpu_ex2_approx_f32(rattle_gpu_bf16_to_f32(by));
+    }
+}
+
+/// # Safety
+///
+/// `x`, `out_min`, `out_max`, and `out_clamp` each hold at least `n` `f32` elements.
+#[kernel]
+pub unsafe fn sm87_clamp_minmax(
+    x: *const f32,
+    lo: f32,
+    hi: f32,
+    out_min: *mut f32,
+    out_max: *mut f32,
+    out_clamp: *mut f32,
+    n: u32,
+) {
+    let i = index();
+    if i >= n as usize {
+        return;
+    }
+    unsafe {
+        let v = rattle_gpu_ld_global_nc_f32(x.add(i));
+        *out_min.add(i) = rattle_gpu_min_f32(v, hi);
+        *out_max.add(i) = rattle_gpu_max_f32(v, lo);
+        *out_clamp.add(i) = rattle_gpu_clamp_f32(v, lo, hi);
     }
 }
