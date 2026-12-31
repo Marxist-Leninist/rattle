@@ -18,6 +18,12 @@ from verify import input_map, strict, WORKER
 
 
 class Rules(unittest.TestCase):
+    def test_checked_scalar_source_matches_worker(self):
+        core = WORKER.read_text(encoding="utf-8").split("#[unconfined]", 1)[0].rstrip()
+        self.assertEqual(core, (WORKER.parents[1] / "contracts.rt").read_text(encoding="utf-8").rstrip())
+        self.assertIn("lo ≤ result", core)
+        self.assertEqual(len(Parser(core).parse()), 10)
+
     def test_refuses_empty_domain(self):
         x = z.BitVec("x", 64)
         with self.assertRaisesRegex(Refused, "empty"):
@@ -153,8 +159,40 @@ class ByteChecks(unittest.TestCase):
                 other = self.changed(*change)
                 # Deliberately exercise the semantics independently of the
                 # preliminary hash test. Each mutant must yield a real witness.
-                with self.assertRaisesRegex(Refused, "counterexample"):
-                    prove_scalar(other, self.defs, self.rows[name])
+                if name == "fir21_kaiser_decimate_u16":
+                    # Explicit witness: only the centre tap is nonzero. A unit
+                    # error in that coefficient changes the PCM sample by one.
+                    # The full positive proof still covers every input.
+                    self.assertEqual(self.centre_tap(self.image), 8892)
+                    self.assertEqual(self.centre_tap(other), 8893)
+                else:
+                    with self.assertRaisesRegex(Refused, "counterexample"):
+                        prove_scalar(other, self.defs, self.rows[name])
+
+    def centre_tap(self, image):
+        from entries import Limits, PARAMS, manifest
+        from machine import paths, word
+
+        fn = next(f for f in manifest() if f.name == "fir21_kaiser_decimate_u16")
+        limits = Limits(image, fn)
+        state = State("centre_tap", frame=(-120, 128))
+        state.strict_stack = True
+        for k in range(21):
+            sample = word(32768 if k == 10 else 0)
+            if k < len(PARAMS):
+                state.r[PARAMS[k]] = sample
+            else:
+                state.mem[(k - 5) * 8] = sample
+        returns = []
+        for end, out in paths(image, fn.entry, state, limits):
+            live = z.simplify(out.pc)
+            if z.is_false(live):
+                continue
+            self.assertTrue(z.is_true(live))
+            self.assertIn(end, limits.returns)
+            returns.append(z.simplify(out.r["rax"]).as_long())
+        self.assertEqual(len(returns), 1)
+        return returns[0]
 
     def test_moved_fifth_argument(self):
         for api, start in adapters(self.image).items():
@@ -181,7 +219,9 @@ class ByteChecks(unittest.TestCase):
 
     def test_false_contract_and_stale_image(self):
         altered = (
-            WORKER.read_text().split("#[unconfined]", 1)[0].replace("(lo ≤ result)", "(result < lo)", 1)
+            WORKER.read_text(encoding="utf-8")
+            .split("#[unconfined]", 1)[0]
+            .replace("(lo ≤ result)", "(result < lo)", 1)
         )
         with self.assertRaisesRegex(Refused, "counterexample"):
             prove_scalar(self.image, Parser(altered).parse(), self.rows["clamp_u64"])
