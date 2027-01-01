@@ -1,0 +1,7 @@
+# Bind the selected sorted event to its exact y interval
+
+The actual generate_event_at wrapper returns the sorted keys and the selected key, rectangle index, lower and upper y endpoint. It proves the selected key is precisely at the requested position of the returned sorted list, a valid source index, phase-selected x endpoint, and exact positive y interval at that index. It composes the earlier sorted-generation and decoded-index contracts with actual bounded vector reads. A previous version without the selected-position equality was strengthened before publication.
+
+Preview 4 whole-program Linux x86-64 proof passed (5 steps; executable exit 42). Independent tuple sorting over 11,111 lists checked 86,420 selected key/index/y identities and positivity, 295,610 comparisons, duplicate x coordinates, ties and u32 extrema. Wrong-position (always select zero) and wrong-y-lo (read upper instead of lower) bodies were each rejected by proof at their named contract and failed native tests. The wrapper regenerates the sorted list per lookup for proof integration; this is not the final streaming sweep, machine-code proof of Windows or a speed benchmark. The compiler checker and bundled logic/stdlib remain trusted.
+
+To reproduce: use Preview 4 with package-qualify.py. Copy Rattle.json and proofs/ to each fixture directory, then run package-controls.py with test for native fixtures or prove for wrong bodies. Native negative tests deliberately exit 101. Exact source and receipt hashes are in qualification.json.
