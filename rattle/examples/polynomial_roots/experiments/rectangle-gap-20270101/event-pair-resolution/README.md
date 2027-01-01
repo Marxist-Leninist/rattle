@@ -1,0 +1,6 @@
+# Exact rectangle event-pair generation and lookup
+For positive-width and positive-height rectangles over u32 ranks and a caller-supplied u32 index identity, prove generation of exactly one start key at x0 and one end key at x1; both fit 65 bits, start precedes end, and both encode the original identity. Prove that resolution accepts exactly the two keys for the addressed rectangle and returns its original positive-length y interval; every rejected resolution returns an empty sentinel. Distinct supplied index identities cannot alias an encoded key. The caller remains responsible for assigning distinct IDs and selecting the corresponding rectangle; no claim of full list generation, sorted-sweep membership invariant, full solver, or speedup.
+
+Preview 4 Linux x86-64 no-cache whole-package verdict, proved ELF exit 42; native independent tuple oracle over 300 rectangles, 600 event round trips, 9,600 exact resolution comparisons (including wrong identities, endpoints, phases, out-of-range keys and extrema). Two wrong bodies rejected: wrong starting phase violates first; reversed end-event y endpoints violate span. Source packages isolated; no live code changes.
+
+Reproduce using package-qualify.py and the pinned compiler; copy base Rattle.json and proofs to native-oracle and wrong-* case directories, then use package-controls.py.
