@@ -1,0 +1,6 @@
+# Exact indexed sorted-event pipeline
+Compose the proved complete event-list generator with the standard-library proved sorting wrapper (exact Perm and IsSorted). The top-level generate_sorted now proves length 2N and mathematical sorted order; every original indexed start/end occurs, and every output key has a source-position witness with the exact appropriate endpoint, phase and ID. AnTT explicitly transports membership across Perm, obtains the original index, and divides it by two to recover the rectangle position and phase. The proof covers valid parallel x-rank inputs of equal length N < 2^32. The y interval resolver, outer active membership and whole solver are not yet unified in this theorem.
+
+Preview 4 Linux x86-64 no-cache whole-program proof, proved ELF exit 42. Native independent decoded-tuple selection-sort oracle: 11,111 lists length 0..4 over ten x intervals including repeats, tied endpoints and u32 extrema; 86,420 output keys and 295,610 independent comparator operations. Two wrong variants (omit sort, drop last event) rejected by checker and native test. No speed benchmark or whole-solver claim.
+
+Reproduce with package-qualify.py and pinned compiler. Copy base Rattle.json and proofs into native-oracle and wrong-* case dirs, then package-controls.py. Negative variants are deliberately wrong.

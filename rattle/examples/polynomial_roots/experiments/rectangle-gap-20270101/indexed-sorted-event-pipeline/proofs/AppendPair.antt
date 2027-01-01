@@ -1,0 +1,40 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌*◌
+from native.List use length, get_or, length-append, get_or-append, get_or-append_right
+from std.List use List, ◌++◌, ◌∷◌, []
+from std.Path use ◌≡◌, ◌∙◌
+from native.Decide use dec_lt
+abbrev pub AddPair : List ℕ → ℕ → ℕ → List ℕ
+AddPair xs a b = (xs ++ [ a ]) ++ [ b ]
+pub pair_length : (xs : List ℕ) (a b : ℕ) → length (AddPair xs a b) ≡ length xs + 2
+pair_length xs a b = grind only (length-append xs [ a ], length-append (xs ++ [ a ]) [ b ])
+pub prior_lookup : (xs : List ℕ) (a b j : ℕ) → j < length xs → get_or (AddPair xs a b) j 0 ≡ get_or xs j 0
+prior_lookup xs a b j bound =
+ get_or-append (xs ++ [ a ]) [ b ] 0 j (omega only (bound,length-append xs [ a ])) ∙ get_or-append xs [ a ] 0 j bound
+pub new_start : (xs : List ℕ) (a b : ℕ) → get_or (AddPair xs a b) (length xs) 0 ≡ a
+new_start xs a b =
+ let l = length-append xs [ a ] in
+ let g = get_or-append (xs ++ [ a ]) [ b ] 0 (length xs) (omega only l) in
+ let h = get_or-append_right xs [ a ] 0 (length xs) (omega only) in
+ grind only (g,h)
+pub new_end : (xs : List ℕ) (a b : ℕ) → get_or (AddPair xs a b) (length xs + 1) 0 ≡ b
+new_end xs a b =
+ let l = length-append xs [ a ] in
+ let h = get_or-append_right (xs ++ [ a ]) [ b ] 0 (length xs + 1) (omega only l) in
+ grind only (h,l)
+abbrev pub ExactPrefix : List ℕ → List ℕ → List ℕ → ℕ → Type 0
+ExactPrefix s e out n = (j : ℕ) → j < n →
+ (get_or out (2 * j) 0 ≡ (get_or s j 0 * 2 + 1) * 4294967296 + j) ×
+ (get_or out (2 * j + 1) 0 ≡ get_or e j 0 * 8589934592 + j)
+pub extend : (s e out : List ℕ) (n a b : ℕ) →
+ length out ≡ 2 * n → ExactPrefix s e out n →
+ a ≡ (get_or s n 0 * 2 + 1) * 4294967296 + n →
+ b ≡ get_or e n 0 * 8589934592 + n →
+ ExactPrefix s e (AddPair out a b) (n + 1)
+extend s e out n a b len prefix ea eb j jb =
+ elim (dec_lt j n) [
+ | yes old ↦ let pre = prefix j old in
+   (prior_lookup out a b (2 * j) (omega only (old,len)) ∙ pre.0,
+    prior_lookup out a b (2 * j + 1) (omega only (old,len)) ∙ pre.1)
+ | no no-old ↦ let eq : j ≡ n = omega only (no-old,jb) in
+   rw eq ((rw len at (new_start out a b)) ∙ ea, (rw len at (new_end out a b)) ∙ eb)
+ ]
