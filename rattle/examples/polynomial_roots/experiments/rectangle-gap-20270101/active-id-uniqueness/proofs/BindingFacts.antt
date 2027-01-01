@@ -1,0 +1,72 @@
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌, ◌+◌, ◌-◌
+from native.List use length, get_or, take, drop, length-take_of_le, length-drop, length-append
+from native.Decide use dec_lt
+from std.List use List
+from std.Path use ◌≡◌, sym
+from std.Logic use ◌⊎◌, inl, inr
+from Rattle.active_interval.crate.proofs.InsertFacts use Insert, ins_length, left_lookup, mid_lookup, right_lookup
+from Rattle.active_interval.crate.proofs.RemoveFacts use Cut
+use Rattle.active_interval.crate.proofs.RemoveFacts
+abbrev pub Binding : (ids s e lo hi : List ℕ) → Type 0
+Binding ids s e lo hi = (j : ℕ) → j < length ids → get_or ids j 0 < length lo × get_or s j 0 ≡ get_or lo (get_or ids j 0) 0 × get_or e j 0 ≡ get_or hi (get_or ids j 0) 0
+pub insert_binding : (ids s e lo hi : List ℕ) (i id a b : ℕ) → length ids ≡ length s → length ids ≡ length e → i ≤ length ids → id < length lo → a ≡ get_or lo id 0 → b ≡ get_or hi id 0 → Binding ids s e lo hi → Binding (Insert ids i id) (Insert s i a) (Insert e i b) lo hi
+insert_binding ids s e lo hi i id a b ls le range bound aa bb binding j hj =
+ let sr : i ≤ length s = omega only (ls,range) in
+ let er : i ≤ length e = omega only (le,range) in
+ let len = ins_length ids i id range in
+ elim (dec_lt j i) [
+ | yes jl ↦ let old = binding j (omega only (jl,range)) in
+    grind only (old,left_lookup ids i j id range jl,left_lookup s i j a sr jl,left_lookup e i j b er jl)
+ | no jn ↦ elim (dec_lt i j) [
+    | yes jr ↦ let old = binding (j - 1) (omega only (len,hj,jr)) in
+       grind only (old,right_lookup ids i j id range jr,right_lookup s i j a sr jr,right_lookup e i j b er jr)
+    | no jnr ↦ let eq : j ≡ i = omega only (jn,jnr) in
+       grind only (eq,bound,aa,bb,mid_lookup ids i id range,mid_lookup s i a sr,mid_lookup e i b er)
+    ]
+ ]
+pub cut_length : (xs : List ℕ) (i : ℕ) → i < length xs → length (Cut xs i) + 1 ≡ length xs
+cut_length xs i range =
+ let l = length-take_of_le i xs (omega only range) in
+ let r = length-drop (i + 1) xs in
+ let a = length-append (take i xs) (drop (i + 1) xs) in
+ omega only (l,r,a,range)
+pub cut_binding : (ids s e lo hi : List ℕ) (i : ℕ) → length ids ≡ length s → length ids ≡ length e → i < length ids → length (Cut ids i) + 1 ≡ length ids → Binding ids s e lo hi → Binding (Cut ids i) (Cut s i) (Cut e i) lo hi
+cut_binding ids s e lo hi i ls le range len binding j hj =
+ let sr : i < length s = omega only (ls,range) in
+ let er : i < length e = omega only (le,range) in
+ elim (dec_lt j i) [
+ | yes jl ↦ let old = binding j (omega only (range,jl)) in
+    grind only (old,RemoveFacts.left_lookup ids i j range jl,RemoveFacts.left_lookup s i j sr jl,RemoveFacts.left_lookup e i j er jl)
+ | no jr ↦ let old = binding (j + 1) (omega only (len,hj)) in
+    grind only (old,RemoveFacts.right_lookup ids i j range (omega only jr),RemoveFacts.right_lookup s i j sr (omega only jr),RemoveFacts.right_lookup e i j er (omega only jr))
+ ]
+-- Source binding plus strictly positive, separated intervals forbids duplicate IDs.
+pub unique_ids : (ids s e lo hi : List ℕ) → length ids ≡ length s → Binding ids s e lo hi → ((a : ℕ) → a < length s → get_or s a 0 < get_or e a 0) → ((a b : ℕ) → a < b → b < length s → get_or e a 0 ≤ get_or s b 0) → (a b : ℕ) → a < b → b < length ids → get_or ids a 0 ≡ get_or ids b 0 → ⊥
+unique_ids ids s e lo hi len binding valid sep a b ab bound same =
+ let ha = binding a (omega only (ab,bound)) in
+ let hb = binding b bound in
+ let pos = valid a (omega only (ab,bound,len)) in
+ let separate = sep a b ab (omega only (bound,len)) in
+ let eq : get_or s a 0 ≡ get_or s b 0 = grind only (ha.1,hb.1,same) in
+ omega only (pos,separate,eq)
+
+-- A successful start cannot duplicate a source already active.
+pub start_fresh : (ids s e lo hi : List ℕ) (id a b : ℕ) → length ids ≡ length s → Binding ids s e lo hi → a ≡ get_or lo id 0 → b ≡ get_or hi id 0 → a < b → ((j : ℕ) → j < length s → (get_or e j 0 ≤ a) ⊎ (b ≤ get_or s j 0)) → (j : ℕ) → j < length ids → get_or ids j 0 ≡ id → ⊥
+start_fresh ids s e lo hi id a b len binding aa bb positive clear j bound same =
+ let old = binding j bound in
+ let el : get_or e j 0 ≡ b = grind only (old.2,bb,same) in
+ let sl : get_or s j 0 ≡ a = grind only (old.1,aa,same) in
+ elim (clear j (omega only (len,bound))) [
+ | inl l ↦ omega only (l,el,positive)
+ | inr r ↦ omega only (r,sl,positive)
+ ]
+-- The cut removes the only occurrence of the retired source.
+pub retired_absent : (ids : List ℕ) (i id : ℕ) → i < length ids → get_or ids i 0 ≡ id → ((a b : ℕ) → a < b → b < length ids → get_or ids a 0 ≡ get_or ids b 0 → ⊥) → (j : ℕ) → j < length (Cut ids i) → get_or (Cut ids i) j 0 ≡ id → ⊥
+retired_absent ids i id range selected unique j bound same =
+ let len = cut_length ids i range in
+ elim (dec_lt j i) [
+ | yes left ↦ let eq : get_or ids j 0 ≡ get_or ids i 0 = grind only (RemoveFacts.left_lookup ids i j range left,selected,same) in
+   unique j i left range eq
+ | no right ↦ let eq : get_or ids i 0 ≡ get_or ids (j + 1) 0 = grind only (RemoveFacts.right_lookup ids i j range (omega only right),selected,same) in
+   unique i (j + 1) (omega only right) (omega only (len,bound)) eq
+ ]

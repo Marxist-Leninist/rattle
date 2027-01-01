@@ -1,0 +1,73 @@
+from Prim.Native.Nat use ℕ, suc, ◌<◌, ◌≤◌, ◌+◌, ◌-◌
+from native.List use length, take, drop, get_or, length-take_of_le, length-append, length-drop, get_or-append, get_or-append_right, get_or-take, get_or-drop
+from native.Decide use dec_lt
+from std.List use List, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌, ◌∙◌, refl
+abbrev pub Insert : (xs : List ℕ) → ℕ → ℕ → List ℕ
+Insert xs i x = take i xs ++ x ∷ drop i xs
+abbrev pub Ordered : List ℕ → Type 0
+Ordered xs = (a b : ℕ) → a < b → b < length xs → get_or xs a 0 ≤ get_or xs b 0
+pub ins_length : (xs : List ℕ) (i x : ℕ) → i ≤ length xs → length (Insert xs i x) ≡ length xs + 1
+ins_length xs i x valid =
+ let len = length-take_of_le i xs valid in
+ let dl = length-drop i xs in
+ let al = length-append (take i xs) (x ∷ drop i xs) in
+ let cl : length (x ∷ drop i xs) ≡ suc (length (drop i xs)) = refl in
+ grind only (len,dl,al,cl,valid)
+pub left_lookup : (xs : List ℕ) (i j x : ℕ) → i ≤ length xs → j < i → get_or (Insert xs i x) j 0 ≡ get_or xs j 0
+left_lookup xs i j x valid left =
+ let len = length-take_of_le i xs valid in
+ get_or-append (take i xs) (x ∷ drop i xs) 0 j (omega only (len,left)) ∙ get_or-take i xs j 0 left
+pub mid_lookup : (xs : List ℕ) (i x : ℕ) → i ≤ length xs → get_or (Insert xs i x) i 0 ≡ x
+mid_lookup xs i x valid =
+ let len = length-take_of_le i xs valid in
+ let first = get_or-append_right (take i xs) (x ∷ drop i xs) 0 i (omega only len) in
+ let idx : i - length (take i xs) ≡ 0 = omega only len in
+ rw idx at first
+pub right_lookup : (xs : List ℕ) (i j x : ℕ) → i ≤ length xs → i < j → get_or (Insert xs i x) j 0 ≡ get_or xs (j - 1) 0
+right_lookup xs i j x valid right =
+ let len = length-take_of_le i xs valid in
+ let first = get_or-append_right (take i xs) (x ∷ drop i xs) 0 j (omega only (len,right)) in
+ let idx : j - length (take i xs) ≡ suc (j - 1 - i) = omega only (len,right) in
+ let after = rw idx at first in
+ let second = get_or-drop i xs (j - 1 - i) 0 in
+ let index : i + (j - 1 - i) ≡ j - 1 = omega only right in
+ grind only (after,second,index)
+pub left_to_x : (xs : List ℕ) (i a x : ℕ) → i ≤ length xs → Ordered xs → (0 < i → get_or xs (i - 1) 0 ≤ x) → a < i → get_or xs a 0 ≤ x
+left_to_x xs i a x valid ordered bracket ai =
+ let br = bracket (omega only ai) in
+ elim (dec_lt a (i - 1)) [
+ | yes apred ↦ let old = ordered a (i - 1) apred (omega only (valid,ai)) in omega only (old,br)
+ | no same ↦ let eq : a ≡ i - 1 = omega only (same,ai) in grind only (eq,br)
+ ]
+pub x_to_right : (xs : List ℕ) (i b x : ℕ) → Ordered xs → (i < length xs → x ≤ get_or xs i 0) → i ≤ b → b < length xs → x ≤ get_or xs b 0
+x_to_right xs i b x ordered bracket ib bound =
+ let br = bracket (omega only (ib,bound)) in
+ elim (dec_lt i b) [
+ | yes ib' ↦ let old = ordered i b ib' bound in omega only (old,br)
+ | no same ↦ let eq : i ≡ b = omega only (same,ib) in grind only (eq,br)
+ ]
+pub insert_order : (xs : List ℕ) (i x : ℕ) → i ≤ length xs → Ordered xs → (0 < i → get_or xs (i - 1) 0 ≤ x) → (i < length xs → x ≤ get_or xs i 0) → Ordered (Insert xs i x)
+insert_order xs i x valid ordered left right a b ab bound =
+ let len = ins_length xs i x valid in
+ elim (dec_lt b i) [
+ | yes bl ↦ let old = ordered a b ab (omega only (valid,bl)) in
+   grind only (old,left_lookup xs i a x valid (omega only (ab,bl)),left_lookup xs i b x valid bl)
+ | no bn ↦ elim (dec_lt i b) [
+   | no bnr ↦ let eq : b ≡ i = omega only (bn,bnr) in
+     let al : a < i = omega only (ab,eq) in
+     let old = left_to_x xs i a x valid ordered left al in
+     grind only (old,left_lookup xs i a x valid al,eq,mid_lookup xs i x valid)
+   | yes br ↦ elim (dec_lt a i) [
+     | yes al ↦ let old = ordered a (b - 1) (omega only (al,br)) (omega only (len,bound,br)) in
+       grind only (old,left_lookup xs i a x valid al,right_lookup xs i b x valid br)
+     | no an ↦ elim (dec_lt i a) [
+       | yes ar ↦ let old = ordered (a - 1) (b - 1) (omega only (ab,ar)) (omega only (len,bound,br)) in
+         grind only (old,right_lookup xs i a x valid ar,right_lookup xs i b x valid br)
+       | no anr ↦ let eq : a ≡ i = omega only (an,anr) in
+         let old = x_to_right xs i (b - 1) x ordered right (omega only br) (omega only (len,bound,br)) in
+         grind only (old,eq,mid_lookup xs i x valid,right_lookup xs i b x valid br)
+       ]
+     ]
+   ]
+ ]
