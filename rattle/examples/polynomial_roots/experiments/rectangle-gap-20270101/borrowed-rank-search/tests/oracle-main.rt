@@ -1,0 +1,55 @@
+#![dialect(Rattle)]
+ghost { from native.List use get_or };
+// For a sorted sequence, the bracket characterizes exact lower_bound.
+// Neither the algorithm nor this local contract needs to assume sortedness.
+#[total]
+pub fn lower_bound(v:&[u32],key:u32)->usize
+ ensures range {result ≤ length v.now}
+ ensures left {(result ≡ 0) ⊎ (get_or v.now (result - 1) 0 < key)}
+ ensures right {(result ≡ length v.now) ⊎ (key ≤ get_or v.now result 0)}
+{
+ let mut lo=0usize;
+ let mut hi=v.len();
+ while lo<hi {
+  let mid=lo+(hi-lo)/2;
+  if v[mid]<key {lo=mid+1;}else{hi=mid;}
+ }
+ lo
+}
+fn main()->u8 {
+ let k=core::hint::black_box(4u32);
+ if lower_bound(&[0,3,4,4,8],k)==2 && lower_bound(&[],k)==0 {42}else{1}
+}
+#[test]
+fn boundaries() {
+ assert_eq!(lower_bound(&[],0),0);
+ assert_eq!(lower_bound(&[0,3,4,4,8],4),2);
+ assert_eq!(lower_bound(&[0,3,4,4,8],u32::MAX),5);
+ assert_eq!(lower_bound(&[0,3,4,4,8],0),0);
+}
+
+#[test]
+fn exhaustive_rank_oracle() {
+ let mut total=1usize;
+ let mut checks=0usize;
+ for len in 0..7usize {
+  for repr in 0..total {
+   let mut raw=repr;
+   let mut v=Vec::new();
+   for _ in 0..len {v.push((raw%5) as u32);raw=raw/5;}
+   for key in 0..7u32 {
+    let r=lower_bound(v.as_slice(),key);
+    assert!(r<=v.len());
+    if r>0 {assert!(v[r-1]<key);}
+    if r<v.len() {assert!(key<=v[r]);}
+    let mut sv=v.clone();sv.sort();
+    let mut expected=0usize;
+    while expected<sv.len() && sv[expected]<key {expected+=1;}
+    assert_eq!(lower_bound(sv.as_slice(),key),expected);
+    checks+=1;
+   }
+  }
+  total*=5;
+ }
+ assert_eq!(checks,136717usize);
+}
