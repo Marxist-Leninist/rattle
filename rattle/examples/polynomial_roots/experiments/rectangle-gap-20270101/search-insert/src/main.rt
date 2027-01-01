@@ -1,0 +1,49 @@
+#![dialect(Rattle)]
+ghost { from native.List use get_or, take, drop };
+// For a sorted sequence, the bracket characterizes exact lower_bound.
+// Neither the algorithm nor this local contract needs to assume sortedness.
+#[total]
+pub fn lower_bound(v:&Vec<u32>,key:u32)->usize
+ ensures range {result ≤ length v.now}
+ ensures left {(result ≡ 0) ⊎ (get_or v.now (result - 1) 0 < key)}
+ ensures right {(result ≡ length v.now) ⊎ (key ≤ get_or v.now result 0)}
+{
+ let mut lo=0usize;
+ let mut hi=v.len();
+ while lo<hi {
+  let mid=lo+(hi-lo)/2;
+  if v[mid]<key {lo=mid+1;}else{hi=mid;}
+ }
+ lo
+}
+pub fn insert_ordered(mut v:Vec<u32>,i:usize,x:u32)->Vec<u32>
+ requires range {i ≤ length v}
+ requires ordered { (a b : ℕ) → a < b → b < length v → get_or v a 0 ≤ get_or v b 0 }
+ requires left_bound {0 < i → get_or v (i - 1) 0 ≤ x}
+ requires right_bound {i < length v → x ≤ get_or v i 0}
+ ensures splice {result ≡ take i v ++ x ∷ drop i v}
+ ensures length_add {length result ≡ length v + 1}
+ ensures ordered { (a b : ℕ) → a < b → b < length result → get_or result a 0 ≤ get_or result b 0 }
+{
+ v.insert(i,x);
+ v
+}
+pub fn search_insert(v:Vec<u32>,key:u32)->(usize,Vec<u32>)
+ requires ordered { (a b : ℕ) → a < b → b < length v → get_or v a 0 ≤ get_or v b 0 }
+ ensures range {result.0 ≤ length v}
+ ensures splice {result.1 ≡ take result.0 v ++ key ∷ drop result.0 v}
+ ensures length_add {length result.1 ≡ length v + 1}
+ ensures ordered { (a b : ℕ) → a < b → b < length result.1 → get_or result.1 a 0 ≤ get_or result.1 b 0 }
+ ensures left {(result.0 ≡ 0) ⊎ (get_or v (result.0 - 1) 0 < key)}
+ ensures right {(result.0 ≡ length v) ⊎ (key ≤ get_or v result.0 0)}
+ ensures before { (j : ℕ) → j < result.0 → get_or v j 0 < key }
+ ensures after { (j : ℕ) → result.0 ≤ j → j < length v → key ≤ get_or v j 0 }
+{
+ let i=lower_bound(&v,key);
+ (i,insert_ordered(v,i,key))
+}
+fn main()->u8 {
+ let k=core::hint::black_box(4u32);
+ let (i,v)=search_insert(vec![0,3,4,4,8],k);
+ if i==2 && v==vec![0,3,4,4,4,8] {42}else{1}
+}
