@@ -1,0 +1,317 @@
+#![dialect(Rattle)]
+ghost { from native.List use get_or, take, drop };
+// For a sorted sequence, the bracket characterizes exact lower_bound.
+// Neither the algorithm nor this local contract needs to assume sortedness.
+#[total]
+pub fn lower_bound(v:&Vec<u32>,key:u32)->usize
+ ensures range {result ≤ length v.now}
+ ensures left {(result ≡ 0) ⊎ (get_or v.now (result - 1) 0 < key)}
+ ensures right {(result ≡ length v.now) ⊎ (key ≤ get_or v.now result 0)}
+{
+ let mut lo=0usize;
+ let mut hi=v.len();
+ while lo<hi {
+  let mid=lo+(hi-lo)/2;
+  if v[mid]<key {lo=mid+1;}else{hi=mid;}
+ }
+ lo
+}
+#[total]
+pub fn read_rank(v:&Vec<u32>,i:usize)->u32
+ requires {i < length v.now}
+ ensures exact {result ≡ get_or v.now i 0}
+{ v[i] }
+// Parallel exact order ranks: every interval is nonempty, and any earlier end is <= any later start.
+pub fn insert_pair(mut s:Vec<u32>,mut e:Vec<u32>,i:usize,lo:u32,hi:u32)->(Vec<u32>,Vec<u32>)
+ requires lengths {length s ≡ length e}
+ requires range {i ≤ length s}
+ requires positive {lo < hi}
+ requires valid { (a : ℕ) → a < length s → get_or s a 0 < get_or e a 0 }
+ requires separated { (a b : ℕ) → a < b → b < length s → get_or e a 0 ≤ get_or s b 0 }
+ requires left {0 < i → get_or e (i - 1) 0 ≤ lo}
+ requires right {i < length s → hi ≤ get_or s i 0}
+ ensures starts {result.0 ≡ take i s ++ lo ∷ drop i s}
+ ensures ends {result.1 ≡ take i e ++ hi ∷ drop i e}
+ ensures lengths {length result.0 ≡ length result.1 × length result.0 ≡ length s + 1}
+ ensures valid { (a : ℕ) → a < length result.0 → get_or result.0 a 0 < get_or result.1 a 0 }
+ ensures separated { (a b : ℕ) → a < b → b < length result.0 → get_or result.1 a 0 ≤ get_or result.0 b 0 }
+ ensures clear { (a : ℕ) → a < length s → (get_or e a 0 ≤ lo) ⊎ (hi ≤ get_or s a 0) }
+{
+ s.insert(i,lo); e.insert(i,hi); (s,e)
+}
+pub fn admit_interval(s:Vec<u32>,e:Vec<u32>,lo:u32,hi:u32)->(u8,usize,Vec<u32>,Vec<u32>)
+ requires lengths {length s ≡ length e}
+ requires positive {lo < hi}
+ requires valid { (a : ℕ) → a < length s → get_or s a 0 < get_or e a 0 }
+ requires separated { (a b : ℕ) → a < b → b < length s → get_or e a 0 ≤ get_or s b 0 }
+ ensures flag {result.0 ≤ 1}
+ ensures success {result.0 ≡ 1 → result.1 ≤ length s × result.2 ≡ take result.1 s ++ lo ∷ drop result.1 s × result.3 ≡ take result.1 e ++ hi ∷ drop result.1 e}
+ ensures accepted {result.0 ≡ 1 → (a : ℕ) → a < length s → (get_or e a 0 ≤ lo) ⊎ (hi ≤ get_or s a 0)}
+ ensures rejected {result.0 ≡ 0 → result.2 ≡ s × result.3 ≡ e × result.1 < length s × get_or s result.1 0 < hi × lo < get_or e result.1 0}
+ ensures lengths {length result.2 ≡ length result.3}
+ ensures valid { (a : ℕ) → a < length result.2 → get_or result.2 a 0 < get_or result.3 a 0 }
+ ensures separated { (a b : ℕ) → a < b → b < length result.2 → get_or result.3 a 0 ≤ get_or result.2 b 0 }
+{
+ let i=lower_bound(&s,lo);
+ if i>0 && read_rank(&e,i-1)>lo {return (0,i-1,s,e);}
+ if i<s.len() && hi>read_rank(&s,i) {return (0,i,s,e);}
+ let (ns,ne)=insert_pair(s,e,i,lo,hi);
+ (1,i,ns,ne)
+}
+#[total]
+pub fn remove_pair(mut s:Vec<u32>,mut e:Vec<u32>,i:usize)->(Vec<u32>,Vec<u32>)
+ requires lengths {length s ≡ length e}
+ requires range {i < length s}
+ requires valid { (a : ℕ) → a < length s → get_or s a 0 < get_or e a 0 }
+ requires separated { (a b : ℕ) → a < b → b < length s → get_or e a 0 ≤ get_or s b 0 }
+ ensures starts {result.0 ≡ take i s ++ drop (i + 1) s}
+ ensures ends {result.1 ≡ take i e ++ drop (i + 1) e}
+ ensures lengths {length result.0 ≡ length result.1 × length result.0 + 1 ≡ length s}
+ ensures valid { (a : ℕ) → a < length result.0 → get_or result.0 a 0 < get_or result.1 a 0 }
+ ensures separated { (a b : ℕ) → a < b → b < length result.0 → get_or result.1 a 0 ≤ get_or result.0 b 0 }
+{
+ let _=s.remove(i); let _=e.remove(i); (s,e)
+}
+#[total]
+pub fn retire_interval(s:Vec<u32>,e:Vec<u32>,lo:u32,hi:u32)->(u8,usize,Vec<u32>,Vec<u32>)
+ requires lengths {length s ≡ length e}
+ requires valid { (a : ℕ) → a < length s → get_or s a 0 < get_or e a 0 }
+ requires separated { (a b : ℕ) → a < b → b < length s → get_or e a 0 ≤ get_or s b 0 }
+ ensures flag {result.0 ≤ 1}
+ ensures success {result.0 ≡ 1 → result.1 < length s × get_or s result.1 0 ≡ lo × get_or e result.1 0 ≡ hi × result.2 ≡ take result.1 s ++ drop (result.1 + 1) s × result.3 ≡ take result.1 e ++ drop (result.1 + 1) e}
+ ensures rejected {result.0 ≡ 0 → result.2 ≡ s × result.3 ≡ e}
+ ensures left {(result.1 ≡ 0) ⊎ (get_or s (result.1 - 1) 0 < lo)}
+ ensures right {(result.1 ≡ length s) ⊎ (lo ≤ get_or s result.1 0)}
+ ensures absent {result.0 ≡ 0 → (a : ℕ) → a < length s → (get_or s a 0 ≡ lo → get_or e a 0 ≡ hi → ⊥)}
+ ensures lengths {length result.2 ≡ length result.3}
+ ensures valid { (a : ℕ) → a < length result.2 → get_or result.2 a 0 < get_or result.3 a 0 }
+ ensures separated { (a b : ℕ) → a < b → b < length result.2 → get_or result.3 a 0 ≤ get_or result.2 b 0 }
+{
+ let i=lower_bound(&s,lo);
+ if i==s.len() {return (0,i,s,e);}
+ if read_rank(&s,i)!=lo {return (0,i,s,e);}
+ if read_rank(&e,i)!=hi {return (0,i,s,e);}
+ let (ns,ne)=remove_pair(s,e,i);
+ (1,i,ns,ne)
+}
+// Event phases: 0 = end, 1 = start. At equal x, all ends precede all starts.
+#[total]
+pub fn event_le(ax:u32,ak:u8,bx:u32,bk:u8)->u8
+ requires {ak ≤ 1 × bk ≤ 1}
+ ensures flag {result ≤ 1}
+ ensures ordered {result ≡ 1 → (ax < bx) ⊎ (ax ≡ bx × ak ≤ bk)}
+ ensures reversed {result ≡ 0 → (bx < ax) ⊎ (ax ≡ bx × bk < ak)}
+{
+ if ax<bx || (ax==bx && ak<=bk) {1}else{0}
+}
+pub fn apply_event(s:Vec<u32>,e:Vec<u32>,kind:u8,lo:u32,hi:u32)->(u8,usize,Vec<u32>,Vec<u32>)
+ requires kind {kind ≤ 1}
+ requires lengths {length s ≡ length e}
+ requires positive {lo < hi}
+ requires valid { (a : ℕ) → a < length s → get_or s a 0 < get_or e a 0 }
+ requires separated { (a b : ℕ) → a < b → b < length s → get_or e a 0 ≤ get_or s b 0 }
+ ensures flag {result.0 ≤ 1}
+ ensures unchanged {result.0 ≡ 0 → result.2 ≡ s × result.3 ≡ e}
+ ensures start_ok {kind ≡ 1 → result.0 ≡ 1 → result.1 ≤ length s × result.2 ≡ take result.1 s ++ lo ∷ drop result.1 s × result.3 ≡ take result.1 e ++ hi ∷ drop result.1 e}
+ ensures start_clear {kind ≡ 1 → result.0 ≡ 1 → (a : ℕ) → a < length s → (get_or e a 0 ≤ lo) ⊎ (hi ≤ get_or s a 0)}
+ ensures start_conflict {kind ≡ 1 → result.0 ≡ 0 → result.1 < length s × get_or s result.1 0 < hi × lo < get_or e result.1 0}
+ ensures end_ok {kind ≡ 0 → result.0 ≡ 1 → result.1 < length s × get_or s result.1 0 ≡ lo × get_or e result.1 0 ≡ hi × result.2 ≡ take result.1 s ++ drop (result.1 + 1) s × result.3 ≡ take result.1 e ++ drop (result.1 + 1) e}
+ ensures end_missing {kind ≡ 0 → result.0 ≡ 0 → (a : ℕ) → a < length s → (get_or s a 0 ≡ lo → get_or e a 0 ≡ hi → ⊥)}
+ ensures lengths {length result.2 ≡ length result.3}
+ ensures valid { (a : ℕ) → a < length result.2 → get_or result.2 a 0 < get_or result.3 a 0 }
+ ensures separated { (a b : ℕ) → a < b → b < length result.2 → get_or result.3 a 0 ≤ get_or result.2 b 0 }
+{
+ if kind==0 {retire_interval(s,e,lo,hi)}else{admit_interval(s,e,lo,hi)}
+}
+
+#[total]
+pub fn read_key(v:&Vec<u128>,i:usize)->u128
+ requires {i < length v.now}
+ ensures exact {result ≡ get_or v.now i 0}
+{ v[i] }
+#[total]
+pub fn resolve_y(key:u128,lo:&Vec<u32>,hi:&Vec<u32>)->(u32,u32,u32)
+ requires range {key % 4294967296 < length lo.now}
+ requires lengths {length lo.now ≡ length hi.now}
+ requires positive {get_or lo.now (key % 4294967296) 0 < get_or hi.now (key % 4294967296) 0}
+ ensures id {result.0 ≡ key % 4294967296}
+ ensures lower {result.1 ≡ get_or lo.now result.0 0}
+ ensures upper {result.2 ≡ get_or hi.now result.0 0}
+ ensures positive {result.1 < result.2}
+{
+ let id=(key%4294967296) as u32;
+ let a=read_rank(lo,id as usize);
+ let b=read_rank(hi,id as usize);
+ (id,a,b)
+}
+// Read from an already generated, immutable event list. No re-sorting or copying.
+#[total]
+pub fn resolve_event_at(events:&Vec<u128>,starts:&Vec<u32>,ends:&Vec<u32>,lo:&Vec<u32>,hi:&Vec<u32>,i:usize)->(u128,u32,u32,u32)
+ requires lengths {length starts.now ≡ length ends.now × length starts.now ≡ length lo.now × length lo.now ≡ length hi.now}
+ requires position {i < length events.now}
+ requires index {get_or events.now i 0 % 4294967296 < length starts.now}
+ requires start_x {(get_or events.now i 0 / 4294967296) % 2 ≡ 1 → get_or events.now i 0 / 8589934592 ≡ get_or starts.now (get_or events.now i 0 % 4294967296) 0}
+ requires end_x {(get_or events.now i 0 / 4294967296) % 2 ≡ 0 → get_or events.now i 0 / 8589934592 ≡ get_or ends.now (get_or events.now i 0 % 4294967296) 0}
+ requires positive_y {(j : ℕ) → j < length lo.now → get_or lo.now j 0 < get_or hi.now j 0}
+ ensures selected {result.0 ≡ get_or events.now i 0}
+ ensures index {result.1 ≡ result.0 % 4294967296 × result.1 < length starts.now}
+ ensures start_x {(result.0 / 4294967296) % 2 ≡ 1 → result.0 / 8589934592 ≡ get_or starts.now result.1 0}
+ ensures end_x {(result.0 / 4294967296) % 2 ≡ 0 → result.0 / 8589934592 ≡ get_or ends.now result.1 0}
+ ensures low_y {result.2 ≡ get_or lo.now result.1 0}
+ ensures high_y {result.3 ≡ get_or hi.now result.1 0}
+ ensures positive_y {result.2 < result.3}
+{
+ let key=read_key(events,i);
+ let (id,a,b)=resolve_y(key,lo,hi);
+ (key,id,a,b)
+}
+// Dispatch from the selected immutable source key, keeping its identity in the result.
+#[total]
+pub fn event_kind(key:u128)->u8
+ ensures phase {result ≡ (key / 4294967296) % 2 × result ≤ 1}
+{ ((key/4294967296)%2) as u8 }
+pub fn apply_resolved(s:Vec<u32>,e:Vec<u32>,events:&Vec<u128>,starts:&Vec<u32>,ends:&Vec<u32>,lo:&Vec<u32>,hi:&Vec<u32>,i:usize)->((u128,u32,u8,u32,u32),(u8,usize,Vec<u32>,Vec<u32>))
+ requires lengths {length starts.now ≡ length ends.now × length starts.now ≡ length lo.now × length lo.now ≡ length hi.now × length s ≡ length e}
+ requires position {i < length events.now}
+ requires index {get_or events.now i 0 % 4294967296 < length starts.now}
+ requires start_x {(get_or events.now i 0 / 4294967296) % 2 ≡ 1 → get_or events.now i 0 / 8589934592 ≡ get_or starts.now (get_or events.now i 0 % 4294967296) 0}
+ requires end_x {(get_or events.now i 0 / 4294967296) % 2 ≡ 0 → get_or events.now i 0 / 8589934592 ≡ get_or ends.now (get_or events.now i 0 % 4294967296) 0}
+ requires positive_y {(j : ℕ) → j < length lo.now → get_or lo.now j 0 < get_or hi.now j 0}
+ requires valid {(a : ℕ) → a < length s → get_or s a 0 < get_or e a 0}
+ requires separated {(a b : ℕ) → a < b → b < length s → get_or e a 0 ≤ get_or s b 0}
+ ensures selected {result.0.0 ≡ get_or events.now i 0}
+ ensures index {result.0.1 ≡ result.0.0 % 4294967296 × result.0.1 < length starts.now}
+ ensures phase {result.0.2 ≡ (result.0.0 / 4294967296) % 2 × result.0.2 ≤ 1}
+ ensures start_x {result.0.2 ≡ 1 → result.0.0 / 8589934592 ≡ get_or starts.now result.0.1 0}
+ ensures end_x {result.0.2 ≡ 0 → result.0.0 / 8589934592 ≡ get_or ends.now result.0.1 0}
+ ensures y {result.0.3 ≡ get_or lo.now result.0.1 0 × result.0.4 ≡ get_or hi.now result.0.1 0 × result.0.3 < result.0.4}
+ ensures flag {result.1.0 ≤ 1}
+ ensures unchanged {result.1.0 ≡ 0 → result.1.2 ≡ s × result.1.3 ≡ e}
+ ensures start_ok {result.0.2 ≡ 1 → result.1.0 ≡ 1 → result.1.1 ≤ length s × result.1.2 ≡ take result.1.1 s ++ result.0.3 ∷ drop result.1.1 s × result.1.3 ≡ take result.1.1 e ++ result.0.4 ∷ drop result.1.1 e}
+ ensures start_clear {result.0.2 ≡ 1 → result.1.0 ≡ 1 → (a : ℕ) → a < length s → (get_or e a 0 ≤ result.0.3) ⊎ (result.0.4 ≤ get_or s a 0)}
+ ensures start_conflict {result.0.2 ≡ 1 → result.1.0 ≡ 0 → result.1.1 < length s × get_or s result.1.1 0 < result.0.4 × result.0.3 < get_or e result.1.1 0}
+ ensures end_ok {result.0.2 ≡ 0 → result.1.0 ≡ 1 → result.1.1 < length s × get_or s result.1.1 0 ≡ result.0.3 × get_or e result.1.1 0 ≡ result.0.4 × result.1.2 ≡ take result.1.1 s ++ drop (result.1.1 + 1) s × result.1.3 ≡ take result.1.1 e ++ drop (result.1.1 + 1) e}
+ ensures end_missing {result.0.2 ≡ 0 → result.1.0 ≡ 0 → (a : ℕ) → a < length s → (get_or s a 0 ≡ result.0.3 → get_or e a 0 ≡ result.0.4 → ⊥)}
+ ensures preserved_lengths {length result.1.2 ≡ length result.1.3}
+ ensures preserved_valid {(a : ℕ) → a < length result.1.2 → get_or result.1.2 a 0 < get_or result.1.3 a 0}
+ ensures preserved_separated {(a b : ℕ) → a < b → b < length result.1.2 → get_or result.1.3 a 0 ≤ get_or result.1.2 b 0}
+{
+ let (key,id,a,b)=resolve_event_at(events,starts,ends,lo,hi,i);
+ let kind=event_kind(key);
+ let r=apply_event(s,e,kind,a,b);
+ ((key,id,kind,a,b),r)
+}
+// Keep the previous y-ordered parallel arrays and add exact source identity.
+#[total]
+pub fn insert_id(mut ids:Vec<u32>,i:usize,id:u32)->Vec<u32>
+ requires {i ≤ length ids}
+ ensures exact {result ≡ take i ids ++ id ∷ drop i ids}
+ ensures length {length result ≡ length ids + 1}
+{ ids.insert(i,id); ids }
+#[total]
+pub fn cut_id(mut ids:Vec<u32>,i:usize)->Vec<u32>
+ requires {i < length ids}
+ ensures exact {result ≡ take i ids ++ drop (i + 1) ids}
+ ensures length {length result + 1 ≡ length ids}
+{ let _=ids.remove(i);ids }
+// End events must match identity, not merely equal y-extents.
+pub fn apply_identified(s:Vec<u32>,e:Vec<u32>,ids:Vec<u32>,kind:u8,id:u32,a:u32,b:u32)->(u8,usize,Vec<u32>,Vec<u32>,Vec<u32>)
+ requires kind {kind ≤ 1}
+ requires lengths {length s ≡ length e × length s ≡ length ids}
+ requires positive {a < b}
+ requires valid {(j : ℕ) → j < length s → get_or s j 0 < get_or e j 0}
+ requires separated {(j k : ℕ) → j < k → k < length s → get_or e j 0 ≤ get_or s k 0}
+ ensures flag {result.0 ≤ 1}
+ ensures unchanged {result.0 ≡ 0 → result.2 ≡ s × result.3 ≡ e × result.4 ≡ ids}
+ ensures start_ok {kind ≡ 1 → result.0 ≡ 1 → result.1 ≤ length s × result.2 ≡ take result.1 s ++ a ∷ drop result.1 s × result.3 ≡ take result.1 e ++ b ∷ drop result.1 e × result.4 ≡ take result.1 ids ++ id ∷ drop result.1 ids}
+ ensures start_clear {kind ≡ 1 → result.0 ≡ 1 → (j : ℕ) → j < length s → (get_or e j 0 ≤ a) ⊎ (b ≤ get_or s j 0)}
+ ensures start_conflict {kind ≡ 1 → result.0 ≡ 0 → result.1 < length s × get_or s result.1 0 < b × a < get_or e result.1 0}
+ ensures end_ok {kind ≡ 0 → result.0 ≡ 1 → result.1 < length s × get_or s result.1 0 ≡ a × get_or e result.1 0 ≡ b × get_or ids result.1 0 ≡ id × result.2 ≡ take result.1 s ++ drop (result.1 + 1) s × result.3 ≡ take result.1 e ++ drop (result.1 + 1) e × result.4 ≡ take result.1 ids ++ drop (result.1 + 1) ids}
+ ensures end_reject {kind ≡ 0 → result.0 ≡ 0 → result.1 ≡ length s ⊎ (result.1 < length s × ((¬ (get_or s result.1 0 ≡ a)) ⊎ (¬ (get_or e result.1 0 ≡ b)) ⊎ (¬ (get_or ids result.1 0 ≡ id))))}
+ ensures lengths {length result.2 ≡ length result.3 × length result.2 ≡ length result.4}
+ ensures valid {(j : ℕ) → j < length result.2 → get_or result.2 j 0 < get_or result.3 j 0}
+ ensures separated {(j k : ℕ) → j < k → k < length result.2 → get_or result.3 j 0 ≤ get_or result.2 k 0}
+{
+ if kind==1 {
+  let (ok,pos,ns,ne)=admit_interval(s,e,a,b);
+  if ok==0 {return (ok,pos,ns,ne,ids);}
+  let ni=insert_id(ids,pos,0);
+  (ok,pos,ns,ne,ni)
+ } else {
+  let pos=lower_bound(&s,a);
+  if pos==s.len() {return (0,pos,s,e,ids);}
+  if read_rank(&s,pos)!=a {return (0,pos,s,e,ids);}
+  if read_rank(&e,pos)!=b {return (0,pos,s,e,ids);}
+  if read_rank(&ids,pos)!=id {return (0,pos,s,e,ids);}
+  let (ns,ne)=remove_pair(s,e,pos);
+  let ni=cut_id(ids,pos);
+  (1,pos,ns,ne,ni)
+ }
+}
+// Compose the exact lookup and phase decoding with identity-aware dispatch.
+pub fn apply_resolved_with_ids(s:Vec<u32>,e:Vec<u32>,ids:Vec<u32>,events:&Vec<u128>,starts:&Vec<u32>,ends:&Vec<u32>,lo:&Vec<u32>,hi:&Vec<u32>,i:usize)->((u128,u32,u8,u32,u32),(u8,usize,Vec<u32>,Vec<u32>,Vec<u32>))
+ requires lengths {length starts.now ≡ length ends.now × length starts.now ≡ length lo.now × length lo.now ≡ length hi.now × length s ≡ length e × length s ≡ length ids}
+ requires position {i < length events.now}
+ requires index {get_or events.now i 0 % 4294967296 < length starts.now}
+ requires start_x {(get_or events.now i 0 / 4294967296) % 2 ≡ 1 → get_or events.now i 0 / 8589934592 ≡ get_or starts.now (get_or events.now i 0 % 4294967296) 0}
+ requires end_x {(get_or events.now i 0 / 4294967296) % 2 ≡ 0 → get_or events.now i 0 / 8589934592 ≡ get_or ends.now (get_or events.now i 0 % 4294967296) 0}
+ requires positive_y {(j : ℕ) → j < length lo.now → get_or lo.now j 0 < get_or hi.now j 0}
+ requires valid {(j : ℕ) → j < length s → get_or s j 0 < get_or e j 0}
+ requires separated {(j k : ℕ) → j < k → k < length s → get_or e j 0 ≤ get_or s k 0}
+ ensures selected {result.0.0 ≡ get_or events.now i 0}
+ ensures index {result.0.1 ≡ result.0.0 % 4294967296 × result.0.1 < length starts.now}
+ ensures phase {result.0.2 ≡ (result.0.0 / 4294967296) % 2 × result.0.2 ≤ 1}
+ ensures start_x {result.0.2 ≡ 1 → result.0.0 / 8589934592 ≡ get_or starts.now result.0.1 0}
+ ensures end_x {result.0.2 ≡ 0 → result.0.0 / 8589934592 ≡ get_or ends.now result.0.1 0}
+ ensures y {result.0.3 ≡ get_or lo.now result.0.1 0 × result.0.4 ≡ get_or hi.now result.0.1 0 × result.0.3 < result.0.4}
+ ensures flag {result.1.0 ≤ 1}
+ ensures unchanged {result.1.0 ≡ 0 → result.1.2 ≡ s × result.1.3 ≡ e × result.1.4 ≡ ids}
+ ensures start_ok {result.0.2 ≡ 1 → result.1.0 ≡ 1 → result.1.1 ≤ length s × result.1.2 ≡ take result.1.1 s ++ result.0.3 ∷ drop result.1.1 s × result.1.3 ≡ take result.1.1 e ++ result.0.4 ∷ drop result.1.1 e × result.1.4 ≡ take result.1.1 ids ++ result.0.1 ∷ drop result.1.1 ids}
+ ensures start_clear {result.0.2 ≡ 1 → result.1.0 ≡ 1 → (j : ℕ) → j < length s → (get_or e j 0 ≤ result.0.3) ⊎ (result.0.4 ≤ get_or s j 0)}
+ ensures start_conflict {result.0.2 ≡ 1 → result.1.0 ≡ 0 → result.1.1 < length s × get_or s result.1.1 0 < result.0.4 × result.0.3 < get_or e result.1.1 0}
+ ensures end_ok {result.0.2 ≡ 0 → result.1.0 ≡ 1 → result.1.1 < length s × get_or s result.1.1 0 ≡ result.0.3 × get_or e result.1.1 0 ≡ result.0.4 × get_or ids result.1.1 0 ≡ result.0.1 × result.1.2 ≡ take result.1.1 s ++ drop (result.1.1 + 1) s × result.1.3 ≡ take result.1.1 e ++ drop (result.1.1 + 1) e × result.1.4 ≡ take result.1.1 ids ++ drop (result.1.1 + 1) ids}
+ ensures preserved_lengths {length result.1.2 ≡ length result.1.3 × length result.1.2 ≡ length result.1.4}
+ ensures preserved_valid {(j : ℕ) → j < length result.1.2 → get_or result.1.2 j 0 < get_or result.1.3 j 0}
+ ensures preserved_separated {(j k : ℕ) → j < k → k < length result.1.2 → get_or result.1.3 j 0 ≤ get_or result.1.2 k 0}
+{
+ let (key,id,a,b)=resolve_event_at(events,starts,ends,lo,hi,i);
+ let kind=event_kind(key);
+ let r=apply_identified(s,e,ids,kind,id,a,b);
+ ((key,id,kind,a,b),r)
+}
+
+pub fn apply_resolved_bound(s:Vec<u32>,e:Vec<u32>,ids:Vec<u32>,events:&Vec<u128>,starts:&Vec<u32>,ends:&Vec<u32>,lo:&Vec<u32>,hi:&Vec<u32>,i:usize)->((u128,u32,u8,u32,u32),(u8,usize,Vec<u32>,Vec<u32>,Vec<u32>))
+ requires lengths {length starts.now ≡ length ends.now × length starts.now ≡ length lo.now × length lo.now ≡ length hi.now × length s ≡ length e × length s ≡ length ids}
+ requires position {i < length events.now}
+ requires index {get_or events.now i 0 % 4294967296 < length starts.now}
+ requires start_x {(get_or events.now i 0 / 4294967296) % 2 ≡ 1 → get_or events.now i 0 / 8589934592 ≡ get_or starts.now (get_or events.now i 0 % 4294967296) 0}
+ requires end_x {(get_or events.now i 0 / 4294967296) % 2 ≡ 0 → get_or events.now i 0 / 8589934592 ≡ get_or ends.now (get_or events.now i 0 % 4294967296) 0}
+ requires positive_y {(j : ℕ) → j < length lo.now → get_or lo.now j 0 < get_or hi.now j 0}
+ requires valid {(j : ℕ) → j < length s → get_or s j 0 < get_or e j 0}
+ requires separated {(j k : ℕ) → j < k → k < length s → get_or e j 0 ≤ get_or s k 0}
+ requires source_binding {(j : ℕ) → j < length ids → get_or ids j 0 < length lo.now × get_or s j 0 ≡ get_or lo.now (get_or ids j 0) 0 × get_or e j 0 ≡ get_or hi.now (get_or ids j 0) 0}
+ ensures selected {result.0.0 ≡ get_or events.now i 0}
+ ensures index {result.0.1 ≡ result.0.0 % 4294967296 × result.0.1 < length starts.now}
+ ensures phase {result.0.2 ≡ (result.0.0 / 4294967296) % 2 × result.0.2 ≤ 1}
+ ensures start_x {result.0.2 ≡ 1 → result.0.0 / 8589934592 ≡ get_or starts.now result.0.1 0}
+ ensures end_x {result.0.2 ≡ 0 → result.0.0 / 8589934592 ≡ get_or ends.now result.0.1 0}
+ ensures y {result.0.3 ≡ get_or lo.now result.0.1 0 × result.0.4 ≡ get_or hi.now result.0.1 0 × result.0.3 < result.0.4}
+ ensures flag {result.1.0 ≤ 1}
+ ensures unchanged {result.1.0 ≡ 0 → result.1.2 ≡ s × result.1.3 ≡ e × result.1.4 ≡ ids}
+ ensures start_ok {result.0.2 ≡ 1 → result.1.0 ≡ 1 → result.1.1 ≤ length s × result.1.2 ≡ take result.1.1 s ++ result.0.3 ∷ drop result.1.1 s × result.1.3 ≡ take result.1.1 e ++ result.0.4 ∷ drop result.1.1 e × result.1.4 ≡ take result.1.1 ids ++ result.0.1 ∷ drop result.1.1 ids}
+ ensures start_clear {result.0.2 ≡ 1 → result.1.0 ≡ 1 → (j : ℕ) → j < length s → (get_or e j 0 ≤ result.0.3) ⊎ (result.0.4 ≤ get_or s j 0)}
+ ensures start_conflict {result.0.2 ≡ 1 → result.1.0 ≡ 0 → result.1.1 < length s × get_or s result.1.1 0 < result.0.4 × result.0.3 < get_or e result.1.1 0}
+ ensures end_ok {result.0.2 ≡ 0 → result.1.0 ≡ 1 → result.1.1 < length s × get_or s result.1.1 0 ≡ result.0.3 × get_or e result.1.1 0 ≡ result.0.4 × get_or ids result.1.1 0 ≡ result.0.1 × result.1.2 ≡ take result.1.1 s ++ drop (result.1.1 + 1) s × result.1.3 ≡ take result.1.1 e ++ drop (result.1.1 + 1) e × result.1.4 ≡ take result.1.1 ids ++ drop (result.1.1 + 1) ids}
+ ensures preserved_lengths {length result.1.2 ≡ length result.1.3 × length result.1.2 ≡ length result.1.4}
+ ensures preserved_valid {(j : ℕ) → j < length result.1.2 → get_or result.1.2 j 0 < get_or result.1.3 j 0}
+ ensures preserved_separated {(j k : ℕ) → j < k → k < length result.1.2 → get_or result.1.3 j 0 ≤ get_or result.1.2 k 0}
+ ensures source_binding {(j : ℕ) → j < length result.1.4 → get_or result.1.4 j 0 < length lo.now × get_or result.1.2 j 0 ≡ get_or lo.now (get_or result.1.4 j 0) 0 × get_or result.1.3 j 0 ≡ get_or hi.now (get_or result.1.4 j 0) 0}
+{ apply_resolved_with_ids(s,e,ids,events,starts,ends,lo,hi,i) }
+
+fn main()->u8 {
+ let starts=vec![0];let ends=vec![1];let low=vec![10];let high=vec![20];let events=vec![4294967296u128,8589934592u128];
+ let (r,(ok,_,s,e,ids))=apply_resolved_bound(vec![],vec![],vec![],&events,&starts,&ends,&low,&high,0);
+ if ok!=1 || r.1!=0 || ids!=vec![0] || s!=vec![10] || e!=vec![20] {return 1;}
+ let (r,(ok,_,s,e,ids))=apply_resolved_bound(s,e,ids,&events,&starts,&ends,&low,&high,1);
+ if ok==1 && r.1==0 && r.2==0 && s.len()==0 && e.len()==0 && ids.len()==0 {42}else{2}
+}
