@@ -1,0 +1,73 @@
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌, ◌+◌, ◌-◌
+from native.List use length, get_or
+from native.Decide use dec_lt
+from std.List use List
+from std.Path use ◌≡◌
+from std.Logic use ◌⊎◌, inl, inr
+from Rattle.active_interval.crate.proofs.InsertFacts use Insert, ins_length, left_lookup, mid_lookup, right_lookup
+abbrev pub Valid : (s e : List ℕ) → Type 0
+Valid s e = (a : ℕ) → a < length s → get_or s a 0 < get_or e a 0
+abbrev pub Separated : (s e : List ℕ) → Type 0
+Separated s e = (a b : ℕ) → a < b → b < length s → get_or e a 0 ≤ get_or s b 0
+pub all_valid : (s e : List ℕ) (i lo hi : ℕ) → length s ≡ length e → i ≤ length s → lo < hi → Valid s e → Valid (Insert s i lo) (Insert e i hi)
+all_valid s e i lo hi lens range positive valid a bound =
+ let len = ins_length s i lo range in
+ let er : i ≤ length e = omega only (lens,range) in
+ elim (dec_lt a i) [
+ | yes al ↦ let old = valid a (omega only (range,al)) in
+   grind only (old,left_lookup s i a lo range al,left_lookup e i a hi er al)
+ | no an ↦ elim (dec_lt i a) [
+   | yes ar ↦ let old = valid (a - 1) (omega only (len,bound,ar)) in
+     grind only (old,right_lookup s i a lo range ar,right_lookup e i a hi er ar)
+   | no anr ↦ let eq : a ≡ i = omega only (an,anr) in
+     grind only (eq,positive,mid_lookup s i lo range,mid_lookup e i hi er)
+   ]
+ ]
+pub left_end : (s e : List ℕ) (i lo a : ℕ) → i ≤ length s → Valid s e → Separated s e → (0 < i → get_or e (i - 1) 0 ≤ lo) → a < i → get_or e a 0 ≤ lo
+left_end s e i lo a range valid sep bracket ai =
+ let br = bracket (omega only ai) in
+ elim (dec_lt a (i - 1)) [
+ | yes ap ↦ let pbound : i - 1 < length s = omega only (range,ai) in
+   let old = sep a (i - 1) ap pbound in
+   let pos = valid (i - 1) pbound in omega only (old,pos,br)
+ | no same ↦ let eq : a ≡ i - 1 = omega only (same,ai) in grind only (eq,br)
+ ]
+pub right_start : (s e : List ℕ) (i hi b : ℕ) → Valid s e → Separated s e → (i < length s → hi ≤ get_or s i 0) → i ≤ b → b < length s → hi ≤ get_or s b 0
+right_start s e i hi b valid sep bracket ib bound =
+ let ibound : i < length s = omega only (ib,bound) in
+ let br = bracket ibound in
+ elim (dec_lt i b) [
+ | yes ib' ↦ let old = sep i b ib' bound in let pos = valid i ibound in omega only (old,pos,br)
+ | no same ↦ let eq : i ≡ b = omega only (same,ib) in grind only (eq,br)
+ ]
+pub all_separated : (s e : List ℕ) (i lo hi : ℕ) → length s ≡ length e → i ≤ length s → Valid s e → Separated s e → (0 < i → get_or e (i - 1) 0 ≤ lo) → (i < length s → hi ≤ get_or s i 0) → Separated (Insert s i lo) (Insert e i hi)
+all_separated s e i lo hi lens range valid sep left right a b ab bound =
+ let len = ins_length s i lo range in
+ let er : i ≤ length e = omega only (lens,range) in
+ elim (dec_lt b i) [
+ | yes bl ↦ let old = sep a b ab (omega only (range,bl)) in
+   grind only (old,left_lookup e i a hi er (omega only (ab,bl)),left_lookup s i b lo range bl)
+ | no bn ↦ elim (dec_lt i b) [
+   | no bnr ↦ let eq : b ≡ i = omega only (bn,bnr) in
+     let al : a < i = omega only (ab,eq) in
+     let old = left_end s e i lo a range valid sep left al in
+     grind only (old,left_lookup e i a hi er al,eq,mid_lookup s i lo range)
+   | yes br ↦ elim (dec_lt a i) [
+     | yes al ↦ let old = sep a (b - 1) (omega only (al,br)) (omega only (len,bound,br)) in
+       grind only (old,left_lookup e i a hi er al,right_lookup s i b lo range br)
+     | no an ↦ elim (dec_lt i a) [
+       | yes ar ↦ let old = sep (a - 1) (b - 1) (omega only (ab,ar)) (omega only (len,bound,br)) in
+         grind only (old,right_lookup e i a hi er ar,right_lookup s i b lo range br)
+       | no anr ↦ let eq : a ≡ i = omega only (an,anr) in
+         let old = right_start s e i hi (b - 1) valid sep right (omega only br) (omega only (len,bound,br)) in
+         grind only (old,eq,mid_lookup e i hi er,right_lookup s i b lo range br)
+       ]
+     ]
+   ]
+ ]
+
+pub gap_clear : (s e : List ℕ) (i lo hi : ℕ) → i ≤ length s → Valid s e → Separated s e → (0 < i → get_or e (i - 1) 0 ≤ lo) → (i < length s → hi ≤ get_or s i 0) → (a : ℕ) → a < length s → (get_or e a 0 ≤ lo) ⊎ (hi ≤ get_or s a 0)
+gap_clear s e i lo hi range valid sep left right a bound = elim (dec_lt a i) [
+ | yes al ↦ inl (left_end s e i lo a range valid sep left al)
+ | no ar ↦ inr (right_start s e i hi a valid sep right (omega only ar) bound)
+ ]

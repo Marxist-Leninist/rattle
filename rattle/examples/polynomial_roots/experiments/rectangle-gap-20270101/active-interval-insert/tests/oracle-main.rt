@@ -1,0 +1,100 @@
+#![dialect(Rattle)]
+ghost { from native.List use get_or, take, drop };
+// For a sorted sequence, the bracket characterizes exact lower_bound.
+// Neither the algorithm nor this local contract needs to assume sortedness.
+#[total]
+pub fn lower_bound(v:&Vec<u32>,key:u32)->usize
+ ensures range {result ≤ length v.now}
+ ensures left {(result ≡ 0) ⊎ (get_or v.now (result - 1) 0 < key)}
+ ensures right {(result ≡ length v.now) ⊎ (key ≤ get_or v.now result 0)}
+{
+ let mut lo=0usize;
+ let mut hi=v.len();
+ while lo<hi {
+  let mid=lo+(hi-lo)/2;
+  if v[mid]<key {lo=mid+1;}else{hi=mid;}
+ }
+ lo
+}
+#[total]
+pub fn read_rank(v:&Vec<u32>,i:usize)->u32
+ requires {i < length v.now}
+ ensures exact {result ≡ get_or v.now i 0}
+{ v[i] }
+// Parallel exact order ranks: every interval is nonempty, and any earlier end is <= any later start.
+pub fn insert_pair(mut s:Vec<u32>,mut e:Vec<u32>,i:usize,lo:u32,hi:u32)->(Vec<u32>,Vec<u32>)
+ requires lengths {length s ≡ length e}
+ requires range {i ≤ length s}
+ requires positive {lo < hi}
+ requires valid { (a : ℕ) → a < length s → get_or s a 0 < get_or e a 0 }
+ requires separated { (a b : ℕ) → a < b → b < length s → get_or e a 0 ≤ get_or s b 0 }
+ requires left {0 < i → get_or e (i - 1) 0 ≤ lo}
+ requires right {i < length s → hi ≤ get_or s i 0}
+ ensures starts {result.0 ≡ take i s ++ lo ∷ drop i s}
+ ensures ends {result.1 ≡ take i e ++ hi ∷ drop i e}
+ ensures lengths {length result.0 ≡ length result.1 × length result.0 ≡ length s + 1}
+ ensures valid { (a : ℕ) → a < length result.0 → get_or result.0 a 0 < get_or result.1 a 0 }
+ ensures separated { (a b : ℕ) → a < b → b < length result.0 → get_or result.1 a 0 ≤ get_or result.0 b 0 }
+ ensures clear { (a : ℕ) → a < length s → (get_or e a 0 ≤ lo) ⊎ (hi ≤ get_or s a 0) }
+{
+ s.insert(i,lo); e.insert(i,hi); (s,e)
+}
+pub fn admit_interval(s:Vec<u32>,e:Vec<u32>,lo:u32,hi:u32)->(u8,usize,Vec<u32>,Vec<u32>)
+ requires lengths {length s ≡ length e}
+ requires positive {lo < hi}
+ requires valid { (a : ℕ) → a < length s → get_or s a 0 < get_or e a 0 }
+ requires separated { (a b : ℕ) → a < b → b < length s → get_or e a 0 ≤ get_or s b 0 }
+ ensures flag {result.0 ≤ 1}
+ ensures success {result.0 ≡ 1 → result.1 ≤ length s × result.2 ≡ take result.1 s ++ lo ∷ drop result.1 s × result.3 ≡ take result.1 e ++ hi ∷ drop result.1 e}
+ ensures accepted {result.0 ≡ 1 → (a : ℕ) → a < length s → (get_or e a 0 ≤ lo) ⊎ (hi ≤ get_or s a 0)}
+ ensures rejected {result.0 ≡ 0 → result.2 ≡ s × result.3 ≡ e × result.1 < length s × get_or s result.1 0 < hi × lo < get_or e result.1 0}
+ ensures lengths {length result.2 ≡ length result.3}
+ ensures valid { (a : ℕ) → a < length result.2 → get_or result.2 a 0 < get_or result.3 a 0 }
+ ensures separated { (a b : ℕ) → a < b → b < length result.2 → get_or result.3 a 0 ≤ get_or result.2 b 0 }
+{
+ let i=lower_bound(&s,lo);
+ if i>0 && read_rank(&e,i-1)>lo {return (0,i-1,s,e);}
+ if i<s.len() && hi>read_rank(&s,i) {return (0,i,s,e);}
+ let (ns,ne)=insert_pair(s,e,i,lo,hi);
+ (1,i,ns,ne)
+}
+fn main()->u8 {
+ let (ok,i,s,e)=admit_interval(vec![0,4],vec![2,6],2,4);
+ if ok==1 && i==1 && s==vec![0,2,4] && e==vec![2,4,6] {42}else{1}
+}
+fn visit(s:Vec<u32>,e:Vec<u32>,last:u32,count:&mut (usize,usize,usize)){
+ count.0+=1;
+ for lo in 0u32..7 {for hi in lo+1..=7 {
+  let mut conflict=false;
+  for k in 0..s.len(){if s[k]<hi && lo<e[k] {conflict=true;}}
+  let (flag,i,ns,ne)=admit_interval(s.clone(),e.clone(),lo,hi);
+  if conflict {
+   assert_eq!(flag,0);assert_eq!(ns,s);assert_eq!(ne,e);
+   assert!(i<s.len() && s[i]<hi && lo<e[i]); count.2+=1;
+  }else{
+   assert_eq!(flag,1);count.1+=1;
+   let mut rank=0usize;while rank<s.len() && s[rank]<lo {rank+=1;}
+   assert_eq!(i,rank);
+   let mut rs=vec![];let mut re=vec![];
+   for k in 0..s.len(){if k==rank {rs.push(lo);re.push(hi);}rs.push(s[k]);re.push(e[k]);}
+   if rank==s.len(){rs.push(lo);re.push(hi);}
+   assert_eq!(ns,rs);assert_eq!(ne,re);
+   for k in 0..ns.len(){assert!(ns[k]<ne[k]);for j in k+1..ns.len(){assert!(ne[k]<=ns[j]);}}
+  }
+ }}
+ for lo in last..7 {for hi in lo+1..=7 {
+  let mut a=s.clone();let mut b=e.clone();a.push(lo);b.push(hi);
+  visit(a,b,hi,count);
+ }}
+}
+#[test]
+fn exhaustive_interval_admission(){
+ let mut count=(0usize,0usize,0usize);visit(vec![],vec![],0,&mut count);println!("counts {:?}",count);
+ assert_eq!(count,(610,1985,15095));
+}
+#[test]
+fn exact_boundary_extrema(){
+ assert_eq!(admit_interval(vec![0,4],vec![2,6],2,4),(1,1,vec![0,2,4],vec![2,4,6]));
+ let (flag,i,s,e)=admit_interval(vec![0,4],vec![2,6],1,5);assert_eq!(flag,0);assert!(s[i]<5 && 1<e[i]);
+ assert_eq!(admit_interval(vec![0],vec![1],1,u32::MAX),(1,1,vec![0,1],vec![1,u32::MAX]));
+}
