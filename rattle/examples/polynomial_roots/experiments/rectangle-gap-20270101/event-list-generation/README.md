@@ -1,0 +1,6 @@
+# Exact event-list generation
+For two parallel lists of valid x ranks, with equal length N < 2^32, generate exactly 2N packed keys. At positions 2j and 2j+1, the start and end keys encode the exact input endpoints, phase and identity j; the identity is the input position, not an external input. The loop invariant specifies length 2j and all pairs of the generated prefix. The explicit AnTT append-pair lemma proves preservation for old positions and the new pair. This closes the complete unsorted event-key list component. Caller y interval and rectangle correspondence remain separate, as do sorting/permutation, active membership and full solver correctness.
+
+Preview 4 Linux x86-64 no-cache whole-package proof, five steps, proved ELF exit 42. Native exhaustive oracle covers 11,111 lists of length 0..4 over ten x intervals, including duplicate intervals and u32 extrema; 86,420 exact decoded keys and 295,610 pairwise non-alias comparisons. Incorrect constant identity and swapped insertion order failed both checker (exact prefix proof mismatch) and native oracle (assertions). No whole-sweep proof or speed claim.
+
+Reproduce using package-qualify.py and the pinned compiler. Copy Rattle.json and proofs into native-oracle and wrong-* cases before package-controls.py. The negative source variants are deliberate; never use them in production.
