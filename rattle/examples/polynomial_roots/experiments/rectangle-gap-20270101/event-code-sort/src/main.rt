@@ -1,0 +1,52 @@
+#![dialect(Rattle)]
+ghost { from native.List use get_or };
+ghost { from std.List use Perm };
+ghost { from Rattle.core.specs.Traits.Cmp use IsSorted, nat_cmp };
+// 32-bit x rank, one phase bit, and unique rectangle identity in low 32 bits.
+// End=0 precedes start=1 for equal x; identity is a deterministic final tie.
+#[total]
+pub fn encode(x:u32,kind:u8,id:u32)->u128
+ requires phase {kind ≤ 1}
+ ensures exact {result ≡ (x * 2 + kind) * 4294967296 + id}
+ ensures bounded {result < 36893488147419103232}
+{
+ ((x as u128)*2+(kind as u128))*4294967296+(id as u128)
+}
+#[total]
+pub fn decode(key:u128)->(u32,u8,u32)
+ requires bounded {key < 36893488147419103232}
+ ensures exact {key ≡ (result.0 * 2 + result.1) * 4294967296 + result.2}
+ ensures phase {result.1 ≤ 1}
+ ensures x {result.0 ≡ key / 8589934592}
+ ensures kind {result.1 ≡ (key / 4294967296) % 2}
+ ensures id {result.2 ≡ key % 4294967296}
+{
+ ((key/8589934592) as u32, ((key/4294967296)%2) as u8, (key%4294967296) as u32)
+}
+#[total]
+pub fn precedes(a:u128,b:u128)->u8
+ requires {a < 36893488147419103232 × b < 36893488147419103232}
+ ensures flag {result ≤ 1}
+ ensures yes {result ≡ 1 → a ≤ b}
+ ensures lex {result ≡ 1 → (a / 8589934592 < b / 8589934592) ⊎ (a / 8589934592 ≡ b / 8589934592 × ((a / 4294967296) % 2 < (b / 4294967296) % 2 ⊎ ((a / 4294967296) % 2 ≡ (b / 4294967296) % 2 × a % 4294967296 ≤ b % 4294967296)))}
+ ensures no {result ≡ 0 → b < a}
+{
+ if a<=b {1}else{0}
+}
+#[total]
+pub fn round_trip(x:u32,kind:u8,id:u32)->(u32,u8,u32)
+ requires {kind ≤ 1}
+ ensures exact {result.0 ≡ x × result.1 ≡ kind × result.2 ≡ id}
+{ decode(encode(x,kind,id)) }
+pub fn sort_events(mut v:Vec<u128>)->Vec<u128>
+ ensures permutation {Perm v result}
+ ensures length_preserved {length result ≡ length v}
+ ensures sorted_math {IsSorted nat_cmp result}
+{
+ v.as_mut_slice().sort_unstable(); v
+}
+fn main()->u8 {
+ let a=encode(5,1,0);let b=encode(5,0,u32::MAX);
+ let v=sort_events(vec![a,b]);
+ if v==vec![b,a] && decode(a)==(5,1,0) && precedes(b,a)==1 {42}else{1}
+}
