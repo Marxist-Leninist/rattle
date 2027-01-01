@@ -1,0 +1,7 @@
+# Reuse sorted keys for direct event resolution
+
+The total resolve_event_at function reads an already-generated immutable event list and retrieves the selected key, source index, and exact positive y interval. Its preconditions express the already-proved selected-key index bound and phase-selected x endpoint; the wrapper generate_event_at composes these with actual generate_resolved. No sort, allocation, or list copy is performed by the resolver itself; it reads one key and two ranks. The native oracle generates the sorted list once per input, then resolves all of its positions.
+
+Preview 4 whole-program Linux x86-64 proof passed (5 steps; executable exit 42). Independent tuple sorting over 11,111 lists checked 86,420 exact selected key/index/y identities and positivity, 295,610 comparisons, duplicate x coordinates, ties and u32 extrema. Wrong-position (read index zero instead of supplied index) and wrong-y-swap (return reversed y endpoints) bodies were rejected by proof at range and lower-y requirements respectively, and failed native tests. The resolver is now separate from the one-time sort; no elapsed-speed claim, no full sweep/solver or Windows verdict. The compiler checker and bundled logic/stdlib remain trusted.
+
+To reproduce: use Preview 4 with package-qualify.py. Copy Rattle.json and proofs/ to fixture directories, then run package-controls.py with test for native fixtures or prove for wrong bodies. Native negative tests deliberately exit 101. Exact source and receipt hashes in qualification.json.

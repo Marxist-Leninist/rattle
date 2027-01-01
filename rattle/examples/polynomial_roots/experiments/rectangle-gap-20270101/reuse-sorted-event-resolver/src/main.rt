@@ -1,0 +1,160 @@
+#![dialect(Rattle)]
+ghost { from native.List use get_or };
+ghost { from std.List use Perm, Mem };
+ghost { from Rattle.core.specs.Traits.Cmp use IsSorted, nat_cmp };
+// 32-bit x rank, one phase bit, and unique rectangle identity in low 32 bits.
+// End=0 precedes start=1 for equal x; identity is a deterministic final tie.
+#[total]
+pub fn encode(x:u32,kind:u8,id:u32)->u128
+ requires phase {kind ≤ 1}
+ ensures exact {result ≡ (x * 2 + kind) * 4294967296 + id}
+ ensures bounded {result < 36893488147419103232}
+{
+ ((x as u128)*2+(kind as u128))*4294967296+(id as u128)
+}
+#[total]
+pub fn decode(key:u128)->(u32,u8,u32)
+ requires bounded {key < 36893488147419103232}
+ ensures exact {key ≡ (result.0 * 2 + result.1) * 4294967296 + result.2}
+ ensures phase {result.1 ≤ 1}
+ ensures x {result.0 ≡ key / 8589934592}
+ ensures kind {result.1 ≡ (key / 4294967296) % 2}
+ ensures id {result.2 ≡ key % 4294967296}
+{
+ ((key/8589934592) as u32, ((key/4294967296)%2) as u8, (key%4294967296) as u32)
+}
+
+// Event pair indexed by caller-provided rectangle position. The caller must
+// enumerate distinct IDs; this routine proves that different IDs cannot alias.
+#[total]
+pub fn pair(x0:u32,x1:u32,y0:u32,y1:u32,id:u32)->(u128,u128)
+ requires positive {x0 < x1 × y0 < y1}
+ ensures first {result.0 ≡ (x0 * 2 + 1) * 4294967296 + id}
+ ensures last {result.1 ≡ x1 * 8589934592 + id}
+ ensures bounded {result.0 < 36893488147419103232 × result.1 < 36893488147419103232}
+ ensures ordered {result.0 < result.1}
+ ensures identity {result.0 % 4294967296 ≡ id × result.1 % 4294967296 ≡ id}
+{
+ (encode(x0,1,id),encode(x1,0,id))
+}
+#[total]
+pub fn read_rank(v:&Vec<u32>,i:usize)->u32
+ requires {i < length v.now}
+ ensures exact {result ≡ get_or v.now i 0}
+{ v[i] }
+
+// IDs are the input positions, not externally supplied. Pair keys depend on
+// the x endpoints; y interval validity is checked by the caller's resolver.
+pub fn generate(starts:&Vec<u32>,ends:&Vec<u32>)->Vec<u128>
+ requires same_length {length starts.now ≡ length ends.now}
+ requires bound {length starts.now < 4294967296}
+ requires positive {(j : ℕ) → j < length starts.now → get_or starts.now j 0 < get_or ends.now j 0}
+ ensures size {length result ≡ 2 * length starts.now}
+ ensures exact {(j : ℕ) → j < length starts.now → get_or result (2 * j) 0 ≡ (get_or starts.now j 0 * 2 + 1) * 4294967296 + j × get_or result (2 * j + 1) 0 ≡ get_or ends.now j 0 * 8589934592 + j}
+{
+ let mut events:Vec<u128>=vec![];
+ let mut idx=0usize;
+ while idx<starts.len() {
+  let x0=read_rank(starts,idx);
+  let x1=read_rank(ends,idx);
+  let (s,e)=pair(x0,x1,0,1,idx as u32);
+  events.push(s);events.push(e);
+  idx+=1;
+ }
+ events
+}
+pub fn sort_events(mut v:Vec<u128>)->Vec<u128>
+ ensures permutation {Perm v result}
+ ensures length_preserved {length result ≡ length v}
+ ensures sorted_math {IsSorted nat_cmp result}
+{ v.as_mut_slice().sort_unstable(); v }
+
+pub fn generate_sorted(starts:&Vec<u32>,ends:&Vec<u32>)->Vec<u128>
+ requires same_length {length starts.now ≡ length ends.now}
+ requires bound {length starts.now < 4294967296}
+ requires positive {(j : ℕ) → j < length starts.now → get_or starts.now j 0 < get_or ends.now j 0}
+ ensures size {length result ≡ 2 * length starts.now}
+ ensures sorted_math {IsSorted nat_cmp result}
+ ensures complete {(j : ℕ) → j < length starts.now → Mem ((get_or starts.now j 0 * 2 + 1) * 4294967296 + j) result × Mem (get_or ends.now j 0 * 8589934592 + j) result}
+ ensures no_unrelated {(i : ℕ) → i < length result → ∥ ((j : ℕ) × j < length starts.now × ((get_or result i 0 ≡ (get_or starts.now j 0 * 2 + 1) * 4294967296 + j) ⊎ (get_or result i 0 ≡ get_or ends.now j 0 * 8589934592 + j))) ∥₁}
+{
+ let v=generate(starts,ends);
+ sort_events(v)
+}
+// Recover a deterministic source index and its exact phase-selected x endpoint.
+pub fn generate_resolved(starts:&Vec<u32>,ends:&Vec<u32>)->Vec<u128>
+ requires same_length {length starts.now ≡ length ends.now}
+ requires bound {length starts.now < 4294967296}
+ requires positive {(j : ℕ) → j < length starts.now → get_or starts.now j 0 < get_or ends.now j 0}
+ ensures size {length result ≡ 2 * length starts.now}
+ ensures sorted_math {IsSorted nat_cmp result}
+ ensures resolved_index {(i : ℕ) → i < length result → get_or result i 0 % 4294967296 < length starts.now}
+ ensures resolved_start {(i : ℕ) → i < length result → (get_or result i 0 / 4294967296) % 2 ≡ 1 → get_or result i 0 / 8589934592 ≡ get_or starts.now (get_or result i 0 % 4294967296) 0}
+ ensures resolved_end {(i : ℕ) → i < length result → (get_or result i 0 / 4294967296) % 2 ≡ 0 → get_or result i 0 / 8589934592 ≡ get_or ends.now (get_or result i 0 % 4294967296) 0}
+{ generate_sorted(starts,ends) }
+#[total]
+pub fn read_key(v:&Vec<u128>,i:usize)->u128
+ requires {i < length v.now}
+ ensures exact {result ≡ get_or v.now i 0}
+{ v[i] }
+#[total]
+pub fn resolve_y(key:u128,lo:&Vec<u32>,hi:&Vec<u32>)->(u32,u32,u32)
+ requires range {key % 4294967296 < length lo.now}
+ requires lengths {length lo.now ≡ length hi.now}
+ requires positive {get_or lo.now (key % 4294967296) 0 < get_or hi.now (key % 4294967296) 0}
+ ensures id {result.0 ≡ key % 4294967296}
+ ensures lower {result.1 ≡ get_or lo.now result.0 0}
+ ensures upper {result.2 ≡ get_or hi.now result.0 0}
+ ensures positive {result.1 < result.2}
+{
+ let id=(key%4294967296) as u32;
+ let a=read_rank(lo,id as usize);
+ let b=read_rank(hi,id as usize);
+ (id,a,b)
+}
+// Read from an already generated, immutable event list. No re-sorting or copying.
+#[total]
+pub fn resolve_event_at(events:&Vec<u128>,starts:&Vec<u32>,ends:&Vec<u32>,lo:&Vec<u32>,hi:&Vec<u32>,i:usize)->(u128,u32,u32,u32)
+ requires lengths {length starts.now ≡ length ends.now × length starts.now ≡ length lo.now × length lo.now ≡ length hi.now}
+ requires position {i < length events.now}
+ requires index {get_or events.now i 0 % 4294967296 < length starts.now}
+ requires start_x {(get_or events.now i 0 / 4294967296) % 2 ≡ 1 → get_or events.now i 0 / 8589934592 ≡ get_or starts.now (get_or events.now i 0 % 4294967296) 0}
+ requires end_x {(get_or events.now i 0 / 4294967296) % 2 ≡ 0 → get_or events.now i 0 / 8589934592 ≡ get_or ends.now (get_or events.now i 0 % 4294967296) 0}
+ requires positive_y {(j : ℕ) → j < length lo.now → get_or lo.now j 0 < get_or hi.now j 0}
+ ensures selected {result.0 ≡ get_or events.now i 0}
+ ensures index {result.1 ≡ result.0 % 4294967296 × result.1 < length starts.now}
+ ensures start_x {(result.0 / 4294967296) % 2 ≡ 1 → result.0 / 8589934592 ≡ get_or starts.now result.1 0}
+ ensures end_x {(result.0 / 4294967296) % 2 ≡ 0 → result.0 / 8589934592 ≡ get_or ends.now result.1 0}
+ ensures low_y {result.2 ≡ get_or lo.now result.1 0}
+ ensures high_y {result.3 ≡ get_or hi.now result.1 0}
+ ensures positive_y {result.2 < result.3}
+{
+ let key=read_key(events,i);
+ let (id,a,b)=resolve_y(key,lo,hi);
+ (key,id,a,b)
+}
+// The selected event's y interval is bound to the same source position as x.
+pub fn generate_event_at(starts:&Vec<u32>,ends:&Vec<u32>,lo:&Vec<u32>,hi:&Vec<u32>,i:usize)->(Vec<u128>,(u128,u32,u32,u32))
+ requires lengths {length starts.now ≡ length ends.now × length starts.now ≡ length lo.now × length lo.now ≡ length hi.now}
+ requires bound {length starts.now < 4294967296}
+ requires position {i < 2 * length starts.now}
+ requires positive_x {(j : ℕ) → j < length starts.now → get_or starts.now j 0 < get_or ends.now j 0}
+ requires positive_y {(j : ℕ) → j < length lo.now → get_or lo.now j 0 < get_or hi.now j 0}
+ ensures selected {result.1.0 ≡ get_or result.0 i 0}
+ ensures count {length result.0 ≡ 2 * length starts.now}
+ ensures sorted {IsSorted nat_cmp result.0}
+ ensures index {result.1.1 ≡ result.1.0 % 4294967296 × result.1.1 < length starts.now}
+ ensures start_x {(result.1.0 / 4294967296) % 2 ≡ 1 → result.1.0 / 8589934592 ≡ get_or starts.now result.1.1 0}
+ ensures end_x {(result.1.0 / 4294967296) % 2 ≡ 0 → result.1.0 / 8589934592 ≡ get_or ends.now result.1.1 0}
+ ensures low_y {result.1.2 ≡ get_or lo.now result.1.1 0}
+ ensures high_y {result.1.3 ≡ get_or hi.now result.1.1 0}
+ ensures positive_y {result.1.2 < result.1.3}
+{
+ let events=generate_resolved(starts,ends);
+ let r=resolve_event_at(&events,starts,ends,lo,hi,i);
+ (events,r)
+}
+fn main()->u8 {
+ let (_,r)=generate_event_at(&vec![0,4],&vec![4,8],&vec![100,200],&vec![101,201],2);
+ if r==(encode(4,1,1),1,200,201) {42}else{1}
+}
