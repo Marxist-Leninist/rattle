@@ -1,0 +1,56 @@
+#![dialect(Rattle)]
+ghost { from native.List use get_or, take, drop };
+pub fn insert_ordered(mut v:Vec<u32>,i:usize,x:u32)->Vec<u32>
+ requires range {i ≤ length v}
+ requires ordered { (a b : ℕ) → a < b → b < length v → get_or v a 0 ≤ get_or v b 0 }
+ requires left_bound {0 < i → get_or v (i - 1) 0 ≤ x}
+ requires right_bound {i < length v → x ≤ get_or v i 0}
+ ensures splice {result ≡ take i v ++ x ∷ drop i v}
+ ensures length_add {length result ≡ length v + 1}
+ ensures ordered { (a b : ℕ) → a < b → b < length result → get_or result a 0 ≤ get_or result b 0 }
+{
+ v.insert(i,x);
+ v
+}
+fn main()->u8 {
+ if insert_ordered(vec![1u32,3],1,2)==vec![1,2,3] {42}else{1}
+}
+#[test]
+fn sorted_insert_oracle(){
+ let mut n=0usize;let mut lim=1usize;let mut count=0usize;let mut checks=0usize;
+ while n<=7 {
+  for code in 0..lim {
+   let mut v=vec![];let mut k=code;
+   for _ in 0..n {v.push((k%5) as u32);k=k/5;}
+   let mut sorted=true;
+   for a in 0..n {for b in a+1..n {if v[a]>v[b] {sorted=false;}}}
+   if sorted {
+    count+=1;
+    for i in 0..n+1 {
+     for x in 0u32..5 {
+      if (i==0 || v[i-1]<=x) && (i==n || x<=v[i]) {
+       let mut expected=vec![];
+       for j in 0..n {if j==i {expected.push(x);} expected.push(v[j]);}
+       if i==n {expected.push(x);}
+       let out=insert_ordered(v.clone(),i,x);
+       assert_eq!(out,expected);
+       assert_eq!(out.len(),n+1);
+       for a in 0..out.len(){for b in a+1..out.len(){assert!(out[a]<=out[b]);}}
+       checks+=1;
+      }
+     }
+    }
+   }
+  }
+  n+=1;lim*=5;
+ }
+ assert_eq!(count,792);
+ assert_eq!(checks,8580);
+}
+#[test]
+fn prepend_can_break_order(){
+ let mut wrong=vec![1,3];wrong.insert(0,2);assert!(wrong[0]>wrong[1]);
+ assert_eq!(insert_ordered(vec![1,3],1,2),vec![1,2,3]);
+ assert_eq!(insert_ordered(vec![],0,7),vec![7]);
+ assert_eq!(insert_ordered(vec![0,u32::MAX],2,u32::MAX),vec![0,u32::MAX,u32::MAX]);
+}
