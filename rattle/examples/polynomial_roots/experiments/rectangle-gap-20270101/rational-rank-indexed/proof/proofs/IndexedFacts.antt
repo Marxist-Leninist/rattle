@@ -1,0 +1,72 @@
+-- Logical bridge from exact Rat comparison predicates used by rank_certificate.rt.
+use native.Rat as Q
+from native.Rat use ℚ
+from native.Rat.Dec use T, and_left, and_right
+from std.Bool use Bool, true, false, cond
+from std.Path use ◌≡◌, refl, sym, subst
+from Prim.Native.Nat use ℕ, zero, suc, ◌<◌, ◌≤◌, ◌+◌
+from native.Nat use le_of_suc-le-suc
+from native.List use length, get_or, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.core.specs.Sequences.Search use AllNeighbors
+from Rattle.rational_rank_bridge.crate.proofs.Arith use rat_cmp, q_ltb
+from Rattle.rational_rank_bridge.crate.proofs.RankFacts use by_bool, endpoint_le_sound, endpoint_le_reflect
+
+pub cmp_zero_eq : (x y : ℚ) → rat_cmp x y ≡ 0 → x ≡ y
+unfolding Q.◌≤◌
+cmp_zero_eq x y h =
+ by_bool (Q.eqb x y) (λ e. let both : T (Q.eqb x y) = subst T (sym e) tt in Q.≤_antisymm x y (and_left (Q.leb x y) (Q.leb y x) both) (and_right (Q.leb x y) (Q.leb y x) both))
+ (λ e. by_bool (Q.ltb x y) (λ lt. let wrong : 1 ≡ 0 = rw (e,lt) at h in absurd (omega only wrong)) (λ ge. let wrong : 2 ≡ 0 = rw (e,ge) at h in absurd (omega only wrong)))
+
+abbrev pub rep_values : List ℚ → List ℕ → List ℚ
+rep_values pts [] = []
+rep_values pts (r ∷ rs) = get_or pts r Q.𝟘 ∷ rep_values pts rs
+
+pub rep_length : (pts : List ℚ) (rs : List ℕ) → length (rep_values pts rs) ≡ length rs
+rep_length pts [] = refl
+rep_length pts (r ∷ rs) = rw (rep_length pts rs) refl
+
+pub rep_at : (pts : List ℚ) (rs : List ℕ) (k : ℕ) → k < length rs → get_or (rep_values pts rs) k Q.𝟘 ≡ get_or pts (get_or rs k 0) Q.𝟘
+rep_at pts [] k h = absurd (omega only h)
+rep_at pts (r ∷ rs) zero h = refl
+rep_at pts (r ∷ rs) (suc k) h = rep_at pts rs k (omega only h)
+
+pub found_q : (xs : List ℚ) (i : ℕ) {x : ℚ} → get_elem? xs i ≡ some x → get_or xs i Q.𝟘 ≡ x
+found_q xs i there = grind only (there, get_elem?-eq-get_or, get_elem?-eq-none)
+
+abbrev pub OrderedChecks : List ℚ → List ℕ → Type 0
+OrderedChecks pts rs = (k : ℕ) → k + 1 < length rs → q_ltb (get_or pts (get_or rs k 0) Q.𝟘) (get_or pts (get_or rs (k + 1) 0) Q.𝟘) ≡ true
+
+abbrev pub EqualityChecks : List ℚ → List ℕ → List ℕ → Type 0
+EqualityChecks pts rs ranks = (i : ℕ) → i < length pts → rat_cmp (get_or pts i Q.𝟘) (get_or pts (get_or rs (get_or ranks i 0) 0) Q.𝟘) ≡ 0
+
+pub checked_neighbors : (pts : List ℚ) (rs : List ℕ) → OrderedChecks pts rs → AllNeighbors Q.ltb (rep_values pts rs) (length (rep_values pts rs))
+checked_neighbors pts rs checks k x y bound hx hy =
+ let b : k + 1 < length rs = rw (rep_length pts rs) at bound in
+ let ex : get_or pts (get_or rs k 0) Q.𝟘 ≡ x = rw (rep_at pts rs k (omega only b)) at (found_q (rep_values pts rs) k hx) in
+ let ey : get_or pts (get_or rs (k + 1) 0) Q.𝟘 ≡ y = rw (rep_at pts rs (k + 1) b) at (found_q (rep_values pts rs) (k + 1) hy) in
+ rw (ex,ey) at (checks k b)
+
+pub checked_equality : (pts : List ℚ) (rs ranks : List ℕ) → EqualityChecks pts rs ranks → (i : ℕ) → i < length pts → get_or ranks i 0 < length rs → get_or pts i Q.𝟘 ≡ get_or (rep_values pts rs) (get_or ranks i 0) Q.𝟘
+checked_equality pts rs ranks checks i bound rank_bound =
+ rw (sym (rep_at pts rs (get_or ranks i 0) rank_bound)) at (cmp_zero_eq (get_or pts i Q.𝟘) (get_or pts (get_or rs (get_or ranks i 0) 0) Q.𝟘) (checks i bound))
+
+pub checked_sound : (pts : List ℚ) (rs ranks : List ℕ) → OrderedChecks pts rs → EqualityChecks pts rs ranks → (i j : ℕ) → i < length pts → j < length pts → get_or ranks i 0 < length rs → get_or ranks j 0 < length rs → get_or ranks i 0 ≤ get_or ranks j 0 → Q.◌≤◌ (get_or pts i Q.𝟘) (get_or pts j Q.𝟘)
+checked_sound pts rs ranks order equals i j bi bj ri rj le =
+ let ys = rep_values pts rs in
+ let ai = get_or ranks i 0 in
+ let aj = get_or ranks j 0 in
+ let ha : HasAt ys ai (get_or ys ai Q.𝟘) = get_elem?-eq-get_or ys Q.𝟘 (rw (sym (rep_length pts rs)) at ri) in
+ let hb : HasAt ys aj (get_or ys aj Q.𝟘) = get_elem?-eq-get_or ys Q.𝟘 (rw (sym (rep_length pts rs)) at rj) in
+ endpoint_le_sound ys (checked_neighbors pts rs order) ai aj _ _ _ _ le ha hb (checked_equality pts rs ranks equals i bi ri) (checked_equality pts rs ranks equals j bj rj)
+
+pub checked_reflect : (pts : List ℚ) (rs ranks : List ℕ) → OrderedChecks pts rs → EqualityChecks pts rs ranks → (i j : ℕ) → i < length pts → j < length pts → get_or ranks i 0 < length rs → get_or ranks j 0 < length rs → Q.◌≤◌ (get_or pts i Q.𝟘) (get_or pts j Q.𝟘) → get_or ranks i 0 ≤ get_or ranks j 0
+checked_reflect pts rs ranks order equals i j bi bj ri rj le =
+ let ys = rep_values pts rs in
+ let ai = get_or ranks i 0 in
+ let aj = get_or ranks j 0 in
+ let ha : HasAt ys ai (get_or ys ai Q.𝟘) = get_elem?-eq-get_or ys Q.𝟘 (rw (sym (rep_length pts rs)) at ri) in
+ let hb : HasAt ys aj (get_or ys aj Q.𝟘) = get_elem?-eq-get_or ys Q.𝟘 (rw (sym (rep_length pts rs)) at rj) in
+ endpoint_le_reflect ys (checked_neighbors pts rs order) ai aj _ _ _ _ ha hb (checked_equality pts rs ranks equals i bi ri) (checked_equality pts rs ranks equals j bj rj) le

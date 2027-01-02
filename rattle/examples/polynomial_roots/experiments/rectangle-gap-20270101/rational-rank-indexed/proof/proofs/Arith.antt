@@ -1,0 +1,303 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Exact mathematical semantics for the pure-Rattle polynomial root solver:
+--   * Multi-limb radix-2^64 naturals (Nat -> ℕ, bridged to Rattle.core.specs.Numbers.Limbs)
+--   * Signed integers (Int -> native.Int.ℤ)
+--   * Exact rationals (Rat -> native.Rat.ℚ, identical to reals.Rational.Rat.ℚ)
+--   * Gaussian rationals Q(i) (Gauss)
+--   * Univariate polynomials over Q(i)[x] (Horner evaluation, derivative, Cauchy L1 bound)
+--   * Exact rational intervals & complex boxes (containment and zero-exclusion)
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∣◌, ◌≤◌
+from Rattle.core.specs.Numbers.Limbs use AreLimbs, limb_weight, number
+from native.Bool use eqb, leb, ltb
+use native.Int as Z
+pub from native.Int use ℤ as IntZ
+from native.List use get_or, length
+use native.Rat as Q
+pub from native.Rat use ℚ
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- =========================================================================
+-- 1. Radix-2^64 Natural Numbers (Nat -> ℕ)
+-- =========================================================================
+
+abbrev pub RADIX : ℕ
+RADIX = 18446744073709551616
+
+-- Positional value of little-endian 64-bit limbs.
+-- Proved equal to `Rattle.core.specs.Numbers.Limbs.number` in `proofs/Arith.antt`.
+abbrev pub nat_val : List ℕ → ℕ
+nat_val [] = 0
+nat_val (x ∷ xs) = x + RADIX * nat_val xs
+
+-- Canonical representation: either empty (0) or top limb strictly positive.
+abbrev pub nat_canonical : List ℕ → Type 0
+nat_canonical v = (length v ≡ 0) ⊎ (0 < get_or v (length v - 1) 0)
+
+-- Exact 3-way comparison code: 0 = equal, 1 = less, 2 = greater.
+abbrev pub nat_cmp : ℕ → ℕ → ℕ
+nat_cmp a b = cond (eqb a b) 0 (cond (ltb a b) 1 2)
+
+abbrev pub nat_dvd : ℕ → ℕ → Type 0
+nat_dvd d n = d ∣ n
+
+-- =========================================================================
+-- 2. Signed Arbitrary-Precision Integers (Int -> native.Int.ℤ)
+-- =========================================================================
+
+abbrev pub int_val_of : Bool → ℕ → IntZ
+int_val_of is_neg m = cond is_neg (Z.neg (Z.of_nat m)) (Z.of_nat m)
+
+abbrev pub int_val_raw : Bool → List ℕ → IntZ
+int_val_raw is_neg mag = int_val_of is_neg (nat_val mag)
+
+-- Canonical signed zero: negative flag may only be set for strictly positive magnitude.
+abbrev pub int_canonical : Bool → List ℕ → Type 0
+int_canonical is_neg mag = is_neg ≡ true → 0 < nat_val mag
+
+abbrev pub int_sign : IntZ → ℕ
+int_sign z = cond (eqb (Z.up z) 0) (cond (eqb (Z.down z) 0) 0 1) 2
+
+abbrev pub int_cmp : IntZ → IntZ → ℕ
+int_cmp a b = int_sign (Z.◌-◌ a b)
+
+-- =========================================================================
+-- 3. Exact Rationals (Rat -> native.Rat.ℚ = reals.Rational.Rat.ℚ)
+-- =========================================================================
+
+abbrev pub rat_of_parts : Bool → ℕ → ℕ → ℚ
+rat_of_parts is_neg num den = cond is_neg (Q.neg (Q.◌//◌ num den)) (Q.◌//◌ num den)
+
+abbrev pub rat_val_raw : Bool → List ℕ → List ℕ → ℚ
+rat_val_raw is_neg num den = rat_of_parts is_neg (nat_val num) (nat_val den)
+
+abbrev pub rat_of_int : IntZ → ℕ → ℚ
+rat_of_int z den = Q.◌-◌ (Q.◌//◌ (Z.up z) den) (Q.◌//◌ (Z.down z) den)
+
+-- Exact sign code of a rational: 0 = zero, 1 = negative, 2 = positive.
+abbrev pub rat_sign : ℚ → ℕ
+rat_sign q = cond (Q.eqb q Q.𝟘) 0 (cond (Q.ltb q Q.𝟘) 1 2)
+
+-- Exact 3-way comparison code of two rationals: 0 = equal, 1 = lt, 2 = gt.
+abbrev pub rat_cmp : ℚ → ℚ → ℕ
+rat_cmp a b = cond (Q.eqb a b) 0 (cond (Q.ltb a b) 1 2)
+
+-- Convenience re-exports of Q operations under unambiguous names for `.rt` clauses.
+abbrev pub q_zero : ℚ
+q_zero = Q.𝟘
+
+abbrev pub q_one : ℚ
+q_one = Q.𝟙
+
+abbrev pub q_nat : ℕ → ℚ
+q_nat n = Q.nat n
+
+abbrev pub q_frac : ℕ → ℕ → ℚ
+q_frac a b = Q.◌//◌ a b
+
+abbrev pub q_neg : ℚ → ℚ
+q_neg x = Q.neg x
+
+abbrev pub q_abs : ℚ → ℚ
+q_abs x = Q.abs x
+
+abbrev pub q_add : ℚ → ℚ → ℚ
+q_add x y = Q.◌+◌ x y
+
+abbrev pub q_sub : ℚ → ℚ → ℚ
+q_sub x y = Q.◌-◌ x y
+
+abbrev pub q_mul : ℚ → ℚ → ℚ
+q_mul x y = Q.◌*◌ x y
+
+abbrev pub q_div : ℚ → ℚ → ℚ
+q_div x y = Q.◌/◌ x y
+
+abbrev pub q_pow : ℚ → ℕ → ℚ
+q_pow x k = Q.◌^◌ x k
+
+abbrev pub q_min : ℚ → ℚ → ℚ
+q_min x y = Q.min x y
+
+abbrev pub q_max : ℚ → ℚ → ℚ
+q_max x y = Q.max x y
+
+abbrev pub q_le : ℚ → ℚ → Type 0
+q_le x y = Q.◌≤◌ x y
+
+abbrev pub q_lt : ℚ → ℚ → Type 0
+q_lt x y = Q.◌<◌ x y
+
+abbrev pub q_leb : ℚ → ℚ → Bool
+q_leb x y = Q.leb x y
+
+abbrev pub q_ltb : ℚ → ℚ → Bool
+q_ltb x y = Q.ltb x y
+
+abbrev pub q_eqb : ℚ → ℚ → Bool
+q_eqb x y = Q.eqb x y
+
+-- Convenience re-exports of Z operations under unambiguous names for `.rt` clauses.
+abbrev pub z_zero : IntZ
+z_zero = Z.𝟘
+
+abbrev pub z_one : IntZ
+z_one = Z.𝟙
+
+abbrev pub z_of_nat : ℕ → IntZ
+z_of_nat n = Z.of_nat n
+
+abbrev pub z_neg : IntZ → IntZ
+z_neg x = Z.neg x
+
+abbrev pub z_add : IntZ → IntZ → IntZ
+z_add x y = Z.◌+◌ x y
+
+abbrev pub z_sub : IntZ → IntZ → IntZ
+z_sub x y = Z.◌-◌ x y
+
+abbrev pub z_mul : IntZ → IntZ → IntZ
+z_mul x y = Z.◌*◌ x y
+
+-- =========================================================================
+-- 4. Gaussian Rationals Q(i)
+-- =========================================================================
+
+pub record Gauss : Type 0 where
+  pub re : ℚ
+  pub im : ℚ
+
+abbrev pub mk_gauss : ℚ → ℚ → Gauss
+mk_gauss r i = record { re = r; im = i }
+
+abbrev pub gauss_zero : Gauss
+gauss_zero = record { re = Q.𝟘; im = Q.𝟘 }
+
+abbrev pub gauss_one : Gauss
+gauss_one = record { re = Q.𝟙; im = Q.𝟘 }
+
+abbrev pub gauss_neg : Gauss → Gauss
+gauss_neg a = record { re = Q.neg a.re; im = Q.neg a.im }
+
+abbrev pub gauss_add : Gauss → Gauss → Gauss
+gauss_add a b = record { re = Q.◌+◌ a.re b.re; im = Q.◌+◌ a.im b.im }
+
+abbrev pub gauss_sub : Gauss → Gauss → Gauss
+gauss_sub a b = record { re = Q.◌-◌ a.re b.re; im = Q.◌-◌ a.im b.im }
+
+abbrev pub gauss_mul : Gauss → Gauss → Gauss
+gauss_mul a b = record {
+  re = Q.◌-◌ (Q.◌*◌ a.re b.re) (Q.◌*◌ a.im b.im);
+  im = Q.◌+◌ (Q.◌*◌ a.re b.im) (Q.◌*◌ a.im b.re);
+}
+
+abbrev pub gauss_norm : Gauss → ℚ
+gauss_norm a = Q.◌+◌ (Q.◌*◌ a.re a.re) (Q.◌*◌ a.im a.im)
+
+abbrev pub gauss_div : Gauss → Gauss → Gauss
+gauss_div a b = record {
+  re = Q.◌/◌ (Q.◌+◌ (Q.◌*◌ a.re b.re) (Q.◌*◌ a.im b.im)) (gauss_norm b);
+  im = Q.◌/◌ (Q.◌-◌ (Q.◌*◌ a.im b.re) (Q.◌*◌ a.re b.im)) (gauss_norm b);
+}
+
+abbrev pub gauss_l1 : Gauss → ℚ
+gauss_l1 a = Q.◌+◌ (Q.abs a.re) (Q.abs a.im)
+
+abbrev pub gauss_det : Gauss → Gauss → ℚ
+gauss_det a b = Q.◌-◌ (Q.◌*◌ a.re b.im) (Q.◌*◌ a.im b.re)
+
+-- =========================================================================
+-- 5. Exact Univariate Polynomials over Q(i)[x]
+-- =========================================================================
+
+-- Low-degree-first Horner evaluation: poly_eval [c0, c1, ..., cn] z = sum c_k z^k.
+abbrev pub poly_eval : List Gauss → Gauss → Gauss
+poly_eval [] z = gauss_zero
+poly_eval (c ∷ cs) z = gauss_add c (gauss_mul z (poly_eval cs z))
+
+-- Canonical polynomial: either empty (0) or leading coefficient nonzero.
+abbrev pub poly_canonical : List Gauss → Type 0
+poly_canonical cs = (length cs ≡ 0) ⊎ (¬ (get_or cs (length cs - 1) gauss_zero ≡ gauss_zero))
+
+-- Formal polynomial derivative: d/dz (sum_{k=0}^n c_k z^k).
+abbrev pub poly_deriv_from : ℕ → List Gauss → List Gauss
+poly_deriv_from _ [] = []
+poly_deriv_from k (c ∷ cs) =
+    record { re = Q.◌*◌ (Q.nat k) c.re; im = Q.◌*◌ (Q.nat k) c.im } ∷ poly_deriv_from (suc k) cs
+
+abbrev pub poly_deriv : List Gauss → List Gauss
+poly_deriv [] = []
+poly_deriv (_ ∷ cs) = poly_deriv_from 1 cs
+
+-- Weighted L1 sum of non-leading coefficients: sum_{i=0}^{n-1} L1(c_i) * B^i.
+abbrev pub poly_l1_sum_init : List Gauss → ℚ → ℚ → ℚ
+poly_l1_sum_init [] _ _ = Q.𝟘
+poly_l1_sum_init (_ ∷ []) _ _ = Q.𝟘
+poly_l1_sum_init (x ∷ y ∷ rest) r r_pow =
+    Q.◌+◌ (Q.◌*◌ (gauss_l1 x) r_pow) (poly_l1_sum_init (y ∷ rest) r (Q.◌*◌ r_pow r))
+
+-- Strict Cauchy L1 bound for a monic polynomial of degree n >= 1:
+-- sum_{i=0}^{n-1} (|Re(p_i)| + |Im(p_i)|) * B^i < B^n.
+abbrev pub cauchy_l1_strict : List Gauss → ℚ → Type 0
+cauchy_l1_strict [] _ = ⊥
+cauchy_l1_strict (c ∷ cs) b = Q.◌<◌ (poly_l1_sum_init (c ∷ cs) b Q.𝟙) (Q.◌^◌ b (length cs))
+
+-- =========================================================================
+-- 6. Rational Intervals & Complex Boxes
+-- =========================================================================
+
+abbrev pub interval_ordered : ℚ → ℚ → Type 0
+interval_ordered lo hi = Q.◌≤◌ lo hi
+
+abbrev pub interval_contains : ℚ → ℚ → ℚ → Type 0
+interval_contains lo hi x = (Q.◌≤◌ lo x) × (Q.◌≤◌ x hi)
+
+abbrev pub box_contains : ℚ → ℚ → ℚ → ℚ → Gauss → Type 0
+box_contains re_lo re_hi im_lo im_hi z =
+    interval_contains re_lo re_hi z.re × interval_contains im_lo im_hi z.im
+
+abbrev pub box_excludes_zero_pred : ℚ → ℚ → ℚ → ℚ → Type 0
+box_excludes_zero_pred re_lo re_hi im_lo im_hi = ¬ (box_contains re_lo re_hi im_lo im_hi gauss_zero)
+
+abbrev pub seg_box_contains : Gauss → Gauss → Gauss → Type 0
+seg_box_contains a b z =
+    interval_contains (Q.min a.re b.re) (Q.max a.re b.re) z.re
+    × interval_contains (Q.min a.im b.im) (Q.max a.im b.im) z.im
+
+-- =========================================================================
+-- 7. Pure List & Polynomial Helpers for `src/poly.rt` Functional Proofs
+-- =========================================================================
+
+abbrev pub list_map : {A B : Type 0} → (A → B) → List A → List B
+list_map _ [] = []
+list_map f (x ∷ xs) = f x ∷ list_map f xs
+
+abbrev pub list_drop : {A : Type 0} → ℕ → List A → List A
+list_drop zero xs = xs
+list_drop (suc _) [] = []
+list_drop (suc n) (_ ∷ xs) = list_drop n xs
+
+abbrev pub gauss_eqb : Gauss → Gauss → Bool
+gauss_eqb a b = cond (Q.eqb a.re b.re) (Q.eqb a.im b.im) false
+
+abbrev pub gauss_pow : Gauss → ℕ → Gauss
+gauss_pow _ zero = gauss_one
+gauss_pow z (suc k) = gauss_mul z (gauss_pow z k)
+
+abbrev pub poly_prefix_eval : List Gauss → ℕ → Gauss → Gauss
+poly_prefix_eval _ zero _ = gauss_zero
+poly_prefix_eval cs (suc k) z =
+    gauss_add (poly_prefix_eval cs k z) (gauss_mul (get_or cs k gauss_zero) (gauss_pow z k))
+
+abbrev pub poly_scale_div : List Gauss → Gauss → List Gauss
+poly_scale_div cs lead = list_map (λ c. gauss_div c lead) cs
+
+abbrev pub poly_l1_sum_prefix : List Gauss → ℚ → ℕ → ℚ
+poly_l1_sum_prefix _ _ zero = Q.𝟘
+poly_l1_sum_prefix cs b (suc k) =
+    Q.◌+◌ (poly_l1_sum_prefix cs b k) (Q.◌*◌ (gauss_l1 (get_or cs k gauss_zero)) (Q.◌^◌ b k))
