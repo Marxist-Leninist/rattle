@@ -1,0 +1,53 @@
+#![dialect(Rattle)]
+// Exact bounded bookkeeping for a four-layer binary tied recurrent window.
+// Offset-encoded integer gradient contributions model sum, not FP32/VJP correctness.
+#[total]
+pub fn unique_owner(start:u64,p:u64,off:u64)->u64
+ requires {start ≤ 556 × p < 4 × off < 4}
+ ensures exact {result ≡ start + off}
+ ensures bound {result < 560}
+{start + off}
+#[total]
+pub fn gradient_slot(p:u64,off:u64)->u64
+ requires {p < 4 × off < 4}
+ ensures exact {result ≡ 4 * p + off}
+ ensures bound {result < 16}
+{4 * p + off}
+#[total]
+pub fn unique_updates(k:u64)->u64
+ requires {1 ≤ k × k ≤ 4}
+ ensures exact {result ≡ 4}
+{4 * k}
+#[total]
+pub fn contributions(k:u64)->u64
+ requires {1 ≤ k × k ≤ 4}
+ ensures exact {result ≡ 4 * k}
+ ensures bound {4 ≤ result × result ≤ 16}
+{4 * k}
+#[total]
+pub fn append_encoded(acc:u64,used:u64,g:u64)->u64
+ requires {used < 4 × acc ≤ used * 65536 × g ≤ 65536}
+ ensures exact {result ≡ acc + g}
+ ensures bound {result ≤ (used + 1) * 65536}
+{acc + g}
+#[total]
+pub fn sum_four(a:u64,b:u64,c:u64,d:u64)->u64
+ requires {a ≤ 65536 × b ≤ 65536 × c ≤ 65536 × d ≤ 65536}
+ ensures exact {result ≡ a + b + c + d}
+ ensures bound {result ≤ 262144}
+{let x=append_encoded(0,0,a);let y=append_encoded(x,1,b);let z=append_encoded(y,2,c);append_encoded(z,3,d)}
+#[total]
+pub fn zero_contribution(k:u64,acc:u64)->u64
+ requires {1 ≤ k × k < 4 × acc ≤ k * 65536}
+ ensures exact {result ≡ acc + 32768}
+ ensures bound {result ≤ (k + 1) * 65536}
+{append_encoded(acc,k,32768)}
+#[total]
+pub fn packed_row_bytes(n:u64)->u64
+ requires {1 ≤ n × n ≤ 32768}
+ ensures bounded {9 ≤ result × result ≤ 4104}
+ ensures exact {result ≡ (n + 7) / 8 + 8}
+{(n + 7) / 8 + 8}
+fn main()->u8 {
+ if unique_owner(400,0,3)==403 && unique_owner(400,3,3)==403 && gradient_slot(3,3)==15 && unique_updates(4)==4 && contributions(4)==16 && sum_four(65536,0,32768,32768)==131072 && zero_contribution(1,32768)==65536 && packed_row_bytes(8192)==1032 && packed_row_bytes(32768)==4104 {42}else{1}
+}
