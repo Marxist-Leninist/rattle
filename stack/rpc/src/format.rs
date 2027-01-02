@@ -127,10 +127,8 @@ impl<'a> Reader<'a> {
     /// array, two for each pair of a map. Every item and key starts with a
     /// head byte of its own, so the heads that all the arrays and maps of one
     /// input promise, nested ones included, add up to fewer than its bytes.
-    /// Refused when they would not, before anything is allocated: one array
-    /// inside another could each claim the rest of the input, and then each
-    /// level of nesting would reserve room for it again. So an input of
-    /// `n` bytes never has room reserved for more than `n` `Value`s.
+    /// Check the cumulative count before decoding. Nested arrays can each
+    /// claim the rest of the input. Grow their storage only as items arrive.
     pub fn heads(&mut self, n: u64) -> Result<usize, Malformed> {
         let n = self.count(n)?;
         match self.promised.checked_add(n as u64) {

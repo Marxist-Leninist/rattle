@@ -940,6 +940,10 @@ def zip_cases():
         ("a-bzl-file-in-other-case", "zip-name-bazel", lambda: zip_bytes(base([entry(PREFIX + "/DEFS.BZL", b"x")]))),
         ("a-folder-named-build", "zip-name-bazel", lambda: zip_bytes(base([entry(PREFIX + "/src/build/lib.rt", b"x")]))),
         ("a-folder-entry-named-build", "zip-name-bazel", lambda: zip_bytes(base([entry(PREFIX + "/build/", b"", attr=FOLDER)]))),
+        ("a-spec-with-an-equals-sign", "zip-name-proof", lambda: zip_bytes(base([entry(PREFIX + "/specs/Lib.antt=x.antt", b"x")]))),
+        ("a-lemma-below-a-folder-with-an-equals-sign", "zip-name-proof", lambda: zip_bytes(base([entry(PREFIX + "/crates/a/lemmas/b=c/W.antt", b"x")]))),
+        ("a-proof-that-starts-as-an-option", "zip-name-proof", lambda: zip_bytes(base([entry(PREFIX + "/proofs/-O.antt", b"x")]))),
+        ("a-proof-that-starts-with-an-at-sign", "zip-name-proof", lambda: zip_bytes(base([entry(PREFIX + "/proofs/@all.ANTT", b"x")]))),
         # Links and special files.
         ("symlink", "zip-symlink", lambda: zip_bytes(base([entry(PREFIX + "/src/link.rt", b"lib.rt", attr=0o120777 << 16)]))),
         ("symlink-to-outside", "zip-symlink", lambda: zip_bytes(base([entry(PREFIX + "/src/link.rt", b"../../../../etc/hostname", attr=0o120777 << 16)]))),

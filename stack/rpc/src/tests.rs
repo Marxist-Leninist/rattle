@@ -385,6 +385,11 @@ fn nested_lengths_promise_no_more_items_than_the_input_has_bytes() {
         body.resize(len, format.encode(&Value::Null)[0]);
         assert_eq!(format.decode(&body).map_err(|m| (m.at, m.why)), Err((10, "more items than the input has bytes")), "{format:?}");
     }
+    // Arrays in arrays, each of which says that it has 4,000 items, and 4,000 bytes that no item begins with.
+    for (format, head, junk) in [(Format::Cbor, [0x99, 0x0f, 0xa0], 0xff), (Format::MessagePack, [0xdc, 0x0f, 0xa0], 0xc1)] {
+        let bytes = [head.repeat(json::MAX_DEPTH), vec![junk; 4000]].concat();
+        assert_eq!(format.decode(&bytes).map_err(|m| m.why), Err("more items than the input has bytes"));
+    }
     // What does fit still reads: as many items as there are bytes after the
     // first head, flat or nested.
     for format in Format::ALL {
