@@ -1,0 +1,64 @@
+#![dialect(Rattle)]
+// Bounded 560-layer, four-layer recurrent-window schedule and cache arithmetic.
+// No model quality, attention equivalence or GPU timing theorem.
+#[total]
+pub fn visits(k:u64)->u64
+ requires {1 ≤ k × k ≤ 4}
+ ensures exact {result ≡ 556 + 4 * k}
+ ensures range {560 ≤ result × result ≤ 572}
+{556 + 4 * k}
+#[total]
+pub fn k1_layer(t:u64)->u64
+ requires {t < 560}
+ ensures identity {result ≡ t}
+ ensures bound {result < 560}
+{t}
+#[total]
+pub fn middle_layer(start:u64,k:u64,t:u64)->u64
+ requires {start ≤ 556 × 1 ≤ k × k ≤ 4 × start ≤ t × t < start + 4 * k}
+ ensures bounds {start ≤ result × result < start + 4 × result < 560}
+{start + (t - start) % 4}
+#[total]
+pub fn suffix_layer(start:u64,k:u64,t:u64)->u64
+ requires {start ≤ 556 × 1 ≤ k × k ≤ 4 × start + 4 * k ≤ t × t < 556 + 4 * k}
+ ensures shift {result + 4 * (k - 1) ≡ t}
+ ensures bounds {start + 4 ≤ result × result < 560}
+{t - 4 * (k - 1)}
+#[total]
+pub fn layer_for(start:u64,k:u64,t:u64)->u64
+ requires {start ≤ 556 × 1 ≤ k × k ≤ 4 × t < 556 + 4 * k}
+ ensures layer_bound {result < 560}
+{if k == 1 {k1_layer(t)} else if t < start {k1_layer(t)} else if t < start + 4 * k {middle_layer(start,k,t)} else {suffix_layer(start,k,t)}}
+#[total]
+pub fn recurrent_layer(start:u64,off:u64)->u64
+ requires {start ≤ 556 × off < 4}
+ ensures bounded {start ≤ result × result < start + 4 × result < 560}
+ ensures exact {result ≡ start + off}
+{start + off}
+#[total]
+pub fn kv_slot(k:u64,p:u64,off:u64)->u64
+ requires {1 ≤ k × k ≤ 4 × p < k × off < 4}
+ ensures exact {result ≡ 4 * p + off}
+ ensures bound {result < 4 * k}
+{4 * p + off}
+#[total]
+pub fn distinct_pass_slots(p:u64,q:u64,off:u64,other:u64)->u64
+ requires {p < q × q < 4 × off < 4 × other < 4}
+ ensures disjoint {4 * p + off < 4 * q + other}
+ ensures yes {result ≡ 1}
+{if 4 * p + off < 4 * q + other {1}else{0}}
+#[total]
+pub fn window_weight_traffic(k:u64,group_bytes:u64,retain:u64)->u64
+ requires {1 ≤ k × k ≤ 4 × group_bytes ≤ 1000000000 × retain ≤ 1}
+ ensures exact {result + retain * (k - 1) * group_bytes ≡ k * group_bytes}
+ ensures bounded {group_bytes ≤ result × result ≤ 4000000000}
+{if retain == 1 {group_bytes}else{k * group_bytes}}
+#[total]
+pub fn window_resident(k:u64,group_bytes:u64,kv_bytes_per_layer:u64)->u64
+ requires {1 ≤ k × k ≤ 4 × group_bytes ≤ 1000000000 × kv_bytes_per_layer ≤ 67108864}
+ ensures exact {result ≡ group_bytes + 4 * k * kv_bytes_per_layer}
+ ensures bound {result ≤ 2073741824}
+{group_bytes + 4 * k * kv_bytes_per_layer}
+fn main()->u8{
+ if visits(4)==572 && k1_layer(559)==559 && layer_for(400,4,404)==400 && layer_for(400,4,416)==404 && layer_for(400,4,571)==559 && recurrent_layer(400,3)==403 && kv_slot(4,3,3)==15 && distinct_pass_slots(0,1,3,0)==1 && window_weight_traffic(4,742195200,1)==742195200 && window_resident(4,742195200,67108864)==1815937024 {42}else{1}
+}
