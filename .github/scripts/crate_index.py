@@ -203,6 +203,7 @@ _WINDOWS_FILE_DEVICES = _WINDOWS_DEVICES | frozenset(["conin$", "conout$"])
 _WINDOWS_CHARACTERS = re.compile(r'[<>:"|?*]')
 # LIBRAR~1.RT: the form of the second, short name that a Windows disk gives a file with a longer name.
 _WINDOWS_SHORT = re.compile(r"~[0-9]")
+_PROOF_FOLDERS = frozenset(["specs", "lemmas", "proofs"])
 _BAZEL_FILES = frozenset(["build", "build.bazel", "module.bazel", "repo.bazel", "workspace", "workspace.bazel"])
 
 
@@ -1153,6 +1154,7 @@ ARCHIVE_CODES = {
                          "< > : \" | ? *, a part that starts with a space, or a short name (LIBRAR~1.RT)"),
     "zip-name-git": ("V5", "refuse", "an entry named .git, or in a folder of that name"),
     "zip-name-bazel": ("V5", "refuse", "an entry named like a file for Bazel: BUILD, BUILD.bazel, MODULE.bazel, REPO.bazel, WORKSPACE, WORKSPACE.bazel or *.bzl"),
+    "zip-name-proof": ("V5", "refuse", "a proof file (`.antt` below specs/, lemmas/ or proofs/) whose name there has an equals sign or a part that starts with `-` or `@`: the compiler cannot take it"),
     "zip-name-depth": ("V5", "refuse", "an entry more than 16 folders below NAME-VERS/"),
     "zip-name-duplicate": ("V5", "refuse", "two entries, or two folders, with one name, also after case folding"),
     "zip-name-conflict": ("V5", "refuse", "an entry that is a file and also a folder of another entry"),
@@ -1310,6 +1312,10 @@ def _name_parts(entry, prefix):
                 entry.where(), q(part)))
         if part.lower() in _BAZEL_FILES or part.lower().endswith(".bzl"):
             raise _no("zip-name-bazel", "%s has the part %s, a name that Bazel reads as a build file" % (entry.where(), q(part)))
+    # A step of a proof gets such a file as the word NAME=PATH (`proof_file_problem` of stack/cargo-rattle is the same rule).
+    at = next((i for i, part in enumerate(parts[1:-1], 1) if part in _PROOF_FOLDERS), None)
+    if at is not None and parts[-1].lower().endswith(".antt") and any("=" in part or part[0] in "-@" for part in parts[at + 1:]):
+        raise _no("zip-name-proof", "%s is a proof file with an equals sign in its name, or a part that starts with `-` or `@`, and the compiler cannot take it" % entry.where())
     if len(parts) - 1 - (0 if entry.is_dir else 1) > MOST_FOLDERS_DEEP:
         raise _no("zip-name-depth", "%s is more than %d folders deep" % (entry.where(), MOST_FOLDERS_DEEP))
     return parts
