@@ -1,0 +1,33 @@
+#![dialect(Rattle)]
+// A bounded model of QKV dispatch, not a proof of GPU floats or measured speed.
+// Candidate selection is offline; no unattended code or model mutation.
+#[total]
+pub fn qkv_gemms(passes:u64,joined:u64)->u64
+ requires {1 ≤ passes × passes ≤ 96 × joined ≤ 1}
+ ensures exact {result + 4 * passes * joined ≡ 6 * passes}
+ ensures bounded {2 * passes ≤ result × result ≤ 6 * passes}
+{if joined == 1 {2 * passes}else{6 * passes}}
+#[total]
+pub fn qkv_rattle_casts(passes:u64,joined:u64)->u64
+ requires {1 ≤ passes × passes ≤ 96 × joined ≤ 1}
+ ensures exact {result + 2 * passes * joined ≡ 3 * passes}
+ ensures bounded {passes ≤ result × result ≤ 3 * passes}
+{if joined == 1 {passes}else{3 * passes}}
+#[total]
+pub fn packed_grad_bytes(tokens:u64)->u64
+ requires {1 ≤ tokens × tokens ≤ 65536}
+ ensures exact {result ≡ tokens * 3072 * 4}
+ ensures bounded {result ≤ 805306368}
+{tokens * 12288}
+#[total]
+pub fn choose_joined(old_ns:u64,new_ns:u64,peak_mib:u64,budget_mib:u64,repeats:u64,quality_ok:u64,layout_ok:u64)->u64
+ requires {1 ≤ old_ns × old_ns ≤ 1000000000000 × 1 ≤ new_ns × new_ns ≤ 1000000000000 × peak_mib ≤ 1048576 × budget_mib ≤ 1048576 × repeats ≤ 10000 × quality_ok ≤ 1 × layout_ok ≤ 1}
+ ensures boolean {result ≤ 1}
+ ensures speed_margin {result * new_ns * 100 ≤ old_ns * 99}
+ ensures memory_budget {result * peak_mib ≤ budget_mib}
+ ensures repeated {result * 5 ≤ repeats}
+ ensures qualified {result ≤ quality_ok × result ≤ layout_ok}
+{if quality_ok == 1 && layout_ok == 1 && repeats >= 5 && peak_mib <= budget_mib && new_ns * 100 <= old_ns * 99 {1}else{0}}
+fn main()->u8 {
+ if qkv_gemms(24,1)==48 && qkv_gemms(24,0)==144 && qkv_rattle_casts(24,1)==24 && packed_grad_bytes(1024)==12582912 && choose_joined(1000,980,2426,3000,5,1,1)==1 && choose_joined(1000,980,2426,3000,1,1,1)==0 && choose_joined(1000,1000,2426,3000,5,1,1)==0 && choose_joined(1000,980,2426,2000,5,1,1)==0 {42}else{1}
+}
