@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Formally Verified Zero-Axiom Rattle Governor for Sakana DiffusionBlocks
+//! (arXiv:2506.14202) Slow-Network Idle Training on Distributed 4-Node Mesh.
+//!
+//! All 7 `extern "C"` exports are 100% TOTAL with ZERO `requires` clauses:
+//! every range/bound/liveness/overflow guard is proved at runtime for ALL
+//! possible 64-bit inputs from foreign Python/C callers!
+
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+
+ghost { from Prim.Native.Nat use ◌≤◌, ◌<◌, ◌+◌, ◌*◌ };
+ghost { from std.Path use ◌≡◌ };
+
+/// Unified slow-network idle action governor (total over all u64):
+///   0 = IDLE_WAIT (fresh hub work pending, stale base, already sent delta, or budget capped)
+///   1 = RUN_LOCAL_DBLOCK (fresh local-data Sakana DiffusionBlocks denoising using synced Prelude)
+///   2 = RUN_BRIDGE_REPLAY (bounded fresh-noise replay of cached hub bridge packet)
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn rattle_dblock_idle_decide(
+    connected: u64,
+    session_ok: u64,
+    base_ok: u64,
+    pending_fresh: u64,
+    pending_sync: u64,
+    delta_sent_for_base: u64,
+    age_ms: u64,
+    idle_ms: u64,
+    bridge_replays_used: u64,
+    fresh_bridge_steps: u64,
+    replay_steps: u64,
+    local_shard_ready: u64,
+    local_dblock_steps: u64,
+    local_step_cap: u64,
+    prelude_age_steps: u64,
+    max_prelude_age: u64,
+) -> u64
+    ensures action_range { result ≤ 2 }
+    ensures no_starve_fresh { pending_fresh ≡ 1 → result ≡ 0 }
+    ensures no_starve_sync { pending_sync ≡ 1 → result ≡ 0 }
+    ensures no_stale_after_send { delta_sent_for_base ≡ 1 → result ≡ 0 }
+    ensures liveness_gate { (result ≡ 1 → connected ≡ 1 × session_ok ≡ 1 × base_ok ≡ 1) × (result ≡ 2 → connected ≡ 1 × session_ok ≡ 1 × base_ok ≡ 1) }
+    ensures min_idle_dwell { (result ≡ 1 → 2000 ≤ idle_ms) × (result ≡ 2 → 2000 ≤ idle_ms) }
+    ensures local_dblock_safe { result ≡ 1 → local_shard_ready ≡ 1 × prelude_age_steps ≤ max_prelude_age × local_dblock_steps + 1 ≤ local_step_cap }
+    ensures bridge_replay_safe { result ≡ 2 → age_ms ≤ 90000 × bridge_replays_used ≡ 0 × replay_steps + 1 ≤ fresh_bridge_steps }
+{
+    if connected != 1
+        || session_ok != 1
+        || base_ok != 1
+        || pending_fresh != 0
+        || pending_sync != 0
+        || delta_sent_for_base != 0
+        || idle_ms < 2000
+    {
+        return 0;
+    }
+    if local_shard_ready == 1
+        && prelude_age_steps <= max_prelude_age
+        && local_step_cap <= 1000000
+        && local_dblock_steps < local_step_cap
+    {
+        return 1;
+    }
+    if age_ms <= 90000
+        && bridge_replays_used == 0
+        && fresh_bridge_steps <= 1000000
+        && replay_steps < fresh_bridge_steps
+    {
+        return 2;
+    }
+    0
+}
+
+/// Strictly separates unique new data tokens (hub fresh + unseen local DiffusionBlocks)
+/// from replayed cached-bridge tokens. Replay tokens NEVER inflate unique credit.
+/// Clamps inputs above 10^12 safely to prevent overflow (returns 0 on out-of-range).
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn rattle_dblock_credit_unique(
+    hub_fresh_tok: u64,
+    local_dblock_tok: u64,
+    replay_tok: u64,
+) -> u64
+    ensures exact_unique { (hub_fresh_tok ≤ 1000000000000 × local_dblock_tok ≤ 1000000000000 × replay_tok ≤ 1000000000000) → result ≡ hub_fresh_tok + local_dblock_tok }
+    ensures bounded { result ≤ 2000000000000 }
+{
+    if hub_fresh_tok > 1000000000000 || local_dblock_tok > 1000000000000 || replay_tok > 1000000000000 {
+        return 0;
+    }
+    hub_fresh_tok + local_dblock_tok
+}
+
+/// Total compute-processed tokens = hub fresh + local DiffusionBlocks + bounded replay.
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn rattle_dblock_credit_total(
+    hub_fresh_tok: u64,
+    local_dblock_tok: u64,
+    replay_tok: u64,
+) -> u64
+    ensures exact_total { (hub_fresh_tok ≤ 1000000000000 × local_dblock_tok ≤ 1000000000000 × replay_tok ≤ 1000000000000) → result ≡ hub_fresh_tok + local_dblock_tok + replay_tok }
+    ensures bounded { result ≤ 3000000000000 }
+{
+    if hub_fresh_tok > 1000000000000 || local_dblock_tok > 1000000000000 || replay_tok > 1000000000000 {
+        return 0;
+    }
+    hub_fresh_tok + local_dblock_tok + replay_tok
+}
+
+/// Sakana DiffusionBlocks / EDM preconditioning c_skip in Q16.16:
+///   c_skip = (sigma_data^2 * 65536) / (sigma^2 + sigma_data^2) in [0, 65536].
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn rattle_dblock_edm_cskip_q16(
+    sigma_q16: u64,
+    sigma_data_q16: u64,
+) -> u64
+    ensures convex_unit { result ≤ 65536 }
+{
+    if sigma_q16 < 1310 || sigma_q16 > 524288 || sigma_data_q16 < 16384 || sigma_data_q16 > 131072 {
+        return 0;
+    }
+    let s2: u64 = sigma_q16 * sigma_q16;
+    let d2: u64 = sigma_data_q16 * sigma_data_q16;
+    let denom: u64 = s2 + d2;
+    if denom == 0 {
+        return 0;
+    }
+    let q: u64 = (d2 * 65536) / denom;
+    if q > 65536 { 65536 } else { q }
+}
+
+/// Bounded Sakana/EDM loss weight w(sigma) in Q16.16, clamped to [1, max_weight_q16]
+/// on valid inputs (returns 0 on invalid range).
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn rattle_dblock_edm_loss_weight_q16(
+    sigma_q16: u64,
+    sigma_data_q16: u64,
+    max_weight_q16: u64,
+) -> u64
+    ensures bounded_max { result ≤ 524288 }
+    ensures valid_pos_bounded { (1310 ≤ sigma_q16 × sigma_q16 ≤ 524288 × 16384 ≤ sigma_data_q16 × sigma_data_q16 ≤ 131072 × 65536 ≤ max_weight_q16 × max_weight_q16 ≤ 524288) → (1 ≤ result × result ≤ max_weight_q16) }
+{
+    if sigma_q16 < 1310 || sigma_q16 > 524288 || sigma_data_q16 < 16384 || sigma_data_q16 > 131072 || max_weight_q16 < 65536 || max_weight_q16 > 524288 {
+        return 0;
+    }
+    let s2: u64 = sigma_q16 * sigma_q16;
+    let d2: u64 = sigma_data_q16 * sigma_data_q16;
+    let num: u64 = (s2 + d2) / 64;
+    let den: u64 = s2 / 64;
+    if den == 0 {
+        return max_weight_q16;
+    }
+    let raw: u64 = (num * 65536) / den;
+    if raw < 1 {
+        1
+    } else if raw > max_weight_q16 {
+        max_weight_q16
+    } else {
+        raw
+    }
+}
+
+/// Proved idle-delta trust-region rescaler in Q16.16 (0..65536), total over all u64:
+///   - Rejects (returns 0) if cos_shifted_bps < min_cos_shifted_bps or out of domain.
+///   - Otherwise returns alpha_q16 <= 65536 such that scaled norm never exceeds
+///     cap = (hub_norm_q16 * max_ratio_q16) / 65536.
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn rattle_dblock_trust_region_q16(
+    idle_norm_q16: u64,
+    hub_norm_q16: u64,
+    max_ratio_q16: u64,
+    cos_shifted_bps: u64,
+    min_cos_shifted_bps: u64,
+) -> u64
+    ensures unit_scale { result ≤ 65536 }
+    ensures cos_gate { cos_shifted_bps < min_cos_shifted_bps → result ≡ 0 }
+    ensures norm_cap { (idle_norm_q16 ≤ 100000000 × hub_norm_q16 ≤ 100000000 × max_ratio_q16 ≤ 65536) → result * idle_norm_q16 ≤ ((hub_norm_q16 * max_ratio_q16) / 65536) * 65536 }
+{
+    if idle_norm_q16 > 100000000
+        || hub_norm_q16 > 100000000
+        || max_ratio_q16 > 65536
+        || cos_shifted_bps > 20000
+        || min_cos_shifted_bps > 20000
+        || cos_shifted_bps < min_cos_shifted_bps
+        || idle_norm_q16 == 0
+        || hub_norm_q16 == 0
+        || max_ratio_q16 == 0
+    {
+        return 0;
+    }
+    let cap: u64 = (hub_norm_q16 * max_ratio_q16) / 65536;
+    if cap == 0 {
+        return 0;
+    }
+    if idle_norm_q16 <= cap {
+        return 65536;
+    }
+    let alpha: u64 = (cap * 65536) / idle_norm_q16;
+    if alpha > 65536 { 65536 } else { alpha }
+}
+
+/// Proved memory / VRAM budget admission guard for idle bridge cache + local
+/// Prelude snapshot + local token shard (prevents OOM on 4 GB GTX 1650).
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn rattle_dblock_mem_budget_ok(
+    bridge_slots: u64,
+    slot_bytes: u64,
+    prelude_bytes: u64,
+    shard_bytes: u64,
+    free_budget_bytes: u64,
+) -> u64
+    ensures bit { result ≤ 1 }
+    ensures budget_safe { result ≡ 1 → bridge_slots * slot_bytes + prelude_bytes + shard_bytes ≤ free_budget_bytes }
+{
+    if bridge_slots > 4
+        || slot_bytes > 33554432
+        || prelude_bytes > 2147483648
+        || shard_bytes > 1073741824
+        || free_budget_bytes > 68719476736
+    {
+        return 0;
+    }
+    let total: u64 = bridge_slots * slot_bytes + prelude_bytes + shard_bytes;
+    if total <= free_budget_bytes { 1 } else { 0 }
+}
+
+#[total]
+fn main() -> u8 {
+    0
+}
