@@ -1,0 +1,46 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+// These predicates are only valid when the source checkpoint and all relevant
+// inputs/weights/activations are certified finite. The caller owns that evidence.
+// Result 0 unknown, 1 retain (not structurally proved zero), 2 inference-zero
+// with a potentially trainable local path, 3 inference-zero and both local data
+// gradient multipliers zero; never an authorization to delete training weights.
+pub fn classify(finite: bool, outgoing_zero: bool, activation_zero: bool) -> u8 {
+    if !finite { return 0; }
+    if outgoing_zero && activation_zero { return 3; }
+    if outgoing_zero || activation_zero { return 2; }
+    1
+}
+pub fn relu_class(finite: bool, outgoing_zero: bool, incoming_zero: bool, bias_nonpositive: bool) -> u8 {
+    classify(finite, outgoing_zero, incoming_zero && bias_nonpositive)
+}
+pub fn gated_class(finite: bool, outgoing_zero: bool, gate_row_zero: bool, gate_bias_zero: bool,
+                   up_row_zero: bool, up_bias_zero: bool) -> u8 {
+    classify(finite, outgoing_zero, (gate_row_zero && gate_bias_zero) || (up_row_zero && up_bias_zero))
+}
+// Exact integer numerators only; no tolerance/rounded export used as evidence.
+pub fn all_zero(weights: &[i32]) -> bool {
+    for v in weights { if *v != 0 { return false; } }
+    true
+}
+fn bit(x: u8, k: u8) -> bool { x & k != 0 }
+fn main() -> u8 {
+    // Independent truth tables: finite bit = 1; out=2; activation evidence=4.
+    let table = [0u8,1u8,0u8,2u8,0u8,2u8,0u8,3u8];
+    for flags in 0u8..8u8 {
+        if classify(bit(flags,1),bit(flags,2),bit(flags,4)) != table[flags as usize] { return 11; }
+    }
+    // Exact ReLU structural condition: upper two bits both set.
+    for flags in 0u8..16u8 {
+        let idx = (flags & 3) | if flags & 12 == 12 {4u8} else {0u8};
+        if relu_class(bit(flags,1),bit(flags,2),bit(flags,4),bit(flags,8)) != table[idx as usize] { return 12; }
+    }
+    for flags in 0u8..64u8 {
+        let idx = (flags & 3) | if flags & 12 == 12 || flags & 48 == 48 {4u8} else {0u8};
+        if gated_class(bit(flags,1),bit(flags,2),bit(flags,4),bit(flags,8),bit(flags,16),bit(flags,32)) != table[idx as usize] { return 13; }
+    }
+    if !all_zero(&[0i32,0i32,0i32]) || all_zero(&[0i32,1i32,0i32]) || all_zero(&[0i32,-1i32,0i32]) { return 14; }
+    if !all_zero(&[]) { return 15; } // callers require actual nonempty channel dimensions
+    0
+}

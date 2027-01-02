@@ -1,0 +1,117 @@
+-- Copyright 2027 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Exact signed-integer numerators, common positive denominators. Not IEEE floating-point.
+from native.Int use ℤ, 𝟘, 𝟙, ◌+◌, ◌*◌, ◌≤◌, abs, max, max-eq_left, mul-zero, zero-mul, add-zero, zero-add, abs-mul, abs-add-≤, abs_nonneg, mul-le-mul_left, mul-le-mul_right, ≤_trans, linear, one-mul, max-eq_right, max-≤, ≤-abs, ≤-max_left, abs_of_nonneg, add-le-add, ≤_refl
+from std.Path use refl, ◌≡◌
+from std.List use List, [], ◌∷◌
+
+pub dot : List ℤ → List ℤ → ℤ
+dot [] xs = 𝟘
+dot (w ∷ ws) [] = 𝟘
+dot (w ∷ ws) (x ∷ xs) = w * x + dot ws xs
+
+pub zeroWeights : List ℤ → List ℤ
+zeroWeights [] = []
+zeroWeights (w ∷ ws) = 𝟘 ∷ zeroWeights ws
+
+pub unfolding DotComputes = (dot, zeroWeights)
+
+pub zero_row_dot : (ws xs : List ℤ) → dot (zeroWeights ws) xs ≡ 𝟘
+unfolding DotComputes
+zero_row_dot [] xs = refl
+zero_row_dot (w ∷ ws) [] = refl
+zero_row_dot (w ∷ ws) (x ∷ xs) = rw (zero-mul x, zero_row_dot ws xs, zero-add 𝟘) refl
+
+pub relu : ℤ → ℤ
+relu z = max 𝟘 z
+
+pub contribution : ℤ → ℤ → ℤ
+contribution w a = w * a
+
+pub gated : ℤ → ℤ → ℤ → ℤ
+gated gate sigmoid up = (gate * sigmoid) * up
+
+pub unfolding ChannelComputes = (relu, contribution, gated, dot, zeroWeights)
+
+pub zero_outgoing : (a : ℤ) → contribution 𝟘 a ≡ 𝟘
+unfolding ChannelComputes
+zero_outgoing a = zero-mul a
+
+pub zero_activation : (w : ℤ) → contribution w 𝟘 ≡ 𝟘
+unfolding ChannelComputes
+zero_activation w = mul-zero w
+
+pub relu_zero_row_nonpositive_bias : (ws xs : List ℤ) (b : ℤ) → b ≤ 𝟘 → relu (dot (zeroWeights ws) xs + b) ≡ 𝟘
+unfolding ChannelComputes
+relu_zero_row_nonpositive_bias ws xs b h = rw (zero_row_dot ws xs, zero-add b) (max-eq_left h)
+
+pub exact_zero_affine : (ws xs : List ℤ) → dot (zeroWeights ws) xs + 𝟘 ≡ 𝟘
+unfolding ChannelComputes
+exact_zero_affine ws xs = rw (zero_row_dot ws xs, add-zero 𝟘) refl
+
+pub zero_gate : (sigmoid up : ℤ) → gated 𝟘 sigmoid up ≡ 𝟘
+unfolding ChannelComputes
+zero_gate sigmoid up = rw (zero-mul sigmoid) (zero-mul up)
+
+pub zero_up : (gate sigmoid : ℤ) → gated gate sigmoid 𝟘 ≡ 𝟘
+unfolding ChannelComputes
+zero_up gate sigmoid = mul-zero (gate * sigmoid)
+
+pub removing_zero_term : (rest w a : ℤ) → contribution w a ≡ 𝟘 → rest + contribution w a ≡ rest
+unfolding ChannelComputes
+removing_zero_term rest w a h = rw h (add-zero rest)
+
+-- For bounded exact signed magnitudes |w|<=W, |a|<=A; one-coordinate local bound.
+pub magnitude_bound : (w a W A : ℤ) → abs w ≤ W → abs a ≤ A → 𝟘 ≤ W → abs (w * a) ≤ W * A
+magnitude_bound w a W A hw ha hp =
+    rw (abs-mul w a) (≤_trans (mul-le-mul_right hw (abs_nonneg a)) (mul-le-mul_left ha hp))
+
+-- Triangle rule accumulates certified dropped-contribution errors; no global network guarantee.
+pub aggregate_bound : (u v U V : ℤ) → abs u ≤ U → abs v ≤ V → abs (u + v) ≤ U + V
+aggregate_bound u v U V hu hv = ≤_trans (abs-add-≤ u v) (omega linear)
+
+-- Local backward multipliers: dW2 = upstream * activation; dZ = (upstream * W2) * derivative.
+pub outputGrad : ℤ → ℤ → ℤ
+outputGrad dy a = dy * a
+
+pub inputGrad : ℤ → ℤ → ℤ → ℤ
+inputGrad dy w derivative = (dy * w) * derivative
+
+pub unfolding GradComputes = (outputGrad, inputGrad)
+
+pub outgoing_zero_blocks_input_grad : (dy derivative : ℤ) → inputGrad dy 𝟘 derivative ≡ 𝟘
+unfolding GradComputes
+outgoing_zero_blocks_input_grad dy derivative = rw (mul-zero dy) (zero-mul derivative)
+
+pub activation_zero_blocks_output_grad : (dy : ℤ) → outputGrad dy 𝟘 ≡ 𝟘
+unfolding GradComputes
+activation_zero_blocks_output_grad dy = mul-zero dy
+
+pub nonzero_activation_can_regrow_outgoing : outputGrad 𝟙 𝟙 ≡ 𝟙
+unfolding GradComputes
+nonzero_activation_can_regrow_outgoing = one-mul 𝟙
+
+pub nonzero_derivative_can_regrow_incoming : inputGrad 𝟙 𝟙 𝟙 ≡ 𝟙
+unfolding GradComputes
+nonzero_derivative_can_regrow_incoming = rw (one-mul 𝟙) (one-mul 𝟙)
+
+-- Incoming zero alone is not sufficient: positive bias survives ReLU.
+pub positive_bias_on_zero_row : (ws xs : List ℤ) (b : ℤ) → 𝟘 ≤ b → relu (dot (zeroWeights ws) xs + b) ≡ b
+unfolding ChannelComputes
+positive_bias_on_zero_row ws xs b h = rw (zero_row_dot ws xs, zero-add b) (max-eq_right h)
+
+-- Uniform input magnitude bound X and prior partial dot bound P extend by one term.
+pub dot_step_bound : (w x rest X P : ℤ) → abs x ≤ X → abs rest ≤ P →
+    abs (w * x + rest) ≤ abs w * X + P
+dot_step_bound w x rest X P hx hr =
+    ≤_trans (abs-add-≤ (w * x) rest) (add-le-add (magnitude_bound w x (abs w) X (≤_refl (abs w)) hx (abs_nonneg w)) hr)
+
+pub relu_abs_bound : (z : ℤ) → abs (relu z) ≤ abs z
+unfolding ChannelComputes
+relu_abs_bound z = rw (abs_of_nonneg (≤-max_left 𝟘 z)) (max-≤ (abs_nonneg z) (≤-abs z))
+
+-- At the FFN block, P is an independently certified |dot| bound; B bounds bias.
+pub relu_affine_bound : (dotvalue bias P B : ℤ) → abs dotvalue ≤ P → abs bias ≤ B →
+    abs (relu (dotvalue + bias)) ≤ P + B
+relu_affine_bound dotvalue bias P B hd hb =
+    ≤_trans (relu_abs_bound (dotvalue + bias)) (aggregate_bound dotvalue bias P B hd hb)
