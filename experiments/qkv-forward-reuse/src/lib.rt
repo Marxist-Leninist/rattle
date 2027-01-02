@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: Apache-2.0
+//! QKV backward at width 1024. Host policy. Timing is evidence, not a theorem.
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+
+ghost { from Prim.Native.Nat use ◌≤◌, ◌<◌, ◌*◌, ◌+◌ };
+
+// A logical [rows, 3 * width] row-major gradient matrix, in FP32 elements.
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn qkv_offset(row: u64, group: u64, lane: u64) -> u64
+    ensures address { row < 2048 → group < 3 → lane < 1024 → result ≡ row * 3072 + group * 1024 + lane }
+    ensures bound { result ≤ 6291456 }
+    ensures reject { result < 6291456 → (row < 2048 × group < 3 × lane < 1024) }
+{
+    if row >= 2048 { return 6291456; }
+    if group >= 3 { return 6291456; }
+    if lane >= 1024 { return 6291456; }
+    row * 3072 + group * 1024 + lane
+}
+
+// Two GEMMs [R,3D] × [3D,D] and [3D,R] × [R,D]. Count a MAC as two operations.
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn qkv_backward_flops(rows: u64) -> u64
+    ensures cost { rows ≤ 2048 → result ≡ rows * 12582912 }
+    ensures invalid { 2048 < rows → result ≡ 0 }
+{
+    if rows > 2048 { return 0; }
+    rows * 12582912
+}
+
+// FP32 tensors only: live owned packed weights, current dW and dQKV.
+// Caller reserves all other live tensors, workspaces and allocator headroom separately.
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn qkv_packed_bytes(rows: u64, live: u64) -> u64
+    ensures size { rows ≤ 2048 → 1 ≤ live → live ≤ 72 → result ≡ 12582912 * live + 12582912 + 12288 * rows }
+    ensures invalid { 2048 < rows → result ≡ 0 }
+    ensures bound { result ≤ 943718400 }
+    ensures empty { live ≡ 0 → result ≡ 0 }
+    ensures large { 72 < live → result ≡ 0 }
+{
+    if rows > 2048 { return 0; }
+    if live == 0 { return 0; }
+    if live > 72 { return 0; }
+    12582912 * live + 12582912 + 12288 * rows
+}
+
+// A positive decision requires at least 9 pairs and a 2% time reduction
+// even at the slower candidate and faster baseline endpoints.
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn qkv_pick(rows: u64, live: u64, budget: u64, old_lo: u64, new_hi: u64, pairs: u64, valid: u64) -> u64
+    ensures binary { result ≤ 1 }
+    ensures admit { result ≡ 1 → (1 ≤ rows × rows ≤ 2048 × 1 ≤ live × live ≤ 72 × 12582912 * live + 12582912 + 12288 * rows ≤ budget × 1 ≤ old_lo × old_lo ≤ 1000000000 × 1 ≤ new_hi × new_hi ≤ 1000000000 × 9 ≤ pairs × valid ≡ 1 × 100 * new_hi ≤ 98 * old_lo) }
+    ensures choose { 1 ≤ rows → rows ≤ 2048 → 1 ≤ live → live ≤ 72 → 12582912 * live + 12582912 + 12288 * rows ≤ budget → 1 ≤ old_lo → old_lo ≤ 1000000000 → 1 ≤ new_hi → new_hi ≤ 1000000000 → 9 ≤ pairs → valid ≡ 1 → 100 * new_hi ≤ 98 * old_lo → result ≡ 1 }
+{
+    if rows == 0 { return 0; }
+    if rows > 2048 { return 0; }
+    if live == 0 { return 0; }
+    if live > 72 { return 0; }
+    if old_lo == 0 { return 0; }
+    if new_hi == 0 { return 0; }
+    if old_lo > 1000000000 { return 0; }
+    if new_hi > 1000000000 { return 0; }
+    if pairs < 9 { return 0; }
+    if valid != 1 { return 0; }
+    if qkv_packed_bytes(rows, live) > budget { return 0; }
+    if 100 * new_hi > 98 * old_lo { return 0; }
+    1
+}
+
+fn main() {}

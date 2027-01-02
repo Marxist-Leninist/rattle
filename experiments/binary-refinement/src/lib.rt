@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: Apache-2.0
+//! SG weight attribution and the 905B binary/A8 execution contract.
+#![dialect(Rattle)]
+#![targets("x86_64-linux")]
+
+ghost { from Prim.Native.Nat use ◌≤◌, ◌<◌, ◌*◌, ◌+◌ };
+
+// U = q + 128. S = sum of U for positive signs. T = total of U.
+// Encoded output is dot + 128*n. Return 2^32 for invalid statistics.
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn binary_dot(n: u64, p: u64, s: u64, t: u64) -> u64
+    ensures range { result ≡ 4294967296 ⊎ result ≤ 8388608 }
+    ensures exact { n ≤ 32768 → p ≤ n → s ≤ 255 * p → s ≤ t → t + 255 * p ≤ 255 * n + s → result + t + 256 * p ≡ 2 * s + 256 * n }
+    ensures checked { result < 4294967296 → (p ≤ n × n ≤ 32768 × s ≤ 255 * p × s ≤ t × t + 255 * p ≤ 255 * n + s) }
+{
+    if n > 32768 { return 4294967296; }
+    if p > n { return 4294967296; }
+    if s > 255 * p { return 4294967296; }
+    if s > t { return 4294967296; }
+    if t > 16777216 { return 4294967296; }
+    if t + 255 * p > 255 * n + s { return 4294967296; }
+    2 * s + 256 * n - t - 256 * p
+}
+
+// Logical cache row for repeated top-40 visits. The physical binary
+// tensor index is always 520+j. Extra visits do not overwrite the base cache.
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn binary_extra_slot(pass: u64, j: u64) -> u64
+    ensures range { result ≤ 680 }
+    ensures separate { pass < 3 → j < 40 → (result ≡ 560 + 40 * pass + j × 560 + 40 * pass ≤ result × result < 600 + 40 * pass) }
+    ensures reject { result < 680 → (pass < 3 × j < 40) }
+{
+    if pass >= 3 { return 680; }
+    if j >= 40 { return 680; }
+    560 + 40 * pass + j
+}
+
+// Incremental weight traffic. Four consecutive resident blocks, 742 MiB as a budget example.
+// Returns zero if no repeat or size is invalid.
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn reuse_bytes(packed: u64, extra: u64) -> u64
+    ensures bound { result ≤ 12884901888 }
+    ensures once { packed ≤ 4294967296 → extra ≡ 1 → result ≡ packed }
+    ensures twice { packed ≤ 4294967296 → extra ≡ 2 → result ≡ 2 * packed }
+    ensures thrice { packed ≤ 4294967296 → extra ≡ 3 → result ≡ 3 * packed }
+    ensures zero { extra ≡ 0 → result ≡ 0 }
+{
+    if packed > 4294967296 { return 0; }
+    if extra == 1 { return packed; }
+    if extra == 2 { return packed * 2; }
+    if extra == 3 { return packed * 3; }
+    0
+}
+
+// The row-change contribution is Q24. A rounded contribution may be off
+// by half a unit per coordinate. Only certify a strict win beyond that bound.
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn margin_ok(positive: u64, negative: u64, gap: u64) -> u64
+    ensures binary { result ≤ 1 }
+    ensures sound { result ≡ 1 → (negative + gap + 512 < positive × positive ≤ 4398046511104) }
+    ensures complete { positive ≤ 4398046511104 → negative + gap + 512 < positive → result ≡ 1 }
+{
+    if positive > 4398046511104 { return 0; }
+    if negative > 4398046511104 { return 0; }
+    if gap > 4398046511104 { return 0; }
+    if negative + gap + 512 < positive { return 1; }
+    0
+}
+
+// Reduce one 1024-lane nonnegative contribution buffer into a bounded u64.
+// Exact agreement with independent scalar sums is tested, not inferred from the bounds.
+#[unsafe(no_mangle)]
+pub extern "C" fn sum1024(v: &[u32; 1024]) -> u64
+    ensures bounded { result ≤ 4398046510080 }
+{
+    let mut k: usize = 0;
+    let mut a: u64 = 0;
+    while k < 1024 {
+        a += v[k] as u64;
+        k += 1;
+    }
+    a
+}
+fn main() {}
