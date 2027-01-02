@@ -13,6 +13,7 @@ $ cargo rattle new NAME         # start a package in a new folder (init: in this
 $ cargo rattle import-bazel     # make Rattle.json from a Bazel project's BUILD files
 $ cargo rattle run [-- ARGS]    # build the program with its dependencies, and run it
 $ cargo rattle build            # build, with no proofs (also: check, clean)
+$ cargo rattle extension        # make a browser extension whose code is in Rattle (new NAME --extension starts one)
 $ cargo rattle prove            # prove the package's contracts, with the compiler package's proof kit
 $ cargo rattle pack [FOLDER]    # make NAME-VERSION.zip; print its sha256
 $ cargo rattle add URL          # download, check sha256, write the dependency entry
@@ -278,6 +279,65 @@ above it, which reads the same `src/` ([GUIDE.md](GUIDE.md) says what each comma
 
 A package is a `.zip` of source files with a manifest, `Rattle.json`, at the
 root of its one top folder. Nothing in it runs when it is fetched.
+
+## Make a browser extension
+
+`cargo rattle new NAME --extension` starts an extension for Edge, Chrome and other Chromium browsers. It is a library in
+`src/lib.rt`, and a folder `extension/` with the manifest and the pages. `cargo rattle extension` compiles the library to
+WebAssembly and writes the folder that a browser loads:
+
+```console
+$ cargo rattle new reading-time --extension
+     Created browser extension `reading-time` package
+$ cd reading-time
+$ cargo rattle extension
+   Compiling reading-time v0.1.0 (/home/you/reading-time)
+    Finished extension target/extension/reading-time (rattle.wasm has 18 KB, unproved)
+```
+
+To load it, open `edge://extensions` or `chrome://extensions`, turn on **Developer mode**, press **Load unpacked** and
+choose that folder. After a change, build again and press the extension's reload button there. `--zip` also writes the
+archive that a store takes.
+
+The pages call the library through `rattle.js`, which the build writes:
+
+```js
+import { rattle } from './rattle.js';
+const answer = await rattle.reading_time(text);
+```
+
+| In `src/lib.rt` | In JavaScript |
+|---|---|
+| `pub fn name(text: &str) -> String` | `await rattle.name(text)` |
+| `pub fn name(a: u32, b: f64) -> bool`, and other functions on numbers | `await rattle.name(a, b)`, with a BigInt for a `u64` or `i64` |
+| A `panic!` | The promise is rejected with the message, and the next call starts the program again |
+| Any other `pub fn` | Can't be called, and the build says so |
+
+To pass more than a text, pass JSON and read it with the package [`json`](../json/README.md).
+
+**What Rattle code can do there.** The module has no imports, so it can't open a page, a file or a connection, read the
+time, start a thread or get random bytes. JavaScript does that and hands it the results. Code that would need one of
+them isn't compiled, and the error names it. A `HashMap` with a `RandomState` works, but its keys are always the same.
+
+**Nothing is proved.** No theorem covers the WebAssembly backend, `rattle.js` or the browser
+([threat model](../../rattle/docs/THREAT_MODEL.md)). That is why the starter says `#![dialect(Rust)]`: there an overflow
+or an index past the end panics, while plain Rattle leaves these to proofs.
+
+**What the build checks.** A browser says some mistakes only when the part is used, or not at all. So the build stops at
+a file that the manifest or a page names and the folder lacks, a script inside a page or from another site, an `import` in
+a worker that isn't a module, a name that starts with `_`, and a version or a text that a browser refuses. It adds the
+permission to run WebAssembly, and the version in `Rattle.json` if the manifest has none.
+
+**The web kit.** The command runs on Linux, and uses a compiler package of its own: the compiler, the standard library
+for browsers, and `wasm_dev`, which writes the module. No release has it yet. [`make-web-kit.sh`](make-web-kit.sh) makes
+it from a checkout of the compiler's sources, in about 15 minutes:
+
+```console
+$ git worktree add ../at-release TAG
+$ bash stack/cargo-rattle/make-web-kit.sh ~/.rattle/rattle ~/.rattle/web ../at-release
+```
+
+It is looked for in `~/.rattle/web`, and `$RATTLE_WEB_KIT` or `--compiler` names another folder.
 
 ## Use an existing Bazel project
 
@@ -1913,6 +1973,10 @@ real programs.
 `tests/test_doc_tests.py` covers the doc tests: the fences, hidden lines, the wrapper, the names (also in
 nested modules), each attribute and the refusals, against a stand-in compiler (a shell script); with
 `RATTLE_COMPILER` set to a compiler package it also builds and runs real examples.
+
+`tests/test_extension.py` covers browser extensions: what `new --extension` writes, which functions JavaScript can call
+and what the build refuses in the manifest and the pages; with `RATTLE_WEB_KIT` set to a web kit, and Node.js, it also
+builds extensions and calls them.
 
 `tests/test_bench.py` covers `bench`: finding the targets, the statistics (interval, outliers, change,
 the words of the verdict), the saved samples, and the running against a stand-in compiler; with
