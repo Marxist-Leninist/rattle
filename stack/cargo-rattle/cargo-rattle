@@ -18,6 +18,8 @@ the index, by name (`cargo rattle add http`, rfcs/0000-packages.md, step 5).
                                 --image FILE: link against a Windows DLL or foreign image)
   cargo rattle run [-- ARGS]    build the program and run it (--image FILE supported)
   cargo rattle ptx              compile `#[kernel]` functions to NVIDIA PTX via `emit_ptx`
+  cargo rattle extension        make the folder of a browser extension whose code is in Rattle
+                                (`new PATH --extension` starts one)
   cargo rattle prove-windows FILE.exe   check named Windows machine-code contracts from this checkout
   cargo rattle prove            prove the package with the compiler package's proof kit
   cargo rattle antt-lsp         edit handwritten proofs with the crate's generated modules (Linux only)
@@ -8994,7 +8996,8 @@ def target_dir(project, args, check=True):
 # (preview 1 to 3 alike): `.fingerprint` for a build or a check, `record.json`, `crates`, `in` or `recheck` for a proof.
 # Cargo's own build folders have a `.fingerprint` too, and its `.cargo-lock` beside it.
 _TARGET_SIGNS = {"check": (".fingerprint",), "debug": (".fingerprint",), "release": (".fingerprint",),
-                 "ptx": (".fingerprint",), "prove": ("record.json", "crates", "in", "recheck")}
+                 "ptx": (".fingerprint",), "extension": (".fingerprint",),
+                 "prove": ("record.json", "crates", "in", "recheck")}
 # Two folders of ours have no sign, but nothing in them has a name of another kind: the packages of an index that a build
 # unpacked (`http-1.2.0` and `http-1.2.0.zip`), and the copies that `try` made (`01-NAME-lib-NAME`).
 _TARGET_NAMES = {"packages": re.compile(r"[a-z][a-z0-9_-]*-\d+\.\d+\.\d+(?:\.zip)?"),
@@ -9417,14 +9420,14 @@ class Build:
                 for rel in sorted(_proof_input_files("", crate.folder, crate.program_of is not None)):
                     if not rel.startswith(":src/"):
                         refuse_proof_file("the crate `%s`" % crate.name, rel[1:])
-        self.compiler = compiler_or_die(getattr(args, "compiler", None))
+        self.compiler = (locate_web_kit if mode == "extension" else compiler_or_die)(getattr(args, "compiler", None))
         if self.release and self.compiler.windows:
             if not (self.compiler.std / "core.rtb").is_file():
                 die("--release for Windows needs the optimized library, %s, and this compiler's "
                     "folder has none: use a package that has std\\*.rtb" % (self.compiler.std / "core.rtb"))
         self.profile = "release" if self.release else "debug"
         self.target = target_dir(self.project, args)
-        self.out = self.target / ("check" if mode == "check" else "ptx" if mode == "ptx" else self.profile)
+        self.out = self.target / (mode if mode in ("check", "ptx", "extension") else self.profile)
         self.image_dirs = []
         guard(self.project, self.out / ".fingerprint")  # the folders that a build writes in, each part of the path
         if mode != "check":  # a check gives the compiler no such word; a build says now what it could not take
@@ -9454,7 +9457,7 @@ class Build:
         return self.compiler.libraries()
 
     def target_flags(self):
-        return ["--target", self.compiler.target] if self.compiler.windows else []
+        return [] if self.compiler.target == "x86_64-linux" else ["--target", self.compiler.target]
 
     def visible(self, crate):
         """The standard library crates that `crate` may name: its `deps` that are the library's
@@ -11568,6 +11571,370 @@ def cmd_ptx(args):
             job.fail(crate)
             sys.exit(FAILED)
         say("Finished", "CUBIN %s (%s, unproved)" % (job.path(out_cubin), args.target), job.quiet)
+
+
+# --- browser extensions ---------------------------------------------------
+#
+# An extension of Edge, Chrome or another Chromium browser is a folder with a manifest, pages and scripts. Here the
+# package has these in `extension/`, and its library decides what they show. `cargo rattle extension` compiles the
+# library and the crates below it to a WebAssembly module and puts it with the pages, and with `rattle.js`, which calls
+# it, into `target/extension/NAME`: the folder that a browser loads. No proof covers the module
+# (rattle/compiler/backend/wasm).
+
+WEB_TARGET = "wasm32-unknown-unknown"
+WEB_KIT = "web"  # its folder in a compiler package: see make-web-kit.sh
+EXTENSION_FOLDER = "extension"
+_WEB_NUMBERS = frozenset(("bool", "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "f32", "f64"))
+_WEB_FUNCTION = re.compile(
+    r"^pub\s+(?:const\s+)?fn\s+([a-z_][a-z0-9_]*)\s*(<[^>]*>)?\s*\(([^)]*)\)\s*(?:->\s*([^{;]+?)\s*)?"
+    r"(?=\{|\brequires\b|\bensures\b|\bwhere\b)", re.M)
+_WASM_RULE = "'wasm-unsafe-eval'"
+_SCRIPT_TYPES = (None, "", "module", "text/javascript", "application/javascript", "importmap")
+
+WEB_GLUE = """\
+// Written by `cargo rattle extension`. JavaScript puts a text at `question`, calls `ask`, and reads what is at `answer`.
+#![dialect(Rust)]
+
+use std::cell::RefCell;
+
+thread_local! {
+    static QUESTION: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static ANSWER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn question(len: usize) -> usize {
+    QUESTION.with(|it| {
+        let mut bytes = it.borrow_mut();
+        bytes.clear();
+        bytes.resize(len, 0);
+        bytes.as_ptr() as usize
+    })
+}
+
+pub fn ask(which: u32, len: usize) -> usize {
+    let text = QUESTION.with(|it| String::from_utf8_lossy(it.borrow().get(..len).unwrap_or(&[])).into_owned());
+    let answer = match which {
+%s        _ => String::new(),
+    };
+    ANSWER.with(|it| {
+        let mut bytes = it.borrow_mut();
+        *bytes = answer.into_bytes();
+        bytes.len()
+    })
+}
+
+pub fn answer() -> usize {
+    ANSWER.with(|it| it.borrow().as_ptr() as usize)
+}
+
+/// A module has only what this reaches.
+pub fn every() -> u8 {
+    std::hint::black_box(question as fn(usize) -> usize);
+    std::hint::black_box(ask as fn(u32, usize) -> usize);
+    std::hint::black_box(answer as fn() -> usize);
+%s    0
+}
+
+fn main() {
+    every();
+}
+"""
+
+WEB_LOADER = """\
+// Written by `cargo rattle extension`. It calls the functions of src/lib.rt, which are in rattle.wasm.
+//
+//     import { rattle } from './rattle.js';
+//     const answer = await rattle.greet('Ada');
+//
+// `pub fn greet(text: &str) -> String` is `rattle.greet(text)`. A function on numbers takes and gives numbers, and a
+// BigInt for a `u64` or `i64`. One that panics rejects with its message. The next call then starts the program again,
+// without what its thread locals held.
+
+const TEXTS = %s;
+const NUMBERS = %s;
+
+const encoder = new TextEncoder(), decoder = new TextDecoder();
+let compiled = null, running = null;
+
+// WebAssembly has no unsigned numbers and no booleans.
+const TAKES = { u64: BigInt, i64: BigInt };
+const GIVES = { bool: (it) => it !== 0, u32: (it) => it >>> 0, usize: (it) => it >>> 0, u64: (it) => BigInt.asUintN(64, it) };
+
+async function compile() {
+  const file = await fetch(new URL('rattle.wasm', import.meta.url));
+  return WebAssembly.compile(await file.arrayBuffer());
+}
+
+async function start() {
+  compiled ??= compile().catch((error) => { compiled = null; throw error; });
+  const module = await compiled;
+  return running ??= new WebAssembly.Instance(module, {}).exports;
+}
+
+const at = (program, place, length) => new Uint8Array(program.memory.buffer, place >>> 0, length >>> 0);
+
+async function call(name, action) {
+  const program = await start();
+  try {
+    return action(program);
+  } catch (error) {
+    if (running === program) running = null;
+    const said = decoder.decode(at(program, program.report.value, program.report_bytes.value)).trim();
+    throw new Error(`${name} stopped: ${said || error.message}`, { cause: error });
+  }
+}
+
+const onText = (name, which) => (text) => call(name, (program) => {
+  const bytes = encoder.encode(text);
+  const place = program.question(bytes.length);
+  at(program, place, bytes.length).set(bytes);
+  const length = program.ask(which, bytes.length);
+  return decoder.decode(at(program, program.answer(), length));
+});
+
+const onNumbers = (name, [takes, gives]) => async (...numbers) => {
+  const words = takes.map((kind, i) => (TAKES[kind] ?? Number)(numbers[i]));
+  return call(name, (program) => {
+    const answer = program[`n_${name}`](...words);
+    return GIVES[gives] ? GIVES[gives](answer) : answer;
+  });
+};
+
+export const rattle = Object.freeze(Object.fromEntries([
+  ...TEXTS.map((name, which) => [name, onText(name, which)]),
+  ...Object.entries(NUMBERS).map(([name, kinds]) => [name, onNumbers(name, kinds)]),
+]));
+"""
+
+
+def locate_web_kit(option):
+    """The compiler package for browsers: --compiler, $RATTLE_WEB_KIT, or the folder `web` where a package is looked
+    for. It has the compiler, the standard library for WebAssembly, and `wasm_dev`, which writes the module."""
+    if sys.platform != "linux":
+        die("`cargo rattle extension` runs on Linux only so far: the program that writes WebAssembly modules is built "
+            "for no other system")
+    named = option or os.environ.get("RATTLE_WEB_KIT")
+    chosen = Path(named).parent if named and os.path.isfile(named) else Path(named or "")
+    for folder in [chosen] if named else [it / WEB_KIT for it in _package_folders()]:
+        if all(os.path.isfile(folder / it) for it in ("rattle", "wasm_dev", "std/std.rti")):
+            kit = Compiler(folder / "rattle", folder / "std")
+            kit.target = WEB_TARGET
+            return kit
+    die("no web kit found in %s. `cargo rattle extension` needs the compiler with the standard library for browsers: "
+        "make it with `bash stack/cargo-rattle/make-web-kit.sh COMPILER ~/.rattle/%s`, in a checkout of the sources of "
+        "that compiler" % (visible(named) if named else "~/.rattle/" + WEB_KIT, WEB_KIT))
+
+
+def web_functions(text):
+    """What JavaScript can call of a library's root: ([the functions from text to text], {name: [types, result]} of those
+    on numbers, [the other public functions])."""
+    texts, numbers, others = [], {}, []
+    for name, generics, parameters, gives in _WEB_FUNCTION.findall(re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.S)):
+        takes = [it.split(":", 1)[1].strip() for it in parameters.split(",") if ":" in it]
+        if generics or not (_WEB_NUMBERS.issuperset(takes) and (not gives or gives in _WEB_NUMBERS)):
+            (texts if not generics and takes == ["&str"] and gives == "String" else others).append(name)
+        else:
+            numbers[name] = [takes, gives]
+    return texts, numbers, others
+
+
+def _page_parts(text):
+    """(the scripts and style sheets that a page names, what it has that an extension may not have)."""
+    from html.parser import HTMLParser
+    files, refused = [], []
+
+    class Page(HTMLParser):
+        script = None
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if tag == "script" and attrs.get("type") in _SCRIPT_TYPES:  # any other is data
+                self.script = ""
+            name = attrs.get("src") if tag == "script" else attrs.get("href") if attrs.get("rel") == "stylesheet" else None
+            if name:
+                files.append(name)
+            refused.extend("the attribute `%s`" % it for it in attrs if it.startswith("on"))
+
+        def handle_data(self, data):
+            if self.script is not None:
+                self.script += data
+
+        def handle_endtag(self, tag):
+            if tag == "script":
+                if (self.script or "").strip():
+                    refused.append("a script inside the page")
+                self.script = None
+
+    page = Page()
+    page.feed(text)
+    page.close()
+    return files, refused
+
+
+def _extension_names(manifest):
+    """(file, key) for each file that a manifest names."""
+    def each(value, key):
+        if type(value) is str:
+            yield value, key
+        elif type(value) in (dict, list):
+            for it in value.values() if type(value) is dict else value:
+                yield from each(it, key)
+    for key, names in (("icons", None), ("action", ("default_popup", "default_icon")), ("side_panel", ("default_path",)),
+                       ("background", ("service_worker",)), ("options_ui", ("page",)), ("options_page", None),
+                       ("devtools_page", None), ("chrome_url_overrides", None)):
+        part = manifest.get(key)
+        for name in names or ():
+            yield from each(part.get(name) if type(part) is dict else None, "%s.%s" % (key, name))
+        if names is None:
+            yield from each(part, key)
+    for script in manifest.get("content_scripts") or []:
+        for name in ("js", "css"):
+            yield from each(script.get(name), "content_scripts.%s" % name)
+
+
+def extension_manifest(pages, version):
+    """The manifest as the browser gets it. Ends the command with everything that a browser would refuse in the folder
+    PAGES, much of which it would say only when the part is used, or not at all."""
+    wrong, remote = [], ("http:", "https:", "//")
+    file = pages / "manifest.json"
+    if not os.path.isfile(file):
+        die("%s is no extension: it has no manifest.json. `cargo rattle new PATH --extension` starts one" % pages)
+    manifest = _json_object(file)
+    ours = {"rattle.js", "rattle.wasm"}
+    files = {it.relative_to(pages).as_posix(): it for it in sorted(pages.rglob("*")) if is_link(it) or not it.is_dir()}
+
+    def needs(name, where, base=""):
+        place = posixpath.normpath(posixpath.join("" if name.startswith("/") else base, re.split(r"[?#]", name)[0].lstrip("/")))
+        if name.startswith(remote):
+            wrong.append("%s names %s: an extension has to bring all of its code" % (where, name))
+        elif place not in files and place not in ours:
+            wrong.append("%s names %s, and %s/ has no such file" % (where, name, EXTENSION_FOLDER))
+
+    if manifest.get("manifest_version") != 3:
+        wrong.append("`manifest_version` has to be 3")
+    if type(manifest.get("name")) is not str or not 1 <= len(manifest["name"]) <= 75:
+        wrong.append("`name` has to be a text of 1 to 75 characters")
+    manifest.setdefault("version", version)
+    numbers = str(manifest["version"]).split(".")
+    if len(numbers) > 4 or not all(re.fullmatch(r"0|[1-9]\d{0,4}", it) and int(it) < 65536 for it in numbers):
+        wrong.append("the version %s is not one to four numbers below 65536 with dots between them" % manifest["version"])
+    if len(str(manifest.get("description", ""))) > 132:
+        wrong.append("`description` is longer than 132 characters")
+    for name, key in _extension_names(manifest):
+        needs(name, "`%s` in manifest.json" % key)
+    background = manifest.get("background") or {}
+    worker = files.get(str(background.get("service_worker", "")).lstrip("/"))
+    if worker and background.get("type") != "module" and re.search(r"^\s*import\b\s*[^(\s]", worker.read_text("utf-8", "replace"), re.M):
+        wrong.append("%s has `import`, so `background` needs \"type\": \"module\"" % worker.name)
+    for name, path in files.items():
+        if is_link(path):
+            wrong.append("%s is a link: put the file itself there" % name)
+        elif name in ours:
+            wrong.append("%s is written by this command: give yours another name" % name)
+        elif name.startswith("_") and not name.startswith("_locales/"):
+            wrong.append("%s: a browser refuses names that start with _" % name)
+        elif path.suffix in (".html", ".htm"):
+            named, refused = _page_parts(path.read_text("utf-8", "replace"))
+            wrong += ["%s has %s, which an extension may not run: put it in a file" % (name, it) for it in refused]
+            for it in named:
+                needs(it, name, posixpath.dirname(name))
+
+    policy = manifest.setdefault("content_security_policy", {})
+    if type(policy) is not dict:
+        wrong.append("`content_security_policy` has to be an object")
+    else:
+        rules = policy.setdefault("extension_pages", "script-src 'self' %s; object-src 'self'" % _WASM_RULE)
+        scripts = [it.split() for it in str(rules).split(";") if it.split()[:1] == ["script-src"]]
+        if scripts and _WASM_RULE not in scripts[0]:
+            wrong.append("`script-src` in `content_security_policy` needs %s, which lets the module run" % _WASM_RULE)
+    if wrong:
+        die("a browser would refuse this extension:\n" + "\n".join("  - " + visible(it) for it in wrong))
+    return manifest
+
+
+def _write_extension(job, folder, files):
+    """Write FILES, {name: bytes}, into FOLDER and remove what else is there. The folder itself stays, since a browser
+    that has loaded it goes on reading there."""
+    guard(job.project, folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    drop_links_below(folder)
+    for old in sorted(folder.rglob("*"), reverse=True):
+        if old.is_dir():
+            if not any(old.iterdir()):
+                old.rmdir()
+        elif old.relative_to(folder).as_posix() not in files:
+            old.unlink()
+    for name, data in files.items():
+        file = folder / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        write_plain(file, data)
+
+
+def cmd_extension(args):
+    """Make the folder that a browser loads: the pages, the library as a WebAssembly module, and `rattle.js`."""
+    job = Build(args, "extension")
+    package = job.project.package
+    libraries = [it for it in job.project.crates.values() if it.package is package and it.kind == "lib"]
+    if len(libraries) != 1:
+        die("an extension has one library, in src/lib.rt, which its pages call, and this package has %s"
+            % (", ".join(sorted(it.name for it in libraries)) or "none"))
+    crate, pages = libraries[0], package.folder / EXTENSION_FOLDER
+    manifest = extension_manifest(pages, package.version)
+    texts, numbers, others = web_functions(Path(crate.root).read_text("utf-8"))
+    if not texts and not numbers:
+        die("%s has no function that JavaScript can call: write a `pub fn NAME(text: &str) -> String`, or one that "
+            "takes and gives numbers" % job.path(crate.root))
+    if source_dialect(package.folder) == "plain":
+        print("note: %s is plain Rattle, which relies on proofs, and none covers a module: with `#![dialect(Rust)]` in it "
+              "an overflow or an index past the end panics, and the page gets the message" % job.path(crate.root), file=sys.stderr)
+    if others:
+        print("note: JavaScript can't call %s: it can call functions from `&str` to `String`, and functions on numbers"
+              % ", ".join("`%s`" % it for it in others), file=sys.stderr)
+    order = crate_order(job.project, [crate.name])
+    if not job.steps(order, "bodies"):
+        sys.exit(FAILED)
+
+    glue, module = job.out / "extension_glue.rt", job.out / (crate.name + ".wasm")
+    asks = "".join("        %d => %s::%s(&text),\n" % (i, crate.name, it) for i, it in enumerate(texts))
+    kept = "".join("    std::hint::black_box(%s::%s as fn(%s)%s);\n"
+                   % (crate.name, it, ", ".join(takes), " -> " + gives if gives else "") for it, (takes, gives) in numbers.items())
+    write_plain(glue, WEB_GLUE % (asks, kept))
+    below = [job.compiler.std / it for it in _usual_std("lib")] + [job.out / crate.name]
+    interfaces = [word for it in below for word in ("--interface", "%s.rti" % it, "--codegen-interface", "%s.rtc" % it)]
+    exports = ["%s=extension_glue::%s" % (it, it) for it in ("question", "ask", "answer")]
+    exports += ["n_%s=%s::%s" % (it, crate.name, it) for it in numbers]
+    bodies = sorted(job.compiler.std.glob("*.rtb")) + [job.out / (it + ".rtb") for it in order + ["extension_glue"]]
+    for command in (
+            [job.compiler.exe, "bodies", "--target", WEB_TARGET, "--library-crates", ",".join(job.libraries()),
+             "--crate-name", "extension_glue", "--output", job.out / "extension_glue.rtb"] + interfaces + [glue],
+            [job.compiler.exe.parent / "wasm_dev", module, "extension_glue::every"] + exports + ["--"] + bodies):
+        if not job.compile([str(it) for it in command]):
+            job.fail(crate)
+            sys.exit(FAILED)
+
+    files = {it.relative_to(pages).as_posix(): it.read_bytes() for it in sorted(pages.rglob("*")) if it.is_file()}
+    files["manifest.json"] = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    files["rattle.js"] = (WEB_LOADER % (json.dumps(texts), json.dumps(numbers))).encode("utf-8")
+    files["rattle.wasm"] = module.read_bytes()
+    folder = job.out / package.name
+    _write_extension(job, folder, files)
+    say("Finished", "extension %s (rattle.wasm has %d KB, unproved)" % (job.path(folder), len(files["rattle.wasm"]) // 1024), job.quiet)
+    if args.zip:
+        archive = job.out / ("%s-%s.zip" % (package.name, manifest["version"]))
+        # A store gives an extension its identity, and refuses one that brings its own.
+        sent = {key: value for key, value in manifest.items() if key not in ("key", "update_url")}
+        files["manifest.json"] = json.dumps(sent, indent=2, ensure_ascii=False).encode("utf-8")
+        packed = io.BytesIO()
+        with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED) as out:
+            for name in sorted(files):
+                info = zipfile.ZipInfo(name)  # with one date, so that the archive is the same each time
+                info.external_attr = 0o644 << 16
+                out.writestr(info, files[name], zipfile.ZIP_DEFLATED)
+        write_plain(archive, packed.getvalue())
+        say("Packed", "%s, for a store" % job.path(archive), job.quiet)
+    if not job.quiet:
+        print("note: to load it, open edge://extensions or chrome://extensions, turn on Developer mode, press Load "
+              "unpacked and choose %s" % folder, file=sys.stderr)
 
 
 def cmd_build(args):
@@ -19839,6 +20206,81 @@ mod tests {
     }
 }
 """
+EXTENSION_RT = """\
+// The pages in extension/ show what these functions decide: popup.js calls `reading_time` as
+// `rattle.reading_time(text)`. `cargo rattle extension` makes the folder that a browser loads.
+//
+// No proof covers a module in a browser. In the Rust dialect an overflow or an index past the end panics, and the page
+// gets the message.
+#![dialect(Rust)]
+
+const WORDS_A_MINUTE: usize = 230;
+
+/// How long this text takes to read.
+pub fn reading_time(text: &str) -> String {
+    let words = text.split_whitespace().count();
+    if words == 0 {
+        return String::from("There is nothing to read here.");
+    }
+    match (words + WORDS_A_MINUTE / 2) / WORDS_A_MINUTE {
+        0 => format!("{words} words: less than a minute."),
+        1 => format!("{words} words: a minute."),
+        minutes => format!("{words} words: {minutes} minutes."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_minutes() {
+        assert_eq!(reading_time(" \\n "), "There is nothing to read here.");
+        assert_eq!(reading_time("two words"), "2 words: less than a minute.");
+        assert_eq!(reading_time(&"word ".repeat(690)), "690 words: 3 minutes.");
+    }
+}
+"""
+EXTENSION_FILES = {
+    "popup.html": """\
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Reading time</title>
+<link rel="stylesheet" href="popup.css">
+<p id="answer" role="status">Reading\u2026</p>
+<script type="module" src="popup.js"></script>
+</html>
+""",
+    "popup.css": """\
+:root { color-scheme: light dark; font: 16px/1.4 system-ui, sans-serif; }
+body { width: 15rem; margin: 1rem; }
+p { margin: 0; }
+""",
+    "popup.js": """\
+// `cargo rattle extension` writes rattle.js, which has the public functions of src/lib.rt.
+import { rattle } from './rattle.js';
+
+const answer = document.getElementById('answer');
+try {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const [page] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => document.body.innerText });
+  answer.textContent = await rattle.reading_time(page.result);
+} catch (error) {
+  answer.textContent = `This page can't be read: ${error.message}`;
+}
+""",
+}
+
+
+def extension_start(name):
+    """The files in `extension/` of a new package."""
+    manifest = {"manifest_version": 3, "name": name, "description": "Says how long a page takes to read.",
+                "action": {"default_title": "Reading time", "default_popup": "popup.html"},
+                "permissions": ["activeTab", "scripting"]}  # the version is the one in Rattle.json
+    return {"manifest.json": json.dumps(manifest, indent=2) + "\n", **EXTENSION_FILES}
+
+
 # The default tactic: `prove` needs one, or an answer for each goal in proofs/.
 DEFAULT_TACTIC = "pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic"
 PROOFS_LIB = ("-- Turns on the default tactic, which tries to prove every goal that your contracts leave open.\n"
@@ -19874,7 +20316,7 @@ def package_name_problem(name):
             "dashes, starting with a letter%s" % (name, hint))
 
 
-def _write_new(folder, name, library, agents=True):
+def _write_new(folder, name, library, agents=True, extension=False):
     """Write the files of a new package into `folder`, and leave alone what is there."""
     manifest = folder / MANIFEST
     if manifest.exists():
@@ -19897,7 +20339,7 @@ def _write_new(folder, name, library, agents=True):
     (folder / "src").mkdir(parents=True, exist_ok=True)
     files = [(manifest, text)]
     if not source.exists() and not source.with_suffix(".rs").exists():
-        files.append((source, LIB_RT if library else MAIN_RT))
+        files.append((source, EXTENSION_RT if extension else LIB_RT if library else MAIN_RT))
         # The proofs of the template: only with the template, so that code that is there keeps its own.
         if not (folder / "proofs").exists():
             files.append((folder / "proofs" / "Lib.antt", PROOFS_LIB))
@@ -19905,10 +20347,13 @@ def _write_new(folder, name, library, agents=True):
         files.append((ignore, GITIGNORE))
     elif GITIGNORE.strip() not in ignored.split():
         files.append((ignore, ignored + ("" if ignored.endswith("\n") or not ignored else "\n") + GITIGNORE))
+    if extension:
+        files += [(folder / EXTENSION_FOLDER / it, content) for it, content in extension_start(name).items()]
     for file, content in files:  # LF on every system: the same bytes everywhere
         file.parent.mkdir(parents=True, exist_ok=True)
         write_plain(file, content)
-    say("Created", "%s `%s` package" % ("library" if library else "binary (application)", name), False)
+    kind = "browser extension" if extension else "library" if library else "binary (application)"
+    say("Created", "%s `%s` package" % (kind, name), False)
     if agents:
         say("Wrote", "%s (`--no-agents` leaves them out)" % write_agent_files(folder), False)
 
@@ -19928,7 +20373,7 @@ def cmd_new(args):
     if problem:
         die(problem + ("" if args.name else "; name it with --name"))
     folder.mkdir(parents=True)
-    _write_new(folder, name, args.lib, not getattr(args, "no_agents", False))
+    _write_new(folder, name, args.lib or args.extension, not getattr(args, "no_agents", False), args.extension)
 
 
 def cmd_init(args):
@@ -23989,6 +24434,8 @@ def main():
     kind = p.add_mutually_exclusive_group()
     kind.add_argument("--bin", action="store_true", help="a program (the default)")
     kind.add_argument("--lib", action="store_true", help="a library")
+    kind.add_argument("--extension", action="store_true",
+                      help="an extension for Edge, Chrome and other Chromium browsers: a library, and the pages that call it")
     p.add_argument("--no-agents", action="store_true", help="write no AGENTS.md, CLAUDE.md or GEMINI.md "
                    "(the notes that coding agents read)")
     p.set_defaults(fn=cmd_new)
@@ -24089,6 +24536,17 @@ def main():
     p.add_argument("--cubin", nargs="?", const="", metavar="FILE",
                    help="also assemble .ptx to a native .cubin via ptxas --gpu-name=TARGET (optional path)")
     p.set_defaults(fn=cmd_ptx)
+
+    p = sub.add_parser(
+        "extension", help="make a browser extension whose code is in Rattle (unproved)",
+        description="Compile the package's library to WebAssembly and write it, with the pages in extension/ and "
+                    "rattle.js, which calls it, into target/extension/NAME: the folder that Edge, Chrome and other "
+                    "Chromium browsers load. What a browser would refuse in the manifest or the pages is an error. "
+                    "The module is always optimized for size, so --release changes nothing. The compiler is the "
+                    "one of the web kit (see README.md): $RATTLE_WEB_KIT, ~/.rattle/web, or --compiler. Linux only so far.")
+    build_flags(p, programs=False)
+    p.add_argument("--zip", action="store_true", help="also write the archive that a store takes")
+    p.set_defaults(fn=cmd_extension)
 
     p = sub.add_parser(
         "check", help="read the package and check its types, and make no program",
