@@ -1,0 +1,92 @@
+use native.Nat as N
+use native.Bool as NB
+from std.Logic use inl, inr
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, true, false
+from std.Path use ◌≡◌, refl, subst, sym
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.core.specs.Sequences.Search use AllNeighbors
+from native.List use length, get_elem?
+from std.Option use some
+use native.Rat as Q
+from native.Rat use ℚ
+from native.Rat.Dec use T, T-not
+
+abbrev pub StrictOrdered : List ℚ → Type 0
+StrictOrdered xs = (i j : ℕ) (x y : ℚ) → i < j → HasAt xs i x → HasAt xs j y → Q.◌<◌ x y
+
+pub good_strict : (x y : ℚ) → Q.ltb x y ≡ true → Q.◌<◌ x y
+unfolding Q.◌≤◌
+good_strict x y h = T-not (Q.leb y x) (subst T (sym h) tt)
+
+pub tail_neighbors : (t : ℚ → ℚ → Bool) (a : ℚ) (xs : List ℚ) → AllNeighbors t (a ∷ xs) (length (a ∷ xs)) → AllNeighbors t xs (length xs)
+tail_neighbors t a xs h i x y b hx hy =
+ let eq : suc i + 1 ≡ suc (i + 1) = omega only in
+ h (suc i) x y (omega only b) hx (rw eq hy)
+
+pub neighbors_strict : (xs : List ℚ) → AllNeighbors Q.ltb xs (length xs) → StrictOrdered xs
+neighbors_strict [] _ _ _ _ _ _ hx _ = absurd (grind only hx)
+neighbors_strict (_ ∷ _) _ _ zero _ _ prior _ _ = absurd (omega only prior)
+neighbors_strict (_ ∷ []) _ zero (suc j) _ _ _ _ hy = absurd (grind only hy)
+neighbors_strict (a ∷ b ∷ xs) adj zero (suc zero) x y _ hx hy =
+ let ab = good_strict a b (adj 0 a b (omega only) refl refl) in
+ let ex : x ≡ a = grind only hx in
+ let ey : y ≡ b = grind only hy in
+ subst (λ z. Q.◌<◌ z y) (sym ex) (subst (λ z. Q.◌<◌ a z) (sym ey) ab)
+neighbors_strict (a ∷ b ∷ xs) adj zero (suc (suc j)) x y _ hx hy =
+ let ab = good_strict a b (adj 0 a b (omega only) refl refl) in
+ let later = neighbors_strict (b ∷ xs) (tail_neighbors Q.ltb a (b ∷ xs) adj) 0 (suc j) b y (omega only) refl hy in
+ let ex : x ≡ a = grind only hx in
+ subst (λ z. Q.◌<◌ z y) (sym ex) (Q.<_trans a b y ab later)
+neighbors_strict (a ∷ xs) adj (suc i) (suc j) x y prior hx hy =
+ neighbors_strict xs (tail_neighbors Q.ltb a xs adj) i j x y (omega only prior) hx hy
+
+pub same_rank : (xs : List ℚ) (i : ℕ) (x y : ℚ) → HasAt xs i x → HasAt xs i y → x ≡ y
+same_rank xs i x y hx hy = grind only (hx,hy)
+
+-- Every endpoint is separately checked equal to the value at its assigned representative.
+pub endpoint_strict : (xs : List ℚ) → AllNeighbors Q.ltb xs (length xs) →
+ (i j : ℕ) (a b x y : ℚ) → i < j → HasAt xs i a → HasAt xs j b → x ≡ a → y ≡ b → Q.◌<◌ x y
+endpoint_strict xs adj i j a b x y prior ha hb ex ey =
+ subst (λ z. Q.◌<◌ z y) (sym ex) (subst (λ z. Q.◌<◌ a z) (sym ey) (neighbors_strict xs adj i j a b prior ha hb))
+
+pub endpoint_equal : (xs : List ℚ) (i : ℕ) (a b x y : ℚ) → HasAt xs i a → HasAt xs i b → x ≡ a → y ≡ b → x ≡ y
+endpoint_equal xs i a b x y ha hb ex ey =
+ subst (λ z. z ≡ y) (sym ex) (subst (λ z. a ≡ z) (sym ey) (same_rank xs i a b ha hb))
+
+pub forward_le : (xs : List ℚ) → AllNeighbors Q.ltb xs (length xs) →
+ (i j : ℕ) (x y : ℚ) → i < j → HasAt xs i x → HasAt xs j y → Q.◌≤◌ x y
+forward_le xs adj i j x y prior hx hy = Q.total y x (neighbors_strict xs adj i j x y prior hx hy)
+
+pub reverse_not_le : (xs : List ℚ) → AllNeighbors Q.ltb xs (length xs) →
+ (i j : ℕ) (x y : ℚ) → j < i → HasAt xs i x → HasAt xs j y → ¬ (Q.◌≤◌ x y)
+reverse_not_le xs adj i j x y prior hx hy = neighbors_strict xs adj j i y x prior hy hx
+
+
+pub rank_le_sound : (xs : List ℚ) → AllNeighbors Q.ltb xs (length xs) →
+ (i j : ℕ) (x y : ℚ) → i ≤ j → HasAt xs i x → HasAt xs j y → Q.◌≤◌ x y
+rank_le_sound xs adj i j x y le hx hy =
+ elim (N.eq-or-lt_of_le le) [
+ | inl eq ↦ Q.≤_of_≡ x y (same_rank xs j x y (subst (λ k. HasAt xs k x) eq hx) hy)
+ | inr lt ↦ forward_le xs adj i j x y lt hx hy
+ ]
+
+pub by_bool : {P : Type 0} → (b : Bool) → (b ≡ true → P) → (b ≡ false → P) → P
+by_bool true h k = h refl
+by_bool false h k = k refl
+
+pub rank_le_reflect : (xs : List ℚ) → AllNeighbors Q.ltb xs (length xs) →
+ (i j : ℕ) (x y : ℚ) → HasAt xs i x → HasAt xs j y → Q.◌≤◌ x y → i ≤ j
+rank_le_reflect xs adj i j x y hx hy le =
+ by_bool (NB.leb i j) (λ e. (NB.leb-eq-true_iff i j).0 e) (λ e. absurd (reverse_not_le xs adj i j x y ((NB.leb-eq-false_iff i j).0 e) hx hy le))
+
+pub endpoint_le_sound : (xs : List ℚ) → AllNeighbors Q.ltb xs (length xs) →
+ (i j : ℕ) (a b x y : ℚ) → i ≤ j → HasAt xs i a → HasAt xs j b → x ≡ a → y ≡ b → Q.◌≤◌ x y
+endpoint_le_sound xs adj i j a b x y prior ha hb ex ey =
+ subst (λ z. Q.◌≤◌ z y) (sym ex) (subst (λ z. Q.◌≤◌ a z) (sym ey) (rank_le_sound xs adj i j a b prior ha hb))
+
+pub endpoint_le_reflect : (xs : List ℚ) → AllNeighbors Q.ltb xs (length xs) →
+ (i j : ℕ) (a b x y : ℚ) → HasAt xs i a → HasAt xs j b → x ≡ a → y ≡ b → Q.◌≤◌ x y → i ≤ j
+endpoint_le_reflect xs adj i j a b x y ha hb ex ey le =
+ rank_le_reflect xs adj i j a b ha hb (subst (λ z. Q.◌≤◌ z b) ex (subst (λ z. Q.◌≤◌ x z) ey le))
