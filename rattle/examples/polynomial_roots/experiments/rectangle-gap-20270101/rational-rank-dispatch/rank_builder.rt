@@ -1,0 +1,128 @@
+use crate::bigint::Rat;
+use crate::rank_certificate::{verify_rank_certificate,verify_rectangle_cert};
+
+// Overflow-free bounds for one pair of adjacent merge runs.
+#[total]
+pub fn merge_bounds(n:usize,lo:usize,w:usize)->(usize,usize)
+ requires start {lo ≤ n}
+ requires width {0 < w}
+ ensures ordered {lo ≤ result.0 × result.0 ≤ result.1 × result.1 ≤ n}
+ ensures left_len {result.0 - lo ≤ w}
+ ensures right_len {result.1 - result.0 ≤ w}
+ ensures left_full {result.0 < n → result.0 ≡ lo + w}
+ ensures right_full {result.1 < n → result.1 ≡ result.0 + w}
+ ensures progress {lo < n → lo < result.0}
+{
+ let left=if n-lo<w {n-lo}else{w};
+ let mid=lo+left;
+ let right=if n-mid<w {n-mid}else{w};
+ (mid,mid+right)
+}
+
+#[total]
+pub fn next_width(n:usize,w:usize)->usize
+ requires width {0 < w × w < n}
+ ensures upper {result ≤ n}
+ ensures progress {w < result}
+ ensures doubling {result < n → result ≡ 2 * w}
+{
+ if n-w<w {n}else{w+w}
+}
+
+// Stable bottom-up mergesort of source indices, not copies of big rationals.
+// Return None on unsupported size or failure of the independent rank verifier.
+pub(crate) fn build_rank_certificate(points:&[Rat])->Option<(Vec<usize>,Vec<u32>)> {
+ let n=points.len();
+ if n as u64>4294967296u64 {return None;}
+ let mut order:Vec<usize>=vec![];
+ let mut i=0usize;
+ while i<n {order.push(i);i+=1;}
+ let mut width=1usize;
+ while width<n {
+  let mut dest:Vec<usize>=vec![];
+  let mut lo=0usize;
+  while lo<n {
+   let (mid,hi)=merge_bounds(n,lo,width);
+   let mut l=lo;let mut r=mid;
+   while l<mid && r<hi {
+    if points[order[l]].le(&points[order[r]]) {dest.push(order[l]); l+=1;}
+    else {dest.push(order[r]); r+=1;}
+   }
+   while l<mid {dest.push(order[l]);l+=1;}
+   while r<hi {dest.push(order[r]);r+=1;}
+   lo=hi;
+  }
+  order=dest;
+  width=next_width(n,width);
+ }
+ let mut reps:Vec<usize>=vec![];
+ let mut ranks:Vec<u32>=vec![];
+ i=0;
+ while i<n {ranks.push(0);i+=1;}
+ i=0;
+ while i<n {
+  let idx=order[i];
+  if i==0 || points[order[i-1]].cmp_code(&points[idx])!=0 {reps.push(idx);}
+  ranks[idx]=(reps.len()-1) as u32;
+  i+=1;
+ }
+ if !verify_rank_certificate(points,&reps,&ranks){return None;}
+ Some((reps,ranks))
+}
+
+// Automatically construct and check both certificates before entering the
+// unchanged rank sweep. Invalid inputs do not imply disjointness.
+pub(crate) fn automatic_sweep(x:&[Rat],y:&[Rat])->(u8,u32,u32) {
+ if x.len()!=y.len() || x.len()%2!=0 || (x.len()/2) as u64>=4294967296u64 {return (2,0,0);}
+ let (xr,xk)=match build_rank_certificate(x){Some(v)=>v,None=>return (2,0,0)};
+ let (yr,yk)=match build_rank_certificate(y){Some(v)=>v,None=>return (2,0,0)};
+ verify_rectangle_cert(x,y,&xr,&yr,&xk,&yk)
+}
+
+#[test]
+fn rank_builder_adversarial_stable() {
+ let e:Vec<Rat>=vec![];
+ let r=build_rank_certificate(&e).unwrap();
+ assert!(r.0.is_empty() && r.1.is_empty());
+ let mut p:Vec<Rat>=vec![];
+ let mut i=0usize;
+ while i<1025 {
+  p.push(Rat::from_i64(1024-i as i64));
+  i+=1;
+ }
+ let (reps,ranks)=build_rank_certificate(&p).unwrap();
+ assert_eq!(reps.len(),1025);
+ i=0;
+ while i<1025 {assert_eq!(reps[i],1024-i);assert_eq!(ranks[i],1024-i as u32);i+=1;}
+ let mut tied:Vec<Rat>=vec![];
+ i=0;
+ while i<513 {
+  tied.push(Rat::parse_bytes(b"5/7").unwrap());i+=1;
+ }
+ let (reps,ranks)=build_rank_certificate(&tied).unwrap();
+ assert_eq!(reps.len(),1);assert_eq!(reps[0],0);
+ i=0;
+ while i<513 {assert_eq!(ranks[i],0);i+=1;}
+}
+
+#[test]
+fn merge_bounds_exhaustive_small_and_max() {
+ for n in 0..65usize {
+  for lo in 0..n+1 {
+   for w in 1..66usize {
+    let (mid,hi)=merge_bounds(n,lo,w);
+    let m=if lo+w<n {lo+w}else{n};
+    let h=if m+w<n {m+w}else{n};
+    assert_eq!((mid,hi),(m,h));
+   }
+  }
+  for w in 1..n {
+   let expect=if w+w<n {w+w}else{n};
+   assert_eq!(next_width(n,w),expect);
+  }
+ }
+ let n=usize::MAX;
+ assert_eq!(merge_bounds(n,n-1,n),(n,n));
+ assert_eq!(merge_bounds(n,0,n),(n,n));
+ assert_eq!(next_width(n,n-1),n);
+}
