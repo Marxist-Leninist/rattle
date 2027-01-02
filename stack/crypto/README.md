@@ -898,8 +898,6 @@ x-coordinate of `d * Q`, leading zeros kept.
   operations and requires the same number for scalars of every shape. **Nothing checks timing by machine**: the
   compiler may turn a mask into a branch, and constant-time 64-bit multiplication is a property of today's
   processors. The secret is not wiped from memory.
-- **Visibility.** `p256.rs` only changed in what it shows to the crate (`Fe`, `Point` and their functions are
-  `pub(crate)`, and so is the operation counter of the tests); no line of its code changed.
 
 ### Tests
 
