@@ -1,0 +1,519 @@
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from native.Bridge use le_prop
+from native.Bool use ltb, ltb-eq-true_iff, ltb-eq-false_iff
+from native.Decide use dec_lt
+from native.List use length, get_or, get_elem?-eq-get_or, get_or-mem, get_or_of_mem
+from std.List use List, [], ◌∷◌, Mem, Nodup, Nodup-cons
+from std.Logic use ◌⊎◌, inl, inr, ∥∥₁_elim
+from std.HLevel use ⊥_prop
+from std.Path use ◌≡◌, sym, ◌∙◌
+from Rattle.core.specs.Traits.Cmp use IsSorted, IsAtMost, nat_cmp, Greater
+from Rattle.full_sweep.crate.proofs.InsertFacts use Insert, ins_length, left_lookup, mid_lookup, right_lookup
+from Rattle.full_sweep.crate.proofs.RemoveFacts use Cut
+use Rattle.full_sweep.crate.proofs.RemoveFacts
+from Rattle.full_sweep.crate.proofs.BindingFacts use Binding, cut_length
+
+abbrev pub sk : List ℕ → ℕ → ℕ
+sk x0 r = (get_or x0 r 0 * 2 + 1) * 4294967296 + r
+
+abbrev pub ek : List ℕ → ℕ → ℕ
+ek x1 r = get_or x1 r 0 * 8589934592 + r
+
+pub nat_cmp_not_gt : (x y : ℕ) → IsAtMost nat_cmp x y → x ≤ y
+nat_cmp_not_gt x y h =
+ elim (dec_lt y x) [
+ | no le ↦ omega only le
+ | yes gt ↦
+   let a = (ltb-eq-false_iff x y).1 (omega only gt) in
+   let b = (ltb-eq-true_iff y x).1 gt in
+   absurd (h (grind only (a, b)))
+ ]
+
+pub nodup_index : (xs : List ℕ) → Nodup xs → (i j : ℕ) → i < j → j < length xs → get_or xs i 0 ≡ get_or xs j 0 → ⊥
+nodup_index [] _ i j _ hj _ = omega only hj
+nodup_index (x ∷ xs) nd zero (suc j) _ hj eq =
+ let p = Nodup-cons.0 nd in
+ let m : Mem (get_or xs j 0) xs = get_or-mem xs 0 {n = j} (omega only hj) in
+ p.0 (rw (sym eq) at m)
+nodup_index (x ∷ xs) nd (suc i) (suc j) ij hj eq =
+ nodup_index xs (Nodup-cons.0 nd).1 i j (omega only ij) (omega only hj) eq
+nodup_index (x ∷ xs) _ _ zero ij _ _ = omega only ij
+
+pub strictly_increasing :
+ (xs : List ℕ) → IsSorted nat_cmp xs → Nodup xs →
+ (i j : ℕ) → i < j → j < length xs → get_or xs i 0 < get_or xs j 0
+strictly_increasing xs sorted nd i j ij hj =
+ let hi : i < length xs = omega only (ij, hj) in
+ let le = nat_cmp_not_gt (get_or xs i 0) (get_or xs j 0)
+   (sorted i j (get_or xs i 0) (get_or xs j 0) ij
+     (get_elem?-eq-get_or xs 0 hi)
+     (get_elem?-eq-get_or xs 0 hj)) in
+ elim (dec_lt (get_or xs i 0) (get_or xs j 0)) [
+ | yes lt ↦ lt
+ | no nlt ↦ absurd (nodup_index xs nd i j ij hj (omega only (le, nlt)))
+ ]
+
+-- Reconstruct exact key from decoded (id, phase, x) under N < 2^32.
+pub key_is_start :
+ (events x0 : List ℕ) (i : ℕ) →
+ i < length events →
+ length x0 < 4294967296 →
+ get_or events i 0 % 4294967296 < length x0 →
+ (get_or events i 0 / 4294967296) % 2 ≡ 1 →
+ get_or events i 0 / 8589934592 ≡ get_or x0 (get_or events i 0 % 4294967296) 0 →
+ get_or events i 0 ≡ sk x0 (get_or events i 0 % 4294967296)
+key_is_start events x0 i _ _ _ ph sx = omega only (ph, sx)
+
+pub key_is_end :
+ (events x1 : List ℕ) (i : ℕ) →
+ i < length events →
+ length x1 < 4294967296 →
+ get_or events i 0 % 4294967296 < length x1 →
+ (get_or events i 0 / 4294967296) % 2 ≡ 0 →
+ get_or events i 0 / 8589934592 ≡ get_or x1 (get_or events i 0 % 4294967296) 0 →
+ get_or events i 0 ≡ ek x1 (get_or events i 0 % 4294967296)
+key_is_end events x1 i _ _ _ ph ex = omega only (ph, ex)
+
+abbrev pub ActiveFromPrefix : List ℕ → List ℕ → List ℕ → List ℕ → ℕ → Type 0
+ActiveFromPrefix events x0 x1 ids i =
+ (a : ℕ) → a < length ids →
+ ((p : ℕ) × p < i × get_or events p 0 ≡ sk x0 (get_or ids a 0))
+ × ((q : ℕ) → q < i → get_or events q 0 ≡ ek x1 (get_or ids a 0) → ⊥)
+
+abbrev pub PrefixToActive : List ℕ → List ℕ → List ℕ → List ℕ → ℕ → Type 0
+PrefixToActive events x0 x1 ids i =
+ (r p : ℕ) → r < length x0 → p < i → get_or events p 0 ≡ sk x0 r →
+ ((q : ℕ) → q < i → get_or events q 0 ≡ ek x1 r → ⊥) →
+ (a : ℕ) × a < length ids × get_or ids a 0 ≡ r
+
+abbrev pub DisjointPair : List ℕ → List ℕ → List ℕ → List ℕ → ℕ → ℕ → Type 0
+DisjointPair x0 x1 y0 y1 a b =
+ (get_or x1 a 0 ≤ get_or x0 b 0)
+ ⊎ (get_or x1 b 0 ≤ get_or x0 a 0)
+ ⊎ (get_or y1 a 0 ≤ get_or y0 b 0)
+ ⊎ (get_or y1 b 0 ≤ get_or y0 a 0)
+
+abbrev pub DisjointStarted : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → Type 0
+DisjointStarted events x0 x1 y0 y1 i =
+ (r1 r2 p1 p2 : ℕ) →
+ r1 < length x0 → r2 < length x0 → (r1 ≡ r2 → ⊥) →
+ p1 < i → p2 < i →
+ get_or events p1 0 ≡ sk x0 r1 →
+ get_or events p2 0 ≡ sk x0 r2 →
+ DisjointPair x0 x1 y0 y1 r1 r2
+
+abbrev pub FullSweepInv : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → Type 0
+FullSweepInv events x0 x1 y0 y1 s e ids i =
+ (i ≤ length events)
+ × (length s ≡ length e × length s ≡ length ids)
+ × ((a : ℕ) → a < length s → get_or s a 0 < get_or e a 0)
+ × ((a b : ℕ) → a < b → b < length s → get_or e a 0 ≤ get_or s b 0)
+ × Binding ids s e y0 y1
+ × ActiveFromPrefix events x0 x1 ids i
+ × PrefixToActive events x0 x1 ids i
+ × DisjointStarted events x0 x1 y0 y1 i
+
+-- An end event at `i` must find its rectangle already in the active set, so `end_missing` yields ⊥.
+pub end_cannot_fail :
+ (events x0 x1 y0 y1 s e ids : List ℕ) (i id : ℕ) →
+ length x0 ≡ length y0 →
+ length x0 < 4294967296 →
+ ((j : ℕ) → j < length x0 → get_or x0 j 0 < get_or x1 j 0) →
+ ((j : ℕ) → j < length x0 → Mem (sk x0 j) events × Mem (ek x1 j) events) →
+ ((p q : ℕ) → p < q → q < length events → get_or events p 0 < get_or events q 0) →
+ i < length events →
+ id < length x0 →
+ get_or events i 0 ≡ ek x1 id →
+ length s ≡ length ids →
+ Binding ids s e y0 y1 →
+ PrefixToActive events x0 x1 ids i →
+ ((j : ℕ) → j < length s → get_or s j 0 ≡ get_or y0 id 0 → get_or e j 0 ≡ get_or y1 id 0 → get_or ids j 0 ≡ id → ⊥) →
+ ⊥
+end_cannot_fail events x0 x1 y0 y1 s e ids i id len_xy bound pos_x complete inc hi hid is_ek len_si bind p2a missing =
+ ∥∥₁_elim (get_or_of_mem events 0 (complete id hid).0) ⊥_prop λ w.
+  let ps = w.0 in
+  let hps = w.1 in
+  let eq_ps = w.2 in
+  let sk_lt_ek : sk x0 id < ek x1 id = omega only (pos_x id hid, hid, bound) in
+  let ps_lt_i : ps < i = elim (dec_lt ps i) [
+  | yes lt ↦ lt
+  | no nlt ↦ elim (dec_lt i ps) [
+    | yes gt ↦ let h = inc i ps gt hps in omega only (h, is_ek, eq_ps, sk_lt_ek)
+    | no ngt ↦ let eq : ps ≡ i = omega only (nlt, ngt) in omega only (rw eq at eq_ps, is_ek, sk_lt_ek)
+    ]
+  ] in
+  let no_end : (q : ℕ) → q < i → get_or events q 0 ≡ ek x1 id → ⊥ = λ q hq eq_q.
+    let h = inc q i hq hi in omega only (h, is_ek, eq_q) in
+  let active = p2a id ps hid ps_lt_i eq_ps no_end in
+  let a = active.0 in
+  let ha = active.1 in
+  let eq_a = active.2 in
+  let ba = bind a ha in
+  missing a (omega only (ha, len_si)) (grind only (ba.1, eq_a)) (grind only (ba.2, eq_a)) eq_a
+
+-- When `ok == 0` at step `i`, it must be a start event (`kind == 1`), yielding a proved 2D strict overlap witness.
+pub overlap_witness :
+ (events x0 x1 y0 y1 s e ids : List ℕ) (i id pos other : ℕ) →
+ length x0 ≡ length y0 →
+ length x0 < 4294967296 →
+ ((j : ℕ) → j < length x0 → get_or x0 j 0 < get_or x1 j 0) →
+ ((j : ℕ) → j < length x0 → Mem (sk x0 j) events × Mem (ek x1 j) events) →
+ ((p q : ℕ) → p < q → q < length events → get_or events p 0 < get_or events q 0) →
+ i < length events →
+ id < length x0 →
+ get_or events i 0 ≡ sk x0 id →
+ length s ≡ length ids →
+ pos < length s →
+ other ≡ get_or ids pos 0 →
+ Binding ids s e y0 y1 →
+ ActiveFromPrefix events x0 x1 ids i →
+ get_or s pos 0 < get_or y1 id 0 →
+ get_or y0 id 0 < get_or e pos 0 →
+ id < length x0
+ × other < length x0
+ × (id ≡ other → ⊥)
+ × get_or x0 id 0 < get_or x1 other 0
+ × get_or x0 other 0 < get_or x1 id 0
+ × get_or y0 id 0 < get_or y1 other 0
+ × get_or y0 other 0 < get_or y1 id 0
+overlap_witness events x0 x1 y0 y1 s e ids i id pos other len_xy bound pos_x complete inc hi hid is_sk len_si hpos hother bind a2p y_c1 y_c2 =
+ let hpos_id : pos < length ids = omega only (hpos, len_si) in
+ let bp = bind pos hpos_id in
+ let hother_x : other < length x0 = omega only (bp.0, len_xy, hother) in
+ let afp = a2p pos hpos_id in
+ let p = afp.0.0 in
+ let hp = afp.0.1 in
+ let eq_p = afp.0.2 in
+ let lt_start : sk x0 other < sk x0 id =
+   let h = inc p i hp hi in rw (eq_p, sym hother, is_sk) at h in
+ let neq : id ≡ other → ⊥ = λ eq. let h : sk x0 other < sk x0 other = rw eq at lt_start in omega only h in
+ let x_other_lt_id : get_or x0 other 0 < get_or x1 id 0 =
+   omega only (lt_start, pos_x id hid, hid, hother_x, bound) in
+ let x_id_lt_other : get_or x0 id 0 < get_or x1 other 0 =
+   ∥∥₁_elim (get_or_of_mem events 0 (complete other hother_x).1) le_prop λ w.
+    let qe = w.0 in
+    let hqe = w.1 in
+    let eq_qe = w.2 in
+    elim (dec_lt qe i) [
+    | yes lt ↦ absurd (afp.1 qe lt (rw hother at eq_qe))
+    | no nlt ↦ elim (dec_lt i qe) [
+      | yes gt ↦
+        let h = inc i qe gt hqe in
+        omega only (h, is_sk, eq_qe, hid, hother_x, bound)
+      | no ngt ↦
+        let eq : qe ≡ i = omega only (nlt, ngt) in
+        omega only (rw eq at eq_qe, is_sk, hid, hother_x, bound)
+      ]
+    ] in
+ (hid, hother_x, neq, x_id_lt_other, x_other_lt_id,
+  grind only (y_c2, bp.2, hother),
+  grind only (y_c1, bp.1, hother))
+
+-- Step preservation for a successful start event (`kind == 1`, `ok == 1`, inserted `id` at `pos`).
+pub step_start_afp :
+ (events x0 x1 ids : List ℕ) (i id pos : ℕ) →
+ length x0 < 4294967296 →
+ ((j : ℕ) → j < length x0 → get_or x0 j 0 < get_or x1 j 0) →
+ ((p q : ℕ) → p < q → q < length events → get_or events p 0 < get_or events q 0) →
+ i < length events →
+ id < length x0 →
+ get_or events i 0 ≡ sk x0 id →
+ pos ≤ length ids →
+ ((j : ℕ) → j < length ids → get_or ids j 0 < length x0) →
+ ActiveFromPrefix events x0 x1 ids i →
+ ActiveFromPrefix events x0 x1 (Insert ids pos id) (i + 1)
+step_start_afp events x0 x1 ids i id pos bound pos_x inc hi hid is_sk hpos id_bound afp a ha =
+ let len = ins_length ids pos id hpos in
+ elim (dec_lt a pos) [
+ | yes al ↦
+   let eq_a = left_lookup ids pos a id hpos al in
+   let ha_old : a < length ids = omega only (al, hpos) in
+   let old = afp a ha_old in
+   let ba = id_bound a ha_old in
+   ((old.0.0, omega only old.0.1, rw eq_a old.0.2),
+    λ q hq eq_q. elim (dec_lt q i) [
+    | yes qi ↦ old.1 q qi (rw eq_a at eq_q)
+    | no nqi ↦ let eq : q ≡ i = omega only (hq, nqi) in
+      omega only (rw eq at eq_q, eq_a, is_sk, hid, ba, bound)
+    ])
+ | no nal ↦ elim (dec_lt pos a) [
+   | yes ar ↦
+     let eq_a = right_lookup ids pos a id hpos ar in
+     let ha_old : a - 1 < length ids = omega only (ar, ha, len) in
+     let old = afp (a - 1) ha_old in
+     let ba = id_bound (a - 1) ha_old in
+     ((old.0.0, omega only old.0.1, rw eq_a old.0.2),
+      λ q hq eq_q. elim (dec_lt q i) [
+      | yes qi ↦ old.1 q qi (rw eq_a at eq_q)
+      | no nqi ↦ let eq : q ≡ i = omega only (hq, nqi) in
+        omega only (rw eq at eq_q, eq_a, is_sk, hid, ba, bound)
+      ])
+   | no nar ↦
+     let eq_pos : a ≡ pos = omega only (nal, nar) in
+     let eq_a : get_or (Insert ids pos id) a 0 ≡ id = rw eq_pos (mid_lookup ids pos id hpos) in
+     ((i, omega only, rw eq_a is_sk),
+      λ q hq eq_q.
+        let sk_lt_ek : sk x0 id < ek x1 id = omega only (pos_x id hid, hid, bound) in
+        elim (dec_lt q i) [
+        | yes qi ↦ let h = inc q i qi hi in omega only (h, is_sk, rw eq_a at eq_q, sk_lt_ek)
+        | no nqi ↦ let eq : q ≡ i = omega only (hq, nqi) in omega only (rw eq at eq_q, eq_a, is_sk, sk_lt_ek)
+        ])
+   ]
+ ]
+
+pub step_start_p2a :
+ (events x0 x1 ids : List ℕ) (i id pos : ℕ) →
+ length x0 < 4294967296 →
+ i < length events →
+ id < length x0 →
+ get_or events i 0 ≡ sk x0 id →
+ pos ≤ length ids →
+ PrefixToActive events x0 x1 ids i →
+ PrefixToActive events x0 x1 (Insert ids pos id) (i + 1)
+step_start_p2a events x0 x1 ids i id pos bound hi hid is_sk hpos p2a r p hr hp eq_p no_end =
+ let len = ins_length ids pos id hpos in
+ elim (dec_lt p i) [
+ | yes pi ↦
+   let old = p2a r p hr pi eq_p (λ q hq eq_q. no_end q (omega only hq) eq_q) in
+   let a = old.0 in
+   let ha = old.1 in
+   let eq_a = old.2 in
+   elim (dec_lt a pos) [
+   | yes al ↦ (a, omega only (al, hpos, len), left_lookup ids pos a id hpos al ∙ eq_a)
+   | no nal ↦
+     let eq_r = right_lookup ids pos (a + 1) id hpos (omega only nal) in
+     let idx : (a + 1) - 1 ≡ a = omega only in
+     (a + 1, omega only (ha, len), (rw idx at eq_r) ∙ eq_a)
+   ]
+ | no npi ↦
+   let eq_i : p ≡ i = omega only (hp, npi) in
+   let eq_r : id ≡ r = omega only (rw eq_i at eq_p, is_sk, hid, hr, bound) in
+   (pos, omega only (hpos, len), mid_lookup ids pos id hpos ∙ eq_r)
+ ]
+
+pub step_start_disjoint_one :
+ (events x0 x1 y0 y1 s e ids : List ℕ) (i id other p_other : ℕ) →
+ length x0 ≡ length y0 →
+ length x0 < 4294967296 →
+ ((p q : ℕ) → p < q → q < length events → get_or events p 0 < get_or events q 0) →
+ i < length events →
+ id < length x0 →
+ other < length x0 →
+ get_or events i 0 ≡ sk x0 id →
+ p_other < i →
+ get_or events p_other 0 ≡ sk x0 other →
+ length s ≡ length ids →
+ Binding ids s e y0 y1 →
+ PrefixToActive events x0 x1 ids i →
+ ((j : ℕ) → j < length s → (get_or e j 0 ≤ get_or y0 id 0) ⊎ (get_or y1 id 0 ≤ get_or s j 0)) →
+ DisjointPair x0 x1 y0 y1 id other
+step_start_disjoint_one events x0 x1 y0 y1 s e ids i id other p_other len_xy bound inc hi hid hother is_sk hp eq_p len_si bind p2a clear =
+ elim (dec_lt (ek x1 other) (get_or events i 0)) [
+ | yes end_before ↦
+   inr (inl (omega only (end_before, is_sk, hid, hother, bound)))
+ | no not_before ↦
+   let no_end : (q : ℕ) → q < i → get_or events q 0 ≡ ek x1 other → ⊥ = λ q hq eq_q.
+     let h = inc q i hq hi in omega only (h, eq_q, not_before) in
+   let active = p2a other p_other hother hp eq_p no_end in
+   let a = active.0 in
+   let ha = active.1 in
+   let eq_a = active.2 in
+   let ba = bind a ha in
+   elim (clear a (omega only (ha, len_si))) [
+   | inl le1 ↦ inr (inr (inr (grind only (le1, ba.2, eq_a))))
+   | inr le2 ↦ inr (inr (inl (grind only (le2, ba.1, eq_a))))
+   ]
+ ]
+
+pub step_start_disjoint :
+ (events x0 x1 y0 y1 s e ids : List ℕ) (i id : ℕ) →
+ length x0 ≡ length y0 →
+ length x0 < 4294967296 →
+ ((p q : ℕ) → p < q → q < length events → get_or events p 0 < get_or events q 0) →
+ i < length events →
+ id < length x0 →
+ get_or events i 0 ≡ sk x0 id →
+ length s ≡ length ids →
+ Binding ids s e y0 y1 →
+ PrefixToActive events x0 x1 ids i →
+ ((j : ℕ) → j < length s → (get_or e j 0 ≤ get_or y0 id 0) ⊎ (get_or y1 id 0 ≤ get_or s j 0)) →
+ DisjointStarted events x0 x1 y0 y1 i →
+ DisjointStarted events x0 x1 y0 y1 (i + 1)
+step_start_disjoint events x0 x1 y0 y1 s e ids i id len_xy bound inc hi hid is_sk len_si bind p2a clear ds r1 r2 p1 p2 hr1 hr2 neq hp1 hp2 eq1 eq2 =
+ elim (dec_lt p1 i) [
+ | yes p1i ↦ elim (dec_lt p2 i) [
+   | yes p2i ↦ ds r1 r2 p1 p2 hr1 hr2 neq p1i p2i eq1 eq2
+   | no np2i ↦
+     let e2 : p2 ≡ i = omega only (hp2, np2i) in
+     let r2_is_id : r2 ≡ id = omega only (rw e2 at eq2, is_sk, hr2, hid, bound) in
+     let d = step_start_disjoint_one events x0 x1 y0 y1 s e ids i id r1 p1 len_xy bound inc hi hid hr1 is_sk p1i eq1 len_si bind p2a clear in
+     let d' : DisjointPair x0 x1 y0 y1 r1 id = elim d [
+     | inl h ↦ inr (inl h)
+     | inr (inl h) ↦ inl h
+     | inr (inr (inl h)) ↦ inr (inr (inr h))
+     | inr (inr (inr h)) ↦ inr (inr (inl h))
+     ] in
+     rw r2_is_id d'
+   ]
+ | no np1i ↦
+   let e1 : p1 ≡ i = omega only (hp1, np1i) in
+   let r1_is_id : r1 ≡ id = omega only (rw e1 at eq1, is_sk, hr1, hid, bound) in
+   elim (dec_lt p2 i) [
+   | yes p2i ↦
+     let d = step_start_disjoint_one events x0 x1 y0 y1 s e ids i id r2 p2 len_xy bound inc hi hid hr2 is_sk p2i eq2 len_si bind p2a clear in
+     rw r1_is_id d
+   | no np2i ↦
+     let e2 : p2 ≡ i = omega only (hp2, np2i) in
+     let r2_is_id : r2 ≡ id = omega only (rw e2 at eq2, is_sk, hr2, hid, bound) in
+     absurd (neq (r1_is_id ∙ sym r2_is_id))
+   ]
+ ]
+
+-- Step preservation for a successful end event (`kind == 0`, `ok == 1`, removed `id` at `pos`).
+pub step_end_afp :
+ (events x0 x1 ids : List ℕ) (i id pos : ℕ) →
+ length x0 < 4294967296 →
+ i < length events →
+ id < length x0 →
+ get_or events i 0 ≡ ek x1 id →
+ pos < length ids →
+ get_or ids pos 0 ≡ id →
+ ((j : ℕ) → j < length ids → get_or ids j 0 < length x0) →
+ ((a b : ℕ) → a < b → b < length ids → get_or ids a 0 ≡ get_or ids b 0 → ⊥) →
+ ActiveFromPrefix events x0 x1 ids i →
+ ActiveFromPrefix events x0 x1 (Cut ids pos) (i + 1)
+step_end_afp events x0 x1 ids i id pos bound hi hid is_ek hpos at_pos id_bound unique afp a ha =
+ let len = cut_length ids pos hpos in
+ elim (dec_lt a pos) [
+ | yes al ↦
+   let eq_a = RemoveFacts.left_lookup ids pos a hpos al in
+   let ha_old : a < length ids = omega only (al, hpos) in
+   let old = afp a ha_old in
+   let ba = id_bound a ha_old in
+   ((old.0.0, omega only old.0.1, rw eq_a old.0.2),
+    λ q hq eq_q. elim (dec_lt q i) [
+    | yes qi ↦ old.1 q qi (rw eq_a at eq_q)
+    | no nqi ↦
+      let eq : q ≡ i = omega only (hq, nqi) in
+      let same_id : get_or ids a 0 ≡ id = omega only (rw eq at eq_q, eq_a, is_ek, hid, ba, bound) in
+      unique a pos al hpos (same_id ∙ sym at_pos)
+    ])
+ | no nal ↦
+   let eq_a = RemoveFacts.right_lookup ids pos a hpos (omega only nal) in
+   let ha_old : a + 1 < length ids = omega only (ha, len) in
+   let old = afp (a + 1) ha_old in
+   let ba = id_bound (a + 1) ha_old in
+   ((old.0.0, omega only old.0.1, rw eq_a old.0.2),
+    λ q hq eq_q. elim (dec_lt q i) [
+    | yes qi ↦ old.1 q qi (rw eq_a at eq_q)
+    | no nqi ↦
+      let eq : q ≡ i = omega only (hq, nqi) in
+      let same_id : get_or ids (a + 1) 0 ≡ id = omega only (rw eq at eq_q, eq_a, is_ek, hid, ba, bound) in
+      unique pos (a + 1) (omega only nal) ha_old (at_pos ∙ sym same_id)
+    ])
+ ]
+
+pub step_end_p2a :
+ (events x0 x1 ids : List ℕ) (i id pos : ℕ) →
+ length x0 < 4294967296 →
+ i < length events →
+ id < length x0 →
+ get_or events i 0 ≡ ek x1 id →
+ pos < length ids →
+ get_or ids pos 0 ≡ id →
+ PrefixToActive events x0 x1 ids i →
+ PrefixToActive events x0 x1 (Cut ids pos) (i + 1)
+step_end_p2a events x0 x1 ids i id pos bound hi hid is_ek hpos at_pos p2a r p hr hp eq_p no_end =
+ let len = cut_length ids pos hpos in
+ let pi : p < i = elim (dec_lt p i) [
+ | yes lt ↦ lt
+ | no nlt ↦ let eq : p ≡ i = omega only (hp, nlt) in omega only (rw eq at eq_p, is_ek, hr, hid, bound)
+ ] in
+ let old = p2a r p hr pi eq_p (λ q hq eq_q. no_end q (omega only hq) eq_q) in
+ let a = old.0 in
+ let ha = old.1 in
+ let eq_a = old.2 in
+ elim (dec_lt a pos) [
+ | yes al ↦ (a, omega only (al, hpos, len), RemoveFacts.left_lookup ids pos a hpos al ∙ eq_a)
+ | no nal ↦ elim (dec_lt pos a) [
+   | yes ar ↦
+     let eq_r = RemoveFacts.right_lookup ids pos (a - 1) hpos (omega only ar) in
+     let idx : (a - 1) + 1 ≡ a = omega only ar in
+     (a - 1, omega only (ar, ha, len), (rw idx at eq_r) ∙ eq_a)
+   | no nar ↦
+     let eq_pos : a ≡ pos = omega only (nal, nar) in
+     let r_is_id : id ≡ r = sym at_pos ∙ (rw eq_pos at eq_a) in
+     absurd (no_end i (omega only) (grind only (is_ek, r_is_id)))
+   ]
+ ]
+
+pub step_end_disjoint :
+ (events x0 x1 y0 y1 : List ℕ) (i id : ℕ) →
+ length x0 < 4294967296 →
+ i < length events →
+ id < length x0 →
+ get_or events i 0 ≡ ek x1 id →
+ DisjointStarted events x0 x1 y0 y1 i →
+ DisjointStarted events x0 x1 y0 y1 (i + 1)
+step_end_disjoint events x0 x1 y0 y1 i id bound hi hid is_ek ds r1 r2 p1 p2 hr1 hr2 neq hp1 hp2 eq1 eq2 =
+ let p1i : p1 < i = elim (dec_lt p1 i) [
+ | yes lt ↦ lt
+ | no nlt ↦ let e : p1 ≡ i = omega only (hp1, nlt) in omega only (rw e at eq1, is_ek, hr1, hid, bound)
+ ] in
+ let p2i : p2 < i = elim (dec_lt p2 i) [
+ | yes lt ↦ lt
+ | no nlt ↦ let e : p2 ≡ i = omega only (hp2, nlt) in omega only (rw e at eq2, is_ek, hr2, hid, bound)
+ ] in
+ ds r1 r2 p1 p2 hr1 hr2 neq p1i p2i eq1 eq2
+
+-- At loop exit `i == length events`, every rectangle has started, so DisjointStarted yields global 2D disjointness.
+pub disjoint_at_exit :
+ (events x0 x1 y0 y1 : List ℕ) (i : ℕ) →
+ i ≡ length events →
+ ((j : ℕ) → j < length x0 → Mem (sk x0 j) events × Mem (ek x1 j) events) →
+ DisjointStarted events x0 x1 y0 y1 i →
+ (a b : ℕ) → a < length x0 → b < length x0 → (a ≡ b → ⊥) →
+ DisjointPair x0 x1 y0 y1 a b
+disjoint_at_exit events x0 x1 y0 y1 i at_end complete ds a b ha hb neq =
+ elim (dec_lt (get_or x0 b 0) (get_or x1 a 0)) [
+ | no h ↦ inl (omega only h)
+ | yes ox1 ↦ elim (dec_lt (get_or x0 a 0) (get_or x1 b 0)) [
+   | no h ↦ inr (inl (omega only h))
+   | yes ox2 ↦ elim (dec_lt (get_or y0 b 0) (get_or y1 a 0)) [
+     | no h ↦ inr (inr (inl (omega only h)))
+     | yes oy1 ↦ elim (dec_lt (get_or y0 a 0) (get_or y1 b 0)) [
+       | no h ↦ inr (inr (inr (omega only h)))
+       | yes oy2 ↦ absurd (
+           ∥∥₁_elim (get_or_of_mem events 0 (complete a ha).0) ⊥_prop λ wa.
+           ∥∥₁_elim (get_or_of_mem events 0 (complete b hb).0) ⊥_prop λ wb.
+            elim (ds a b wa.0 wb.0 ha hb neq (omega only (wa.1, at_end)) (omega only (wb.1, at_end)) wa.2 wb.2) [
+            | inl c ↦ omega only (c, ox1)
+            | inr (inl c) ↦ omega only (c, ox2)
+            | inr (inr (inl c)) ↦ omega only (c, oy1)
+            | inr (inr (inr c)) ↦ omega only (c, oy2)
+            ])
+       ]
+     ]
+   ]
+ ]
+
+-- Corollary: at loop exit `i == length events`, the active set `ids` is necessarily empty.
+pub active_empty_at_exit :
+ (events x0 x1 y0 y1 s e ids : List ℕ) (i : ℕ) →
+ length x0 ≡ length y0 →
+ i ≡ length events →
+ ((j : ℕ) → j < length x0 → Mem (sk x0 j) events × Mem (ek x1 j) events) →
+ Binding ids s e y0 y1 →
+ ActiveFromPrefix events x0 x1 ids i →
+ length ids ≡ 0
+active_empty_at_exit events x0 x1 y0 y1 s e ids i len_xy at_end complete bind afp =
+ elim (dec_lt 0 (length ids)) [
+ | no z ↦ omega only z
+ | yes pos ↦
+   let b0 = bind 0 pos in
+   let r = get_or ids 0 0 in
+   let hr : r < length x0 = omega only (b0.0, len_xy) in
+   let no_end = (afp 0 pos).1 in
+   absurd (∥∥₁_elim (get_or_of_mem events 0 (complete r hr).1) ⊥_prop λ w.
+     no_end w.0 (omega only (w.1, at_end)) w.2)
+ ]

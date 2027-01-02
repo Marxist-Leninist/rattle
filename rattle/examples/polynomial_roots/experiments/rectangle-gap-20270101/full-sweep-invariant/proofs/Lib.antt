@@ -1,0 +1,428 @@
+pub mod AppendPair
+pub mod BindingFacts
+pub mod SearchFacts
+pub mod InsertFacts
+pub mod IntervalFacts
+pub mod RemoveFacts
+pub mod CutFacts
+pub mod SweepFacts
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from native.Bridge use le_prop
+from native.Nat use ℕ_set
+from native.List use length, get_or, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or-mem, get_or_of_mem
+from native.Decide use dec_lt
+from std.List use List, Mem, Nodup, Nodup-cons, [], ◌∷◌
+use std.List.Perm
+use std.List.Pairwise
+from std.Option use some
+from std.Path use ◌≡◌, sym, ◌∙◌
+from std.Logic use ◌⊎◌, inl, inr, ∥∥₁_map, ∥∥₁_elim, ◌≢◌
+from std.HLevel use ⊥_prop
+
+from Rattle.full_sweep.crate.needs use
+ read_rank-returns-clause-exact-goal,
+ read_key-returns-clause-exact-goal,
+ generate-loop-idx-preserved-goal,
+ generate_sorted-returns-clause-complete-goal,
+ generate_sorted-returns-clause-no_unrelated-goal,
+ generate_sorted-returns-clause-distinct-goal,
+ generate_resolved-returns-clause-resolved_index-goal,
+ generate_resolved-returns-clause-resolved_start-goal,
+ generate_resolved-returns-clause-resolved_end-goal,
+ lower_bound-loop-lo-preserved-goal,
+ insert_pair-returns-clause-valid-goal,
+ insert_pair-returns-clause-separated-goal,
+ insert_pair-returns-clause-clear-goal,
+ remove_pair-returns-clause-valid-goal,
+ remove_pair-returns-clause-separated-goal,
+ apply_resolved_bound-returns-clause-source_binding-goal,
+ apply_resolved_unique-returns-clause-unique_ids-goal,
+ apply_resolved_unique-returns-clause-start_fresh-goal,
+ apply_resolved_unique-returns-clause-start_present-goal,
+ apply_resolved_unique-returns-clause-end_absent-goal,
+ sweep_disjoint-loop-i-init-goal,
+ sweep_disjoint-loop-i-preserved-goal,
+ sweep_disjoint-read_rank-other-requires-goal,
+ sweep_disjoint-returns-then-ok-eq0-clause-overlap-goal,
+ sweep_disjoint-assert_active_empty-requires-clause-empty-goal,
+ sweep_disjoint-returns-clause-disjoint-goal
+
+from Rattle.full_sweep.crate.proofs.AppendPair use pair_length, extend
+from Rattle.full_sweep.crate.proofs.SearchFacts use found
+from Rattle.full_sweep.crate.proofs.InsertFacts use mid_lookup
+from Rattle.full_sweep.crate.proofs.IntervalFacts use all_valid, all_separated, gap_clear
+from Rattle.full_sweep.crate.proofs.CutFacts use cut_valid, cut_separated
+from Rattle.full_sweep.crate.proofs.BindingFacts use insert_binding, cut_binding, cut_length, unique_ids, start_fresh, retired_absent
+from Rattle.full_sweep.crate.proofs.SweepFacts use
+ sk,
+ ek,
+ strictly_increasing,
+ key_is_start,
+ key_is_end,
+ end_cannot_fail,
+ overlap_witness,
+ step_start_afp,
+ step_start_p2a,
+ step_start_disjoint,
+ step_end_afp,
+ step_end_p2a,
+ step_end_disjoint,
+ disjoint_at_exit,
+ active_empty_at_exit
+
+pub read_rank-returns-clause-exact {𝓁} : read_rank-returns-clause-exact-goal {𝓁}
+read_rank-returns-clause-exact it =
+ sym (rw it.deref.ensures.value at (found it.deref.result.now it.args.i it.element-value.is))
+
+pub read_key-returns-clause-exact {𝓁} : read_key-returns-clause-exact-goal {𝓁}
+read_key-returns-clause-exact it =
+ sym (rw it.deref.ensures.value at (found it.deref.result.now it.args.i it.element-value.is))
+
+pub generate-loop-idx-preserved {𝓁} : generate-loop-idx-preserved-goal {𝓁}
+generate-loop-idx-preserved it =
+ let now = it.loop-idx in
+ let s = it.pair-s.result.0 in
+ let e = it.pair-s.result.1 in
+ let es = (rw it.read_rank-x0.ensures.exact at it.pair-s.ensures.first) in
+ let ee = (rw it.read_rank-x1.ensures.exact at it.pair-s.ensures.last) in
+ let ext = extend it.args.starts.now it.args.ends.now now.events now.idx s e now.invariant.1 now.invariant.2 es ee in
+ let plen = pair_length now.events s e in
+ rw (it.idx.is,it.push-2.ensures.value,it.push.ensures.value)
+  (omega only (it.loop-idx-test.is,it.len.ensures.value),omega only (plen,now.invariant.1),ext)
+
+pub generate_sorted-returns-clause-complete {𝓁} : generate_sorted-returns-clause-complete-goal {𝓁}
+generate_sorted-returns-clause-complete it j hj =
+ let old = it.generate-v.result in
+ let sz = it.generate-v.ensures.size in
+ let keys = it.generate-v.ensures.exact j hj in
+ let p = it.sort_events.ensures.permutation in
+ let a = get_or-mem old 0 {n = 2 * j} (omega only (hj,sz)) in
+ let b = get_or-mem old 0 {n = 2 * j + 1} (omega only (hj,sz)) in
+ ((Perm.mem_iff p).0 (rw keys.0 at a), (Perm.mem_iff p).0 (rw keys.1 at b))
+
+pub generate_sorted-returns-clause-no_unrelated {𝓁} : generate_sorted-returns-clause-no_unrelated-goal {𝓁}
+generate_sorted-returns-clause-no_unrelated it i hi =
+ let old = it.generate-v.result in
+ let out = it.sort_events.result in
+ let sz = it.generate-v.ensures.size in
+ let p = it.sort_events.ensures.permutation in
+ let m = (Perm.mem_iff p).1 (get_or-mem out 0 {n = i} hi) in
+ ∥∥₁_map (get_or_of_mem old 0 m) λ w.
+  let j = w.0 / 2 in
+  let hj : j < length it.args.starts.now = omega only (w.1,sz) in
+  let keys = it.generate-v.ensures.exact j hj in
+  (j,hj,
+   elim (dec_lt (2 * j) w.0) [
+   | yes odd ↦ let ix : 2 * j + 1 ≡ w.0 = omega only odd in
+     inr (sym w.2 ∙ (rw ix at keys.1))
+   | no even ↦ let ix : 2 * j ≡ w.0 = omega only even in
+     inl (sym w.2 ∙ (rw ix at keys.0))
+   ])
+
+make_nodup : (xs : List ℕ) → ((i j : ℕ) → i < length xs → j < length xs → get_or xs i 0 ≡ get_or xs j 0 → i ≡ j) → Nodup xs
+make_nodup [] h = Pairwise.nil
+make_nodup (x ∷ xs) h = Nodup-cons.1
+ (λ m. ∥∥₁_elim (get_or_of_mem xs 0 m) ⊥_prop λ w.
+   let e : zero ≡ suc w.0 = h zero (suc w.0) (omega) (omega only w.1) (sym w.2) in
+   omega only e,
+  make_nodup xs λ i j hi hj e.
+    omega only (h (suc i) (suc j) (omega only hi) (omega only hj) e))
+
+pair_key : (xs ys events : List ℕ) (i : ℕ) →
+ length events ≡ 2 * length xs →
+ i < length events →
+ ((j : ℕ) → j < length xs →
+   get_or events (2 * j) 0 ≡ (get_or xs j 0 * 2 + 1) * 4294967296 + j ×
+   get_or events (2 * j + 1) 0 ≡ get_or ys j 0 * 8589934592 + j) →
+ length xs < 4294967296 →
+ get_or events i 0 % 8589934592 ≡ (i / 2) + (1 - (i % 2)) * 4294967296
+pair_key xs ys events i sz hi keys bound =
+ let j = i / 2 in
+ let hj : j < length xs = omega only (hi,sz) in
+ let k = keys j hj in
+ elim (dec_lt (2 * j) i) [
+ | yes odd ↦ let ix : 2 * j + 1 ≡ i = omega only odd in
+             omega only (rw ix at k.1, hj, bound, odd)
+ | no even ↦ let ix : 2 * j ≡ i = omega only even in
+             omega only (rw ix at k.0, hj, bound, even)
+ ]
+
+pub generate_sorted-returns-clause-distinct {𝓁} : generate_sorted-returns-clause-distinct-goal {𝓁}
+generate_sorted-returns-clause-distinct it =
+ let old = it.generate-v.result in
+ let sz = it.generate-v.ensures.size in
+ let k = it.generate-v.ensures.exact in
+ let b = it.requires.bound in
+ let d = make_nodup old λ i j hi hj e.
+   let x = pair_key it.args.starts.now it.args.ends.now old i sz hi k b in
+   let y = pair_key it.args.starts.now it.args.ends.now old j sz hj k b in
+   omega only (x,y,e,hi,hj,sz,b) in
+ Perm.nodup it.sort_events.ensures.permutation d
+
+pub generate_resolved-returns-clause-resolved_index {𝓁} : generate_resolved-returns-clause-resolved_index-goal {𝓁}
+generate_resolved-returns-clause-resolved_index it i hi =
+ ∥∥₁_elim (it.generate_sorted.ensures.no_unrelated i hi) le_prop λ w.
+  elim w.2 [
+  | inl h ↦ omega only (w.1,it.requires.bound,h)
+  | inr h ↦ omega only (w.1,it.requires.bound,h)
+  ]
+
+pub generate_resolved-returns-clause-resolved_start {𝓁} : generate_resolved-returns-clause-resolved_start-goal {𝓁}
+generate_resolved-returns-clause-resolved_start it i hi phase =
+ ∥∥₁_elim (it.generate_sorted.ensures.no_unrelated i hi) (ℕ_set _ _) λ w.
+  elim w.2 [
+  | inl h ↦
+     let ix : get_or it.generate_sorted.result i 0 % 4294967296 ≡ w.0 = omega only (w.1,it.requires.bound,h) in
+     rw ix (omega only (w.1,it.requires.bound,h))
+  | inr h ↦ omega only (w.1,it.requires.bound,h,phase)
+  ]
+
+pub generate_resolved-returns-clause-resolved_end {𝓁} : generate_resolved-returns-clause-resolved_end-goal {𝓁}
+generate_resolved-returns-clause-resolved_end it i hi phase =
+ ∥∥₁_elim (it.generate_sorted.ensures.no_unrelated i hi) (ℕ_set _ _) λ w.
+  elim w.2 [
+  | inl h ↦ omega only (w.1,it.requires.bound,h,phase)
+  | inr h ↦
+     let ix : get_or it.generate_sorted.result i 0 % 4294967296 ≡ w.0 = omega only (w.1,it.requires.bound,h) in
+     rw ix (omega only (w.1,it.requires.bound,h))
+  ]
+
+pub lower_bound-loop-lo-preserved {𝓁} : lower_bound-loop-lo-preserved-goal {𝓁}
+lower_bound-loop-lo-preserved it =
+ let now = it.loop-lo in
+ let value : get_or it.args.v.now it.mid.result 0 ≡ it.element-value.value =
+   rw it.deref.ensures.value at (found it.deref.result.now it.mid.result it.element-value.is) in
+ let idx : (it.mid.result + 1) - 1 ≡ it.mid.result = omega only in
+ elim it.if-deref-key.branch [
+ | inl way ↦
+   rw (way.lo-is, way.lo.is, way.hi-is)
+    (omega only (it.mid.is,it.loop-lo-test.is,now.invariant.0),
+     now.invariant.1,
+     inr (rw (idx,value) way.if-deref-key.is),
+     now.invariant.3)
+ | inr way ↦
+   rw (way.lo-is,way.hi-is)
+    (omega only (it.mid.is,it.loop-lo-test.is,now.invariant.0),
+     omega only (it.mid.is,it.loop-lo-test.is,now.invariant.0,now.invariant.1),
+     now.invariant.2,
+     inr (rw value way.if-deref-key.is))
+ ]
+
+pub insert_pair-returns-clause-valid {𝓁} : insert_pair-returns-clause-valid-goal {𝓁}
+insert_pair-returns-clause-valid it =
+ rw (it.insert.ensures.value,it.insert-2.ensures.value)
+  (all_valid it.args.s it.args.e it.args.i it.args.lo it.args.hi it.requires.lengths it.requires.range it.requires.positive it.requires.valid)
+
+pub insert_pair-returns-clause-separated {𝓁} : insert_pair-returns-clause-separated-goal {𝓁}
+insert_pair-returns-clause-separated it =
+ rw (it.insert.ensures.value,it.insert-2.ensures.value)
+  (all_separated it.args.s it.args.e it.args.i it.args.lo it.args.hi it.requires.lengths it.requires.range it.requires.valid it.requires.separated it.requires.left it.requires.right)
+
+pub insert_pair-returns-clause-clear {𝓁} : insert_pair-returns-clause-clear-goal {𝓁}
+insert_pair-returns-clause-clear it =
+ gap_clear it.args.s it.args.e it.args.i it.args.lo it.args.hi it.requires.range it.requires.valid it.requires.separated it.requires.left it.requires.right
+
+pub remove_pair-returns-clause-valid {𝓁} : remove_pair-returns-clause-valid-goal {𝓁}
+remove_pair-returns-clause-valid it =
+ rw (it.remove.ensures.rest,it.remove-2.ensures.rest)
+  (cut_valid it.args.s it.args.e it.args.i it.requires.lengths it.requires.range (sym (rw it.remove.ensures.rest at it.remove.ensures.len)) it.requires.valid)
+
+pub remove_pair-returns-clause-separated {𝓁} : remove_pair-returns-clause-separated-goal {𝓁}
+remove_pair-returns-clause-separated it =
+ rw (it.remove.ensures.rest,it.remove-2.ensures.rest)
+  (cut_separated it.args.s it.args.e it.args.i it.requires.lengths it.requires.range (sym (rw it.remove.ensures.rest at it.remove.ensures.len)) it.requires.separated)
+
+pub apply_resolved_bound-returns-clause-source_binding {𝓁} : apply_resolved_bound-returns-clause-source_binding-goal {𝓁}
+apply_resolved_bound-returns-clause-source_binding it =
+ let r = it.apply_resolved_with_ids.result in
+ let ev = it.apply_resolved_with_ids.ensures in
+ let lens = it.requires.lengths in
+ let ls : length it.args.ids ≡ length it.args.s = sym lens.4 in
+ let le : length it.args.ids ≡ length it.args.e = omega only (lens.3,lens.4) in
+ elim (dec_lt 0 r.1.0) [
+ | no fz ↦ let f : r.1.0 ≡ 0 = omega only fz in
+   let old = ev.unchanged f in rw (old.0,old.1,old.2) it.requires.source_binding
+ | yes fp ↦ let one : r.1.0 ≡ 1 = omega only (ev.flag,fp) in
+   elim (dec_lt 0 r.0.2) [
+   | yes kp ↦ let kind : r.0.2 ≡ 1 = omega only (ev.phase.1,kp) in
+      let sp = ev.start_ok kind one in
+      let range : r.1.1 ≤ length it.args.ids = omega only (sp.0,lens.4) in
+      let bound : r.0.1 < length it.args.lo.now = omega only (ev.index.1,lens.1) in
+      rw (sp.1,sp.2,sp.3) (insert_binding it.args.ids it.args.s it.args.e it.args.lo.now it.args.hi.now r.1.1 r.0.1 r.0.3 r.0.4 ls le range bound ev.y.0 ev.y.1 it.requires.source_binding)
+   | no kz ↦ let kind : r.0.2 ≡ 0 = omega only kz in
+      let sp = ev.end_ok kind one in
+      let range : r.1.1 < length it.args.ids = omega only (sp.0,lens.4) in
+      rw (sp.4,sp.5,sp.6) (cut_binding it.args.ids it.args.s it.args.e it.args.lo.now it.args.hi.now r.1.1 ls le range (cut_length it.args.ids r.1.1 range) it.requires.source_binding)
+   ]
+ ]
+
+pub apply_resolved_unique-returns-clause-unique_ids {𝓁} : apply_resolved_unique-returns-clause-unique_ids-goal {𝓁}
+apply_resolved_unique-returns-clause-unique_ids it =
+ let r = it.apply_resolved_bound.result in
+ let ev = it.apply_resolved_bound.ensures in
+ unique_ids r.1.4 r.1.2 r.1.3 it.args.lo.now it.args.hi.now (sym ev.preserved_lengths.1) ev.source_binding ev.preserved_valid ev.preserved_separated
+
+pub apply_resolved_unique-returns-clause-start_fresh {𝓁} : apply_resolved_unique-returns-clause-start_fresh-goal {𝓁}
+apply_resolved_unique-returns-clause-start_fresh it phase success =
+ let r = it.apply_resolved_bound.result in
+ let ev = it.apply_resolved_bound.ensures in
+ start_fresh it.args.ids it.args.s it.args.e it.args.lo.now it.args.hi.now r.0.1 r.0.3 r.0.4 (sym it.requires.lengths.4) it.requires.source_binding ev.y.0 ev.y.1 ev.y.2 (ev.start_clear phase success)
+
+pub apply_resolved_unique-returns-clause-start_present {𝓁} : apply_resolved_unique-returns-clause-start_present-goal {𝓁}
+apply_resolved_unique-returns-clause-start_present it phase success =
+ let r = it.apply_resolved_bound.result in
+ let facts = it.apply_resolved_bound.ensures.start_ok phase success in
+ rw facts.3 (mid_lookup it.args.ids r.1.1 r.0.1 (omega only (facts.0,it.requires.lengths.4)))
+
+pub apply_resolved_unique-returns-clause-end_absent {𝓁} : apply_resolved_unique-returns-clause-end_absent-goal {𝓁}
+apply_resolved_unique-returns-clause-end_absent it phase success =
+ let r = it.apply_resolved_bound.result in
+ let facts = it.apply_resolved_bound.ensures.end_ok phase success in
+ let lens = sym it.requires.lengths.4 in
+ let unique = unique_ids it.args.ids it.args.s it.args.e it.args.lo.now it.args.hi.now lens it.requires.source_binding it.requires.valid it.requires.separated in
+ rw facts.6 (retired_absent it.args.ids r.1.1 r.0.1 (omega only (facts.0,lens)) facts.3 unique)
+
+pub sweep_disjoint-loop-i-init {𝓁} : sweep_disjoint-loop-i-init-goal {𝓁}
+sweep_disjoint-loop-i-init it =
+ let es : it.vec!new-s.result ≡ [] = grind only it.vec!new-s.ensures in
+ let ee : it.vec!new-e.result ≡ [] = grind only it.vec!new-e.ensures in
+ let eids : it.vec!new-ids.result ≡ [] = grind only it.vec!new-ids.ensures in
+ rw (es, ee, eids)
+  (omega only,
+   (omega only, omega only),
+   (λ a ha. absurd (omega only ha)),
+   (λ a b ab hb. absurd (omega only hb)),
+   (λ j hj. absurd (omega only hj)),
+   (λ a ha. absurd (omega only ha)),
+   (λ r p hr hp. absurd (omega only hp)),
+   (λ r1 r2 p1 p2 hr1 hr2 neq hp1. absurd (omega only hp1)))
+
+pub sweep_disjoint-read_rank-other-requires {𝓁} : sweep_disjoint-read_rank-other-requires-goal {𝓁}
+sweep_disjoint-read_rank-other-requires it =
+ let evs = it.generate_resolved-events.result in
+ let eev = it.generate_resolved-events.ensures in
+ let now = it.loop-i in
+ let inv = now.invariant in
+ let r = it.apply_resolved_unique-ev.result in
+ let step = it.apply_resolved_unique-ev.ensures in
+ let inc = strictly_increasing evs eev.sorted_math eev.distinct in
+ let hi : now.i < length evs = omega only (it.loop-i-test.is, it.len.ensures.value) in
+ let ok0 : r.1.0 ≡ 0 = it.if-ok-eq0.is in
+ elim (dec_lt 0 r.0.2) [
+ | yes kp ↦
+   let k1 : r.0.2 ≡ 1 = omega only (step.phase.1, kp) in
+   let cf = step.start_conflict k1 ok0 in
+   let un = step.unchanged ok0 in
+   rw un.2 (omega only (cf.0, inv.1.1))
+ | no kz ↦
+   let k0 : r.0.2 ≡ 0 = omega only kz in
+   let id = r.0.1 in
+   let hid : id < length it.args.x0.now = step.index.1 in
+   let ph : (get_or evs now.i 0 / 4294967296) % 2 ≡ 0 = omega only (step.selected, step.phase.0, k0) in
+   let is_ek = key_is_end evs it.args.x1.now now.i hi (omega only (it.requires.bound, it.requires.lengths.0)) (omega only (eev.resolved_index now.i hi, it.requires.lengths.0)) ph (eev.resolved_end now.i hi ph) in
+   let is_ek' : get_or evs now.i 0 ≡ ek it.args.x1.now id = grind only (is_ek, step.selected, step.index.0) in
+   let miss = step.end_missing k0 ok0 in
+   absurd (end_cannot_fail evs it.args.x0.now it.args.x1.now it.args.y0.now it.args.y1.now now.s now.e now.ids now.i id it.requires.lengths.1 it.requires.bound it.requires.positive_x eev.complete inc hi hid is_ek' inv.1.1 inv.4 inv.6 (λ j hj sj ej idj. miss j hj (grind only (sj, step.y.0)) (grind only (ej, step.y.1)) idj))
+ ]
+
+pub sweep_disjoint-returns-then-ok-eq0-clause-overlap {𝓁} : sweep_disjoint-returns-then-ok-eq0-clause-overlap-goal {𝓁}
+sweep_disjoint-returns-then-ok-eq0-clause-overlap it _ =
+ let evs = it.generate_resolved-events.result in
+ let eev = it.generate_resolved-events.ensures in
+ let now = it.loop-i in
+ let inv = now.invariant in
+ let r = it.apply_resolved_unique-ev.result in
+ let step = it.apply_resolved_unique-ev.ensures in
+ let inc = strictly_increasing evs eev.sorted_math eev.distinct in
+ let hi : now.i < length evs = omega only (it.loop-i-test.is, it.len.ensures.value) in
+ let ok0 : r.1.0 ≡ 0 = it.if-ok-eq0.is in
+ let un = step.unchanged ok0 in
+ elim (dec_lt 0 r.0.2) [
+ | yes kp ↦
+   let k1 : r.0.2 ≡ 1 = omega only (step.phase.1, kp) in
+   let cf = step.start_conflict k1 ok0 in
+   let id = r.0.1 in
+   let hid : id < length it.args.x0.now = step.index.1 in
+   let ph : (get_or evs now.i 0 / 4294967296) % 2 ≡ 1 = omega only (step.selected, step.phase.0, k1) in
+   let is_sk = key_is_start evs it.args.x0.now now.i hi it.requires.bound (eev.resolved_index now.i hi) ph (eev.resolved_start now.i hi ph) in
+   let is_sk' : get_or evs now.i 0 ≡ sk it.args.x0.now id = grind only (is_sk, step.selected, step.index.0) in
+   let hother : it.read_rank-other.result ≡ get_or now.ids r.1.1 0 = grind only (it.read_rank-other.ensures.exact, un.2) in
+   overlap_witness evs it.args.x0.now it.args.x1.now it.args.y0.now it.args.y1.now now.s now.e now.ids now.i id r.1.1 it.read_rank-other.result it.requires.lengths.1 it.requires.bound it.requires.positive_x eev.complete inc hi hid is_sk' inv.1.1 cf.0 hother inv.4 inv.5 (grind only (cf.1, step.y.1)) (grind only (cf.2, step.y.0))
+ | no kz ↦
+   let k0 : r.0.2 ≡ 0 = omega only kz in
+   let id = r.0.1 in
+   let hid : id < length it.args.x0.now = step.index.1 in
+   let ph : (get_or evs now.i 0 / 4294967296) % 2 ≡ 0 = omega only (step.selected, step.phase.0, k0) in
+   let is_ek = key_is_end evs it.args.x1.now now.i hi (omega only (it.requires.bound, it.requires.lengths.0)) (omega only (eev.resolved_index now.i hi, it.requires.lengths.0)) ph (eev.resolved_end now.i hi ph) in
+   let is_ek' : get_or evs now.i 0 ≡ ek it.args.x1.now id = grind only (is_ek, step.selected, step.index.0) in
+   let miss = step.end_missing k0 ok0 in
+   absurd (end_cannot_fail evs it.args.x0.now it.args.x1.now it.args.y0.now it.args.y1.now now.s now.e now.ids now.i id it.requires.lengths.1 it.requires.bound it.requires.positive_x eev.complete inc hi hid is_ek' inv.1.1 inv.4 inv.6 (λ j hj sj ej idj. miss j hj (grind only (sj, step.y.0)) (grind only (ej, step.y.1)) idj))
+ ]
+
+pub sweep_disjoint-loop-i-preserved {𝓁} : sweep_disjoint-loop-i-preserved-goal {𝓁}
+sweep_disjoint-loop-i-preserved it =
+ let evs = it.generate_resolved-events.result in
+ let eev = it.generate_resolved-events.ensures in
+ let now = it.loop-i in
+ let inv = now.invariant in
+ let r = it.apply_resolved_unique-ev.result in
+ let step = it.apply_resolved_unique-ev.ensures in
+ let inc = strictly_increasing evs eev.sorted_math eev.distinct in
+ let hi : now.i < length evs = omega only (it.loop-i-test.is, it.len.ensures.value) in
+ let ok1 : r.1.0 ≡ 1 = omega only (step.flag, it.if-ok-eq0.is) in
+ let id = r.0.1 in
+ let hid : id < length it.args.x0.now = step.index.1 in
+ let id_bound : (j : ℕ) → j < length now.ids → get_or now.ids j 0 < length it.args.x0.now =
+   λ j hj. omega only ((inv.4 j hj).0, it.requires.lengths.1) in
+ rw it.i.is (elim (dec_lt 0 r.0.2) [
+ | yes kp ↦
+   let k1 : r.0.2 ≡ 1 = omega only (step.phase.1, kp) in
+   let sp = step.start_ok k1 ok1 in
+   let ph : (get_or evs now.i 0 / 4294967296) % 2 ≡ 1 = omega only (step.selected, step.phase.0, k1) in
+   let is_sk = key_is_start evs it.args.x0.now now.i hi it.requires.bound (eev.resolved_index now.i hi) ph (eev.resolved_start now.i hi ph) in
+   let is_sk' : get_or evs now.i 0 ≡ sk it.args.x0.now id = grind only (is_sk, step.selected, step.index.0) in
+   let hpos : r.1.1 ≤ length now.ids = omega only (sp.0, inv.1.1) in
+   (omega only hi,
+    step.preserved_lengths,
+    step.preserved_valid,
+    step.preserved_separated,
+    step.source_binding,
+    rw sp.3 (step_start_afp evs it.args.x0.now it.args.x1.now now.ids now.i id r.1.1 it.requires.bound it.requires.positive_x inc hi hid is_sk' hpos id_bound inv.5),
+    rw sp.3 (step_start_p2a evs it.args.x0.now it.args.x1.now now.ids now.i id r.1.1 it.requires.bound hi hid is_sk' hpos inv.6),
+    step_start_disjoint evs it.args.x0.now it.args.x1.now it.args.y0.now it.args.y1.now now.s now.e now.ids now.i id it.requires.lengths.1 it.requires.bound inc hi hid is_sk' inv.1.1 inv.4 inv.6 (λ j hj. elim (step.start_clear k1 ok1 j hj) [ | inl h ↦ inl (grind only (h, step.y.0)) | inr h ↦ inr (grind only (h, step.y.1)) ]) inv.7)
+ | no kz ↦
+   let k0 : r.0.2 ≡ 0 = omega only kz in
+   let sp = step.end_ok k0 ok1 in
+   let ph : (get_or evs now.i 0 / 4294967296) % 2 ≡ 0 = omega only (step.selected, step.phase.0, k0) in
+   let is_ek = key_is_end evs it.args.x1.now now.i hi (omega only (it.requires.bound, it.requires.lengths.0)) (omega only (eev.resolved_index now.i hi, it.requires.lengths.0)) ph (eev.resolved_end now.i hi ph) in
+   let is_ek' : get_or evs now.i 0 ≡ ek it.args.x1.now id = grind only (is_ek, step.selected, step.index.0) in
+   let hpos : r.1.1 < length now.ids = omega only (sp.0, inv.1.1) in
+   let uniq = unique_ids now.ids now.s now.e it.args.y0.now it.args.y1.now (sym inv.1.1) inv.4 inv.2 inv.3 in
+   (omega only hi,
+    step.preserved_lengths,
+    step.preserved_valid,
+    step.preserved_separated,
+    step.source_binding,
+    rw sp.6 (step_end_afp evs it.args.x0.now it.args.x1.now now.ids now.i id r.1.1 it.requires.bound hi hid is_ek' hpos sp.3 id_bound uniq inv.5),
+    rw sp.6 (step_end_p2a evs it.args.x0.now it.args.x1.now now.ids now.i id r.1.1 it.requires.bound hi hid is_ek' hpos sp.3 inv.6),
+    step_end_disjoint evs it.args.x0.now it.args.x1.now it.args.y0.now it.args.y1.now now.i id it.requires.bound hi hid is_ek' inv.7)
+ ])
+
+pub sweep_disjoint-assert_active_empty-requires-clause-empty {𝓁} : sweep_disjoint-assert_active_empty-requires-clause-empty-goal {𝓁}
+sweep_disjoint-assert_active_empty-requires-clause-empty it =
+ let evs = it.generate_resolved-events.result in
+ let eev = it.generate_resolved-events.ensures in
+ let now = it.loop-i in
+ let at_end : now.i ≡ length evs = omega only (now.invariant.0, it.loop-i-test.is, it.len.ensures.value) in
+ active_empty_at_exit evs it.args.x0.now it.args.x1.now it.args.y0.now it.args.y1.now now.s now.e now.ids now.i it.requires.lengths.1 at_end eev.complete now.invariant.4 now.invariant.5
+
+pub sweep_disjoint-returns-clause-disjoint {𝓁} : sweep_disjoint-returns-clause-disjoint-goal {𝓁}
+sweep_disjoint-returns-clause-disjoint it _ a b ha hb neq =
+ let evs = it.generate_resolved-events.result in
+ let eev = it.generate_resolved-events.ensures in
+ let now = it.loop-i in
+ let at_end : now.i ≡ length evs = omega only (now.invariant.0, it.loop-i-test.is, it.len.ensures.value) in
+ disjoint_at_exit evs it.args.x0.now it.args.x1.now it.args.y0.now it.args.y1.now now.i at_end eev.complete now.invariant.7 a b ha hb neq
