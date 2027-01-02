@@ -142,6 +142,15 @@ class RattleWeightAlgebraLib:
         lib.rattle_wa_canonical_diff_validate.argtypes = [pu32, pi64, u64, u64, u64, u64, pu64, pu64]
         lib.rattle_wa_canonical_diff_validate.restype = u64
 
+        lib.rattle_wa_single_neuron_feasibility_q16.argtypes = [pi64, pi64, u64, pi64, u64, u64, u64, pi64, pi64, pi64]
+        lib.rattle_wa_single_neuron_feasibility_q16.restype = u64
+
+        lib.rattle_wa_path_selectivity_gate_q16.argtypes = [u64, u64, u64, u64, u64, u64, pu64, pu64]
+        lib.rattle_wa_path_selectivity_gate_q16.restype = u64
+
+        lib.rattle_wa_manual_diff_certify_q16.argtypes = [u64] * 12 + [pu64]
+        lib.rattle_wa_manual_diff_certify_q16.restype = u64
+
     def gronwall_loop_bound(
         self,
         is_shared_core: bool,
@@ -409,6 +418,120 @@ class RattleWeightAlgebraLib:
             "status": {0: "CANONICAL_VALID", 1: "LINF_EXCEEDED", 2: "L1_EXCEEDED"}.get(rc, f"MALFORMED({rc})"),
             "linf": olinf[0] / Q16,
             "l1": ol1[0] / Q16,
+        }
+
+    def single_neuron_feasibility(
+        self,
+        a_tgt: list[float],
+        gap_tgt: list[float],
+        a_ctrl: list[float],
+        req_margin: float = 0.0,
+        max_ctrl_shift: float = 0.5,
+    ) -> dict[str, Any]:
+        nt, nc = len(a_tgt), len(a_ctrl)
+        if nt == 0 or nt > 64 or len(gap_tgt) != nt or nc > 64:
+            raise ValueError("n_tgt must be 1..64 (matching gap_tgt) and n_ctrl <= 64")
+        at_b = (ctypes.c_int64 * 64)()
+        gp_b = (ctypes.c_int64 * 64)()
+        ac_b = (ctypes.c_int64 * 64)()
+        for i in range(nt):
+            at_b[i] = to_q16_i64(a_tgt[i], 100000000)
+            gp_b[i] = to_q16_i64(gap_tgt[i], 100000000)
+        for j in range(nc):
+            ac_b[j] = to_q16_i64(a_ctrl[j], 100000000)
+        olo = (ctypes.c_int64 * 1)(0)
+        ohi = (ctypes.c_int64 * 1)(0)
+        ow = (ctypes.c_int64 * 1)(0)
+        rc = int(self._lib.rattle_wa_single_neuron_feasibility_q16(
+            at_b, gp_b, nt, ac_b, nc,
+            to_q16_u64(req_margin, 10000000),
+            to_q16_u64(max_ctrl_shift, 10000000),
+            olo, ohi, ow,
+        ))
+        return {
+            "rc": rc,
+            "feasible_1_neuron": rc == 0,
+            "status": {
+                0: "FEASIBLE_1_NEURON_CERTIFIED",
+                1: "INFEASIBLE_1_NEURON_PROVABLY_IMPOSSIBLE",
+                2: "INFEASIBLE_ZERO_ACTIVATION_TARGET",
+            }.get(rc, f"INVALID({rc})"),
+            "delta_lo": olo[0] / Q16,
+            "delta_hi": ohi[0] / Q16,
+            "witness_delta": ow[0] / Q16,
+        }
+
+    def path_selectivity_gate(
+        self,
+        tgt_signal: float,
+        ctrl_max_abs: float,
+        min_snr: float,
+        top_k_energy: float,
+        total_energy: float,
+        min_conc_bps: int,
+    ) -> dict[str, Any]:
+        osnr = (ctypes.c_uint64 * 1)(0)
+        oconc = (ctypes.c_uint64 * 1)(0)
+        rc = int(self._lib.rattle_wa_path_selectivity_gate_q16(
+            to_q16_u64(tgt_signal, 1000000000),
+            to_q16_u64(ctrl_max_abs, 1000000000),
+            to_q16_u64(min_snr, 100000000),
+            to_q16_u64(top_k_energy, 1000000000),
+            to_q16_u64(total_energy, 1000000000),
+            int(min_conc_bps),
+            osnr, oconc,
+        ))
+        return {
+            "rc": rc,
+            "path_certified": rc == 0,
+            "status": {
+                0: "CERTIFIED_SELECTIVE_PATH",
+                1: "REJECT_LOW_SNR",
+                2: "REJECT_DISTRIBUTED_LOW_CONCENTRATION",
+                3: "REJECT_LOW_SNR_AND_DISTRIBUTED",
+            }.get(rc, f"INVALID({rc})"),
+            "snr": osnr[0] / Q16,
+            "top_k_conc_bps": int(oconc[0]),
+            "top_k_conc_frac": int(oconc[0]) / 10000.0,
+        }
+
+    def manual_diff_certify(
+        self,
+        edit_mode: int,
+        n_edits: int,
+        max_edits: int,
+        linf: float,
+        max_linf: float,
+        l1: float,
+        max_l1: float,
+        control_regressions: int,
+        target_gain_bps: int,
+        min_gain_bps: int,
+        rollback_exact: bool,
+        scale_locked: bool,
+    ) -> dict[str, Any]:
+        omask = (ctypes.c_uint64 * 1)(0)
+        rc = int(self._lib.rattle_wa_manual_diff_certify_q16(
+            int(edit_mode), int(n_edits), int(max_edits),
+            to_q16_u64(linf, 1000000000), to_q16_u64(max_linf, 1000000000),
+            to_q16_u64(l1, 10000000000), to_q16_u64(max_l1, 10000000000),
+            int(control_regressions), int(target_gain_bps), int(min_gain_bps),
+            1 if rollback_exact else 0, 1 if scale_locked else 0, omask,
+        ))
+        mask = int(omask[0])
+        names = [
+            (1, "edit_count_budget"), (2, "linf_budget"), (4, "l1_budget"),
+            (8, "zero_control_regressions"), (16, "min_target_gain_bps"),
+            (32, "bit_exact_rollback"), (64, "w8a16_scale_locked"),
+        ]
+        failed = [nm for b, nm in names if mask & b] if rc != 100 else ["invalid_parameters"]
+        mode_str = {1: "MANUAL_1WEIGHT", 2: "MANUAL_1NEURON", 3: "MANUAL_SPARSE_PATH", 4: "AUTO_ALPHAEDIT"}.get(edit_mode, "INVALID")
+        return {
+            "rc": rc,
+            "certified": rc == 0,
+            "edit_mode": mode_str,
+            "fail_mask": mask,
+            "failed_checks": failed,
         }
 
 
@@ -791,6 +914,26 @@ def run_oracle_selftest(lib: RattleWeightAlgebraLib) -> dict[str, Any]:
     cd_dup = lib.canonical_diff_validate([1, 5, 5], [0.25, -0.5, 0.125], dim=64, max_linf=1.0, max_l1=2.0)
     assert cd_dup["rc"] == 103
     checks += 2
+
+    # v2 Oracle checks: 1-neuron feasibility, path selectivity, manual+auto unified certifier
+    f_ok = lib.single_neuron_feasibility([2.0, 1.5], [1.0, 0.5], [0.1, -0.2], req_margin=0.5, max_ctrl_shift=0.5)
+    assert f_ok["feasible_1_neuron"] and f_ok["delta_lo"] <= f_ok["witness_delta"] <= f_ok["delta_hi"]; checks += 3
+    f_imp = lib.single_neuron_feasibility([1.0, 1.0], [2.0, 2.0], [2.0], req_margin=0.5, max_ctrl_shift=0.5)
+    assert not f_imp["feasible_1_neuron"] and f_imp["rc"] == 1; checks += 2
+    f_zero = lib.single_neuron_feasibility([1.0, 0.0], [1.0, 1.0], [0.0], req_margin=0.5, max_ctrl_shift=1.0)
+    assert not f_zero["feasible_1_neuron"] and f_zero["rc"] == 2; checks += 2
+    f_neg = lib.single_neuron_feasibility([-2.0, -1.5], [1.0, 0.5], [0.1], req_margin=0.5, max_ctrl_shift=0.5)
+    assert f_neg["feasible_1_neuron"] and f_neg["witness_delta"] < 0; checks += 2
+
+    ps_ok = lib.path_selectivity_gate(2.0, 0.2, 5.0, 8.0, 10.0, 5000)
+    assert ps_ok["path_certified"] and ps_ok["top_k_conc_bps"] == 8000; checks += 2
+    ps_bad = lib.path_selectivity_gate(0.5, 0.4, 2.0, 0.3, 10.0, 5000)
+    assert not ps_bad["path_certified"] and ps_bad["rc"] == 3; checks += 2
+
+    mc_ok = lib.manual_diff_certify(1, 1, 16, 0.5, 2.0, 0.5, 4.0, 0, 5000, 2000, True, True)
+    assert mc_ok["certified"] and mc_ok["edit_mode"] == "MANUAL_1WEIGHT"; checks += 1
+    mc_bad = lib.manual_diff_certify(2, 1, 16, 0.5, 2.0, 0.5, 4.0, 1, 5000, 2000, True, True)
+    assert not mc_bad["certified"] and "zero_control_regressions" in mc_bad["failed_checks"]; checks += 1
 
     return {"ok": True, "checks_passed": checks, "rattle_so_sha256": lib.so_sha256}
 

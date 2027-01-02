@@ -49,7 +49,8 @@ from Rattle.rattle_weight_algebra_v1.crate.given use
     rattle_wa_w8a16_scale_lock_check-given,
     rattle_wa_int8_lattice_apply_revert-given,
     rattle_wa_nullspace_leak_certificate-given,
-    rattle_wa_canonical_diff_validate-given
+    rattle_wa_canonical_diff_validate-given,
+    rattle_wa_single_neuron_feasibility_q16-given
 
 abbrev pub isqrt_ceil_u64 {𝓁} : isqrt_ceil_u64-given {𝓁, 0}
 isqrt_ceil_u64 = record {
@@ -93,6 +94,14 @@ abbrev pub rattle_wa_canonical_diff_validate {𝓁} : rattle_wa_canonical_diff_v
 rattle_wa_canonical_diff_validate = record {
     loop-k = λ s. s.l1 ≤ 1000000000000 × s.linf ≤ 1000000000 × s.k ≤ s.nu;
     loop-k-measure = λ s. s.nu - s.k;
+}
+
+abbrev pub rattle_wa_single_neuron_feasibility_q16 {𝓁} : rattle_wa_single_neuron_feasibility_q16-given {𝓁, 0}
+rattle_wa_single_neuron_feasibility_q16 = record {
+    loop-c = λ s. s.u_safe ≤ 67108864 × s.c ≤ s.nc;
+    loop-c-measure = λ s. s.nc - s.c;
+    loop-t = λ s. s.lo_s ≤ 134217728 × s.hi_s ≤ 134217728 × s.t ≤ s.nt;
+    loop-t-measure = λ s. s.nt - s.t;
 }
 """
 
@@ -243,7 +252,7 @@ def main() -> None:
     user_axioms = [l for l in ax_lines if re.match(r"^(axiom|unproved|admit|postulate|foreign\s+fn)\b", l.strip())]
     export_lines = [l for l in ax_lines if l.startswith("export rattle_weight_algebra_v1::")]
     assert len(user_axioms) == 0, f"UNEXPECTED USER AXIOMS: {user_axioms}"
-    assert len(export_lines) == 10, f"Expected 10 proved C-ABI exports, got {len(export_lines)}"
+    assert len(export_lines) == 13, f"Expected 10 proved C-ABI exports, got {len(export_lines)}"
     print(f"PROVED SO: {proved_so} bytes={proved_so.stat().st_size} sha256={sha256_file(proved_so)} user_axioms=0 proved_exports={len(export_lines)}", flush=True)
 
     # 8 deliberate adversarial negative mutants (every one MUST be REJECTED by Rattle prover!)
@@ -273,6 +282,15 @@ def main() -> None:
         ("mut8_repro_gate_ignore_control_reg",
          "let b2: u64 = if control_regressions > 0 { 4 } else { 0 };",
          "let b2: u64 = 0;"),
+        ("mut9_1neuron_drop_infeasible_check",
+         "if lo_s > hi_s {\n        out_witness_q16[0] = 0;\n        return 1;\n    }",
+         "if false {\n        out_witness_q16[0] = 0;\n        return 1;\n    }"),
+        ("mut10_path_gate_ignore_conc",
+         "let f1: u64 = if !conc_ok { 2 } else { 0 };",
+         "let f1: u64 = 0;"),
+        ("mut11_manual_certify_bypass_ctrl_reg",
+         "let b3: u64 = if control_regressions > 0 { 8 } else { 0 };",
+         "let b3: u64 = 0;"),
     ]
 
     mut_results = []
@@ -313,7 +331,7 @@ def main() -> None:
         "negative_mutants": mut_results,
     }
     (OUT / "rattle_weight_algebra_receipt.json").write_text(json.dumps(receipt, indent=2))
-    print("ALL PROOFS + TYPING + VERDICT + 8/8 NEGATIVE MUTANTS PASSED!", flush=True)
+    print("ALL PROOFS + TYPING + VERDICT + 11/11 NEGATIVE MUTANTS PASSED!", flush=True)
     print(json.dumps(receipt, indent=2), flush=True)
 
 

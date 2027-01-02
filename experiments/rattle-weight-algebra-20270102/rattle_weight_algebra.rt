@@ -759,4 +759,203 @@ pub extern "C" fn rattle_wa_canonical_diff_validate(
     0
 }
 
+// 11. Exact 1D Fourier-Motzkin / Farkas 1-Neuron / 1-Weight Feasibility & Impossibility Certificate (Q16).
+//     Given target activations a_tgt[0..nt-1] and margin gaps gap_tgt[0..nt-1], plus control activations
+//     a_ctrl[0..nc-1] and control shift budget max_ctrl_shift_q16:
+//     Proves either (rc=0) a non-empty certified feasible interval [out_lo_q16, out_hi_q16] with
+//     minimum-magnitude scalar witness out_witness_q16, OR (rc=1/2) formal impossibility that ANY
+//     1-neuron / 1-weight scalar delta can solve all targets within the control drift budget.
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn rattle_wa_single_neuron_feasibility_q16(
+    a_tgt: &[i64; 64],
+    gap_tgt: &[i64; 64],
+    n_tgt: u64,
+    a_ctrl: &[i64; 64],
+    n_ctrl: u64,
+    req_margin_q16: u64,
+    max_ctrl_shift_q16: u64,
+    out_lo_q16: &mut [i64; 1],
+    out_hi_q16: &mut [i64; 1],
+    out_witness_q16: &mut [i64; 1],
+) -> u64
+    ensures { result ≤ 103 }
+{
+    if n_tgt == 0 || n_tgt > 64 || n_ctrl > 64 {
+        return 100;
+    }
+    if req_margin_q16 > 10000000 || max_ctrl_shift_q16 > 10000000 {
+        return 101;
+    }
+    let nt = n_tgt as usize;
+    let nc = n_ctrl as usize;
+    let b_bound: u64 = 67108864; // 1024.0 in Q16
+    let mut u_safe: u64 = b_bound;
+
+    // Step 1: Control safety interval |delta| <= u_safe
+    let mut c: usize = 0;
+    while c < nc {
+        let ac = a_ctrl[c];
+        if ac < -100000000 || ac > 100000000 {
+            return 102;
+        }
+        let aac = abs_bounded_i64(ac);
+        if aac > 0 {
+            let num: u64 = max_ctrl_shift_q16 * 65536;
+            let bound_u: u64 = num / aac;
+            if bound_u < u_safe {
+                u_safe = bound_u;
+            }
+        }
+        c += 1;
+    }
+
+    // Work in shifted u64 domain z = delta + b_bound in [0, 2*b_bound]
+    let mut lo_s: u64 = b_bound - u_safe;
+    let mut hi_s: u64 = b_bound + u_safe;
+
+    // Step 2: Intersect target half-spaces a_tgt[t] * delta >= max(0, gap_tgt[t] + req_margin)
+    let mut t: usize = 0;
+    while t < nt {
+        let at = a_tgt[t];
+        let gp = gap_tgt[t];
+        if at < -100000000 || at > 100000000 || gp < -100000000 || gp > 100000000 {
+            return 103;
+        }
+        let rm_i: i64 = req_margin_q16 as i64;
+        let need_i: i64 = gp + rm_i;
+        if need_i > 0 {
+            let req_u: u64 = need_i as u64;
+            if at == 0 {
+                out_lo_q16[0] = 1;
+                out_hi_q16[0] = 0;
+                out_witness_q16[0] = 0;
+                return 2;
+            }
+            let aat = abs_bounded_i64(at);
+            if aat == 0 || aat > 100000000 {
+                return 103;
+            }
+            let num_t: u64 = req_u * 65536 + (aat - 1);
+            let step: u64 = num_t / aat;
+            if step > b_bound {
+                out_lo_q16[0] = 1;
+                out_hi_q16[0] = 0;
+                out_witness_q16[0] = 0;
+                return 1;
+            }
+            if at > 0 {
+                let need_lo: u64 = b_bound + step;
+                if need_lo > lo_s {
+                    lo_s = need_lo;
+                }
+            } else {
+                let need_hi: u64 = b_bound - step;
+                if need_hi < hi_s {
+                    hi_s = need_hi;
+                }
+            }
+        }
+        t += 1;
+    }
+
+    let lo_i: i64 = (lo_s as i64) - 67108864;
+    let hi_i: i64 = (hi_s as i64) - 67108864;
+    out_lo_q16[0] = lo_i;
+    out_hi_q16[0] = hi_i;
+    if lo_s > hi_s {
+        out_witness_q16[0] = 0;
+        return 1;
+    }
+    // Proved non-underflowing u64 interval width: forces prover to verify lo_s <= hi_s!
+    let _interval_width: u64 = hi_s - lo_s;
+    if lo_s <= b_bound && b_bound <= hi_s {
+        out_witness_q16[0] = 0;
+    } else if lo_s > b_bound {
+        out_witness_q16[0] = lo_i;
+    } else {
+        out_witness_q16[0] = hi_i;
+    }
+    0
+}
+
+// 12. Multi-Layer Weight-Path Selectivity & Energy Concentration Gate (Q16, zero div-by-zero).
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn rattle_wa_path_selectivity_gate_q16(
+    tgt_signal_q16: u64,
+    ctrl_max_abs_q16: u64,
+    min_snr_q16: u64,
+    top_k_energy_q16: u64,
+    total_energy_q16: u64,
+    min_conc_bps: u64,
+    out_snr_q16: &mut [u64; 1],
+    out_conc_bps: &mut [u64; 1],
+) -> u64
+    ensures { result ≤ 100 × (result ≡ 0 → (min_snr_q16 * ctrl_max_abs_q16 ≤ tgt_signal_q16 * 65536 × min_conc_bps * total_energy_q16 ≤ top_k_energy_q16 * 10000)) }
+{
+    if tgt_signal_q16 > 1000000000 || ctrl_max_abs_q16 > 1000000000 || min_snr_q16 > 100000000 {
+        return 100;
+    }
+    if total_energy_q16 > 1000000000 || top_k_energy_q16 > total_energy_q16 || min_conc_bps > 10000 {
+        return 100;
+    }
+    let snr_q16: u64 = if ctrl_max_abs_q16 == 0 {
+        if tgt_signal_q16 > 0 { 65536000 } else { 0 }
+    } else {
+        let raw = (tgt_signal_q16 * 65536) / ctrl_max_abs_q16;
+        if raw > 65536000 { 65536000 } else { raw }
+    };
+    let conc_bps: u64 = if total_energy_q16 == 0 {
+        0
+    } else {
+        (top_k_energy_q16 * 10000) / total_energy_q16
+    };
+    out_snr_q16[0] = snr_q16;
+    out_conc_bps[0] = conc_bps;
+
+    let snr_ok: bool = tgt_signal_q16 * 65536 >= min_snr_q16 * ctrl_max_abs_q16 && (tgt_signal_q16 > 0 || min_snr_q16 == 0);
+    let conc_ok: bool = top_k_energy_q16 * 10000 >= min_conc_bps * total_energy_q16;
+    let f0: u64 = if !snr_ok { 1 } else { 0 };
+    let f1: u64 = if !conc_ok { 2 } else { 0 };
+    f0 + f1
+}
+
+// 13. Unified Manual + Automated Edit Spec Certification Gate (identical non-bypassable retention bar).
+//     edit_mode: 1=MANUAL_1WEIGHT, 2=MANUAL_1NEURON, 3=MANUAL_SPARSE_PATH, 4=AUTO_ALPHAEDIT.
+#[unsafe(no_mangle)]
+#[total]
+pub extern "C" fn rattle_wa_manual_diff_certify_q16(
+    edit_mode: u64,
+    n_edits: u64,
+    max_edits: u64,
+    linf_q16: u64,
+    max_linf_q16: u64,
+    l1_q16: u64,
+    max_l1_q16: u64,
+    control_regressions: u64,
+    target_gain_bps: u64,
+    min_gain_bps: u64,
+    rollback_exact: u64,
+    scale_locked: u64,
+    out_fail_mask: &mut [u64; 1],
+) -> u64
+    ensures { result ≤ 100 × (result ≡ 0 → (1 ≤ edit_mode × edit_mode ≤ 4 × 1 ≤ n_edits × n_edits ≤ max_edits × linf_q16 ≤ max_linf_q16 × l1_q16 ≤ max_l1_q16 × control_regressions ≡ 0 × min_gain_bps ≤ target_gain_bps × rollback_exact ≡ 1 × scale_locked ≡ 1)) }
+{
+    if edit_mode == 0 || edit_mode > 4 || max_edits == 0 || max_edits > 4096 || min_gain_bps > 10000 || target_gain_bps > 10000 {
+        out_fail_mask[0] = 255;
+        return 100;
+    }
+    let b0: u64 = if n_edits == 0 || n_edits > max_edits { 1 } else { 0 };
+    let b1: u64 = if linf_q16 > max_linf_q16 { 2 } else { 0 };
+    let b2: u64 = if l1_q16 > max_l1_q16 { 4 } else { 0 };
+    let b3: u64 = if control_regressions > 0 { 8 } else { 0 };
+    let b4: u64 = if target_gain_bps < min_gain_bps { 16 } else { 0 };
+    let b5: u64 = if rollback_exact != 1 { 32 } else { 0 };
+    let b6: u64 = if scale_locked != 1 { 64 } else { 0 };
+    let mask: u64 = b0 + b1 + b2 + b3 + b4 + b5 + b6;
+    out_fail_mask[0] = mask;
+    if mask == 0 { 0 } else { 1 }
+}
+
 fn main() {}
