@@ -396,7 +396,7 @@ fn domain_match(host: &str, domain: &str) -> bool {
         return false;
     }
     // The domain string must be a host name, not an IP address.
-    is_host_name(domain) && !is_ip(domain)
+    crate::url::is_host_name(domain) && !is_ip(domain)
 }
 
 /// RFC 6265bis section 5.1.4: does `request_path` path-match `cookie_path`?
@@ -432,17 +432,6 @@ fn is_expired(cookie: &Cookie, now: u64) -> bool {
 /// True if `s` is an IP address.
 fn is_ip(s: &str) -> bool {
     s.parse::<Ipv4Addr>().is_ok() || s.parse::<Ipv6Addr>().is_ok()
-}
-
-/// True if `s` could be a host name in a URL, by the rule `url.rs` uses:
-/// letters, digits, `-`, `.`, `_`, and if it is only digits and dots, it
-/// must be a valid IPv4 address.
-fn is_host_name(s: &str) -> bool {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)) {
-        return false;
-    }
-    let number = s.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-    !number || s.parse::<Ipv4Addr>().is_ok()
 }
 
 /// RFC 9110 section 5.6.2 `token`, used by a cookie name.

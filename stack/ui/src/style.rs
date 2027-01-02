@@ -65,8 +65,8 @@ fn is_property(name: &str) -> bool {
 /// whose block runs to its own closer, or a comment, which also hides
 /// what it holds, `&` included. An unquoted `url(` ends at its first `)`
 /// whatever it holds, so a quote or `(` in one is refused: `url(a'b)c')`
-/// has a string open at its end. A closer that does not close the
-/// innermost open block is only a token, as it is to the tokenizer.
+/// has a string open at its end. Each closer must match the innermost
+/// open block.
 fn breaks_out(text: &str) -> bool {
     if text.chars().any(|c| matches!(c, ';' | '{' | '}' | '<' | '\\') || c.is_control()) {
         return true;
@@ -98,6 +98,7 @@ fn breaks_out(text: &str) -> bool {
                 }
                 open.pop();
             }
+            ')' | ']' => return true,
             _ => {}
         }
     }

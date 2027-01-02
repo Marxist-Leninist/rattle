@@ -55,10 +55,7 @@ impl Url {
             }
             None => {
                 let (host, port) = authority.split_at(authority.rfind(':').unwrap_or(authority.len()));
-                let name = !host.is_empty()
-                    && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b));
-                let number = host.bytes().all(|b| b.is_ascii_digit() || b == b'.') || ends_in_a_number(host);
-                if !name || (number && host.parse::<Ipv4Addr>().is_err()) {
+                if !is_host_name(host) {
                     return Err(bad("not a host name or IPv4 address"));
                 }
                 (host, port)
@@ -84,6 +81,13 @@ impl Url {
         let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
         if self.port == if self.secure { 443 } else { 80 } { host } else { format!("{host}:{}", self.port) }
     }
+}
+
+/// Apply the same host syntax to URLs and cookie domains, without a port or brackets.
+pub(crate) fn is_host_name(host: &str) -> bool {
+    let name = !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b));
+    let number = host.bytes().all(|b| b.is_ascii_digit() || b == b'.') || ends_in_a_number(host);
+    name && (!number || host.parse::<Ipv4Addr>().is_ok())
 }
 
 /// Whether `host` ends in a number, as the WHATWG URL Standard reads a host:

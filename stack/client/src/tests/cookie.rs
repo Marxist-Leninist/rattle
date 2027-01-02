@@ -135,6 +135,18 @@ fn an_ip_address_cannot_have_a_domain_attribute() {
     assert_eq!(jar.cookie_header("127.0.0.2", "/", false, NOW), None);
 }
 
+#[test]
+fn a_domain_attribute_that_ends_in_a_number_is_refused_unless_it_is_an_address_that_is_refused_too() {
+    // (`0x7f.1` is 127.0.0.1 to a resolver: it is not a name for a cookie to be shared over)
+    let mut jar = new_jar();
+    for domain in ["0x7f.1", "127.1", "1.2.3.", "2130706433", "example.1"] {
+        jar.store(&format!("www.{domain}"), "/", false, NOW, &[&format!("sid=abc; Domain={domain}")]);
+    }
+    assert_eq!(jar.cookies().len(), 0);
+    jar.store("www.example.com", "/", false, NOW, &["sid=abc; Domain=example.com"]);
+    assert_eq!(jar.cookies().len(), 1);
+}
+
 // The public suffix list.
 
 /// Rules in the format of the published list; `cloud.example.com` stands for
