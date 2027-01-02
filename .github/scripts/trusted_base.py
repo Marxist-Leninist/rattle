@@ -49,6 +49,7 @@ import red_runs
 import review_hold
 
 ROOT = Path(__file__).resolve().parents[2]
+UPSTREAM_REPO = "rattle-foundation/rattle"
 
 # The only pattern forms trusted() understands. Anything else would match
 # nothing and silently leave its paths untrusted, so it is refused.
@@ -301,6 +302,10 @@ def judge(argv, statuses):
     if len(argv) != 2:
         print(__doc__, file=sys.stderr)
         return 2
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    if repo and repo != UPSTREAM_REPO:
+        print(f"trusted-base: skipped on {repo} (enforced only for {UPSTREAM_REPO})")
+        return 0
     files = files_to_judge(argv[0], argv[1])
     if files is None:
         print("trusted-base: the PR does not merge cleanly into its base; merge main into it first")

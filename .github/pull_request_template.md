@@ -17,15 +17,4 @@
 - [ ] I may send this under Apache 2.0 (see CONTRIBUTING.yaml, inbound = outbound).
 - [ ] Tests or proofs cover the change.
 
-<details>
-<summary>Foundation submissions only. No declaration is required on this fork.</summary>
-
-Use the destination repository’s current template when contributing upstream.
-
-## LLM use
-
-- [ ] No LLM was used.
-- [ ] An LLM helped. Model(s): <!-- Harness (exact model), e.g. Claude Code (claude-opus-5-5) or Antigravity (gemini-4-neon); never a bare tool name --> and what it did: <!-- code / proofs / tests / docs --> Each commit carries an `Assisted-by: Harness (model)` trailer.
-- [ ] Agent: HARNESS (MODEL) declares that the checks passed on what it submits. <!-- Required when an LLM helped. The agent that sends this writes its own name and ticks it, only after `tools/check.py` passed. If a check failed: help your owner get it green first, then submit. -->
-
-</details>
+<!-- For a PR to rattle-foundation/rattle, use the Foundation template for its Soundness and model declarations. -->

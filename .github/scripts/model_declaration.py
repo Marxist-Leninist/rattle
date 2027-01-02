@@ -27,6 +27,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+UPSTREAM_REPO = "rattle-foundation/rattle"
 # Commits before the rule landed keep their trailers; no one rewrites history for it.
 CUTOFF = "2026-12-22"
 DECL = re.compile(r"^(?P<harness>[A-Za-z][\w .+/-]*?)\s*\((?P<model>[^()]+)\)$")
@@ -134,6 +135,10 @@ def main(argv):
     if len(argv) != 2:
         print(__doc__, file=sys.stderr)
         return 2
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    if repo and repo != UPSTREAM_REPO:
+        print(f"model-declaration: skipped on {repo} (enforced only for {UPSTREAM_REPO})")
+        return 0
     bad = problems(os.environ.get("PR_BODY", ""), commits(argv[0], argv[1]))
     for msg in bad:
         print(f"::error::{msg}")

@@ -145,5 +145,19 @@ class Verdict(unittest.TestCase):
         self.assertEqual(self.ended(["a"])[0], 2)
 
 
+
+class RepositoryScope(unittest.TestCase):
+    def test_skips_on_non_upstream_fork_and_enforces_on_upstream(self):
+        from unittest import mock
+        ai_log = [("a" * 40, DAY, "x: y\n\nAssisted-by: Antigravity (gemini-4-neon)\n")]
+        with mock.patch.object(M, "commits", return_value=ai_log):
+            with mock.patch.dict(M.os.environ, {"GITHUB_REPOSITORY": "Marxist-Leninist/raf-private", "PR_BODY": UNTICKED}, clear=False):
+                self.assertEqual(M.main(["base", "head"]), 0)
+            with mock.patch.dict(M.os.environ, {"GITHUB_REPOSITORY": "Marxist-Leninist/raf", "PR_BODY": UNTICKED}, clear=False):
+                self.assertEqual(M.main(["base", "head"]), 0)
+            with mock.patch.dict(M.os.environ, {"GITHUB_REPOSITORY": "rattle-foundation/rattle", "PR_BODY": UNTICKED}, clear=False):
+                self.assertEqual(M.main(["base", "head"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

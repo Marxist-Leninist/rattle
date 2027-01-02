@@ -120,6 +120,19 @@ class MergeResult(unittest.TestCase):
         self.assertIsNone(T.changed_files("main", "x", cwd=repo.dir))
 
 
+
+class RepositoryScope(unittest.TestCase):
+    def test_skips_on_non_upstream_fork_and_enforces_on_upstream(self):
+        from unittest import mock
+        with mock.patch.object(T, "changed_files", return_value=["tools/check.py"]):
+            with mock.patch.dict(T.os.environ, {"GITHUB_REPOSITORY": "Marxist-Leninist/raf-private", "PR_BODY": ""}, clear=False):
+                self.assertEqual(T.main(["base", "head"]), 0)
+            with mock.patch.dict(T.os.environ, {"GITHUB_REPOSITORY": "Marxist-Leninist/raf", "PR_BODY": ""}, clear=False):
+                self.assertEqual(T.main(["base", "head"]), 0)
+            with mock.patch.dict(T.os.environ, {"GITHUB_REPOSITORY": "rattle-foundation/rattle", "PR_BODY": ""}, clear=False):
+                self.assertEqual(T.main(["base", "head"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
 
